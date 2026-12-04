@@ -50,5 +50,6 @@ test("the worker fields the phone renders are the fields the catalog emits", () 
     assert.equal(brain.includes(`"${field}"`), true, "phone reads " + field);
   }
   assert.equal(brain.includes('"retryTaskId"'), true);
-  assert.equal(brain.includes('"/workers/"') || brain.includes("WORKERS_ENDPOINT"), true);
+  // The origin is no longer a constant, so check the path the phone resolves, not the old name.
+  assert.equal(brain.includes('"/workers/') || brain.includes("WORKERS_PATH"), true, "phone reads the workers path");
 });
