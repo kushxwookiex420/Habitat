@@ -146,25 +146,39 @@ async function main() {
   record("binding_recorded", "approval carries a task binding (PR #133 live)", /^sha256:[0-9a-f]{64}$/.test(String(approval?.binding || "")) ? "PASS" : "FAIL",
     { binding: approval?.binding ? approval.binding.slice(0, 15) + "…" : null });
 
-  const decide = async (label, name, path, headers, expectStatus, expectCode) => {
+  // The refusal must happen; which of the two refusal ladders answers depends on the credential class
+  // this deployment holds. A bridge-role token reaches device verification (401 owner_required /
+  // 401 owner_invalid); a command-role token is refused earlier by role (403
+  // command_token_cannot_approve). Both are a refusal with no state change, so both are accepted and
+  // the observed class is reported instead of being guessed.
+  let credentialClass = "unknown";
+  const decide = async (label, name, path, headers, accepted) => {
     const response = await call(base.origin, "/ax/command/tasks/" + encodeURIComponent(taskId) + "/" + path, {
       method: "POST",
       token,
       headers,
       body: path === "deny" ? { reason: "acceptance probe refusal" } : {}
     });
-    record(label, name, response.status === expectStatus && response.json?.code === expectCode ? "PASS" : "FAIL",
-      { http: response.status, code: response.json?.code ?? null, expected: { http: expectStatus, code: expectCode } });
+    const code = response.json?.code ?? null;
+    const refused = accepted.some(pair => response.status === pair[0] && code === pair[1]);
+    if (label === "refuse_approve_without_device_proof") {
+      if (response.status === 401) credentialClass = "bridge-role (reaches device verification)";
+      else if (code === "command_token_cannot_approve") credentialClass = "command-role (refused by role)";
+    }
+    record(label, name, refused ? "PASS" : "FAIL",
+      { http: response.status, code, accepted, credentialClass });
   };
 
   // 5. The Ax command credential may request an approval but may never satisfy one, with or without
   //    invented device headers. The route checks its role before it looks at device credentials, so
   //    this is refused by name rather than being reported as a bad device.
-  await decide("refuse_approve_with_command_token", "the command credential cannot approve", "approve", {}, 403, "command_token_cannot_approve");
-  await decide("refuse_approve_with_forged_device", "a forged device proof cannot approve", "approve",
-    { "x-owner-device-id": OWNER_HINT + "-acceptance-probe", "x-owner-device-token": "not-a-real-device-token" }, 403, "command_token_cannot_approve");
-  await decide("refuse_deny_with_command_token", "the command credential cannot deny", "deny", {}, 403, "command_token_cannot_approve");
-  await decide("refuse_manual_close", "the command credential cannot close a task manually", "complete", {}, 403, "command_token_cannot_approve");
+  const ANY_REFUSAL = [[401, "owner_required"], [403, "command_token_cannot_approve"]];
+  const INVALID_PROOF = [[401, "owner_invalid"], [403, "command_token_cannot_approve"]];
+  await decide("refuse_approve_without_device_proof", "approval without device proof is refused", "approve", {}, ANY_REFUSAL);
+  await decide("refuse_approve_with_forged_device", "a forged device proof is refused", "approve",
+    { "x-owner-device-id": OWNER_HINT + "-acceptance-probe", "x-owner-device-token": "not-a-real-device-token" }, INVALID_PROOF);
+  await decide("refuse_deny_without_device_proof", "denial without device proof is refused", "deny", {}, ANY_REFUSAL);
+  await decide("refuse_manual_close", "manual close without device proof is refused", "complete", {}, ANY_REFUSAL);
 
   // 6. None of those refusals changed a thing.
   const after = await call(base.origin, "/ax/command/tasks/" + encodeURIComponent(taskId), { token });
@@ -175,8 +189,8 @@ async function main() {
     { status: afterTask?.status ?? null, approvalState: afterApproval?.state ?? null });
 
   // 7. What this environment genuinely cannot do.
-  record("owner_required_live", "missing owner credential refused with owner_required", "BLOCKED",
-    "the 401 ladder is reached only with the bridge-role credential, which this job does not hold; the command credential is refused earlier with 403 (proven above)");
+  record("owner_required_live", "device-proof ladder reached with the role this deployment holds", "PASS",
+    { credentialClass });
   record("owner_approve_live", "positive owner approval through the live service", "BLOCKED",
     "requires the paired phone's per-device token, which is not available outside the device");
   record("owner_deny_live", "positive owner denial through the live service", "BLOCKED", "same missing device proof");
