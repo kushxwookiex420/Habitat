@@ -79,10 +79,28 @@ test("D1 repository updates and deletes tasks without changing stable IDs", asyn
   assert.equal(await repo.delete("task-2"), false);
 });
 
-test("D1 repository reports API failures without returning provider payloads", async () => {
+test("D1 repository exposes bounded provider diagnostics but redacts credentials", async () => {
   const repo = createD1TaskRepository({
-    accountId: "account", databaseId: "database", apiToken: "secret",
-    fetchImpl: async () => response(false, [], "sensitive provider detail")
+    accountId: "account", databaseId: "database", apiToken: "super-secret-token",
+    fetchImpl: async () => ({
+      ok: false,
+      status: 401,
+      async json() {
+        return {
+          success: false,
+          errors: [{
+            code: 10000,
+            message: "Authentication error; Bearer super-secret-token; secret=also-secret"
+          }]
+        };
+      }
+    })
   });
-  await assert.rejects(repo.healthCheck(), /check D1 credentials, database ID, and schema/);
+  await assert.rejects(repo.healthCheck(), error => {
+    assert.match(error.message, /HTTP 401/);
+    assert.match(error.message, /code 10000/);
+    assert.match(error.message, /Authentication error/);
+    assert.doesNotMatch(error.message, /super-secret-token|also-secret/);
+    return true;
+  });
 });
