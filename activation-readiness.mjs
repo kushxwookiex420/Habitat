@@ -99,7 +99,7 @@ function modelFor(spec, env) {
   return raw(env, spec.modelEnv) || spec.defaultModel || null;
 }
 
-function describeProvider(spec, env, probe) {
+function describeProvider(spec, env, probe, observed) {
   const configured = isPresent(env, spec.keyEnv) && (!spec.companionEnv || isPresent(env, spec.companionEnv));
   const model = modelFor(spec, env);
   const base = { provider: spec.name, keyEnv: spec.keyEnv, ...(spec.companionEnv ? { companionEnv: spec.companionEnv } : {}), model, modelEnv: spec.modelEnv || null, free: spec.free === true };
@@ -121,6 +121,21 @@ function describeProvider(spec, env, probe) {
       state: "blocked_by_policy",
       detail: "A credential is present, but paid providers stay refused until " + spec.requiresFlag + ' is "true".',
       nextAction: "Leave it refused unless paid usage is intended; only then set " + spec.requiresFlag + '="true".'
+    };
+  }
+
+  // A real inference from this process is proof that a model answered. It is stronger evidence
+  // than a catalogue probe, which only proves the credential and the model name.
+  const served = observed && observed.provider === spec.name ? observed : null;
+  if (served && served.ok === true) {
+    return {
+      ...base,
+      configured: true,
+      state: "ready",
+      detail: "A real inference succeeded through " + spec.name + (served.model ? " (" + served.model + ")" : "") + " from this process.",
+      servedModel: served.model || null,
+      providerStatus: served.status ?? null,
+      nextAction: "Nothing to configure; this provider answered a real request."
     };
   }
 
@@ -172,30 +187,48 @@ function describeProvider(spec, env, probe) {
  * `missing_credentials` (nothing to authenticate with), `provider_error` (a credential the provider
  * refused) and `model_unavailable` (a working credential pointed at a model that does not exist).
  */
-export function summarizeProviderReadiness({ env = {}, probe = null, preferred = "openrouter" } = {}) {
-  const providers = PROVIDER_SPECS.map(spec => describeProvider(spec, env, probe));
+export function summarizeProviderReadiness({ env = {}, probe = null, preferred = "openrouter", observedInference = null } = {}) {
+  const observed = observedInference && observedInference.ok === true ? observedInference : null;
+  const providers = PROVIDER_SPECS.map(spec => describeProvider(spec, env, probe, observed));
   const usable = providers.filter(entry => entry.state === "ready" || entry.state === "credentials_present_unverified");
-  const primary = usable.find(entry => entry.provider === preferred) || usable[0] || providers.find(entry => entry.configured) || null;
+  // The provider that would actually answer first: an observed success outranks the preference,
+  // because the preferred provider may have no credential while another one is serving requests.
+  const primary = (observed ? usable.find(entry => entry.provider === observed.provider) : null)
+    || usable.find(entry => entry.provider === preferred)
+    || usable[0]
+    || providers.find(entry => entry.configured)
+    || null;
   const errors = providers.filter(entry => entry.state === "provider_error" || entry.state === "model_unavailable");
   const blocked = providers.filter(entry => entry.state === "blocked_by_policy");
   // A rejected credential is not the same fact as no credential: both leave inference impossible,
   // but only one of them is fixed by adding a variable.
   const state = errors.length > 0 ? "degraded" : usable.length > 0 ? "configured" : "unconfigured";
-  const action = providers.find(entry => entry.state === "missing_credentials" && entry.provider === preferred)
-    || providers.find(entry => entry.state === "provider_error" && entry.provider === preferred)
-    || providers.find(entry => entry.state === "missing_credentials")
-    || errors[0]
-    || null;
+  // An operator action must describe the provider this process would use. Naming a missing fallback
+  // while an active provider works sends an operator to change configuration that is not needed.
+  const action = (primary && primary.state !== "ready"
+      ? providers.find(entry => entry.provider === primary.provider && entry.state !== "ready") || null
+      : null)
+    || (usable.length === 0 ? errors[0] || null : null)
+    || (usable.length === 0
+      ? providers.find(entry => entry.state === "missing_credentials" && entry.provider === preferred)
+        || providers.find(entry => entry.state === "missing_credentials")
+        || null
+      : null);
   return {
     state,
-    inferenceVerified: Boolean(probe && probe.ok === true && probe.modelListed !== false),
+    inferenceVerified: Boolean(observed || (probe && probe.ok === true && probe.modelListed !== false)),
     activeProvider: primary?.provider || null,
     model: primary?.model || null,
     freeRoute: primary?.model === "openrouter/free",
     providers,
     blockedByPolicy: blocked.map(entry => entry.provider),
     // Never a value: the exact variable name an operator must set, and why.
-    nextAction: action?.nextAction || (usable.length > 0 ? "Credentials are present; run a real inference to verify the route." : "Set a provider credential in the deployment environment."),
+    nextAction: action?.nextAction
+      || (observed
+        ? "A real inference succeeded through " + (primary?.provider || "a provider") + "; no configuration change is needed."
+        : usable.length > 0
+          ? "Credentials are present; run a real inference to verify the route."
+          : "Set a provider credential in the deployment environment."),
     detail:
       state === "unconfigured"
         ? "No usable provider credential is configured, so no inference can succeed."
@@ -219,10 +252,10 @@ const DEFAULT_NEXUS_GATES = Object.freeze([
  * Every gate below is read by device-command-bridge.mjs before it constructs the runtime, so this
  * list is a description of existing behaviour rather than a new policy.
  */
-export function describeNexusActivation({ env = {}, storage = {}, execution = null } = {}) {
+export function describeNexusActivation({ env = {}, storage = {}, execution = null, observedInference = null } = {}) {
   const flag = describeFlag(env, "NEXUS_RUNTIME_ENABLED");
   const freeOnly = describeFlag(env, "NEXUS_FREE_ONLY", { defaultOn: true });
-  const provider = summarizeProviderReadiness({ env });
+  const provider = summarizeProviderReadiness({ env, observedInference });
   const d1 = {
     account: isPresent(env, "CLOUDFLARE_ACCOUNT_ID"),
     database: isPresent(env, "HABITAT_D1_DATABASE_ID"),

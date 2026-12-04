@@ -272,6 +272,22 @@ function hasAnyAiProviderKey() {
     cerebrasReady
   );
 }
+// The provider this process would try first. Reported instead of a constant label, which stayed
+// "multi-provider" while a single provider actually answered.
+function preferredProviderName() {
+  const cloudflareReady =
+    Boolean(String(process.env.CLOUDFLARE_API_TOKEN || "").trim()) &&
+    Boolean(String(process.env.CLOUDFLARE_ACCOUNT_ID || "").trim());
+  const cerebrasReady =
+    Boolean(String(process.env.CEREBRAS_API_KEY || "").trim()) &&
+    String(process.env.HABITAT_ALLOW_PAID_PROVIDERS || "").toLowerCase() === "true";
+  if (String(process.env.GROQ_API_KEY || "").trim()) return "groq";
+  if (String(process.env.GEMINI_API_KEY || "").trim()) return "gemini";
+  if (cloudflareReady) return "cloudflare";
+  if (getApiKey()) return "openrouter";
+  if (cerebrasReady) return "cerebras";
+  return null;
+}
 const apiKey = getApiKey();
 const model = "openrouter/free";
 // Do not hard-code free-model IDs: providers retire and rename them frequently.
@@ -282,6 +298,10 @@ const providerTimeoutMs = 30000;
 // Result of the startup provider probe, published read-only by /system/status. It holds a status
 // code and booleans only, never the credential.
 let providerProbe = null;
+// Last inference this process actually served. A probe proves a credential and a model name; only an
+// answered request proves that a model works, so the status reports this instead of assuming that the
+// default provider answered.
+let lastInference = null;
 
 if (!hasAnyAiProviderKey()) {
   console.warn(
@@ -530,12 +550,14 @@ async function brainChat(payload) {
         if (provider.name === "gemini") {
           const candidateText = data?.candidates?.[0]?.content?.parts?.map(p => p?.text || "").join("") || "";
           if (!candidateText.trim()) throw new Error("Gemini returned no text candidate.");
+          lastInference = { at: new Date().toISOString(), provider: "gemini", model: provider.model, ok: true };
           return {
             choices: [{ message: { role: "assistant", content: candidateText } }],
             model: provider.model,
             provider: "gemini"
           };
         }
+        lastInference = { at: new Date().toISOString(), provider: provider.name, model: provider.model, ok: true };
         return { ...data, provider: provider.name };
       }
 
@@ -598,8 +620,8 @@ app.get("/", (req, res) => {
     brain: (getApiKey() || process.env.GROQ_API_KEY || process.env.GEMINI_API_KEY || (process.env.CLOUDFLARE_API_TOKEN && process.env.CLOUDFLARE_ACCOUNT_ID) || (process.env.CEREBRAS_API_KEY && process.env.HABITAT_ALLOW_PAID_PROVIDERS === "true")) ? "ready" : "missing_api_key",
     apiKeyPresent: Boolean(getApiKey()),
     backend: "ready",
-    provider: "multi-provider",
-    model,
+    provider: preferredProviderName() || "none",
+    model: lastInference?.model || model,
     fallbackModel,
     free_brain: true,
     message: "Habitat Ax Core backend is running."
@@ -737,8 +759,10 @@ app.get("/health", (req, res) => {
     commit: process.env.RENDER_GIT_COMMIT || process.env.GIT_COMMIT || process.env.HABITAT_COMMIT || null,
     startedAt: new Date(Date.now() - Math.round(process.uptime() * 1000)).toISOString(),
     controlCenter: "/control",
-    provider: "multi-provider",
-    model,
+    // The provider this process would try first and the last model that actually answered. A
+    // constant "multi-provider" label was reported while one provider served every request.
+    provider: preferredProviderName() || "none",
+    model: lastInference?.model || null,
     free_brain: true
   });
 });
@@ -854,8 +878,9 @@ app.post("/chat", async (req, res) => {
       const check = await runSystemCheck();
       return res.json({
         response: check.report,
-        model,
-        provider: "openrouter",
+        // Report the model that answered the check, not the configured default.
+        model: lastInference?.model || model,
+        provider: lastInference?.provider || null,
         habitat: "online",
         free_brain: true,
         systemCheck: check
@@ -1274,8 +1299,9 @@ Be direct, natural, practical, detailed when the task warrants it, and honest ab
 
     res.json({
       response: output,
-      model,
-      provider: "openrouter",
+      // The provider that answered this request, not whichever provider is listed first.
+      model: response.model || model,
+      provider: response.provider || null,
       habitat: "online",
       free_brain: true
     });
@@ -1731,6 +1757,8 @@ async function collectSystemStatus() {
     providers: configuredProviders(),
     // Reuse the startup probe instead of spending a provider request on every status read.
     providerProbe,
+    // A real inference served by this process is the only proof that the route works.
+    observedInference: lastInference,
     // Read-only snapshot: configured, initialized, enabled, running and verified are separate facts.
     workforce: workforceRuntime.status(),
     // Durable leases: attached, schema ready, and whether execution is actually enforced. A deployment
