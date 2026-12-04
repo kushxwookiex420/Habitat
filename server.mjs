@@ -29,6 +29,9 @@ import { createD1McpRepository, MCP_MIGRATION } from "./d1-mcp-repository.mjs";
 import { secretBoxFromEnv } from "./ax-secret-box.mjs";
 import { createD1GatewayRepository } from "./d1-gateway-repository.mjs";
 import { createSharedVision } from "./shared-vision.mjs";
+import { createAxBrowser, browserEnabled } from "./ax-browser.mjs";
+import { createD1AxBrowserRepository } from "./d1-ax-browser-repository.mjs";
+import { createPlaywrightAdapter } from "./ax-playwright-adapter.mjs";
 import { createHeartbeatMonitor, heartbeatEnabled, createWebhookNotifier, HEARTBEAT_FLAG, HEARTBEAT_INTERVAL_MS } from "./ax-heartbeat.mjs";
 import { createD1HeartbeatRepository, HEARTBEAT_MIGRATION } from "./d1-heartbeat-repository.mjs";
 import { ownerVerifierFromEnv } from "./ax-owner-attestation.mjs";
@@ -185,6 +188,39 @@ registerMcpEvents(app, {
     return resolved;
   }
 });
+// Ax Browser: an independent server-side browser, off by default. Storage reuses the gateway's D1
+// binding; the Chromium engine is attached lazily, so a host without Playwright answers 503 instead of
+// crashing. No session is created and no browser process starts while the flag is unset.
+let browserRepository = null;
+if (browserEnabled()) {
+  const browserD1 = ["CLOUDFLARE_ACCOUNT_ID", "HABITAT_D1_DATABASE_ID", "HABITAT_D1_API_TOKEN"].every(key => String(process.env[key] || "").trim());
+  if (!browserD1) {
+    console.warn("AX_BROWSER: enabled but the D1 binding is incomplete; every browser route will be refused");
+  } else {
+    try {
+      const candidate = createD1AxBrowserRepository({
+        accountId: process.env.CLOUDFLARE_ACCOUNT_ID,
+        databaseId: process.env.HABITAT_D1_DATABASE_ID,
+        apiToken: process.env.HABITAT_D1_API_TOKEN
+      });
+      const schema = await candidate.verifySchema();
+      if (schema.ok) browserRepository = candidate;
+      else console.warn("AX_BROWSER_SCHEMA_MISSING", JSON.stringify({ migration: "0020_ax_browser", missing: schema.missing }));
+    } catch (error) {
+      console.warn("AX_BROWSER_STORAGE_UNAVAILABLE", String(error?.message || error));
+    }
+  }
+}
+const axBrowser = createAxBrowser({
+  enabled: browserEnabled(),
+  repository: browserRepository,
+  adapter: browserEnabled() ? createPlaywrightAdapter({ log: console }) : null,
+  allowlist: String(process.env.HABITAT_BROWSER_DOMAIN_ALLOWLIST || "").split(",").map(item => item.trim()).filter(Boolean).length
+    ? String(process.env.HABITAT_BROWSER_DOMAIN_ALLOWLIST).split(",").map(item => item.trim()).filter(Boolean)
+    : undefined,
+  maxSessions: Number(process.env.HABITAT_BROWSER_MAX_SESSIONS || 0) > 0 ? Number(process.env.HABITAT_BROWSER_MAX_SESSIONS) : undefined,
+  log: console
+});
 registerAxGateway(app, {
   enabled: gatewayEnabled(),
   repository: gatewayRepository,
@@ -201,8 +237,10 @@ registerAxGateway(app, {
   vision: createSharedVision({
     root: process.cwd(),
     dataDir: String(process.env.HABITAT_VISION_DATA_DIR || "").trim() || null,
-    stagingUrl: String(process.env.HABITAT_STAGING_URL || "https://habitat-staging-e3ie.onrender.com").trim()
+    stagingUrl: String(process.env.HABITAT_STAGING_URL || "https://habitat-staging-e3ie.onrender.com").trim(),
+    browser: options => axBrowser.observations(options)
   }),
+  browser: axBrowser,
   log: console
 });
 const deviceCommandBridge = registerDeviceCommandBridge(app, {

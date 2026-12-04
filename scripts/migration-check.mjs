@@ -73,7 +73,10 @@ export async function runMigrationChecks() {
       "habitat_ax_workforce_credentials",
       "habitat_ax_workforce_auth_nonces",
       "habitat_ax_workforce_operations",
-      "habitat_ax_workforce_reassignments"
+      "habitat_ax_workforce_reassignments",
+      "habitat_ax_browser_sessions",
+      "habitat_ax_browser_actions",
+      "habitat_ax_browser_captures"
     ]) {
       check("fresh table " + name, freshTables.includes(name));
     }
@@ -110,7 +113,12 @@ export async function runMigrationChecks() {
       "habitat_ax_suppliers_layer",
       "habitat_ax_channel_rules_channel",
       "habitat_ax_revenue_events_state",
-      "habitat_ax_payouts_state"
+      "habitat_ax_payouts_state",
+      "habitat_ax_browser_sessions_client",
+      "habitat_ax_browser_sessions_state",
+      "habitat_ax_browser_actions_session",
+      "habitat_ax_browser_actions_decision",
+      "habitat_ax_browser_captures_session"
     ]) {
       check("fresh index " + name, freshIndexes.includes(name));
     }

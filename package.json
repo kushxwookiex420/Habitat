@@ -41,11 +41,14 @@
     "nonce:benchmark": "node scripts/benchmark-approval-nonces.mjs"
   },
   "dependencies": {
+    "dejavu-fonts-ttf": "^2.37.3",
     "express": "^5.1.0",
-    "openai": "^5.20.0",
     "ffmpeg-static": "^5.2.0",
     "ffprobe-static": "^3.1.0",
-    "dejavu-fonts-ttf": "^2.37.3",
+    "openai": "^5.20.0",
     "sharp": "^0.35.5"
+  },
+  "devDependencies": {
+    "playwright": "^1.65.2"
   }
 }

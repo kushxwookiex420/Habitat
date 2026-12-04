@@ -56,7 +56,10 @@ export function createSharedVision({
   stagingUrl = process.env.HABITAT_STAGING_URL || "https://habitat-staging-e3ie.onrender.com",
   fetchImpl = globalThis.fetch,
   now = () => new Date().toISOString(),
-  timeoutMs = 8000
+  timeoutMs = 8000,
+  // Optional Ax Browser projection. Shared Vision stays read-only: it receives observations, never a
+  // session handle, cookie jar or credential.
+  browser = null
 } = {}) {
   const visionDir = resolve(root, "vision");
   const screenshotsDir = join(visionDir, "screenshots");
@@ -237,8 +240,17 @@ export function createSharedVision({
     }
   }
 
+  async function browserView(options = {}) {
+    if (typeof browser !== "function") return { available: false, reason: "browser_not_attached" };
+    try {
+      return await browser(options);
+    } catch (error) {
+      return { available: false, reason: String(error?.message || error).slice(0, 120) };
+    }
+  }
+
   async function summary({ includeHealth = true } = {}) {
-    const [demoData, leadData, proposalData] = await Promise.all([demos(), leads(), proposals()]);
+    const [demoData, leadData, proposalData, browserData] = await Promise.all([demos(), leads(), proposals(), browserView({ limit: 5 })]);
     const healthData = includeHealth ? await health() : null;
     return {
       generatedAt: now(),
@@ -263,6 +275,17 @@ export function createSharedVision({
       },
       leads: { configured: leadData.configured, count: leadData.count, withdrawn: leadData.withdrawn?.length ?? 0 },
       proposals: { configured: proposalData.configured, count: proposalData.count },
+      browser: browserData.available
+        ? {
+            available: true,
+            enabled: browserData.enabled,
+            engine: browserData.engine,
+            readOnlyByDefault: browserData.readOnlyByDefault,
+            sessions: browserData.sessions?.length ?? 0,
+            captures: browserData.captures?.length ?? 0,
+            latestCapture: browserData.captures?.[0] || null
+          }
+        : { available: false },
       policy: {
         production: "untouched",
         outreach: "owner approval required",
@@ -272,5 +295,5 @@ export function createSharedVision({
     };
   }
 
-  return Object.freeze({ demos, demo, screenshotInfo, screenshotData, leads, proposals, proposal, health, summary });
+  return Object.freeze({ demos, demo, screenshotInfo, screenshotData, leads, proposals, proposal, health, summary, browser: browserView });
 }

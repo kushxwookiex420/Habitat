@@ -35,7 +35,10 @@ export const GATEWAY_SCOPES = Object.freeze([
   "recovery:write",
   "events:write",
   "mcp:events",
-  "vision:read"
+  "vision:read",
+  "browser:read",
+  "browser:operate",
+  "browser:action"
 ]);
 
 export const SCOPE_DESCRIPTIONS = Object.freeze({
@@ -49,7 +52,10 @@ export const SCOPE_DESCRIPTIONS = Object.freeze({
   "recovery:write": "Run bounded mission recovery (never approves or deploys).",
   "events:write": "Acknowledge delivered heartbeat events; cannot submit or approve work.",
   "mcp:events": "Use the MCP Events endpoint: list events, subscribe and unsubscribe.",
-  "vision:read": "Read the Shared Vision projections: demo screenshots and page snapshots, browser console and network failures, staging health, and (when the owner configures a private data directory) the lead registry and proposals. Read-only."
+  "vision:read": "Read the Shared Vision projections: demo screenshots and page snapshots, browser console and network failures, staging health, and (when the owner configures a private data directory) the lead registry and proposals. Read-only.",
+  "browser:read": "Read Ax Browser status, sessions, navigation history and stored screenshots.",
+  "browser:operate": "Open, navigate, inspect and close Ax Browser sessions. Read-only by default: consequential actions are parked, not executed.",
+  "browser:action": "Approve one parked consequential browser action. Requires a signed owner attestation for that exact action."
 });
 
 const NONCE_WINDOW_MS = 5 * 60 * 1000;
@@ -132,6 +138,9 @@ export function registerAxGateway(app, {
   statusProvider = null,
   // Shared Vision: a read-only projection provider (see shared-vision.mjs). Never a write path.
   vision = null,
+  // Ax Browser: independent server-side browser (see ax-browser.mjs). Absent means every browser
+  // route answers 503; it never falls back to something weaker.
+  browser = null,
   ownerVerifier = null,
   rateLimit = { windowMs: 60_000, max: 60 },
   now = () => Date.now(),
@@ -752,6 +761,122 @@ export function registerAxGateway(app, {
     return ok(res, req, linked);
   });
 
+  // ── Ax Browser ───────────────────────────────────────────────────────────────────────────────
+  // Independent server-side browser behind the same auth, scopes and audit as everything else. It is
+  // read-only by default; submitting, sending, purchasing or publishing parks the action until the
+  // owner signs an attestation for that exact action id.
+  const browserReady = (res, req) => {
+    if (browser) return true;
+    fail(res, req, 503, "browser_not_attached");
+    return false;
+  };
+  const browserResult = (res, req, result) => {
+    if (!result) return fail(res, req, 503, "browser_unavailable");
+    if (result.ok === false) {
+      return fail(res, req, result.status || 500, result.code || "browser_failed", result.host ? { host: result.host } : {});
+    }
+    return ok(res, req, result);
+  };
+
+  route("get", "/ax/v1/browser", "browser:read", async (req, res) => {
+    if (!browserReady(res, req)) return;
+    return ok(res, req, await browser.status());
+  });
+
+  route("get", "/ax/v1/browser/history", "browser:read", async (req, res) => {
+    if (!browserReady(res, req)) return;
+    return ok(res, req, await browser.history({
+      sessionId: req.query.sessionId ? String(req.query.sessionId) : null,
+      clientId: req.axClient?.id || null,
+      limit: Math.min(100, Number(req.query.limit) || 50)
+    }));
+  });
+
+  route("get", "/ax/v1/browser/sessions/:id", "browser:read", async (req, res) => {
+    if (!browserReady(res, req)) return;
+    const view = await browser.observations({ sessionId: req.params.id, limit: 20 });
+    if (!view.available) return fail(res, req, 503, "browser_storage_unavailable");
+    if (!view.sessions.length) return fail(res, req, 404, "browser_session_unknown");
+    return ok(res, req, view);
+  });
+
+  route("post", "/ax/v1/browser/sessions", "browser:operate", async (req, res) => {
+    if (!browserReady(res, req)) return;
+    const body = req.body || {};
+    return browserResult(res, req, await browser.createSession({
+      clientId: req.axClient?.id || null,
+      viewport: body.viewport || "desktop",
+      policy: { allowlist: body.allowlist, readOnly: true }
+    }));
+  });
+
+  route("post", "/ax/v1/browser/sessions/:id/navigate", "browser:operate", async (req, res) => {
+    if (!browserReady(res, req)) return;
+    return browserResult(res, req, await browser.navigate({
+      sessionId: req.params.id,
+      clientId: req.axClient?.id || null,
+      url: req.body?.url
+    }));
+  });
+
+  route("post", "/ax/v1/browser/sessions/:id/act", "browser:operate", async (req, res) => {
+    if (!browserReady(res, req)) return;
+    const body = req.body || {};
+    return browserResult(res, req, await browser.act({
+      sessionId: req.params.id,
+      clientId: req.axClient?.id || null,
+      kind: body.kind,
+      selector: body.selector || null,
+      text: body.text ?? null,
+      y: body.y ?? null,
+      consequential: body.consequential === true,
+      by: "gateway:" + (req.axClient?.id || "unknown")
+    }));
+  });
+
+  route("post", "/ax/v1/browser/sessions/:id/capture", "browser:operate", async (req, res) => {
+    if (!browserReady(res, req)) return;
+    const kind = String(req.body?.kind || "screenshot");
+    if (!["screenshot", "snapshot"].includes(kind)) return fail(res, req, 400, "browser_capture_kind_invalid");
+    return browserResult(res, req, await browser.capture({
+      sessionId: req.params.id,
+      clientId: req.axClient?.id || null,
+      kind
+    }));
+  });
+
+  route("get", "/ax/v1/browser/captures/:captureId/screenshot", "browser:read", async (req, res) => {
+    if (!browserReady(res, req)) return;
+    const found = await browser.getCapture({ captureId: req.params.captureId });
+    if (!found.ok) return fail(res, req, found.status || 404, found.code || "browser_capture_unknown");
+    if (!found.capture.dataBase64) return fail(res, req, 404, "browser_capture_not_image");
+    const data = Buffer.from(found.capture.dataBase64, "base64");
+    audit(req, { clientId: req.axClient?.id || null, status: 200, outcome: "browser_capture", detail: { captureId: found.capture.id } });
+    res.setHeader("content-type", found.capture.mime || "image/png");
+    res.setHeader("content-length", String(data.length));
+    res.setHeader("cache-control", "private, max-age=30");
+    res.setHeader("x-content-type-options", "nosniff");
+    return res.end(data);
+  });
+
+  route("post", "/ax/v1/browser/actions/:id/approve", "browser:action", async (req, res) => {
+    if (!browserReady(res, req)) return;
+    return browserResult(res, req, await browser.approveAction({
+      approvalId: req.params.id,
+      attestation: req.body?.attestation,
+      by: "owner",
+      verifier: ownerVerifier
+    }));
+  });
+
+  route("post", "/ax/v1/browser/sessions/:id/close", "browser:operate", async (req, res) => {
+    if (!browserReady(res, req)) return;
+    return browserResult(res, req, await browser.closeSession({
+      sessionId: req.params.id,
+      clientId: req.axClient?.id || null
+    }));
+  });
+
   // ── Shared Vision ─────────────────────────────────────────────────────────────────────────────
   // Read-only: these handlers can read files and one public health endpoint. There is no route here
   // that writes, sends, publishes, purchases or contacts anyone.
@@ -816,6 +941,16 @@ export function registerAxGateway(app, {
     return ok(res, req, await vision.health());
   });
 
+  // Browser observations through Shared Vision: sessions, captures and history, never a cookie jar.
+  route("get", "/ax/v1/vision/browser", "vision:read", async (req, res) => {
+    if (!visionReady(res, req)) return;
+    const view = await vision.browser({
+      sessionId: req.query.sessionId ? String(req.query.sessionId) : null,
+      limit: Math.min(50, Number(req.query.limit) || 20)
+    });
+    return ok(res, req, view);
+  });
+
   route("get", "/ax/v1/audit", "status:read", async (req, res) => {
     const entries = await repository.listAudit({ limit: Math.min(200, Number(req.query.limit) || 50) });
     return ok(res, req, { entries, count: entries.length });
@@ -858,7 +993,7 @@ export const OPENAPI = Object.freeze({
     description: "Read status, mission results and heartbeat events; submit missions, decide approvals with an owner attestation, and run bounded recovery. Disabled unless HABITAT_GATEWAY_ENABLED=true. Every POST requires x-ax-timestamp and x-ax-nonce. A 202 means received, not executed; a completed mission is verified only when its detail reports verification evidence."
   },
   servers: [{ url: "/", description: "Set this to the public HTTPS origin of the Habitat gateway before importing into ChatGPT." }],
-  tags: [{ name: "status" }, { name: "missions" }, { name: "workforce" }, { name: "heartbeat" }, { name: "audit" }, { name: "vision" }],
+  tags: [{ name: "status" }, { name: "missions" }, { name: "workforce" }, { name: "heartbeat" }, { name: "audit" }, { name: "vision" }, { name: "browser" }],
   components: {
     securitySchemes: {
       bearerAuth: { type: "http", scheme: "bearer", bearerFormat: "axg_<client>_<secret>", description: "Dedicated integration token, shown once, stored hashed, revocable." },
@@ -876,6 +1011,17 @@ export const OPENAPI = Object.freeze({
   },
   security: [{ bearerAuth: [] }],
   paths: {
+    "/ax/v1/browser": { get: { tags: ["browser"], operationId: "getBrowserStatus", summary: "Ax Browser status: flag, engine, sessions, allowlist and latest capture", responses: { 200: jsonResponse("Browser status", { ...OK_ENVELOPE, additionalProperties: true }), ...errorResponses({ 401: 1, 403: 1, 429: 1, 503: 1 }) } } },
+    "/ax/v1/browser/history": { get: { tags: ["browser"], operationId: "listBrowserHistory", summary: "Audited browser actions (navigation, clicks, parked approvals, refusals)", parameters: [{ name: "sessionId", in: "query", required: false, schema: { type: "string" } }, { name: "limit", in: "query", required: false, schema: { type: "integer", minimum: 1, maximum: 100 } }], responses: { 200: jsonResponse("Browser history", { ...OK_ENVELOPE, additionalProperties: true }), ...errorResponses({ 401: 1, 403: 1, 429: 1, 503: 1 }) } } },
+    "/ax/v1/browser/sessions/{id}": { get: { tags: ["browser"], operationId: "getBrowserSession", summary: "One session with its captures and recent actions", parameters: [{ $ref: "#/components/parameters/missionId" }], responses: { 200: jsonResponse("Browser session", { ...OK_ENVELOPE, additionalProperties: true }), ...errorResponses({ 401: 1, 403: 1, 404: 1, 429: 1, 503: 1 }) } } },
+    "/ax/v1/browser/sessions": { post: { tags: ["browser"], operationId: "createBrowserSession", summary: "Open an isolated browser session (desktop or mobile viewport, read-only)", parameters: [{ $ref: "#/components/parameters/nonce" }, { $ref: "#/components/parameters/timestamp" }], requestBody: { required: true, content: { "application/json": { schema: { type: "object", properties: { viewport: { type: "string", enum: ["desktop", "mobile"] }, allowlist: { type: "array", items: { type: "string" } } } } } } }, responses: { 200: jsonResponse("Session created", { ...OK_ENVELOPE, additionalProperties: true }), ...errorResponses({ 400: 1, 401: 1, 403: 1, 409: 1, 429: 1, 503: 1 }) } } },
+    "/ax/v1/browser/sessions/{id}/navigate": { post: { tags: ["browser"], operationId: "navigateBrowserSession", summary: "Navigate a session (domain allowlist and SSRF guard enforced)", parameters: [{ $ref: "#/components/parameters/missionId" }, { $ref: "#/components/parameters/nonce" }, { $ref: "#/components/parameters/timestamp" }], requestBody: { required: true, content: { "application/json": { schema: { type: "object", required: ["url"], properties: { url: { type: "string" } } } } } }, responses: { 200: jsonResponse("Observation", { ...OK_ENVELOPE, additionalProperties: true }), ...errorResponses({ 400: 1, 401: 1, 403: 1, 404: 1, 409: 1, 429: 1, 502: 1, 503: 1 }) } } },
+    "/ax/v1/browser/sessions/{id}/act": { post: { tags: ["browser"], operationId: "actInBrowserSession", summary: "Click, type, scroll or read; submit/send/purchase/publish are parked for owner approval", parameters: [{ $ref: "#/components/parameters/missionId" }, { $ref: "#/components/parameters/nonce" }, { $ref: "#/components/parameters/timestamp" }], requestBody: { required: true, content: { "application/json": { schema: { type: "object", required: ["kind"], properties: { kind: { type: "string", enum: ["click", "type", "scroll", "read", "snapshot", "submit", "send", "purchase", "publish"] }, selector: { type: "string" }, text: { type: "string" }, y: { type: "integer" }, consequential: { type: "boolean" } } } } } }, responses: { 200: jsonResponse("Observation or parked approval", { ...OK_ENVELOPE, additionalProperties: true }), ...errorResponses({ 400: 1, 401: 1, 403: 1, 404: 1, 409: 1, 429: 1, 502: 1, 503: 1 }) } } },
+    "/ax/v1/browser/sessions/{id}/capture": { post: { tags: ["browser"], operationId: "captureBrowserSession", summary: "Store a screenshot or DOM snapshot (redacted, bounded to 1.5 MB, 24 h retention)", parameters: [{ $ref: "#/components/parameters/missionId" }, { $ref: "#/components/parameters/nonce" }, { $ref: "#/components/parameters/timestamp" }], requestBody: { required: true, content: { "application/json": { schema: { type: "object", properties: { kind: { type: "string", enum: ["screenshot", "snapshot"] } } } } } }, responses: { 200: jsonResponse("Capture stored", { ...OK_ENVELOPE, additionalProperties: true }), ...errorResponses({ 400: 1, 401: 1, 403: 1, 404: 1, 409: 1, 429: 1, 502: 1, 503: 1 }) } } },
+    "/ax/v1/browser/captures/{captureId}/screenshot": { get: { tags: ["browser"], operationId: "getBrowserScreenshot", summary: "The stored PNG for a capture", parameters: [{ name: "captureId", in: "path", required: true, schema: { type: "string" } }], responses: { 200: { description: "PNG screenshot", content: { "image/png": { schema: { type: "string", format: "binary" } } } }, ...errorResponses({ 401: 1, 403: 1, 404: 1, 429: 1, 503: 1 }) } } },
+    "/ax/v1/browser/actions/{id}/approve": { post: { tags: ["browser"], operationId: "approveBrowserAction", summary: "Approve one parked consequential action with a signed owner attestation", parameters: [{ $ref: "#/components/parameters/missionId" }, { $ref: "#/components/parameters/nonce" }, { $ref: "#/components/parameters/timestamp" }], requestBody: { required: true, content: { "application/json": { schema: { type: "object", required: ["attestation"], properties: { attestation: { type: "object" } } } } } }, responses: { 200: jsonResponse("Approved and executed", { ...OK_ENVELOPE, additionalProperties: true }), ...errorResponses({ 400: 1, 401: 1, 403: 1, 404: 1, 409: 1, 429: 1, 502: 1, 503: 1 }) } } },
+    "/ax/v1/browser/sessions/{id}/close": { post: { tags: ["browser"], operationId: "closeBrowserSession", summary: "Close a session and release its Chromium context", parameters: [{ $ref: "#/components/parameters/missionId" }, { $ref: "#/components/parameters/nonce" }, { $ref: "#/components/parameters/timestamp" }], responses: { 200: jsonResponse("Session closed", { ...OK_ENVELOPE, additionalProperties: true }), ...errorResponses({ 401: 1, 403: 1, 404: 1, 429: 1, 503: 1 }) } } },
+    "/ax/v1/vision/browser": { get: { tags: ["vision", "browser"], operationId: "getVisionBrowser", summary: "Browser sessions, captures and history as a Shared Vision observation", parameters: [{ name: "sessionId", in: "query", required: false, schema: { type: "string" } }], responses: { 200: jsonResponse("Browser observations", { ...OK_ENVELOPE, additionalProperties: true }), ...errorResponses({ 401: 1, 403: 1, 429: 1, 503: 1 }) } } },
     "/ax/v1/vision": { get: { tags: ["vision"], operationId: "getSharedVision", summary: "Read-only Shared Vision summary: demo evidence, staging health, lead and proposal counts, and the no-write policy", parameters: [{ name: "health", in: "query", required: false, description: "Set to false to skip the staging health probe.", schema: { type: "string", enum: ["true", "false"] } }], responses: { 200: jsonResponse("Vision summary", { ...OK_ENVELOPE, additionalProperties: true }), ...errorResponses({ 401: 1, 403: 1, 429: 1, 503: 1 }) } } },
     "/ax/v1/vision/demos": { get: { tags: ["vision"], operationId: "listVisionDemos", summary: "Every inspected demo with its HTTP status, DOM summary, browser console errors, network failures and screenshot metadata", responses: { 200: jsonResponse("Demos", { ...OK_ENVELOPE, additionalProperties: true }), ...errorResponses({ 401: 1, 403: 1, 429: 1, 503: 1 }) } } },
     "/ax/v1/vision/demos/{id}": { get: { tags: ["vision"], operationId: "getVisionDemo", summary: "One demo with its full page snapshot", parameters: [{ $ref: "#/components/parameters/missionId" }], responses: { 200: jsonResponse("Demo", { ...OK_ENVELOPE, additionalProperties: true }), ...errorResponses({ 401: 1, 403: 1, 404: 1, 429: 1, 503: 1 }) } } },
