@@ -1,0 +1,55 @@
+name: Staging approval acceptance (live)
+
+# Runs the deployed approval routes against the real staging service with the deployed Ax command
+# credential. It submits one isolated, harmless approval-required task, proves the task parks with
+# expiry and binding data, proves every credential that may not decide is refused by name, and proves
+# those refusals changed nothing. A positive owner decision is reported BLOCKED: it needs the paired
+# phone's per-device token, which never leaves the phone.
+#
+# Manual only. The credential comes from the repository secret and is never printed.
+
+# Dispatch on the API needs the workflow on the default branch, which is the production branch here.
+# A message-gated push trigger on staging/integration gives the same one-shot behaviour without
+# touching the default branch.
+on:
+  push:
+    branches: [staging/integration]
+    paths:
+      - ".github/workflows/staging-approval-acceptance.yml"
+      - "scripts/staging-approval-acceptance.mjs"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: habitat-staging-approval-acceptance
+  cancel-in-progress: false
+
+jobs:
+  accept:
+    if: github.event_name == 'workflow_dispatch' || contains(github.event.head_commit.message, '[staging-approval-acceptance]')
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Live approval acceptance
+        env:
+          HABITAT_AX_COMMAND_TOKEN: ${{ secrets.HABITAT_AX_COMMAND_TOKEN }}
+          STAGING_BASE_URL: https://habitat-staging-e3ie.onrender.com
+        run: |
+          set -o pipefail
+          node scripts/staging-approval-acceptance.mjs | tee staging-approval-acceptance.json
+
+      - name: Upload evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: staging-approval-acceptance
+          path: staging-approval-acceptance.json
+          if-no-files-found: warn
+          retention-days: 30
