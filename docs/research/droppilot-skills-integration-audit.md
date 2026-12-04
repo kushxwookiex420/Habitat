@@ -124,6 +124,24 @@ Never state an estimated margin as actual realized profit. Never rank a product 
 9. Autonomy: all external side effects remain blocked behind existing owner approval.
 10. Regression: existing Habitat chat, task persistence, device bridge, and safety tests remain green.
 
+## Implemented research-branch prototype
+
+The independent calculator prototype now lives in:
+- `droppilot-unit-economics.mjs`
+- `tests/droppilot-unit-economics.test.mjs`
+
+Current contract:
+- Uses integer minor currency units; no hard-coded platform fee or Shopify payment rate.
+- Requires an explicit platform fee rate and fee base, with source, evidence, and verified/estimated status.
+- Keeps product revenue, buyer-paid shipping, and tax separate; tax is excluded from profit.
+- Accepts itemized costs for supplier product/shipping, customer shipping label, packaging, fulfillment, affiliate commission, advertising, returns reserve, discounts, and other costs.
+- Rejects missing provenance, invalid money/currency/rates, duplicate cost categories, and unsafe aggregate totals.
+- Uses exact integer arithmetic for fee rounding and cost aggregation.
+- Labels the result **unverified** unless cost coverage is explicitly confirmed and every included fee/cost is evidenced as verified. Estimates remain provisional; omitted costs are never silently treated as zero.
+- This is a calculation primitive only: it is not yet connected to Shopify, TikTok Shop, product research, order data, settlement imports, or any publishing workflow.
+
+Tests cover arithmetic, tax exclusion, evidence requirements, explicit zero rates, provisional estimates, duplicate categories, shipping fee base, and overflow. The repository's `npm test` glob includes the new test; `npm run check` now syntax-checks both files.
+
 ## Next implementation step
 
-Build only the independent DropPilot unit-economics module and tests in a dedicated feature branch after the owner reviews this audit. Do not import the upstream TikTok calculator. Do not merge or deploy this research branch automatically.
+Run the repository CI and full test suite on this branch, review the calculator contract, then extend only after the fee model is reconciled against current seller-account evidence. Do not import the upstream TikTok calculator. Do not merge or deploy this research branch automatically.
