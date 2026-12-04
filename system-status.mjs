@@ -17,6 +17,7 @@
 import { summarizeWorkforce } from "./ax-workforce-status.mjs";
 import { databaseAllowed, stagingEnvironment, STAGING_ENVIRONMENT_VALUE } from "./staging-guard.mjs";
 import { summarizeIdentity } from "./ax-identity-status.mjs";
+import { describeFlag, describeNexusActivation, summarizeProviderReadiness } from "./activation-readiness.mjs";
 
 const HEALTH_WINDOW_MS = 30 * 60 * 1000;
 const RUNNING_STATES = new Set(["working", "running", "delegated", "in_progress", "dispatched", "claimed"]);
@@ -223,6 +224,9 @@ export function buildSystemStatus({
   devicePresence = {},
   storage = {},
   providers = {},
+  // Optional live probe supplied by the caller. When absent, provider state is reported as
+  // unverified rather than guessed at.
+  providerProbe = null,
   routes = {},
   execution = null,
   workforce = null,
@@ -236,6 +240,14 @@ export function buildSystemStatus({
   const items = classifyWorkers({ registry, tasks, now });
   const counts = summarizeWorkerCounts(items);
   const executionReport = summarizeExecution(execution || deviceBridge.nexus);
+  const providerReadiness = summarizeProviderReadiness({ env, probe: providerProbe });
+  // Presence is not activation. These two gates are read by device-command-bridge.mjs, and a value
+  // other than "true" leaves the feature off; reporting the mismatch is the point.
+  const requiredFlags = [
+    describeFlag(env, "NEXUS_RUNTIME_ENABLED"),
+    describeFlag(env, "NEXUS_FREE_ONLY", { defaultOn: true })
+  ];
+  const nexusActivation = describeNexusActivation({ env, storage, execution: executionReport });
   const auth = authentication(env, { deviceBridge });
   const storageDurable = storage.taskRepositoryReady === true;
   // Mount facts only. Whether a mounted route is *usable* is reported by the authentication and
@@ -293,7 +305,7 @@ export function buildSystemStatus({
         state: counts.unavailable > 0 ? "degraded" : counts.running > 0 || counts.healthy > 0 ? "operational" : "idle",
         counts,
         items,
-        execution: executionReport,
+        execution: { ...executionReport, activation: nexusActivation },
         detail: counts.healthy > 0 || counts.running > 0
           ? "Counts reflect tasks this process is holding, not promises from the registry."
           : "Registered workers have no running or verified work right now; they are idle, not healthy."
@@ -310,9 +322,12 @@ export function buildSystemStatus({
             : "No paired phone is known to this process."
       },
       providers: {
-        state: Object.values(providers).some(Boolean) ? "configured" : "unconfigured",
+        // `configured` keeps its documented meaning (a credential is present). `readiness` is what
+        // separates a missing credential from a rejected one and from a missing model.
+        state: providerReadiness.state,
         configured: { ...providers },
-        detail: "Provider booleans only; configuration is not proof of a successful inference."
+        readiness: providerReadiness,
+        detail: providerReadiness.detail
       },
       // Five words that are routinely conflated are reported as five separate facts: configured
       // (binding present), initialized (hydrated from the store), enabled (the operator's flag),
@@ -379,13 +394,20 @@ export function buildSystemStatus({
       }
     },
     requiredConfiguration: {
+      // Presence only, kept for existing consumers: a non-empty variable exists.
       allPresent: unavailableKeys.length === 0,
       missing: unavailableKeys,
       keys: REQUIRED_CONFIGURATION.map(entry => ({
         key: entry.key,
         purpose: entry.purpose,
         configured: present(env, entry.key)
-      }))
+      })),
+      // Whether the configuration is also *effective*. A flag set to "1" or "false" is present and
+      // still off, which is how a deployment can look configured while the executor refuses to mount.
+      allEnabled: nexusActivation.safeToEnable,
+      notEnabled: requiredFlags.filter(flag => !flag.enabled).map(flag => flag.key),
+      flags: requiredFlags,
+      nexus: nexusActivation
     },
     // Public payload. Key names are documented configuration names, never values. Task text,
     // device identifiers and per-worker internals are excluded at the source.
@@ -529,9 +551,30 @@ export function formatSystemStatus(status) {
   lines.push(
     "Providers: " + Object.entries(providers).map(([name, isSet]) => name + "=" + (isSet ? "configured" : "missing")).join(", ")
   );
+  const readiness = components.providers?.readiness;
+  if (readiness?.providers?.length) {
+    lines.push(
+      "Provider readiness: " + state(readiness.state) + " — " +
+      readiness.providers.map(entry => entry.provider + "=" + entry.state).join(", ")
+    );
+    if (readiness.nextAction) lines.push("Provider action: " + readiness.nextAction);
+  }
+  const activation = execution.activation;
+  if (activation) {
+    lines.push(
+      "NEXUS activation: " + state(activation.state) +
+      " — enabled=" + (activation.enabled ? "yes" : "no") +
+      ", mounted=" + (activation.mounted ? "yes" : "no") +
+      ", freeOnly=" + (activation.freeOnly ? "yes" : "no") +
+      ", blocks=" + (activation.blockers.length ? activation.blockers.join(" + ") : "none")
+    );
+  }
   const required = status?.requiredConfiguration;
   if (required && required.missing?.length) {
     lines.push("Missing configuration: " + required.missing.join(", "));
+  }
+  if (required && required.notEnabled?.length) {
+    lines.push("Present but not enabled: " + required.notEnabled.join(", "));
   }
   lines.push("Not verified here: model inference, worker execution, or a phone round-trip.");
   lines.push("secretsExposed: false");
