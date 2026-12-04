@@ -490,6 +490,17 @@ export function formatSystemStatus(status) {
     ", bootstrapCode=" + (auth.bootstrapPairingConfigured ? "set" : "not set") +
     ", ownerDevice=" + (auth.ownerDeviceConfigured ? "set" : "not set")
   );
+  // One line for the activation gates: safeToEnable is the code's own fail-closed answer, blockers
+  // names the exact unsatisfied gate, and the approval path is a capability, never a gate.
+  const nexus = status?.requiredConfiguration?.nexus;
+  if (nexus) {
+    lines.push(
+      "NEXUS activation: " + state(nexus.state) +
+      " — safeToEnable=" + (nexus.safeToEnable ? "yes" : "no") +
+      ", blockers=" + ((nexus.blockers || []).join(", ") || "none") +
+      ", ownerApprovals=" + (nexus.ownerApprovalPath?.configured ? "decidable" : "undecidable")
+    );
+  }
   const storage = components.storage || {};
   lines.push(
     "Storage: " + state(storage.state) + " — " + (storage.adapter || "unknown") +
