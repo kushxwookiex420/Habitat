@@ -3,7 +3,7 @@ const API = "https://api.cloudflare.com/client/v4";
 function safeCloudflareErrorDetails(payload) {
   const errors = Array.isArray(payload?.errors) ? payload.errors.slice(0, 3) : [];
   return errors.map(error => {
-    const code = Number.isSafeInteger(Number(error?.code)) ? "code " + Number(error.code) : "";
+    const code = error?.code != null && Number.isSafeInteger(Number(error.code)) ? "code " + Number(error.code) : "";
     const message = String(error?.message || "")
       .replace(/[\r\n\t]+/g, " ")
       .replace(/\bBearer\s+\S+/gi, "Bearer [redacted]")
