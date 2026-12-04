@@ -130,3 +130,15 @@ test("exposes the supported cost categories for UI/input validation", () => {
   assert.ok(COST_CATEGORIES.includes("advertising"));
   assert.ok(COST_CATEGORIES.includes("fulfillment"));
 });
+
+test("rejects unsafe aggregate cost totals instead of losing integer precision", () => {
+  const result = calculateUnitEconomics(base({
+    platformFee: fee({ rateBps: 0, feeBaseCents: 0 }),
+    costs: [
+      cost("supplier_product", Number.MAX_SAFE_INTEGER),
+      cost("supplier_shipping", 1)
+    ]
+  }));
+  assert.equal(result.ok, false);
+  assert.equal(result.errors[0].code, "cost_total_overflow");
+});
