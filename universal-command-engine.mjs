@@ -59,7 +59,11 @@ export function createUniversalCommandEngine({
   registry,
   now = () => new Date().toISOString(),
   newId = () => "cmd_" + randomUUID(),
-  maxAttempts = 3
+  maxAttempts = 3,
+  // An owner decision is a decision about a specific moment. A parked task whose approval was never
+  // decided must not become executable days later, so an approval older than this fails the task
+  // instead of staying live forever. 0 disables expiry deliberately, for tests and dry runs only.
+  approvalTtlMs = 24 * 60 * 60 * 1000
 } = {}) {
   if (!repository || typeof repository.get !== "function") throw new Error("The command engine needs a task repository.");
   if (!registry || typeof registry.get !== "function") throw new Error("The command engine needs a tool registry.");
@@ -123,6 +127,23 @@ export function createUniversalCommandEngine({
       });
     }
     return null;
+  }
+
+  /**
+   * Binds an approval to the task it was requested for, the action it authorizes and the objective the
+   * owner was shown. A record edited after the request no longer matches and cannot be decided.
+   */
+  function approvalBinding(task, action) {
+    const material = [String(task?.id ?? ""), String(action ?? ""), String(task?.objective ?? "")].join("\n");
+    return "sha256:" + createHash("sha256").update(material, "utf8").digest("hex");
+  }
+
+  function approvalExpiry(at) {
+    const ttl = Number(approvalTtlMs);
+    if (!Number.isFinite(ttl) || ttl <= 0) return null;
+    const atMs = Date.parse(at);
+    if (!Number.isFinite(atMs)) return null;
+    return new Date(atMs + ttl).toISOString();
   }
 
   async function load(id) {
@@ -329,12 +350,15 @@ function validateObjective(objective) {
     const text = String(reason || "").trim();
     if (!text) return failure("invalid_approval", "An approval request needs a reason.");
     const at = now();
+    const requestedAction = action ? String(action).slice(0, 120) : null;
     task.approvals = [...(task.approvals || []), {
       state: "requested",
       reason: text.slice(0, 500),
-      action: action ? String(action).slice(0, 120) : null,
+      action: requestedAction,
       requestedAt: at,
-      requestedBy: by
+      requestedBy: by,
+      expiresAt: approvalExpiry(at),
+      binding: approvalBinding(task, requestedAction)
     }];
     const stored = await save(task, "needs_approval", { by, reason: text.slice(0, 200) });
     return { ok: true, task: stored };
@@ -350,6 +374,22 @@ function validateObjective(objective) {
     const approvals = [...(task.approvals || [])];
     const pending = [...approvals].reverse().find(entry => entry.state === "requested");
     if (pending) {
+      // Expiry is enforced at the decision, not at claim time: an undecided parked task must not be
+      // revivable by approving it later. Records written before expiry existed carry no expiresAt and
+      // are left decidable.
+      const expiresAtMs = Date.parse(pending.expiresAt || "");
+      if (Number.isFinite(expiresAtMs) && Date.parse(at) > expiresAtMs) {
+        pending.state = "expired";
+        pending.decidedBy = "system:expiry";
+        pending.decidedAt = at;
+        task.approvals = approvals;
+        task.error = `Approval expired at ${pending.expiresAt} without an owner decision.`;
+        await save(task, "failed", { by: "system", reason: "approval expired" });
+        return failure("approval_expired", "This approval has expired; the task was failed and must be submitted again.", { status: "failed" });
+      }
+      if (pending.binding && pending.binding !== approvalBinding(task, pending.action)) {
+        return failure("approval_binding_mismatch", "This approval no longer matches the task it was requested for; it cannot be decided.", { status: task.status });
+      }
       pending.state = approved ? "approved" : "denied";
       pending.decidedBy = String(by).slice(0, 120);
       pending.decidedAt = at;

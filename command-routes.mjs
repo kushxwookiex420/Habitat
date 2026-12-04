@@ -23,6 +23,8 @@ const STATUS_BY_CODE = Object.freeze({
   not_found: 404,
   invalid_transition: 409,
   approval_pending: 409,
+  approval_expired: 409,
+  approval_binding_mismatch: 409,
   attempt_limit_reached: 409,
   approval_required: 409,
   verification_required: 409,
