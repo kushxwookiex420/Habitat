@@ -51,7 +51,7 @@ export const PROVIDERS = Object.freeze({
     baseUrl: "https://openrouter.ai/api/v1",
     keyEnv: "OPENROUTER_API_KEY",
     modelEnv: "AX_OPENROUTER_MODEL",
-    defaultModel: "openrouter/auto",
+    defaultModel: "openrouter/free",
     tokenField: "max_tokens",
     jsonMode: "object",
     reasoning: false,
@@ -90,7 +90,7 @@ function buildProvider(name, env) {
  * OpenAI, so a typo cannot quietly spend the wrong account's credits.
  */
 export function resolveAxProviderConfig(env = process.env) {
-  const requested = String(env.AX_PROVIDER || "openai").trim().toLowerCase();
+  const requested = String(env.AX_PROVIDER || "openrouter").trim().toLowerCase();
   const gate = String(env.AX_ORCHESTRATOR_ENABLED || "").trim().toLowerCase() === "true";
 
   if (!PROVIDERS[requested]) {
