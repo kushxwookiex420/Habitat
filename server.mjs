@@ -28,6 +28,7 @@ import { createMcpEventsServer, registerMcpEvents, mcpEnabled, MCP_FLAG, MCP_SCO
 import { createD1McpRepository, MCP_MIGRATION } from "./d1-mcp-repository.mjs";
 import { secretBoxFromEnv } from "./ax-secret-box.mjs";
 import { createD1GatewayRepository } from "./d1-gateway-repository.mjs";
+import { createSharedVision } from "./shared-vision.mjs";
 import { createHeartbeatMonitor, heartbeatEnabled, createWebhookNotifier, HEARTBEAT_FLAG, HEARTBEAT_INTERVAL_MS } from "./ax-heartbeat.mjs";
 import { createD1HeartbeatRepository, HEARTBEAT_MIGRATION } from "./d1-heartbeat-repository.mjs";
 import { ownerVerifierFromEnv } from "./ax-owner-attestation.mjs";
@@ -194,6 +195,14 @@ registerAxGateway(app, {
   workforceV1: () => workforceRuntime.workforceV1(),
   ownerVerifier,
   statusProvider: collectSystemStatus,
+  // Shared Vision is a read-only projection: repository captures plus one public health check.
+  // The lead registry and proposals live outside the repository on purpose and are only served when
+  // the owner points HABITAT_VISION_DATA_DIR at them.
+  vision: createSharedVision({
+    root: process.cwd(),
+    dataDir: String(process.env.HABITAT_VISION_DATA_DIR || "").trim() || null,
+    stagingUrl: String(process.env.HABITAT_STAGING_URL || "https://habitat-staging-e3ie.onrender.com").trim()
+  }),
   log: console
 });
 const deviceCommandBridge = registerDeviceCommandBridge(app, {

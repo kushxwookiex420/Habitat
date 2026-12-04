@@ -34,7 +34,8 @@ export const GATEWAY_SCOPES = Object.freeze([
   "workforce:write",
   "recovery:write",
   "events:write",
-  "mcp:events"
+  "mcp:events",
+  "vision:read"
 ]);
 
 export const SCOPE_DESCRIPTIONS = Object.freeze({
@@ -47,7 +48,8 @@ export const SCOPE_DESCRIPTIONS = Object.freeze({
   "workforce:write": "Legacy workforce write scope. Worker heartbeats and leases are signed by worker credentials, not by this scope.",
   "recovery:write": "Run bounded mission recovery (never approves or deploys).",
   "events:write": "Acknowledge delivered heartbeat events; cannot submit or approve work.",
-  "mcp:events": "Use the MCP Events endpoint: list events, subscribe and unsubscribe."
+  "mcp:events": "Use the MCP Events endpoint: list events, subscribe and unsubscribe.",
+  "vision:read": "Read the Shared Vision projections: demo screenshots and page snapshots, browser console and network failures, staging health, and (when the owner configures a private data directory) the lead registry and proposals. Read-only."
 });
 
 const NONCE_WINDOW_MS = 5 * 60 * 1000;
@@ -128,6 +130,8 @@ export function registerAxGateway(app, {
   // does not leave the routes permanently detached.
   workforceV1 = null,
   statusProvider = null,
+  // Shared Vision: a read-only projection provider (see shared-vision.mjs). Never a write path.
+  vision = null,
   ownerVerifier = null,
   rateLimit = { windowMs: 60_000, max: 60 },
   now = () => Date.now(),
@@ -748,6 +752,70 @@ export function registerAxGateway(app, {
     return ok(res, req, linked);
   });
 
+  // ── Shared Vision ─────────────────────────────────────────────────────────────────────────────
+  // Read-only: these handlers can read files and one public health endpoint. There is no route here
+  // that writes, sends, publishes, purchases or contacts anyone.
+  const visionReady = (res, req) => {
+    if (vision) return true;
+    fail(res, req, 503, "vision_not_configured");
+    return false;
+  };
+
+  route("get", "/ax/v1/vision", "vision:read", async (req, res) => {
+    if (!visionReady(res, req)) return;
+    const includeHealth = String(req.query.health || "true").toLowerCase() !== "false";
+    return ok(res, req, await vision.summary({ includeHealth }));
+  });
+
+  route("get", "/ax/v1/vision/demos", "vision:read", async (req, res) => {
+    if (!visionReady(res, req)) return;
+    const data = await vision.demos();
+    return ok(res, req, data);
+  });
+
+  route("get", "/ax/v1/vision/demos/:id", "vision:read", async (req, res) => {
+    if (!visionReady(res, req)) return;
+    const found = await vision.demo(req.params.id);
+    if (!found.ok) return fail(res, req, found.status, found.code);
+    return ok(res, req, { capturedAt: found.capturedAt, engine: found.engine, demo: found.demo });
+  });
+
+  route("get", "/ax/v1/vision/demos/:id/screenshot", "vision:read", async (req, res) => {
+    if (!visionReady(res, req)) return;
+    const shot = await vision.screenshotData(req.params.id);
+    if (!shot) return fail(res, req, 404, "vision_screenshot_unknown");
+    audit(req, { clientId: req.axClient?.id || null, status: 200, outcome: "vision_screenshot", detail: { demoId: req.params.id } });
+    res.setHeader("content-type", "image/png");
+    res.setHeader("content-length", String(shot.data.length));
+    res.setHeader("cache-control", "private, max-age=60");
+    res.setHeader("x-content-type-options", "nosniff");
+    // Sent as a buffer rather than res.sendFile: the evidence directory can sit under a dot-directory,
+    // which Express's static sender deliberately refuses.
+    return res.end(shot.data);
+  });
+
+  route("get", "/ax/v1/vision/leads", "vision:read", async (req, res) => {
+    if (!visionReady(res, req)) return;
+    return ok(res, req, await vision.leads());
+  });
+
+  route("get", "/ax/v1/vision/proposals", "vision:read", async (req, res) => {
+    if (!visionReady(res, req)) return;
+    return ok(res, req, await vision.proposals());
+  });
+
+  route("get", "/ax/v1/vision/proposals/:slug", "vision:read", async (req, res) => {
+    if (!visionReady(res, req)) return;
+    const found = await vision.proposal(req.params.slug);
+    if (!found.ok) return fail(res, req, found.status, found.code);
+    return ok(res, req, { slug: found.slug, markdown: found.markdown });
+  });
+
+  route("get", "/ax/v1/vision/health", "vision:read", async (req, res) => {
+    if (!visionReady(res, req)) return;
+    return ok(res, req, await vision.health());
+  });
+
   route("get", "/ax/v1/audit", "status:read", async (req, res) => {
     const entries = await repository.listAudit({ limit: Math.min(200, Number(req.query.limit) || 50) });
     return ok(res, req, { entries, count: entries.length });
@@ -790,7 +858,7 @@ export const OPENAPI = Object.freeze({
     description: "Read status, mission results and heartbeat events; submit missions, decide approvals with an owner attestation, and run bounded recovery. Disabled unless HABITAT_GATEWAY_ENABLED=true. Every POST requires x-ax-timestamp and x-ax-nonce. A 202 means received, not executed; a completed mission is verified only when its detail reports verification evidence."
   },
   servers: [{ url: "/", description: "Set this to the public HTTPS origin of the Habitat gateway before importing into ChatGPT." }],
-  tags: [{ name: "status" }, { name: "missions" }, { name: "workforce" }, { name: "heartbeat" }, { name: "audit" }],
+  tags: [{ name: "status" }, { name: "missions" }, { name: "workforce" }, { name: "heartbeat" }, { name: "audit" }, { name: "vision" }],
   components: {
     securitySchemes: {
       bearerAuth: { type: "http", scheme: "bearer", bearerFormat: "axg_<client>_<secret>", description: "Dedicated integration token, shown once, stored hashed, revocable." },
@@ -808,6 +876,14 @@ export const OPENAPI = Object.freeze({
   },
   security: [{ bearerAuth: [] }],
   paths: {
+    "/ax/v1/vision": { get: { tags: ["vision"], operationId: "getSharedVision", summary: "Read-only Shared Vision summary: demo evidence, staging health, lead and proposal counts, and the no-write policy", parameters: [{ name: "health", in: "query", required: false, description: "Set to false to skip the staging health probe.", schema: { type: "string", enum: ["true", "false"] } }], responses: { 200: jsonResponse("Vision summary", { ...OK_ENVELOPE, additionalProperties: true }), ...errorResponses({ 401: 1, 403: 1, 429: 1, 503: 1 }) } } },
+    "/ax/v1/vision/demos": { get: { tags: ["vision"], operationId: "listVisionDemos", summary: "Every inspected demo with its HTTP status, DOM summary, browser console errors, network failures and screenshot metadata", responses: { 200: jsonResponse("Demos", { ...OK_ENVELOPE, additionalProperties: true }), ...errorResponses({ 401: 1, 403: 1, 429: 1, 503: 1 }) } } },
+    "/ax/v1/vision/demos/{id}": { get: { tags: ["vision"], operationId: "getVisionDemo", summary: "One demo with its full page snapshot", parameters: [{ $ref: "#/components/parameters/missionId" }], responses: { 200: jsonResponse("Demo", { ...OK_ENVELOPE, additionalProperties: true }), ...errorResponses({ 401: 1, 403: 1, 404: 1, 429: 1, 503: 1 }) } } },
+    "/ax/v1/vision/demos/{id}/screenshot": { get: { tags: ["vision"], operationId: "getVisionScreenshot", summary: "The captured PNG screenshot of one demo", parameters: [{ $ref: "#/components/parameters/missionId" }], responses: { 200: { description: "PNG screenshot", content: { "image/png": { schema: { type: "string", format: "binary" } } } }, ...errorResponses({ 401: 1, 403: 1, 404: 1, 429: 1, 503: 1 }) } } },
+    "/ax/v1/vision/leads": { get: { tags: ["vision"], operationId: "listVisionLeads", summary: "Confirmed lead registry (served only when the owner configures a private data directory; no contact details)", responses: { 200: jsonResponse("Leads", { ...OK_ENVELOPE, additionalProperties: true }), ...errorResponses({ 401: 1, 403: 1, 429: 1, 503: 1 }) } } },
+    "/ax/v1/vision/proposals": { get: { tags: ["vision"], operationId: "listVisionProposals", summary: "Proposal index with price and size", responses: { 200: jsonResponse("Proposals", { ...OK_ENVELOPE, additionalProperties: true }), ...errorResponses({ 401: 1, 403: 1, 429: 1, 503: 1 }) } } },
+    "/ax/v1/vision/proposals/{slug}": { get: { tags: ["vision"], operationId: "getVisionProposal", summary: "One proposal as markdown", parameters: [{ name: "slug", in: "path", required: true, schema: { type: "string" } }], responses: { 200: jsonResponse("Proposal", { ...OK_ENVELOPE, additionalProperties: true }), ...errorResponses({ 400: 1, 401: 1, 403: 1, 404: 1, 429: 1, 503: 1 }) } } },
+    "/ax/v1/vision/health": { get: { tags: ["vision"], operationId: "getVisionHealth", summary: "Live staging health: reachability, HTTP status, commit, start time and latency", responses: { 200: jsonResponse("Staging health", { ...OK_ENVELOPE, additionalProperties: true }), ...errorResponses({ 401: 1, 403: 1, 429: 1, 503: 1 }) } } },
     "/ax/v1/status": { get: { tags: ["status"], operationId: "getStatus", summary: "Habitat status (identity, workforce, missions, storage, heartbeat)", responses: { 200: jsonResponse("Status", { ...OK_ENVELOPE, additionalProperties: true }), ...errorResponses({ 401: 1, 429: 1, 503: 1 }) } } },
     "/ax/v1/missions": {
       get: { tags: ["missions"], operationId: "listMissions", summary: "List missions", parameters: [{ name: "status", in: "query", required: false, schema: { type: "string" } }, { name: "limit", in: "query", required: false, schema: { type: "integer", minimum: 1, maximum: 50 } }], responses: { 200: jsonResponse("Missions", { ...OK_ENVELOPE, properties: { ...OK_ENVELOPE.properties, missions: { type: "array", items: { type: "object" } }, count: { type: "integer" } } }), ...errorResponses({ 401: 1, 429: 1, 503: 1 }) } },
