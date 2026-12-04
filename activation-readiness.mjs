@@ -267,10 +267,12 @@ export function describeNexusActivation({ env = {}, storage = {}, execution = nu
   // With no owner device that decision route refuses every caller, so the executor would mount with
   // no way to finish an approval. This is reported separately from the safety gates: enabling is not
   // unsafe, but every approval would be undecidable, and the two facts must not be merged into one.
-  const ownerDevices = ["HABITAT_OWNER_DEVICE_ID", "HABITAT_OWNER_DEVICE_IDS"]
+  // Distinct ids, not entries: the same device listed under both spellings (or twice in one list) is
+  // one owner, and a count of 3 for one phone is exactly the kind of report that hides a real problem.
+  const ownerDevices = [...new Set(["HABITAT_OWNER_DEVICE_ID", "HABITAT_OWNER_DEVICE_IDS"]
     .flatMap(key => raw(env, key).split(","))
     .map(value => value.trim())
-    .filter(Boolean);
+    .filter(Boolean))];
   const ownerApprovalPath = ownerDevices.length > 0
     ? {
         configured: true,
