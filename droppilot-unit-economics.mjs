@@ -117,9 +117,17 @@ export function calculateUnitEconomics(input = {}) {
     return { ok: false, currency, errors: [{ code: "revenue_overflow", field: "revenue", message: "Revenue total exceeds the safe integer range." }], marginStatus: "unverified" };
   }
 
-  const platformFeeCents = Math.round((feeBaseCents * rateBps) / 10000);
-  const includedCostCents = costs.reduce((sum, cost) => sum + cost.amountCents, 0);
-  const totalCostsCents = platformFeeCents + includedCostCents;
+  // BigInt keeps fee multiplication and cost aggregation exact before safe-number conversion.
+  const feeCentsBig = (BigInt(feeBaseCents) * BigInt(rateBps) + 5000n) / 10000n;
+  const includedCostBig = costs.reduce((sum, cost) => sum + BigInt(cost.amountCents), 0n);
+  const totalCostBig = feeCentsBig + includedCostBig;
+  const maxSafe = BigInt(Number.MAX_SAFE_INTEGER);
+  if (feeCentsBig > maxSafe || includedCostBig > maxSafe || totalCostBig > maxSafe) {
+    return { ok: false, currency, errors: [{ code: "cost_total_overflow", field: "costs", message: "Calculated fees or costs exceed the safe integer range." }], marginStatus: "unverified" };
+  }
+  const platformFeeCents = Number(feeCentsBig);
+  const includedCostCents = Number(includedCostBig);
+  const totalCostsCents = Number(totalCostBig);
   const estimatedProfitCents = grossRevenueCents - totalCostsCents;
   const marginPct = grossRevenueCents > 0
     ? Math.round((estimatedProfitCents / grossRevenueCents) * 1000) / 10
