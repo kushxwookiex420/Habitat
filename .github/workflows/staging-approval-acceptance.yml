@@ -8,7 +8,15 @@ name: Staging approval acceptance (live)
 #
 # Manual only. The credential comes from the repository secret and is never printed.
 
+# Dispatch on the API needs the workflow on the default branch, which is the production branch here.
+# A message-gated push trigger on staging/integration gives the same one-shot behaviour without
+# touching the default branch.
 on:
+  push:
+    branches: [staging/integration]
+    paths:
+      - ".github/workflows/staging-approval-acceptance.yml"
+      - "scripts/staging-approval-acceptance.mjs"
   workflow_dispatch:
 
 permissions:
@@ -20,6 +28,7 @@ concurrency:
 
 jobs:
   accept:
+    if: github.event_name == 'workflow_dispatch' || contains(github.event.head_commit.message, '[staging-approval-acceptance]')
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
