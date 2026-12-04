@@ -279,6 +279,9 @@ const model = "openrouter/free";
 const fallbackModels = [];
 const fallbackModel = fallbackModels[0];
 const providerTimeoutMs = 30000;
+// Result of the startup provider probe, published read-only by /system/status. It holds a status
+// code and booleans only, never the credential.
+let providerProbe = null;
 
 if (!hasAnyAiProviderKey()) {
   console.warn(
@@ -673,20 +676,24 @@ app.get("/diagnostics/provider", async (req, res) => {
     let body;
     try { body = JSON.parse(bodyText); } catch { body = { raw: bodyText.slice(0, 500) }; }
 
+    // Distinguish "the credential works" from "the model exists": only the second makes a call
+    // succeed, and they fail for different reasons.
+    const catalogue = Array.isArray(body?.data) ? body.data.map(entry => entry?.id) : null;
     return res.status(response.ok ? 200 : 502).json({
       ok: response.ok,
-      runtimeKeyPresent: true,
       runtimeKeyPresent: true,
       authorizationHeaderPrepared: true,
       provider: "openrouter",
       providerStatus: response.status,
+      modelRequested: model,
+      modelListed: catalogue ? catalogue.includes(model) : null,
+      modelCount: catalogue ? catalogue.length : null,
       elapsedMs: Date.now() - startedAt,
       providerError: response.ok ? null : (body?.error?.message || body?.error || body?.raw || "unknown provider response")
     });
   } catch (error) {
     return res.status(502).json({
       ok: false,
-      runtimeKeyPresent: true,
       runtimeKeyPresent: true,
       authorizationHeaderPrepared: true,
       provider: "openrouter",
@@ -1722,6 +1729,8 @@ async function collectSystemStatus() {
       secretVaultReady: Boolean(secretVault)
     },
     providers: configuredProviders(),
+    // Reuse the startup probe instead of spending a provider request on every status read.
+    providerProbe,
     // Read-only snapshot: configured, initialized, enabled, running and verified are separate facts.
     workforce: workforceRuntime.status(),
     // Durable leases: attached, schema ready, and whether execution is actually enforced. A deployment
@@ -2470,7 +2479,11 @@ app.listen(
     // Safe startup verification: prove whether the Render runtime can
     // actually authenticate to OpenRouter without ever logging the secret.
     setTimeout(async () => {
+      const at = new Date().toISOString();
       if (!apiKey) {
+        // The three failure classes stay distinct: nothing to authenticate with, a refused
+        // credential, and a credential whose model does not exist.
+        providerProbe = { at, provider: "openrouter", ok: false, status: null, modelRequested: model, modelListed: null, error: "missing_credential" };
         console.error("PROVIDER_AUTH_CHECK: FAIL — runtime OPENROUTER_API_KEY is missing");
         return;
       }
@@ -2482,15 +2495,36 @@ app.listen(
             "X-Title": "Habitat Ax Core"
           }
         });
+        const bodyText = await response.text();
+        let body = null;
+        try { body = JSON.parse(bodyText); } catch {}
+        const ids = Array.isArray(body?.data) ? body.data.map(entry => entry?.id) : null;
+        const modelListed = ids ? ids.includes(model) : null;
+        providerProbe = {
+          at,
+          provider: "openrouter",
+          ok: response.ok,
+          status: response.status,
+          modelRequested: model,
+          modelListed,
+          modelCount: ids ? ids.length : null
+        };
         if (response.ok) {
-          console.log("PROVIDER_AUTH_CHECK: PASS — OpenRouter accepted the runtime key");
+          // A key that authenticates is not the same fact as a usable model.
+          if (modelListed === false) {
+            providerProbe.error = "model_unavailable";
+            console.error(`PROVIDER_AUTH_CHECK: FAIL — key accepted but model ${model} is not in the provider catalogue`);
+          } else {
+            console.log(`PROVIDER_AUTH_CHECK: PASS — OpenRouter accepted the runtime key; model ${model} ${modelListed ? "is listed" : "could not be checked"}`);
+          }
         } else {
-          const body = await response.text();
-          let message = body;
-          try { message = JSON.parse(body)?.error?.message || body; } catch {}
+          let message = bodyText;
+          try { message = body?.error?.message || bodyText; } catch {}
+          providerProbe.error = "provider_rejected";
           console.error(`PROVIDER_AUTH_CHECK: FAIL — OpenRouter HTTP ${response.status}: ${String(message).slice(0, 300)}`);
         }
       } catch (error) {
+        providerProbe = { at, provider: "openrouter", ok: false, status: null, modelRequested: model, modelListed: null, error: "network_error" };
         console.error("PROVIDER_AUTH_CHECK: FAIL — " + String(error?.message || error));
       }
     }, 1500);
