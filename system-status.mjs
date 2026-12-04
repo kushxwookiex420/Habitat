@@ -338,15 +338,22 @@ export function buildSystemStatus({
           : "Registered workers have no running or verified work right now; they are idle, not healthy."
       },
       device: {
-        state: recentlySeen ? "online" : paired > 0 ? "paired_offline" : "unpaired",
+        // `stale` is its own state: paired and known, but not connected right now. It used to report as
+        // online for up to 45 silent minutes, which is what made a dead bridge look healthy.
+        state: recentlySeen ? "online" : devicePresence.presence === "stale" ? "stale" : paired > 0 ? "paired_offline" : "unpaired",
         paired,
         recentlySeen,
         lastSeenAt,
+        lastSeenAgeSeconds: lastSeenAt && Number.isFinite(Date.parse(lastSeenAt))
+          ? Math.max(0, Math.round((now - Date.parse(lastSeenAt)) / 1000))
+          : null,
         detail: recentlySeen
           ? "A paired phone checked in recently."
-          : paired > 0
-            ? "Devices are paired but none checked in within the liveness window."
-            : "No paired phone is known to this process."
+          : devicePresence.presence === "stale"
+            ? "The paired phone is not connected right now; its last check-in is recorded above."
+            : paired > 0
+              ? "Devices are paired but none checked in within the liveness window."
+              : "No paired phone is known to this process."
       },
       providers: {
         // `configured` keeps its documented meaning (a credential is present). `readiness` is what

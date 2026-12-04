@@ -1706,7 +1706,12 @@ async function collectSystemStatus() {
     devicePresence = {
       paired: devices.length,
       recentlySeen: access?.status === "PASS",
-      lastSeenAt
+      lastSeenAt,
+      // "Known" and "connected" are different facts: a phone silent for twenty minutes is paired and
+      // known, but it is not online, and the status payload must say so.
+      presence: access?.status === "PASS"
+        ? "online"
+        : Array.isArray(access?.stale) && access.stale.length > 0 ? "stale" : "offline"
     };
   } catch (error) {
     console.warn("STATUS_DEVICE_PRESENCE_FAILED", String(error?.message || error));
