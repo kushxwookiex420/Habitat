@@ -263,6 +263,27 @@ export function describeNexusActivation({ env = {}, storage = {}, execution = nu
   };
   const commandStore = d1.account && d1.database && d1.token;
   const taskStorage = storage.taskRepositoryReady === true;
+  // An approval-required task parks at needs_approval until an allowlisted owner device decides it.
+  // With no owner device that decision route refuses every caller, so the executor would mount with
+  // no way to finish an approval. This is reported separately from the safety gates: enabling is not
+  // unsafe, but every approval would be undecidable, and the two facts must not be merged into one.
+  const ownerDevices = ["HABITAT_OWNER_DEVICE_ID", "HABITAT_OWNER_DEVICE_IDS"]
+    .flatMap(key => raw(env, key).split(","))
+    .map(value => value.trim())
+    .filter(Boolean);
+  const ownerApprovalPath = ownerDevices.length > 0
+    ? {
+        configured: true,
+        count: ownerDevices.length,
+        detail: "An allowlisted owner device can decide approval-required tasks.",
+        nextAction: null
+      }
+    : {
+        configured: false,
+        count: 0,
+        detail: "No owner device is allowlisted, so an approval-required task would park at needs_approval and every decision route would refuse the caller.",
+        nextAction: "Add HABITAT_OWNER_DEVICE_IDS to the deployment environment with the paired device id (an identifier, never a token)."
+      };
 
   const gates = [
     {
@@ -319,13 +340,15 @@ export function describeNexusActivation({ env = {}, storage = {}, execution = nu
     gates,
     freeOnly: freeOnly.enabled,
     modelProvider: { provider: provider.activeProvider, state: provider.state, inferenceVerified: provider.inferenceVerified },
+    ownerApprovalPath,
     nextAction: blocking.length === 0
       ? flag.enabled
         ? "Gates are satisfied; confirm the executor mounted and its heartbeat is fresh."
         : 'All gates except the operator flag are satisfied. Set NEXUS_RUNTIME_ENABLED="true" to mount the executor.'
       : blocking.length === 1 && blocking[0].gate === "executor_flag"
         // The common case: everything is wired, and one flag spelling is the only thing left.
-        ? 'Everything else is ready. Set NEXUS_RUNTIME_ENABLED="true" to mount the executor.'
+        ? 'Everything else is ready. Set NEXUS_RUNTIME_ENABLED="true" to mount the executor.' +
+          (ownerApprovalPath.configured ? "" : " Approval-required tasks stay undecidable until HABITAT_OWNER_DEVICE_IDS is set.")
         : "Resolve " + blocking.map(gate => gate.env || gate.gate).join(", ") + " before enabling the executor.",
     // These are properties of the code, not of configuration: no environment flag removes them.
     safetyInvariants: [

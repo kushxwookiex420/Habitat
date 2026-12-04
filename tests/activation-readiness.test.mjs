@@ -221,3 +221,32 @@ test("NEXUS readiness carries a verified inference from a real call", () => {
   assert.equal(activation.modelProvider.provider, "gemini");
   assert.equal(activation.modelProvider.inferenceVerified, true);
 });
+
+test("the owner approval path is reported separately from the safety gates", () => {
+  const activation = describeNexusActivation({
+    env: { ...D1, NEXUS_RUNTIME_ENABLED: "true" },
+    storage: { taskRepositoryReady: true }
+  });
+  assert.equal(activation.ownerApprovalPath.configured, false);
+  assert.match(activation.ownerApprovalPath.nextAction, /HABITAT_OWNER_DEVICE_IDS/);
+  assert.match(activation.ownerApprovalPath.detail, /needs_approval/);
+  // The fail-closed gate answer is untouched: an owner device does not satisfy the executor flag.
+  assert.equal(activation.safeToEnable, true);
+  assert.deepEqual(activation.blockers, []);
+
+  const withOwner = describeNexusActivation({
+    env: { ...D1, NEXUS_RUNTIME_ENABLED: "true", HABITAT_OWNER_DEVICE_IDS: "android-b01dcf50, owner-2" },
+    storage: { taskRepositoryReady: true }
+  });
+  assert.equal(withOwner.ownerApprovalPath.configured, true);
+  assert.equal(withOwner.ownerApprovalPath.count, 2);
+  assert.doesNotMatch(withOwner.nextAction, /undecidable/);
+
+  // While the flag is the only uncrossed gate, the action names both the flag and the approval gap.
+  const flagOnly = describeNexusActivation({ env: D1, storage: { taskRepositoryReady: true } });
+  assert.deepEqual(flagOnly.blockers, ["NEXUS_RUNTIME_ENABLED"]);
+  assert.equal(flagOnly.safeToEnable, false);
+  assert.equal(flagOnly.ownerApprovalPath.configured, false);
+  assert.match(flagOnly.nextAction, /NEXUS_RUNTIME_ENABLED="true"/);
+  assert.match(flagOnly.nextAction, /undecidable/);
+});
