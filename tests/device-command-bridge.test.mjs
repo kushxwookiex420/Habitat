@@ -222,3 +222,38 @@ test("pairing codes are one-time and issue individual phone credentials", async 
   });
   assert.equal(afterRevoke.statusCode, 401);
 });
+
+test("a read-only command stays claimable across the phone's 15-minute fallback poll", async () => {
+  const app = makeApp();
+  const repository = memoryRepository();
+  const bridge = registerDeviceCommandBridge(app, { env: { HABITAT_AX_BRIDGE_TOKEN: "ax-secret" }, repository });
+  await bridge.initialize();
+
+  const pairing = await invoke(app, "POST /ax/device/pairings", {
+    headers: { authorization: "Bearer ax-secret" }, body: { deviceId: "s26" }
+  });
+  assert.equal(pairing.statusCode, 201);
+  const paired = await invoke(app, "POST /device/pair", {
+    headers: {}, body: { deviceId: "s26", code: pairing.body.pairing.code }
+  });
+  assert.equal(paired.statusCode, 200);
+  const token = paired.body.device.token;
+  const heartbeat = await invoke(app, "POST /device/heartbeat", {
+    headers: { authorization: "Bearer " + token },
+    body: { deviceId: "s26", details: { model: "Galaxy S26 Ultra", batteryPercent: 80 } }
+  });
+  assert.equal(heartbeat.statusCode, 200, JSON.stringify(heartbeat.body));
+
+  const queued = await invoke(app, "POST /ax/device/commands", {
+    headers: { authorization: "Bearer ax-secret" }, body: { deviceId: "s26", type: "device.status" }
+  });
+  assert.equal(queued.statusCode, 202);
+  const queuedMs = Date.parse(queued.body.command.expiresAt) - Date.now();
+  assert.ok(queuedMs > 15 * 60 * 1000, "read-only command must outlive the fallback poll: " + queuedMs);
+
+  const status = await bridge.requestDeviceStatus();
+  assert.equal(status.ok, true, JSON.stringify(status));
+  const command = await bridge.getCommand(status.commandId);
+  const windowMs = Date.parse(command.expiresAt) - Date.parse(command.createdAt);
+  assert.ok(windowMs > 15 * 60 * 1000, "device.status must outlive the fallback poll: " + windowMs);
+});

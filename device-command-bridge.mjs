@@ -55,6 +55,15 @@ import {
   SCREENSHOT_MIME_TYPES
 } from "./d1-device-screenshot-repository.mjs";
 const PAIRING_TTL_MS = 10 * 60 * 1000;
+// A phone that is not in the foreground falls back to a persisted job that runs every 15 minutes
+// (DeviceBridgeScheduler.INTERVAL_MS). A command that expires before that poll can never be claimed:
+// staging queued device.status twice and both windows closed in 2 minutes, thirteen minutes before the
+// phone could check in, while the phone itself was paired and online. A read-only command now stays
+// claimable across one fallback poll; a command that changes the phone keeps a short window so an old
+// approval cannot be replayed much later.
+const FALLBACK_POLL_MS = 15 * 60 * 1000;
+const READ_ONLY_COMMAND_TTL_MS = FALLBACK_POLL_MS + 5 * 60 * 1000;
+const SENSITIVE_COMMAND_TTL_MS = 5 * 60 * 1000;
 // The read-only adapter path allowlist lives in nexus-adapter-registration so the mounted runtime
 // and the one-shot tick cannot drift apart. It resolves symlinks and refuses anything outside these
 // prefixes, so a command objective cannot read the host filesystem.
@@ -585,10 +594,11 @@ export function registerDeviceCommandBridge(app, {
       if (!await store.isDevicePaired(deviceId)) {
         return res.status(404).json({ ok: false, error: "Device is not paired." });
       }
+      const sensitive = isSensitiveDeviceCommand(type);
       const command = {
         id: "dc_" + randomUUID(), deviceId, type, payload: validation.payload, status: "queued",
         createdAt: new Date().toISOString(),
-        expiresAt: new Date(Date.now() + 5 * 60 * 1000).toISOString()
+        expiresAt: new Date(Date.now() + (sensitive ? SENSITIVE_COMMAND_TTL_MS : READ_ONLY_COMMAND_TTL_MS)).toISOString()
       };
       await store.enqueue(command);
       if (isSensitiveDeviceCommand(type)) {
@@ -1333,7 +1343,8 @@ export function registerDeviceCommandBridge(app, {
         payload: {},
         status: "queued",
         createdAt,
-        expiresAt: new Date(now + 2 * 60 * 1000).toISOString()
+        // Outlive one fallback poll, otherwise the phone is still asleep when the command expires.
+        expiresAt: new Date(now + READ_ONLY_COMMAND_TTL_MS).toISOString()
       };
       await store.enqueue(command);
       return { ok: true, deviceId: device.device_id, commandId: command.id, status: command.status };

@@ -826,7 +826,7 @@ app.post("/chat", async (req, res) => {
           });
         }
         return res.json({
-          response: "PHONE DEVICE STATUS\nStatus: PENDING / UNVERIFIED\nThe command was queued for the paired phone, but no completed device response arrived within 25 seconds. Keep Habitat open and try again.",
+          response: "PHONE DEVICE STATUS\nStatus: PENDING / UNVERIFIED\nThe command was queued for the paired phone, but no completed device response arrived within 25 seconds. The command stays claimable for 20 minutes, so the phone's next check-in can still complete it; a background phone checks in about every 15 minutes.",
           androidDeviceAccess: "UNVERIFIED",
           deviceCommand: command || { id: queued.commandId, status: "queued" },
           deterministic: true,
