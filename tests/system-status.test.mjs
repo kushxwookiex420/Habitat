@@ -119,8 +119,15 @@ test("status never contains environment values", () => {
   // Public payload: key *names* and booleans only, never a value. A key name is documented
   // configuration, not a credential, and it is what makes a missing-config report actionable.
   for (const entry of status.requiredConfiguration.keys) {
-    assert.deepEqual(Object.keys(entry).sort(), ["configured", "key", "purpose"]);
+    // Names, booleans and state words only. `via`/`aliases` exist so an alias that satisfied a key is
+    // named instead of the key being reported missing; they carry the documented variable name, never
+    // a value.
+    assert.deepEqual(Object.keys(entry).sort(), ["aliases", "configured", "key", "purpose", "state", "via"]);
     assert.equal(typeof entry.configured, "boolean");
+    assert.ok(["configured", "configured_via_alias", "defaulted", "missing"].includes(entry.state));
+    for (const value of [entry.via, ...entry.aliases].filter(Boolean)) {
+      assert.match(value, /^[A-Z0-9_]+$/, "only a variable name may appear here");
+    }
   }
   assert.ok(status.requiredConfiguration.keys.length > 0, "the key inventory must not be empty");
   assert.equal(status.requiredConfiguration.allPresent, false);

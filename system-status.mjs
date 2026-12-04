@@ -31,9 +31,12 @@ export const REQUIRED_CONFIGURATION = Object.freeze([
   { key: "HABITAT_D1_API_TOKEN", purpose: "least-privilege D1 token used by the backend" },
   { key: "HABITAT_DEVICE_PAIRING_BOOTSTRAP_CODE_HASH", purpose: "one-time first pairing code digest" },
   { key: "HABITAT_DEVICE_PAIRING_BOOTSTRAP_EXPIRES_AT", purpose: "expiry for the bootstrap pairing code" },
-  { key: "HABITAT_OWNER_DEVICE_ID", purpose: "owner device allowed to close tasks manually" },
+  // `aliases` lists the other documented spellings that satisfy the same setting; `defaultOn` marks a
+  // flag whose absent value is already the safe, intended behaviour. Reporting either as "missing"
+  // made a working deployment (owner set via _IDS, free-only enforced by default) look broken.
+  { key: "HABITAT_OWNER_DEVICE_ID", purpose: "owner device allowed to close tasks manually", aliases: ["HABITAT_OWNER_DEVICE_IDS"] },
   { key: "NEXUS_RUNTIME_ENABLED", purpose: "mounts the executor that claims queued command tasks" },
-  { key: "NEXUS_FREE_ONLY", purpose: "restricts the executor to free adapters" },
+  { key: "NEXUS_FREE_ONLY", purpose: "restricts the executor to free adapters", defaultOn: true },
   { key: "HOME_BRIDGE_URL", purpose: "relay URL used for phone tasks and files" },
   { key: "HOME_BRIDGE_AX_TOKEN", purpose: "relay Ax credential held server-side" },
   { key: "HOME_BRIDGE_BUFF_TOKEN", purpose: "relay Buff credential held server-side" }
@@ -41,6 +44,20 @@ export const REQUIRED_CONFIGURATION = Object.freeze([
 
 function present(env, key) {
   return Boolean(String(env?.[key] ?? "").trim());
+}
+
+/**
+ * One configuration entry's real state: configured, configured through a documented alias, defaulted
+ * (absent but already in force), or genuinely missing. Presence is never inferred from an alias being
+ * *unset*, and an absent defaulted flag is not an operator error.
+ */
+export function describeConfigurationEntry(env, entry) {
+  const base = { key: entry.key, purpose: entry.purpose, aliases: entry.aliases ? [...entry.aliases] : [] };
+  if (present(env, entry.key)) return { ...base, configured: true, via: entry.key, state: "configured" };
+  const alias = (entry.aliases || []).find(key => present(env, key)) || null;
+  if (alias) return { ...base, configured: true, via: alias, state: "configured_via_alias" };
+  if (entry.defaultOn) return { ...base, configured: false, via: null, state: "defaulted" };
+  return { ...base, configured: false, via: null, state: "missing" };
 }
 
 function registryValues(registry) {
@@ -153,7 +170,11 @@ function authentication(env, { deviceBridge } = {}) {
   const axToken = Boolean(deviceBridge?.axTokenConfigured) || present(env, "HABITAT_AX_BRIDGE_TOKEN");
   const pairingDurable = deviceBridge?.durable === true;
   const bootstrapCode = present(env, "HABITAT_DEVICE_PAIRING_BOOTSTRAP_CODE_HASH");
-  const ownerDevice = present(env, "HABITAT_OWNER_DEVICE_ID") || present(env, "HABITAT_OWNER_DEVICE_IDS");
+  const ownerDevices = ["HABITAT_OWNER_DEVICE_ID", "HABITAT_OWNER_DEVICE_IDS"]
+    .flatMap(key => String(env?.[key] ?? "").split(","))
+    .map(value => value.trim())
+    .filter(Boolean);
+  const ownerDevice = ownerDevices.length > 0;
   const relayAx = present(env, "HOME_BRIDGE_AX_TOKEN");
   const relayBuff = present(env, "HOME_BRIDGE_BUFF_TOKEN");
   const deviceTokenAuth = deviceBridge?.perDeviceTokens === true;
@@ -165,6 +186,8 @@ function authentication(env, { deviceBridge } = {}) {
     perDeviceTokens: deviceTokenAuth,
     bootstrapPairingConfigured: bootstrapCode,
     ownerDeviceConfigured: ownerDevice,
+    // A count, never a value: this is what makes "exactly one owner" checkable without reading the id.
+    ownerDeviceCount: new Set(ownerDevices).size,
     relayCredentials: { ax: relayAx, buff: relayBuff },
     detail: configured
       ? "Ax calls authenticate with the bridge token; phones authenticate with per-device tokens backed by durable storage."
@@ -265,9 +288,10 @@ export function buildSystemStatus({
   const paired = Number(devicePresence.paired || devicePresence.deviceCount || 0) || 0;
   const lastSeenAt = devicePresence.lastSeenAt || null;
   const recentlySeen = devicePresence.recentlySeen === true;
-  const unavailableKeys = REQUIRED_CONFIGURATION
-    .filter(entry => !present(env, entry.key))
-    .map(entry => entry.key);
+  const configurationEntries = REQUIRED_CONFIGURATION.map(entry => describeConfigurationEntry(env, entry));
+  // "Missing" is reserved for keys that are absent, not aliased and not defaulted. A key satisfied by
+  // an alias is reported with the alias that satisfied it instead of being listed as absent.
+  const unavailableKeys = configurationEntries.filter(entry => entry.state === "missing").map(entry => entry.key);
 
   const status = {
     ok: true,
@@ -400,11 +424,14 @@ export function buildSystemStatus({
       // Presence only, kept for existing consumers: a non-empty variable exists.
       allPresent: unavailableKeys.length === 0,
       missing: unavailableKeys,
-      keys: REQUIRED_CONFIGURATION.map(entry => ({
-        key: entry.key,
-        purpose: entry.purpose,
-        configured: present(env, entry.key)
-      })),
+      keys: configurationEntries,
+      summary: {
+        total: configurationEntries.length,
+        configured: configurationEntries.filter(entry => entry.state === "configured").length,
+        configuredViaAlias: configurationEntries.filter(entry => entry.state === "configured_via_alias").length,
+        defaulted: configurationEntries.filter(entry => entry.state === "defaulted").length,
+        missing: unavailableKeys.length
+      },
       // Whether the configuration is also *effective*. A flag set to "1" or "false" is present and
       // still off, which is how a deployment can look configured while the executor refuses to mount.
       allEnabled: nexusActivation.safeToEnable,
