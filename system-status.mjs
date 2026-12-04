@@ -227,6 +227,9 @@ export function buildSystemStatus({
   // Optional live probe supplied by the caller. When absent, provider state is reported as
   // unverified rather than guessed at.
   providerProbe = null,
+  // Optional record of a real inference this process served. A probe checks the catalogue; only an
+  // answered request proves that a model works.
+  observedInference = null,
   routes = {},
   execution = null,
   workforce = null,
@@ -240,14 +243,14 @@ export function buildSystemStatus({
   const items = classifyWorkers({ registry, tasks, now });
   const counts = summarizeWorkerCounts(items);
   const executionReport = summarizeExecution(execution || deviceBridge.nexus);
-  const providerReadiness = summarizeProviderReadiness({ env, probe: providerProbe });
+  const providerReadiness = summarizeProviderReadiness({ env, probe: providerProbe, observedInference });
   // Presence is not activation. These two gates are read by device-command-bridge.mjs, and a value
   // other than "true" leaves the feature off; reporting the mismatch is the point.
   const requiredFlags = [
     describeFlag(env, "NEXUS_RUNTIME_ENABLED"),
     describeFlag(env, "NEXUS_FREE_ONLY", { defaultOn: true })
   ];
-  const nexusActivation = describeNexusActivation({ env, storage, execution: executionReport });
+  const nexusActivation = describeNexusActivation({ env, storage, execution: executionReport, observedInference });
   const auth = authentication(env, { deviceBridge });
   const storageDurable = storage.taskRepositoryReady === true;
   // Mount facts only. Whether a mounted route is *usable* is reported by the authentication and

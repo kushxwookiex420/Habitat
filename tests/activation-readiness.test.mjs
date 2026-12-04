@@ -181,3 +181,43 @@ test("system status reports provider readiness without copying any credential", 
   assert.equal(JSON.stringify(status).includes(secret), false);
   assert.match(formatSystemStatus(status), /Provider readiness: CONFIGURED/);
 });
+
+test("a real inference makes its provider ready instead of merely configured", () => {
+  const readiness = summarizeProviderReadiness({
+    env: { GEMINI_API_KEY: "present" },
+    observedInference: { provider: "gemini", model: "gemini-3.5-flash-lite", ok: true }
+  });
+  const gemini = readiness.providers.find(entry => entry.provider === "gemini");
+  assert.equal(gemini.state, "ready");
+  assert.equal(gemini.servedModel, "gemini-3.5-flash-lite");
+  assert.equal(readiness.inferenceVerified, true);
+  assert.equal(readiness.activeProvider, "gemini");
+  assert.match(readiness.nextAction, /no configuration change is needed/);
+});
+
+test("the operator action names the active provider, not a missing preferred one", () => {
+  const readiness = summarizeProviderReadiness({ env: { GEMINI_API_KEY: "present" } });
+  assert.equal(readiness.activeProvider, "gemini");
+  assert.equal(readiness.inferenceVerified, false);
+  assert.match(readiness.nextAction, /verify gemini/);
+  assert.doesNotMatch(readiness.nextAction, /OPENROUTER_API_KEY/);
+});
+
+test("a failed inference is never reported as a verified one", () => {
+  const readiness = summarizeProviderReadiness({
+    env: { GEMINI_API_KEY: "present" },
+    observedInference: { provider: "gemini", model: "gemini-2.5-flash", ok: false }
+  });
+  assert.equal(readiness.inferenceVerified, false);
+  assert.equal(readiness.providers.find(entry => entry.provider === "gemini").state, "credentials_present_unverified");
+});
+
+test("NEXUS readiness carries a verified inference from a real call", () => {
+  const activation = describeNexusActivation({
+    env: { ...D1, NEXUS_RUNTIME_ENABLED: "true", GEMINI_API_KEY: "present" },
+    storage: { taskRepositoryReady: true },
+    observedInference: { provider: "gemini", model: "gemini-3.5-flash-lite", ok: true }
+  });
+  assert.equal(activation.modelProvider.provider, "gemini");
+  assert.equal(activation.modelProvider.inferenceVerified, true);
+});
