@@ -668,6 +668,50 @@ export function createMissionEngine({
     }
   }
 
+  /**
+   * Attach an outcome produced outside this process to a mission task.
+   *
+   * A verified work order already carries evidence that was checked independently, so this does not re-verify
+   * it: it records the result on the existing task and re-derives the mission status from the existing rules.
+   * That keeps one mission record, one set of task ids and one acceptance-gap check — no parallel task system.
+   * A repeated call for the same outcome is a replay, so a supervisor tick cannot double-apply it.
+   */
+  async function attachExternalOutcome({
+    missionId,
+    taskId,
+    status = "completed",
+    evidence = [],
+    verifierEvidence = [],
+    verifierAgentId = null,
+    tests = null,
+    code = null,
+    by = "ax"
+  } = {}) {
+    const loaded = await store.get(missionId);
+    if (!loaded) return { ok: false, code: "mission_not_found" };
+    const mission = loaded.record;
+    const task = (mission.tasks || []).find(item => item.id === taskId);
+    if (!task) return { ok: false, code: "task_not_found" };
+    if (!["completed", "failed"].includes(status)) return { ok: false, code: "status_invalid" };
+    if (task.status === status) return { ok: true, replay: true, mission, missionStatus: mission.status };
+    if (["completed", "rejected"].includes(mission.status)) return { ok: false, code: "mission_terminal", status: mission.status };
+
+    task.status = status;
+    task.agentId = task.agentId || "nexus-engineering";
+    task.verifierAgentId = verifierAgentId || task.verifierAgentId || "worker-verifier";
+    task.evidence = [...(task.evidence || []), ...list(evidence)].slice(0, 50);
+    task.verificationEvidence = [...(task.verificationEvidence || []), ...list(verifierEvidence)].slice(0, 50);
+    if (tests) task.tests = tests;
+    task.error = status === "failed" ? clean(code || "external_failed", 80) : null;
+
+    mission.status = deriveStatus(mission);
+    await persist(mission);
+    await emit(missionId, status === "completed" ? "task.external_verified" : "task.external_failed", {
+      taskId, by, evidence: task.evidence.length, verifierAgentId: task.verifierAgentId
+    });
+    return { ok: true, replay: false, mission, missionStatus: mission.status };
+  }
+
   function deriveStatus(mission) {
     const blocked = mission.tasks.filter(task => task.status === "blocked");
     if (blocked.length) return "blocked";
@@ -987,6 +1031,7 @@ export function createMissionEngine({
     get: id => store.get(id),
     status: summary,
     events: missionId => store.events(missionId),
+    attachExternalOutcome,
     _events: events
   });
 }
