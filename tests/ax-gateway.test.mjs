@@ -596,10 +596,17 @@ test("concurrent ChatGPT submissions converge and client identities remain isola
     const firstClient = await client(h);
     const secondClient = await client(h);
     const body = chatgptSubmission("mission020_concurrent_01");
+    // A caller-supplied identity must never select the reservation owner.
+    body.clientId = secondClient.clientId;
     const responses = await Promise.all(Array.from({ length: 8 }, () => postChatgpt(h, firstClient.token, body)));
     assert.ok(responses.every(response => response.status === 202));
     const results = await Promise.all(responses.map(response => response.json()));
     assert.equal(new Set(results.map(result => result.missionId)).size, 1);
+    const ownerRows = await h.query(
+      "SELECT client_id FROM habitat_ax_chatgpt_submissions WHERE idempotency_key = ?",
+      [body.idempotencyKey]
+    );
+    assert.equal(ownerRows[0].client_id, firstClient.clientId, "authenticated identity owns the reservation, not the body field");
 
     const isolatedResponse = await postChatgpt(h, secondClient.token, body);
     assert.equal(isolatedResponse.status, 202);
