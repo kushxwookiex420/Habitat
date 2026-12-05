@@ -17,7 +17,11 @@ const env = () => ({
   PRODUCTION_D1_DATABASE_ID: PRODUCTION
 });
 
-function d1Sim({ bookmarkStatus = 200, tables = [...P1_TABLES, "habitat_ax_gateway_clients", "habitat_ax_gateway_nonces", "habitat_ax_missions"], indexes = ["habitat_ax_gateway_clients_token"] } = {}) {
+function d1Sim({
+  bookmarkStatus = 200,
+  tables = [...P1_TABLES, ...EXPECTED_TABLES.filter((name) => name !== "habitat_ax_chatgpt_submissions")],
+  indexes = EXPECTED_INDEXES.filter((name) => name !== "habitat_ax_chatgpt_submissions_mission")
+} = {}) {
   const objects = new Set([
     ...tables.map((name) => "table:" + name),
     ...indexes.map((name) => "index:" + name),
@@ -75,8 +79,8 @@ test("migration refuses a production id even when UUID casing differs", async ()
 
 test("missing 0024 prerequisites abort after read-only inspection and before bookmark or DDL", async () => {
   const sim = d1Sim({
-    tables: [...P1_TABLES, "habitat_ax_gateway_clients", "habitat_ax_gateway_nonces"],
-    indexes: []
+    tables: [...P1_TABLES, ...EXPECTED_TABLES.filter((name) => name !== "habitat_ax_chatgpt_submissions" && name !== "habitat_ax_missions")],
+    indexes: EXPECTED_INDEXES.filter((name) => name !== "habitat_ax_chatgpt_submissions_mission" && name !== "habitat_ax_gateway_clients_token")
   });
   const before = [...sim.objects].sort();
   const report = await runStagingMigration({ env: env(), fetchImpl: sim.fetchImpl });
