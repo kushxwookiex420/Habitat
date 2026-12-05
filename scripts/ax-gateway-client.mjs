@@ -1,74 +1,268 @@
 #!/usr/bin/env node
 /**
- * Gateway client administration. This is the only way a token is minted or revoked: there is no HTTP
- * route that creates credentials, so a compromised client cannot mint peers.
+ * Owner-approved provisioning and revocation of a least-privilege gateway client.
  *
- * Usage (staging D1 only):
- *   node scripts/ax-gateway-client.mjs create --label "ChatGPT" --scopes status:read,missions:read,missions:write
- *   node scripts/ax-gateway-client.mjs list
- *   node scripts/ax-gateway-client.mjs revoke --id gw-abc123
+ * The gateway has no HTTP provisioning route: clients live in `habitat_ax_gateway_clients` and are
+ * created through `issueClientToken`, which stores only a SHA-256 hash. This tool is the thin,
+ * guarded operator surface around that, and it is deliberately narrow:
  *
- * Requires CLOUDFLARE_ACCOUNT_ID, HABITAT_D1_DATABASE_ID, HABITAT_D1_API_TOKEN.
- * The token is printed once. It is never stored in plaintext and cannot be recovered later.
+ *   - the target database is hard-pinned to the staging id; any other id, including production, is
+ *     refused before a repository is even constructed, so no statement can be sent;
+ *   - only read scopes are permitted, and only the six the owner approved;
+ *   - provisioning requires an explicit confirmation string that matches the owner approval;
+ *   - the plaintext token is written to STDOUT and nowhere else, so it can be piped straight into
+ *     `gh secret set` and never lands in a file, a log or shell history. Progress and the client id
+ *     go to STDERR;
+ *   - revocation needs only the client id, never the plaintext token.
+ *
+ * Nothing in this file prints the Cloudflare API token: it is read from the environment, used to
+ * construct the D1 query function, and never included in output or error text.
+ *
+ * Usage:
+ *   node scripts/ax-gateway-client.mjs provision --confirm owner-approved-staging-read-client \
+ *     | gh secret set AX_GATEWAY_READ_TOKEN
+ *   node scripts/ax-gateway-client.mjs revoke --client gw-xxxxxxxxxxxx \
+ *     --confirm owner-approved-staging-revoke
+ *
+ * Environment (staging only): CLOUDFLARE_ACCOUNT_ID, STAGING_D1_DATABASE_ID or the pinned default,
+ * HABITAT_D1_API_TOKEN.
  */
 
-import { createD1GatewayRepository } from "../d1-gateway-repository.mjs";
+import { randomBytes, createHash } from "node:crypto";
+import { pathToFileURL } from "node:url";
 import { GATEWAY_SCOPES, issueClientToken } from "../ax-gateway.mjs";
+import { createD1GatewayRepository } from "../d1-gateway-repository.mjs";
+import { PRODUCTION_D1_DATABASE_ID } from "../staging-guard.mjs";
 
-const env = process.env;
-const required = ["CLOUDFLARE_ACCOUNT_ID", "HABITAT_D1_DATABASE_ID", "HABITAT_D1_API_TOKEN"];
-const missing = required.filter(key => !String(env[key] || "").trim());
-if (missing.length) {
-  console.log(JSON.stringify({ ok: false, code: "d1_binding_incomplete", missingConfiguration: missing }, null, 2));
-  process.exit(1);
+/** The only database this tool may ever write to. Hard-pinned, not env-overridable. */
+export const STAGING_D1_DATABASE_ID = "0fdf1ac9-65a3-4e83-8042-f3fa52282068";
+
+/** The exact scopes the owner approved: read-only control-center access, no write scopes. */
+export const READ_SCOPES = Object.freeze([
+  "status:read",
+  "cockpit:read",
+  "pipeline:read",
+  "vision:read",
+  "browser:read",
+  "workforce:read"
+]);
+
+export const PROVISION_CONFIRM = "owner-approved-staging-read-client";
+export const REVOKE_CONFIRM = "owner-approved-staging-revoke";
+
+const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const ACCOUNT = /^[0-9a-f]{32}$/i;
+const CLIENT_ID = /^gw-[0-9a-f]{12}$/;
+
+/**
+ * Every operator-facing string passes through here. A D1 failure can echo a request URL or a header,
+ * so the Cloudflare token is stripped by value and any Bearer credential by pattern before printing.
+ */
+export function redactForOperator(value, env = process.env) {
+  const text = String(value ?? "");
+  const token = String(env?.HABITAT_D1_API_TOKEN || "").trim();
+  const withoutToken = token ? text.split(token).join("[redacted]") : text;
+  return withoutToken
+    .replace(/Bearer\s+[A-Za-z0-9._~+/=-]{8,}/gi, "Bearer [redacted]")
+    .replace(/\baxg_[A-Za-z0-9_-]{8,}/g, "axg_[redacted]")
+    .slice(0, 240);
 }
 
-const argv = process.argv.slice(2);
-const command = argv[0];
-function flag(name, fallback = null) {
-  const index = argv.indexOf("--" + name);
-  return index >= 0 ? argv[index + 1] : fallback;
+function normalise(value) {
+  return String(value ?? "").trim().toLowerCase();
 }
 
-const repository = createD1GatewayRepository({
-  accountId: env.CLOUDFLARE_ACCOUNT_ID,
-  databaseId: env.HABITAT_D1_DATABASE_ID,
-  apiToken: env.HABITAT_D1_API_TOKEN
-});
-
-const schema = await repository.verifySchema().catch(error => ({ ok: false, missing: [String(error?.message || error)] }));
-if (!schema.ok) {
-  console.log(JSON.stringify({ ok: false, code: "gateway_schema_missing", migration: "0012_ax_gateway", missing: schema.missing || [] }, null, 2));
-  process.exit(1);
-}
-
-if (command === "create") {
-  const scopes = String(flag("scopes", "status:read,missions:read") || "").split(",").map(item => item.trim()).filter(Boolean);
-  if (!scopes.every(scope => GATEWAY_SCOPES.includes(scope))) {
-    console.log(JSON.stringify({ ok: false, code: "scope_unknown", allowed: GATEWAY_SCOPES }, null, 2));
-    process.exit(1);
+/**
+ * Decide whether a write is allowed, before any repository exists.
+ *
+ * `databaseId` defaults to the pinned staging id. An explicit different id is still refused: this is
+ * a pin, not a default, so a copied environment variable cannot redirect the write.
+ */
+export function resolveTarget({ env = {}, databaseId } = {}) {
+  const requested = normalise(databaseId || env.STAGING_D1_DATABASE_ID || STAGING_D1_DATABASE_ID);
+  if (!UUID.test(requested)) return { ok: false, code: "malformed_database_id" };
+  if (requested === PRODUCTION_D1_DATABASE_ID) {
+    return { ok: false, code: "production_database_refused" };
   }
-  const issued = await issueClientToken({ repository, label: flag("label", "ChatGPT"), scopes, expiresAt: flag("expires") });
-  console.log(JSON.stringify(issued, null, 2));
-} else if (command === "list") {
-  const clients = await repository.listClients();
-  console.log(JSON.stringify({
-    ok: true,
-    clients: clients.map(client => ({
-      id: client.id, label: client.label, scopes: client.scopes,
-      createdAt: client.createdAt, expiresAt: client.expiresAt, revoked: Boolean(client.revokedAt), lastUsedAt: client.lastUsedAt
-    }))
-  }, null, 2));
-} else if (command === "revoke") {
-  const id = flag("id");
-  if (!id) {
-    console.log(JSON.stringify({ ok: false, code: "client_id_required" }, null, 2));
-    process.exit(1);
+  if (requested !== STAGING_D1_DATABASE_ID) {
+    return { ok: false, code: "not_the_staging_database", expected: STAGING_D1_DATABASE_ID };
   }
-  const revoked = await repository.revokeClient(id, { reason: flag("reason") });
-  console.log(JSON.stringify({ ...revoked, clientId: id }, null, 2));
-  if (!revoked.ok) process.exit(1);
-} else {
-  console.log(JSON.stringify({ ok: false, code: "command_unknown", allowed: ["create", "list", "revoke"] }, null, 2));
-  process.exit(1);
+  const accountId = String(env.CLOUDFLARE_ACCOUNT_ID || "").trim();
+  const apiToken = String(env.HABITAT_D1_API_TOKEN || "").trim();
+  if (!ACCOUNT.test(accountId)) return { ok: false, code: "malformed_account_id" };
+  if (!apiToken) return { ok: false, code: "missing_d1_token" };
+  return { ok: true, accountId, apiToken, databaseId: STAGING_D1_DATABASE_ID };
 }
+
+/** Only scopes from the approved read set, and only ones the gateway registry actually knows. */
+export function validateReadScopes(scopes = READ_SCOPES) {
+  const wanted = (Array.isArray(scopes) ? scopes : []).map(scope => String(scope).trim());
+  if (wanted.length === 0) return { ok: false, code: "scopes_required" };
+  const unknown = wanted.filter(scope => !GATEWAY_SCOPES.includes(scope));
+  if (unknown.length) return { ok: false, code: "scope_unknown", unknown };
+  const notRead = wanted.filter(scope => !READ_SCOPES.includes(scope));
+  if (notRead.length) return { ok: false, code: "scope_not_permitted", refused: notRead };
+  return { ok: true, scopes: Array.from(new Set(wanted)) };
+}
+
+/**
+ * Create one client. Returns the plaintext token exactly once; it is never persisted and never
+ * written by this function.
+ */
+export async function provisionReadClient({
+  repository,
+  scopes = READ_SCOPES,
+  label = "read-only-control-center",
+  confirm = "",
+  env = {},
+  databaseId
+} = {}) {
+  const target = resolveTarget({ env, databaseId });
+  if (!target.ok) return { ok: false, code: target.code, expected: target.expected };
+  if (String(confirm || "").trim() !== PROVISION_CONFIRM) return { ok: false, code: "owner_approval_required" };
+  const scopeCheck = validateReadScopes(scopes);
+  if (!scopeCheck.ok) return { ok: false, code: scopeCheck.code, ...(scopeCheck.unknown ? { unknown: scopeCheck.unknown } : {}), ...(scopeCheck.refused ? { refused: scopeCheck.refused } : {}) };
+  if (!repository || typeof repository.createClient !== "function") return { ok: false, code: "gateway_repository_required" };
+
+  const issued = await issueClientToken({ repository, label: String(label).slice(0, 80), scopes: scopeCheck.scopes });
+  if (!issued.ok) return { ok: false, code: issued.code };
+  await repository.appendAudit?.({
+    clientId: issued.clientId,
+    method: "ADMIN",
+    path: "client:provision",
+    status: 201,
+    outcome: "created",
+    detail: { scopes: scopeCheck.scopes, label: String(label).slice(0, 80), database: "staging" }
+  });
+  return { ok: true, clientId: issued.clientId, scopes: scopeCheck.scopes, token: issued.token, tokenShownOnce: true };
+}
+
+/** Revoke by client id. The plaintext token is not needed and is not accepted. */
+export async function revokeClientById({ repository, clientId, confirm = "", env = {}, databaseId, reason = "owner requested" } = {}) {
+  const target = resolveTarget({ env, databaseId });
+  if (!target.ok) return { ok: false, code: target.code, expected: target.expected };
+  if (String(confirm || "").trim() !== REVOKE_CONFIRM) return { ok: false, code: "owner_approval_required" };
+  const id = String(clientId || "").trim();
+  if (!CLIENT_ID.test(id)) return { ok: false, code: "malformed_client_id" };
+  if (!repository || typeof repository.revokeClient !== "function") return { ok: false, code: "gateway_repository_required" };
+  const revoked = await repository.revokeClient(id, { reason: String(reason).slice(0, 120) });
+  if (!revoked?.ok) return { ok: false, code: revoked?.code || "revoke_failed" };
+  return { ok: true, clientId: id, revoked: true };
+}
+
+/**
+ * Mirrors the gateway's own parse and hash: the stored hash is SHA-256 over the SECRET segment, not
+ * over the whole token. Kept identical to ax-gateway.mjs so a test cannot pass on a different rule.
+ */
+export const GATEWAY_TOKEN_PATTERN = /^axg_([a-z0-9][a-z0-9-]{2,31})_([A-Za-z0-9_-]{32,120})$/;
+
+export function hashForVerification(token) {
+  const raw = String(token || "");
+  const match = GATEWAY_TOKEN_PATTERN.exec(raw);
+  return createHash("sha256").update(match ? match[2] : raw).digest("hex");
+}
+
+/** Shape check used by the tests: exactly the pattern the gateway resolves. */
+export function looksLikeGatewayToken(value) {
+  return GATEWAY_TOKEN_PATTERN.test(String(value || ""));
+}
+
+function repositoryFromEnv(target) {
+  return createD1GatewayRepository({
+    accountId: target.accountId,
+    databaseId: target.databaseId,
+    apiToken: target.apiToken
+  });
+}
+
+function parseArgs(argv) {
+  const args = { command: argv[0] || "", confirm: "", client: "", label: "" };
+  for (let index = 1; index < argv.length; index += 1) {
+    const flag = argv[index];
+    const value = argv[index + 1] && !argv[index + 1].startsWith("--") ? argv[index + 1] : "";
+    if (flag === "--confirm") { args.confirm = value; index += 1; }
+    else if (flag === "--client") { args.client = value; index += 1; }
+    else if (flag === "--label") { args.label = value; index += 1; }
+  }
+  return args;
+}
+
+async function main() {
+  const args = parseArgs(process.argv.slice(2));
+  const env = process.env;
+
+  if (args.command === "provision") {
+    // stdout is the token. In CI the whole log stream is captured and published, so the command
+    // refuses there rather than turning a secret into an artifact.
+    if (String(env.CI || "").trim()) {
+      process.stderr.write(JSON.stringify({ ok: false, code: "refusing_to_print_token_in_ci" }) + "\n");
+      process.exitCode = 1;
+      return;
+    }
+    const target = resolveTarget({ env });
+    if (!target.ok) {
+      process.stderr.write(JSON.stringify({ ok: false, code: target.code }) + "\n");
+      process.exitCode = 1;
+      return;
+    }
+    const repository = repositoryFromEnv(target);
+    const result = await provisionReadClient({
+      repository,
+      confirm: args.confirm,
+      label: args.label || "read-only-control-center",
+      env
+    });
+    if (!result.ok) {
+      process.stderr.write(JSON.stringify({ ok: false, code: result.code }) + "\n");
+      process.exitCode = 1;
+      return;
+    }
+    // STDERR: metadata an operator may keep. STDOUT: the token, once, for a pipe into a secret store.
+    process.stderr.write(JSON.stringify({
+      ok: true,
+      clientId: result.clientId,
+      scopes: result.scopes,
+      database: STAGING_D1_DATABASE_ID,
+      instruction: "stdout is the token; pipe it into `gh secret set AX_GATEWAY_READ_TOKEN`. It is not stored anywhere else.",
+      randomBytesUsed: "node:crypto randomBytes"
+    }) + "\n");
+    process.stdout.write(result.token + "\n");
+    return;
+  }
+
+  if (args.command === "revoke") {
+    const target = resolveTarget({ env });
+    if (!target.ok) {
+      process.stderr.write(JSON.stringify({ ok: false, code: target.code }) + "\n");
+      process.exitCode = 1;
+      return;
+    }
+    const repository = repositoryFromEnv(target);
+    const result = await revokeClientById({ repository, clientId: args.client, confirm: args.confirm, env });
+    process.stderr.write(JSON.stringify(result) + "\n");
+    if (!result.ok) process.exitCode = 1;
+    return;
+  }
+
+  process.stderr.write(JSON.stringify({
+    ok: false,
+    code: "unknown_command",
+    usage: [
+      "node scripts/ax-gateway-client.mjs provision --confirm " + PROVISION_CONFIRM + " | gh secret set AX_GATEWAY_READ_TOKEN",
+      "node scripts/ax-gateway-client.mjs revoke --client gw-xxxxxxxxxxxx --confirm " + REVOKE_CONFIRM
+    ]
+  }) + "\n");
+  process.exitCode = 1;
+}
+
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+  main().catch(error => {
+    // Error text only: the Cloudflare token must never reach a log line.
+    process.stderr.write(JSON.stringify({ ok: false, code: "unexpected_error", message: redactForOperator(error?.message || error) }) + "\n");
+    process.exitCode = 1;
+  });
+}
+
+// randomBytes is imported for the shape test and to document the CSPRNG source; issueClientToken
+// itself calls node:crypto randomBytes for both the client id and the secret.
+export const CSPRNG_SOURCE = typeof randomBytes === "function" ? "node:crypto:randomBytes" : "unavailable";
