@@ -225,6 +225,38 @@ export function browserRollbackStatements() {
   ];
 }
 
+/**
+ * 0021 is additive and independent: rolling it back removes consultations, work sessions and their
+ * append-only history, supervision incidents and control flags. No gateway, browser or mission table
+ * is touched, and the emergency-stop flag is lost with it (a stopped system cannot rely on rollback).
+ */
+export const COCKPIT_TABLES = Object.freeze([
+  "habitat_ax_session_facts",
+  "habitat_ax_session_decisions",
+  "habitat_ax_session_checkpoints",
+  "habitat_ax_work_sessions",
+  "habitat_ax_supervisor_incidents",
+  "habitat_ax_control_flags",
+  "habitat_ax_consults"
+]);
+
+export const COCKPIT_INDEXES = Object.freeze([
+  "habitat_ax_consults_client",
+  "habitat_ax_consults_status",
+  "habitat_ax_session_checkpoints_session",
+  "habitat_ax_session_decisions_session",
+  "habitat_ax_session_facts_session",
+  "habitat_ax_supervisor_incidents_status",
+  "habitat_ax_supervisor_incidents_severity"
+]);
+
+export function cockpitRollbackStatements() {
+  return [
+    ...COCKPIT_INDEXES.map(name => "DROP INDEX IF EXISTS " + name),
+    ...COCKPIT_TABLES.map(name => "DROP TABLE IF EXISTS " + name)
+  ];
+}
+
 export async function runRollbackChecks() {
   const files = await migrationFiles();
   const before = files.filter(file => file.version <= 7);
@@ -265,6 +297,7 @@ export async function runRollbackChecks() {
     check("0018 creates every workforce v1 table", WORKFORCE_V1_TABLES.every(name => tables(db).includes(name)));
     check("0019 creates every workforce identity table", WORKFORCE_IDENTITY_TABLES.every(name => tables(db).includes(name)));
     check("0020 creates every Ax Browser table", BROWSER_TABLES.every(name => tables(db).includes(name)));
+    check("0021 creates every cockpit table", COCKPIT_TABLES.every(name => tables(db).includes(name)));
     // 0018 stands alone: a database that stops there still has a working lease layer.
     check("0018 tables do not depend on 0019 tables", tables(db).includes("habitat_ax_workforce_leases") && tables(db).includes("habitat_ax_workforce_credentials"));
 
@@ -311,6 +344,11 @@ export async function runRollbackChecks() {
     check("0010 rollback removes every workforce table and index",
       WORKFORCE_TABLES.every(name => !tables(db).includes(name)) &&
       WORKFORCE_INDEXES.every(name => objects(db).every(item => item !== "index:" + name)));
+    for (const statement of cockpitRollbackStatements()) db.exec(statement);
+    check("0021 rollback removes every cockpit table and index",
+      COCKPIT_TABLES.every(name => !tables(db).includes(name)) &&
+      COCKPIT_INDEXES.every(name => objects(db).every(item => item !== "index:" + name)));
+    check("0021 rollback leaves the browser tables intact", BROWSER_TABLES.every(name => tables(db).includes(name)));
     for (const statement of browserRollbackStatements()) db.exec(statement);
     check("0020 rollback removes every Ax Browser table and index",
       BROWSER_TABLES.every(name => !tables(db).includes(name)) &&
@@ -339,6 +377,7 @@ export async function runRollbackChecks() {
     check("rate-limit table can be recreated after rollback", RATE_LIMIT_TABLES.every(name => tables(db).includes(name)));
     check("MCP events tables can be recreated after rollback", MCP_TABLES.every(name => tables(db).includes(name)));
     check("Ax Browser tables can be recreated after rollback", BROWSER_TABLES.every(name => tables(db).includes(name)));
+    check("cockpit tables can be recreated after rollback", COCKPIT_TABLES.every(name => tables(db).includes(name)));
     check("recreated P1 tables start empty", db.prepare("SELECT COUNT(*) AS n FROM habitat_ax_access_requests").get().n === 0);
     check("re-apply still preserves legacy rows", db.prepare("SELECT status FROM habitat_ax_objectives WHERE id = 'obj_legacy'").get()?.status === "executing");
   } finally {

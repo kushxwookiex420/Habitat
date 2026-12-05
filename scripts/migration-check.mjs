@@ -76,7 +76,14 @@ export async function runMigrationChecks() {
       "habitat_ax_workforce_reassignments",
       "habitat_ax_browser_sessions",
       "habitat_ax_browser_actions",
-      "habitat_ax_browser_captures"
+      "habitat_ax_browser_captures",
+      "habitat_ax_consults",
+      "habitat_ax_work_sessions",
+      "habitat_ax_session_checkpoints",
+      "habitat_ax_session_decisions",
+      "habitat_ax_session_facts",
+      "habitat_ax_supervisor_incidents",
+      "habitat_ax_control_flags"
     ]) {
       check("fresh table " + name, freshTables.includes(name));
     }

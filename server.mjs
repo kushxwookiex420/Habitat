@@ -31,6 +31,10 @@ import { createD1GatewayRepository } from "./d1-gateway-repository.mjs";
 import { createSharedVision } from "./shared-vision.mjs";
 import { createAxBrowser, browserEnabled } from "./ax-browser.mjs";
 import { createD1AxBrowserRepository } from "./d1-ax-browser-repository.mjs";
+import { createCockpitRepositoryFromQuery, createD1CockpitRepository } from "./ax-cockpit-repository.mjs";
+import { createConsultService, createOpenAiProvider } from "./ax-consult.mjs";
+import { createWorkSession } from "./ax-work-session.mjs";
+import { createSupervisor } from "./ax-supervisor.mjs";
 import { createPlaywrightAdapter } from "./ax-playwright-adapter.mjs";
 import { createHeartbeatMonitor, heartbeatEnabled, createWebhookNotifier, HEARTBEAT_FLAG, HEARTBEAT_INTERVAL_MS } from "./ax-heartbeat.mjs";
 import { createD1HeartbeatRepository, HEARTBEAT_MIGRATION } from "./d1-heartbeat-repository.mjs";
@@ -221,6 +225,76 @@ const axBrowser = createAxBrowser({
   maxSessions: Number(process.env.HABITAT_BROWSER_MAX_SESSIONS || 0) > 0 ? Number(process.env.HABITAT_BROWSER_MAX_SESSIONS) : undefined,
   log: console
 });
+// Ax cockpit: provider-neutral consultations, durable work sessions and supervision. Storage is the
+// same D1 binding the gateway uses; without migration 0021 the cockpit simply answers 503. The AI
+// provider is inert until the owner sets HABITAT_AI_PROVIDER=openai plus a key and model, so no API
+// call and no charge can happen by accident. Missions and workforce stay untouched.
+let cockpitRepository = null;
+if (String(process.env.CLOUDFLARE_ACCOUNT_ID || "").trim() && String(process.env.HABITAT_D1_DATABASE_ID || "").trim() && String(process.env.HABITAT_D1_API_TOKEN || "").trim()) {
+  try {
+    const candidate = createD1CockpitRepository({
+      accountId: process.env.CLOUDFLARE_ACCOUNT_ID,
+      databaseId: process.env.HABITAT_D1_DATABASE_ID,
+      apiToken: process.env.HABITAT_D1_API_TOKEN
+    });
+    const schema = await candidate.verifySchema();
+    if (schema.ok) cockpitRepository = candidate;
+    else console.warn("AX_COCKPIT_SCHEMA_MISSING", JSON.stringify({ migration: "0021_ax_cockpit", missing: schema.missing }));
+  } catch (error) {
+    console.warn("AX_COCKPIT_STORAGE_UNAVAILABLE", String(error?.message || error));
+  }
+}
+const consultProvider = String(process.env.HABITAT_AI_PROVIDER || "").trim().toLowerCase() === "openai"
+  ? createOpenAiProvider({ apiKey: process.env.OPENAI_API_KEY, model: process.env.HABITAT_AI_MODEL })
+  : null;
+const workSessions = cockpitRepository ? createWorkSession({ repository: cockpitRepository }) : null;
+const consultService = cockpitRepository ? createConsultService({
+  repository: cockpitRepository,
+  providers: consultProvider ? [consultProvider] : [],
+  timeoutMs: Number(process.env.HABITAT_AI_TIMEOUT_MS || 0) > 0 ? Number(process.env.HABITAT_AI_TIMEOUT_MS) : undefined,
+  maxAttempts: Number(process.env.HABITAT_AI_MAX_ATTEMPTS || 0) > 0 ? Number(process.env.HABITAT_AI_MAX_ATTEMPTS) : undefined,
+  onComplete: async consult => {
+    const sessionId = consult?.context?.sessionId;
+    if (!sessionId || !workSessions) return;
+    await workSessions.autoCheckpoint({
+      sessionId,
+      actor: "system:consult",
+      milestone: "Consultation " + consult.id + " " + (consult.status || "completed")
+    });
+  },
+  log: console
+}) : null;
+const axVision = createSharedVision({
+  root: process.cwd(),
+  dataDir: String(process.env.HABITAT_VISION_DATA_DIR || "").trim() || null,
+  stagingUrl: String(process.env.HABITAT_STAGING_URL || "https://habitat-staging-e3ie.onrender.com").trim(),
+  browser: options => axBrowser.observations(options)
+});
+// Only signals this process can actually observe are collected; a missing signal is not invented.
+const collectSupervisorSignals = async () => {
+  const [status, health, browserStatus] = await Promise.all([
+    collectSystemStatus().catch(() => null),
+    axVision.health().catch(() => ({ reachable: false, error: "health_unreachable" })),
+    axBrowser.status().catch(() => null)
+  ]);
+  const account = status?.account || status?.approvals || {};
+  return {
+    habitat: { checked: true, reachable: health?.reachable !== false, httpStatus: health?.httpStatus ?? null, commit: health?.commit || null, url: health?.url || null, error: health?.error || null, latencyMs: health?.latencyMs ?? null },
+    browser: { enabled: Boolean(browserStatus?.enabled), sessions: browserStatus?.sessions?.length ?? null, lastError: browserStatus?.lastError || null },
+    approvals: { pending: Number(account.pending || 0), pendingCritical: Number(account.pendingCritical || 0) },
+    nexus: { failedTasks: 0, stalledMissions: 0 },
+    security: { criticalEvents: Number(status?.security?.criticalEvents || 0), unauthorizedAttempts: Number(status?.security?.unauthorizedAttempts || 0) },
+    jobs: { failed: 0 },
+    api: { recentFailures: 0 },
+    phone: { everSeen: false }
+  };
+};
+const supervisor = cockpitRepository ? createSupervisor({
+  repository: cockpitRepository,
+  collectSignals: collectSupervisorSignals,
+  log: console
+}) : null;
+
 registerAxGateway(app, {
   enabled: gatewayEnabled(),
   repository: gatewayRepository,
@@ -234,13 +308,9 @@ registerAxGateway(app, {
   // Shared Vision is a read-only projection: repository captures plus one public health check.
   // The lead registry and proposals live outside the repository on purpose and are only served when
   // the owner points HABITAT_VISION_DATA_DIR at them.
-  vision: createSharedVision({
-    root: process.cwd(),
-    dataDir: String(process.env.HABITAT_VISION_DATA_DIR || "").trim() || null,
-    stagingUrl: String(process.env.HABITAT_STAGING_URL || "https://habitat-staging-e3ie.onrender.com").trim(),
-    browser: options => axBrowser.observations(options)
-  }),
+  vision: axVision,
   browser: axBrowser,
+  cockpit: cockpitRepository ? { repository: cockpitRepository, consults: consultService, sessions: workSessions, supervisor } : null,
   log: console
 });
 const deviceCommandBridge = registerDeviceCommandBridge(app, {

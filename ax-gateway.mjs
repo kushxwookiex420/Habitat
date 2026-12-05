@@ -38,7 +38,10 @@ export const GATEWAY_SCOPES = Object.freeze([
   "vision:read",
   "browser:read",
   "browser:operate",
-  "browser:action"
+  "browser:action",
+  "cockpit:read",
+  "cockpit:write",
+  "cockpit:operate"
 ]);
 
 export const SCOPE_DESCRIPTIONS = Object.freeze({
@@ -55,7 +58,10 @@ export const SCOPE_DESCRIPTIONS = Object.freeze({
   "vision:read": "Read the Shared Vision projections: demo screenshots and page snapshots, browser console and network failures, staging health, and (when the owner configures a private data directory) the lead registry and proposals. Read-only.",
   "browser:read": "Read Ax Browser status, sessions, navigation history and stored screenshots.",
   "browser:operate": "Open, navigate, inspect and close Ax Browser sessions. Read-only by default: consequential actions are parked, not executed.",
-  "browser:action": "Approve one parked consequential browser action. Requires a signed owner attestation for that exact action."
+  "browser:action": "Approve one parked consequential browser action. Requires a signed owner attestation for that exact action.",
+  "cockpit:read": "Read the cockpit: AI consultations, durable work-session context and supervision incidents.",
+  "cockpit:write": "Submit a consultation, write a checkpoint, decision or fact to the working session. Never executes a consequential action.",
+  "cockpit:operate": "Run a supervision scan or activate the emergency stop. Requires an owner-held token; the stop halts supervision and new consultations, it does not kill the process."
 });
 
 const NONCE_WINDOW_MS = 5 * 60 * 1000;
@@ -141,6 +147,9 @@ export function registerAxGateway(app, {
   // Ax Browser: independent server-side browser (see ax-browser.mjs). Absent means every browser
   // route answers 503; it never falls back to something weaker.
   browser = null,
+  // The cockpit bundle: consult provider, durable sessions and supervision. Absent means every
+  // cockpit route answers 503; nothing here starts on its own.
+  cockpit = null,
   ownerVerifier = null,
   rateLimit = { windowMs: 60_000, max: 60 },
   now = () => Date.now(),
@@ -880,6 +889,180 @@ export function registerAxGateway(app, {
   // ── Shared Vision ─────────────────────────────────────────────────────────────────────────────
   // Read-only: these handlers can read files and one public health endpoint. There is no route here
   // that writes, sends, publishes, purchases or contacts anyone.
+  // ── Cockpit ───────────────────────────────────────────────────────────────────────────────────
+  // Provider-neutral AI consultation, durable working sessions and supervision. Storage-backed: a
+  // deployment without migration 0021 answers 503 instead of inventing state. No route here spends
+  // money on its own; a consultation needs a configured provider and the emergency stop refuses new
+  // work while it is active.
+  const cockpitResult = (res, req, result, success = 200, outcome = "cockpit") => {
+    if (!result || result.ok === false) {
+      const detail = result || {};
+      return fail(res, req, detail.status || 503, detail.code || "cockpit_unavailable", {
+        ...(detail.consultId ? { consultId: detail.consultId } : {}),
+        ...(detail.provider ? { provider: detail.provider } : {}),
+        ...(detail.detail ? detail.detail : {})
+      });
+    }
+    const { ok: _ok, ...body } = result;
+    return ok(res, req, body, success, outcome);
+  };
+  const cockpitReady = (res, req, service) => {
+    if (service) return true;
+    fail(res, req, 503, "cockpit_not_configured");
+    return false;
+  };
+  const sessionIdOf = req => String(req.body?.sessionId || req.query?.sessionId || "").trim() || null;
+
+  route("get", "/ax/v1/cockpit", "cockpit:read", async (req, res) => {
+    if (!cockpitReady(res, req, cockpit)) return;
+    const [provider, supervision, sessions] = await Promise.all([
+      cockpit.consults ? cockpit.consults.status() : null,
+      cockpit.supervisor ? await cockpit.supervisor.status() : null,
+      cockpit.repository ? await cockpit.repository.listSessions({ limit: 5 }) : []
+    ]);
+    return ok(res, req, {
+      cockpit: {
+        ai: provider,
+        supervision,
+        sessions,
+        browser: browser ? { attached: true, enabled: browser.enabled } : { attached: false, enabled: false },
+        missions: Boolean(missionRuntime),
+        workforce: Boolean(workforceV1?.())
+      },
+      generatedAt: new Date(now()).toISOString()
+    });
+  });
+
+  route("post", "/ax/v1/consult", "cockpit:write", async (req, res) => {
+    if (!cockpitReady(res, req, cockpit?.consults)) return;
+    const submitted = await cockpit.consults.submit({
+      clientId: req.axClient?.id || null,
+      kind: req.body?.kind,
+      prompt: req.body?.prompt,
+      context: req.body?.context || {},
+      origin: req.body?.origin || "ax",
+      depth: req.body?.depth ?? 0,
+      lineage: req.body?.lineage || [],
+      sessionId: req.body?.sessionId || null
+    });
+    if (submitted.ok) return cockpitResult(res, req, submitted, 202, "consult_queued");
+    return cockpitResult(res, req, submitted);
+  });
+
+  route("get", "/ax/v1/consults", "cockpit:read", async (req, res) => {
+    if (!cockpitReady(res, req, cockpit?.consults)) return;
+    return cockpitResult(res, req, await cockpit.consults.list({
+      clientId: req.query.clientId ? String(req.query.clientId) : null,
+      status: req.query.status ? String(req.query.status) : null,
+      limit: Math.min(100, Number(req.query.limit) || 20)
+    }));
+  });
+
+  route("get", "/ax/v1/consults/:id", "cockpit:read", async (req, res) => {
+    if (!cockpitReady(res, req, cockpit?.consults)) return;
+    return cockpitResult(res, req, await cockpit.consults.get(req.params.id));
+  });
+
+  route("post", "/ax/v1/session", "cockpit:write", async (req, res) => {
+    if (!cockpitReady(res, req, cockpit?.sessions)) return;
+    return cockpitResult(res, req, await cockpit.sessions.ensure({
+      sessionId: sessionIdOf(req),
+      title: req.body?.title,
+      project: req.body?.project,
+      actor: req.body?.actor || "ax"
+    }));
+  });
+
+  route("get", "/ax/v1/session", "cockpit:read", async (req, res) => {
+    if (!cockpitReady(res, req, cockpit?.sessions)) return;
+    const sessionId = sessionIdOf(req);
+    if (!sessionId) return fail(res, req, 400, "session_id_required");
+    return cockpitResult(res, req, await cockpit.sessions.latest({ sessionId }));
+  });
+
+  route("get", "/ax/v1/session/history", "cockpit:read", async (req, res) => {
+    if (!cockpitReady(res, req, cockpit?.sessions)) return;
+    const sessionId = sessionIdOf(req);
+    if (!sessionId) return fail(res, req, 400, "session_id_required");
+    return cockpitResult(res, req, await cockpit.sessions.history({ sessionId, limit: Math.min(200, Number(req.query.limit) || 100) }));
+  });
+
+  route("post", "/ax/v1/session/checkpoints", "cockpit:write", async (req, res) => {
+    if (!cockpitReady(res, req, cockpit?.sessions)) return;
+    const sessionId = sessionIdOf(req);
+    if (!sessionId) return fail(res, req, 400, "session_id_required");
+    return cockpitResult(res, req, await cockpit.sessions.checkpoint({
+      sessionId,
+      actor: req.body?.actor || "ax",
+      kind: req.body?.kind || "manual",
+      status: req.body?.status || "active",
+      summary: req.body?.summary,
+      project: req.body?.project,
+      priorities: req.body?.priorities || [],
+      activeTasks: req.body?.activeTasks || [],
+      blockers: req.body?.blockers || [],
+      pendingApprovals: req.body?.pendingApprovals || [],
+      verifiedFacts: req.body?.verifiedFacts || [],
+      assumptions: req.body?.assumptions || [],
+      decisions: req.body?.decisions || [],
+      recentCommunications: req.body?.recentCommunications || [],
+      lastSyncAt: req.body?.lastSyncAt || null
+    }), 201, "session_checkpoint");
+  });
+
+  route("post", "/ax/v1/session/decisions", "cockpit:write", async (req, res) => {
+    if (!cockpitReady(res, req, cockpit?.sessions)) return;
+    const sessionId = sessionIdOf(req);
+    if (!sessionId) return fail(res, req, 400, "session_id_required");
+    return cockpitResult(res, req, await cockpit.sessions.addDecision({
+      sessionId,
+      actor: req.body?.actor || "ax",
+      decision: req.body?.decision,
+      rationale: req.body?.rationale || null,
+      supersedes: req.body?.supersedes || null
+    }), 201, "session_decision");
+  });
+
+  route("post", "/ax/v1/session/facts", "cockpit:write", async (req, res) => {
+    if (!cockpitReady(res, req, cockpit?.sessions)) return;
+    const sessionId = sessionIdOf(req);
+    if (!sessionId) return fail(res, req, 400, "session_id_required");
+    return cockpitResult(res, req, await cockpit.sessions.addFact({
+      sessionId,
+      actor: req.body?.actor || "ax",
+      statement: req.body?.statement,
+      verified: req.body?.verified === true,
+      source: req.body?.source || null
+    }), 201, "session_fact");
+  });
+
+  route("get", "/ax/v1/supervisor", "cockpit:read", async (req, res) => {
+    if (!cockpitReady(res, req, cockpit?.supervisor)) return;
+    return cockpitResult(res, req, await cockpit.supervisor.status());
+  });
+
+  route("post", "/ax/v1/supervisor/scan", "cockpit:operate", async (req, res) => {
+    if (!cockpitReady(res, req, cockpit?.supervisor)) return;
+    return cockpitResult(res, req, await cockpit.supervisor.scan({ actor: "ax:" + (req.axClient?.id || "client") }));
+  });
+
+  route("get", "/ax/v1/supervisor/incidents", "cockpit:read", async (req, res) => {
+    if (!cockpitReady(res, req, cockpit?.supervisor)) return;
+    return cockpitResult(res, req, await cockpit.supervisor.incidents({
+      status: req.query.status === "all" ? null : String(req.query.status || "open"),
+      limit: Math.min(200, Number(req.query.limit) || 50)
+    }));
+  });
+
+  route("post", "/ax/v1/supervisor/stop", "cockpit:operate", async (req, res) => {
+    if (!cockpitReady(res, req, cockpit?.supervisor)) return;
+    const by = "owner:" + (req.body?.by || "gateway");
+    const result = req.body?.stopped === false
+      ? await cockpit.supervisor.resume({ by, reason: req.body?.reason || null })
+      : await cockpit.supervisor.stop({ by, reason: req.body?.reason || "Owner activated the emergency stop" });
+    return cockpitResult(res, req, result, 200, req.body?.stopped === false ? "supervisor_resumed" : "supervisor_stopped");
+  });
+
   const visionReady = (res, req) => {
     if (vision) return true;
     fail(res, req, 503, "vision_not_configured");
@@ -980,7 +1163,7 @@ function jsonResponse(description, schema, extra = {}) {
 }
 
 function errorResponses(statuses = {}) {
-  const base = { 400: "Bad request", 401: "Unauthorized", 403: "Scope or attestation refused", 409: "Replay or conflict", 429: "Rate limited", 503: "Disabled or storage unavailable" };
+  const base = { 400: "Bad request", 401: "Unauthorized", 403: "Scope or attestation refused", 409: "Replay or conflict", 423: "Emergency stop active", 429: "Rate limited", 502: "Provider or signal collection failed", 503: "Disabled or storage unavailable" };
   return Object.fromEntries(Object.keys(statuses).map(code => [code, jsonResponse(base[code] || "Error", ERROR_SCHEMA)]));
 }
 
@@ -993,7 +1176,7 @@ export const OPENAPI = Object.freeze({
     description: "Read status, mission results and heartbeat events; submit missions, decide approvals with an owner attestation, and run bounded recovery. Disabled unless HABITAT_GATEWAY_ENABLED=true. Every POST requires x-ax-timestamp and x-ax-nonce. A 202 means received, not executed; a completed mission is verified only when its detail reports verification evidence."
   },
   servers: [{ url: "/", description: "Set this to the public HTTPS origin of the Habitat gateway before importing into ChatGPT." }],
-  tags: [{ name: "status" }, { name: "missions" }, { name: "workforce" }, { name: "heartbeat" }, { name: "audit" }, { name: "vision" }, { name: "browser" }],
+  tags: [{ name: "status" }, { name: "missions" }, { name: "workforce" }, { name: "heartbeat" }, { name: "audit" }, { name: "vision" }, { name: "browser" }, { name: "cockpit" }],
   components: {
     securitySchemes: {
       bearerAuth: { type: "http", scheme: "bearer", bearerFormat: "axg_<client>_<secret>", description: "Dedicated integration token, shown once, stored hashed, revocable." },
@@ -1077,6 +1260,22 @@ export const OPENAPI = Object.freeze({
     "/ax/v1/workforce/uncertain/{key}/reconcile": { post: { tags: ["workforce"], operationId: "reconcileUncertainOperation", summary: "Owner-attested verdict: confirmed_success, confirmed_failure, not_executed (proof required to allow a retry) or unknown", parameters: [{ name: "key", in: "path", required: true, schema: { type: "string" } }, { $ref: "#/components/parameters/nonce" }, { $ref: "#/components/parameters/timestamp" }], requestBody: { required: true, content: { "application/json": { schema: { type: "object", required: ["verdict", "attestation"], properties: { verdict: { type: "string", enum: ["unknown", "confirmed_success", "confirmed_failure", "not_executed"] }, proof: { type: "object", description: "Provider evidence; required unless the verdict is unknown." }, provider: { type: "string" }, providerReference: { type: "string" }, attestation: { type: "object" } } } } } }, responses: { 200: jsonResponse("Reconciled", { ...OK_ENVELOPE, additionalProperties: true }), ...errorResponses({ 400: 1, 401: 1, 403: 1, 404: 1, 409: 1, 429: 1, 503: 1 }) } } },
     "/ax/v1/workforce/recovery/queue": { get: { tags: ["workforce"], operationId: "getWorkforceRecoveryQueue", summary: "Expired and abandoned leases with the decision each one needs, plus uncertain attempts", parameters: [{ name: "limit", in: "query", required: false, schema: { type: "integer", minimum: 1, maximum: 200 } }], responses: { 200: jsonResponse("Recovery queue", { ...OK_ENVELOPE, additionalProperties: true }), ...errorResponses({ 401: 1, 429: 1, 503: 1 }) } } },
     "/ax/v1/workforce/reassignments": { get: { tags: ["workforce"], operationId: "listWorkforceReassignments", summary: "Reassignment and recovery decisions: from worker, to worker, reason and decision", parameters: [{ name: "missionId", in: "query", required: false, schema: { type: "string" } }, { name: "limit", in: "query", required: false, schema: { type: "integer", minimum: 1, maximum: 200 } }], responses: { 200: jsonResponse("Reassignments", { ...OK_ENVELOPE, additionalProperties: true }), ...errorResponses({ 401: 1, 429: 1, 503: 1 }) } } },
+    "/ax/v1/cockpit": { get: { tags: ["cockpit"], operationId: "getCockpit", summary: "One read of AI provider readiness, supervision state and recent work sessions", responses: { 200: jsonResponse("Cockpit", { ...OK_ENVELOPE, additionalProperties: true }), ...errorResponses({ 401: 1, 403: 1, 429: 1, 503: 1 }) } } },
+    "/ax/v1/consult": { post: { tags: ["cockpit"], operationId: "submitConsultation", summary: "Ask the configured reasoning provider for a review; 202 means stored and queued, not answered", parameters: [{ $ref: "#/components/parameters/nonce" }, { $ref: "#/components/parameters/timestamp" }], requestBody: { required: true, content: { "application/json": { schema: { type: "object", required: ["kind", "prompt"], properties: { kind: { type: "string", enum: ["architecture_review", "code_review", "debugging", "research", "analysis", "task_request", "recommendation"] }, prompt: { type: "string", maxLength: 8000 }, origin: { type: "string", enum: ["ax", "nexus", "chatgpt", "supervisor", "owner"] }, depth: { type: "integer", minimum: 0, maximum: 2, description: "Recursion guard: a consultation at the maximum depth cannot ask for another one." }, lineage: { type: "array", items: { type: "string" } }, context: { type: "object" } } } } } }, responses: { 202: jsonResponse("Queued", { ...OK_ENVELOPE, additionalProperties: true }), ...errorResponses({ 400: 1, 401: 1, 403: 1, 409: 1, 423: 1, 429: 1, 503: 1 }) } } },
+    "/ax/v1/consults": { get: { tags: ["cockpit"], operationId: "listConsultations", summary: "Stored consultations with status, provider and timestamps", parameters: [{ name: "status", in: "query", required: false, schema: { type: "string" } }, { name: "limit", in: "query", required: false, schema: { type: "integer", minimum: 1, maximum: 100 } }], responses: { 200: jsonResponse("Consultations", { ...OK_ENVELOPE, additionalProperties: true }), ...errorResponses({ 401: 1, 403: 1, 429: 1, 503: 1 }) } } },
+    "/ax/v1/consults/{id}": { get: { tags: ["cockpit"], operationId: "getConsultation", summary: "One consultation and its stored answer", parameters: [{ name: "id", in: "path", required: true, schema: { type: "string" } }], responses: { 200: jsonResponse("Consultation", { ...OK_ENVELOPE, additionalProperties: true }), ...errorResponses({ 401: 1, 403: 1, 404: 1, 429: 1, 503: 1 }) } } },
+    "/ax/v1/session": {
+      get: { tags: ["cockpit"], operationId: "getWorkSession", summary: "Latest durable context: summary, priorities, blockers, decisions, verified facts and assumptions", parameters: [{ name: "sessionId", in: "query", required: true, schema: { type: "string" } }], responses: { 200: jsonResponse("Working session", { ...OK_ENVELOPE, additionalProperties: true }), ...errorResponses({ 400: 1, 401: 1, 403: 1, 404: 1, 429: 1, 503: 1 }) } },
+      post: { tags: ["cockpit"], operationId: "ensureWorkSession", summary: "Create a working session, or return the existing one", parameters: [{ $ref: "#/components/parameters/nonce" }, { $ref: "#/components/parameters/timestamp" }], requestBody: { required: false, content: { "application/json": { schema: { type: "object", properties: { sessionId: { type: "string" }, title: { type: "string" }, project: { type: "string" }, actor: { type: "string" } } } } } }, responses: { 200: jsonResponse("Session", { ...OK_ENVELOPE, additionalProperties: true }), ...errorResponses({ 400: 1, 401: 1, 403: 1, 404: 1, 429: 1, 503: 1 }) } }
+    },
+    "/ax/v1/session/history": { get: { tags: ["cockpit"], operationId: "getWorkSessionHistory", summary: "Every checkpoint, decision and fact in order; append-only, nothing overwritten", parameters: [{ name: "sessionId", in: "query", required: true, schema: { type: "string" } }, { name: "limit", in: "query", required: false, schema: { type: "integer", minimum: 1, maximum: 200 } }], responses: { 200: jsonResponse("History", { ...OK_ENVELOPE, additionalProperties: true }), ...errorResponses({ 400: 1, 401: 1, 403: 1, 404: 1, 429: 1, 503: 1 }) } } },
+    "/ax/v1/session/checkpoints": { post: { tags: ["cockpit"], operationId: "writeCheckpoint", summary: "Append a checkpoint with summary, priorities, blockers, tasks, approvals and attributions", parameters: [{ $ref: "#/components/parameters/nonce" }, { $ref: "#/components/parameters/timestamp" }], requestBody: { required: true, content: { "application/json": { schema: { type: "object", required: ["sessionId", "actor"], properties: { sessionId: { type: "string" }, actor: { type: "string", description: "owner, ax, nexus, chatgpt, supervisor or system, optionally with :label" }, kind: { type: "string", enum: ["manual", "automatic", "milestone"] }, summary: { type: "string" }, project: { type: "string" }, priorities: { type: "array", items: { type: "string" } }, activeTasks: { type: "array", items: { type: "string" } }, blockers: { type: "array", items: { type: "string" } }, pendingApprovals: { type: "array", items: { type: "string" } }, verifiedFacts: { type: "array", items: { type: "string" } }, assumptions: { type: "array", items: { type: "string" } }, decisions: { type: "array", items: { type: "string" } }, recentCommunications: { type: "array", items: { type: "string" } }, lastSyncAt: { type: "string" } } } } } }, responses: { 201: jsonResponse("Checkpoint", { ...OK_ENVELOPE, additionalProperties: true }), ...errorResponses({ 400: 1, 401: 1, 403: 1, 404: 1, 429: 1, 503: 1 }) } } },
+    "/ax/v1/session/decisions": { post: { tags: ["cockpit"], operationId: "writeDecision", summary: "Append a decision; supersede by linking to the earlier decision, never by editing it", parameters: [{ $ref: "#/components/parameters/nonce" }, { $ref: "#/components/parameters/timestamp" }], requestBody: { required: true, content: { "application/json": { schema: { type: "object", required: ["sessionId", "actor", "decision"], properties: { sessionId: { type: "string" }, actor: { type: "string" }, decision: { type: "string" }, rationale: { type: "string" }, supersedes: { type: "string" } } } } } }, responses: { 201: jsonResponse("Decision", { ...OK_ENVELOPE, additionalProperties: true }), ...errorResponses({ 400: 1, 401: 1, 403: 1, 404: 1, 429: 1, 503: 1 }) } } },
+    "/ax/v1/session/facts": { post: { tags: ["cockpit"], operationId: "writeFact", summary: "Record a fact (source required) or an explicit assumption", parameters: [{ $ref: "#/components/parameters/nonce" }, { $ref: "#/components/parameters/timestamp" }], requestBody: { required: true, content: { "application/json": { schema: { type: "object", required: ["sessionId", "actor", "statement"], properties: { sessionId: { type: "string" }, actor: { type: "string" }, statement: { type: "string" }, verified: { type: "boolean" }, source: { type: "string", description: "Required when verified is true." } } } } } }, responses: { 201: jsonResponse("Fact", { ...OK_ENVELOPE, additionalProperties: true }), ...errorResponses({ 400: 1, 401: 1, 403: 1, 404: 1, 429: 1, 503: 1 }) } } },
+    "/ax/v1/supervisor": { get: { tags: ["cockpit"], operationId: "getSupervisor", summary: "Open incidents by severity, last scan and emergency-stop state", responses: { 200: jsonResponse("Supervisor", { ...OK_ENVELOPE, additionalProperties: true }), ...errorResponses({ 401: 1, 403: 1, 429: 1, 503: 1 }) } } },
+    "/ax/v1/supervisor/scan": { post: { tags: ["cockpit"], operationId: "scanSupervisor", summary: "Collect signals once: deduplicate incidents, escalate new severity, resolve recovered findings", parameters: [{ $ref: "#/components/parameters/nonce" }, { $ref: "#/components/parameters/timestamp" }], responses: { 200: jsonResponse("Scan", { ...OK_ENVELOPE, additionalProperties: true }), ...errorResponses({ 400: 1, 401: 1, 403: 1, 429: 1, 502: 1, 503: 1 }) } } },
+    "/ax/v1/supervisor/incidents": { get: { tags: ["cockpit"], operationId: "listIncidents", summary: "Incident history, open by default", parameters: [{ name: "status", in: "query", required: false, schema: { type: "string", enum: ["open", "resolved", "all"] } }], responses: { 200: jsonResponse("Incidents", { ...OK_ENVELOPE, additionalProperties: true }), ...errorResponses({ 401: 1, 403: 1, 429: 1, 503: 1 }) } } },
+    "/ax/v1/supervisor/stop": { post: { tags: ["cockpit"], operationId: "setEmergencyStop", summary: "Activate or clear the emergency stop; active stops supervision scans and new consultations", parameters: [{ $ref: "#/components/parameters/nonce" }, { $ref: "#/components/parameters/timestamp" }], requestBody: { required: true, content: { "application/json": { schema: { type: "object", properties: { stopped: { type: "boolean" }, reason: { type: "string" } } } } } }, responses: { 200: jsonResponse("Stop state", { ...OK_ENVELOPE, additionalProperties: true }), ...errorResponses({ 400: 1, 401: 1, 403: 1, 429: 1, 503: 1 }) } } },
     "/ax/v1/audit": { get: { tags: ["audit"], operationId: "gatewayAudit", summary: "Recent gateway requests", responses: { 200: jsonResponse("Audit", { ...OK_ENVELOPE, properties: { ...OK_ENVELOPE.properties, entries: { type: "array", items: { type: "object" } } } }), ...errorResponses({ 401: 1, 429: 1, 503: 1 }) } } }
   }
 });

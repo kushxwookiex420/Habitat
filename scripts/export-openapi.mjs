@@ -3,6 +3,7 @@
  * Export the gateway OpenAPI document for import into ChatGPT Actions / an MCP plugin.
  *
  *   node scripts/export-openapi.mjs --base-url https://habitat.example.com
+ *   node scripts/export-openapi.mjs --base-url https://habitat-staging-e3ie.onrender.com --out openapi/ax-gateway.staging.json
  *   node scripts/export-openapi.mjs --check
  *
  * `--check` fails if openapi/ax-gateway.json is absent or differs from the served specification.
@@ -21,6 +22,8 @@ const argv = process.argv.slice(2);
 const check = argv.includes("--check");
 const baseIndex = argv.indexOf("--base-url");
 const baseUrl = baseIndex >= 0 ? argv[baseIndex + 1] : process.env.HABITAT_PUBLIC_BASE_URL || null;
+const outIndex = argv.indexOf("--out");
+const outTarget = outIndex >= 0 ? resolve(process.cwd(), argv[outIndex + 1]) : target;
 
 function validate(spec) {
   const problems = [];
@@ -65,6 +68,6 @@ if (check) {
   process.exit(matches ? 0 : 1);
 }
 
-await mkdir(dirname(target), { recursive: true });
-await writeFile(target, JSON.stringify(document, null, 2) + "\n", "utf8");
-console.log(JSON.stringify({ ok: true, written: target, paths: Object.keys(document.paths).length, servers: document.servers.map(server => server.url), secretsIncluded: false }, null, 2));
+await mkdir(dirname(outTarget), { recursive: true });
+await writeFile(outTarget, JSON.stringify(document, null, 2) + "\n", "utf8");
+console.log(JSON.stringify({ ok: true, written: outTarget, paths: Object.keys(document.paths).length, servers: document.servers.map(server => server.url), secretsIncluded: false }, null, 2));
