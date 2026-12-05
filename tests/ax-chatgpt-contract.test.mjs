@@ -25,6 +25,7 @@ const BODY = {
 
 test("submission shape is validated before anything is written", () => {
   assert.equal(validateSubmission({ spec: BODY.spec }).code, "idempotency_key_invalid");
+  assert.equal(validateSubmission({ idempotencyKey: BODY.idempotencyKey, ...BODY.spec }).code, "spec_required");
   assert.equal(validateSubmission({ idempotencyKey: BODY.idempotencyKey, spec: { objective: "short" } }).code, "objective_required");
   const ok = validateSubmission(BODY);
   assert.equal(ok.ok, true);
