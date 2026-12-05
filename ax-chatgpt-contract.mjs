@@ -42,7 +42,10 @@ export function validateSubmission(body) {
   const value = body && typeof body === "object" ? body : {};
   const key = String(value.idempotencyKey || "").trim();
   if (!IDEMPOTENCY_KEY.test(key)) return { ok: false, code: "idempotency_key_invalid" };
-  const spec = value.spec && typeof value.spec === "object" ? value.spec : value;
+  if (!value.spec || typeof value.spec !== "object" || Array.isArray(value.spec)) {
+    return { ok: false, code: "spec_required" };
+  }
+  const spec = value.spec;
   const objective = String(spec.objective || "").trim();
   if (objective.length < 10) return { ok: false, code: "objective_required" };
   const acceptanceCriteria = spec.acceptanceCriteria;
@@ -136,7 +139,8 @@ export function chatgptOpenApi(source) {
                     objective: { type: "string", minLength: 10 },
                     acceptanceCriteria: { type: "array", items: { type: "string" }, minItems: 1 },
                     project: { type: "string" },
-                    tasks: { type: "array", items: { type: "object" } }
+                    tasks: { type: "array", items: { type: "object" } },
+                    constraints: { type: "array", items: { type: "string" } }
                   }
                 }
               }
@@ -148,7 +152,11 @@ export function chatgptOpenApi(source) {
         202: { description: "Accepted or replayed; body carries the mission id" },
         401: { description: "Missing or invalid bearer credential" },
         403: { description: "Bearer credential lacks missions:write" },
-        409: { description: "Idempotency key already used with a different payload" }
+        400: { description: "Invalid idempotency key or mission specification" },
+        409: { description: "Idempotency key already used with a different payload" },
+        429: { description: "Integration client rate limit exceeded" },
+        500: { description: "Unexpected gateway handler failure" },
+        503: { description: "Mission runtime or reservation storage unavailable" }
       }
     }
   };
