@@ -185,26 +185,71 @@ export async function runStagingPreflight({ env = process.env, rootDir = process
   ));
 
   // --- read-only token verification (only when a token exists) ------------------------------
+  // Cloudflare splits verification by token family: /user/tokens/verify answers for a user token,
+  // while an account-owned token (the family its CI guidance recommends) is rejected there with
+  // code 1000 "Invalid API Token" and only answers at /accounts/{account_id}/tokens/verify. Asking
+  // one endpoint alone reports a valid CI token as revoked, so both are tried and either active
+  // answer passes. This stays read-only: GET, no body, the token only in a header.
   let tokenVerification = { attempted: false, ok: false, status: null };
   if (token) {
     tokenVerification.attempted = true;
     tokenVerification.source = tokenSource;
-    try {
-      const response = await fetchImpl("https://api.cloudflare.com/client/v4/user/tokens/verify", {
-        method: "GET",
-        headers: { authorization: "Bearer " + token }
-      });
-      tokenVerification.status = response.status;
-      const body = await response.json().catch(() => null);
-      tokenVerification.ok = response.ok && body?.success !== false && body?.result?.status === "active";
-      if (!tokenVerification.ok) tokenVerification.reason = body?.errors?.[0]?.message || "token is not active";
-    } catch (error) {
-      tokenVerification.reason = String(error?.message || error).slice(0, 160);
+
+    // Shape is metadata, never the value: it separates a mangled secret from a rejected one.
+    const rawToken = String(env[tokenSource] ?? "");
+    tokenVerification.shape = {
+      length: token.length,
+      untrimmed: rawToken !== token,
+      family: token.startsWith("cfat_") ? "account-owned" : (token.length === 40 ? "user" : "unrecognized")
+    };
+
+    const accountId = value("CLOUDFLARE_ACCOUNT_ID");
+    const endpoints = [["user", "https://api.cloudflare.com/client/v4/user/tokens/verify"]];
+    if (accountId) endpoints.push(["account", "https://api.cloudflare.com/client/v4/accounts/" + accountId + "/tokens/verify"]);
+
+    const attempts = [];
+    for (const [endpoint, url] of endpoints) {
+      try {
+        const response = await fetchImpl(url, {
+          method: "GET",
+          headers: { authorization: "Bearer " + token }
+        });
+        const body = await response.json().catch(() => null);
+        const error = body?.errors?.[0];
+        const active = response.ok && body?.success !== false && body?.result?.status === "active";
+        attempts.push({
+          endpoint,
+          status: response.status,
+          code: error?.code ?? null,
+          ok: active,
+          reason: active ? null : (error?.message || "status " + response.status)
+        });
+        if (active) {
+          tokenVerification.status = response.status;
+          break;
+        }
+      } catch (error) {
+        attempts.push({ endpoint, status: null, code: null, ok: false, reason: String(error?.message || error).slice(0, 160) });
+      }
     }
+
+    const accepted = attempts.find((item) => item.ok) || null;
+    tokenVerification.ok = Boolean(accepted);
+    tokenVerification.endpoint = accepted ? accepted.endpoint : null;
+    tokenVerification.attempts = attempts;
+    // `reason` stays one readable line: each rejected attempt with its HTTP status and Cloudflare
+    // error code, so a rejection is never confused with a network failure.
+    tokenVerification.reason = tokenVerification.ok ? null : attempts.map((item) =>
+      item.endpoint + ": " + (item.status ? "HTTP " + item.status + (item.code ? " code " + item.code : "") + " — " : "") + item.reason
+    ).join("; ");
+
+    const shape = tokenVerification.shape.family + ", " + tokenVerification.shape.length + " chars" + (tokenVerification.shape.untrimmed ? ", surrounding whitespace trimmed" : "");
     checks.push(check(
       "token_verifies",
       tokenVerification.ok,
-      tokenVerification.ok ? "Cloudflare reports the token active" : "token verification failed: " + (tokenVerification.reason || "status " + tokenVerification.status),
+      tokenVerification.ok
+        ? "Cloudflare reports the token active (" + tokenVerification.endpoint + " endpoint; shape " + shape + ")"
+        : "token verification failed: " + (tokenVerification.reason || "status " + tokenVerification.status) + " (shape " + shape + ")",
       { blocking: true, code: tokenVerification.ok ? null : "token_invalid" }
     ));
   }

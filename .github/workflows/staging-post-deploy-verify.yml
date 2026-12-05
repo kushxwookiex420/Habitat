@@ -1,0 +1,111 @@
+name: Staging post-deploy verify (manual, read only)
+
+# Read-only verification of the deployed staging build. It never writes an opportunity, never changes a
+# status, never triggers a tick and never touches production.
+on:
+  push:
+    branches:
+      - staging/integration
+    paths:
+      - ".github/staging-verify.request"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: staging-post-deploy-verify
+  cancel-in-progress: false
+
+jobs:
+  verify:
+    name: Staging post-deploy verification
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - name: Confirm the staging target
+        env:
+          HABITAT_BASE_URL: ${{ vars.HABITAT_BASE_URL }}
+        run: |
+          set -euo pipefail
+          base="${HABITAT_BASE_URL%/}"
+          case "${base}" in
+            https://habitat-staging-e3ie.onrender.com) echo "target: staging service" ;;
+            *) echo "::error::HABITAT_BASE_URL is not the staging service; refusing"; exit 1 ;;
+          esac
+
+      - name: Health, deployed commit, version
+        env:
+          HABITAT_BASE_URL: ${{ vars.HABITAT_BASE_URL }}
+        run: |
+          set -euo pipefail
+          base="${HABITAT_BASE_URL%/}"
+          body="$(curl -sS --max-time 180 "${base}/health")"
+          printf '%s\n' "${body}" | jq '{habitat, backend, version, commit, startedAt, nexus, axTokenConfigured: .deviceBridge.axTokenConfigured}'
+          {
+            echo "## /health"
+            echo ""
+            echo '```json'
+            printf '%s\n' "${body}" | jq .
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Boundary refusals (no credential, must not change data)
+        env:
+          HABITAT_BASE_URL: ${{ vars.HABITAT_BASE_URL }}
+        run: |
+          set -euo pipefail
+          base="${HABITAT_BASE_URL%/}"
+          probe() {
+            local label="$1"; shift
+            local code
+            code="$(curl -sS --max-time 120 -o "/tmp/${label}.json" -w '%{http_code}' "$@")"
+            echo "${label}: HTTP ${code} $(jq -c '{ok, code, error}' "/tmp/${label}.json" 2>/dev/null || head -c 200 "/tmp/${label}.json")"
+          }
+          probe list_unauth "${base}/ax/v1/opportunities"
+          probe summary_unauth "${base}/ax/v1/opportunities/summary"
+          probe status_unauth -X POST "${base}/ax/v1/opportunities/opp_probe/status" -H 'content-type: application/json' --data '{"status":"approved"}'
+          probe approve_route_absent -X POST "${base}/ax/v1/opportunities/opp_probe/approve" -H 'content-type: application/json' --data '{}'
+          probe cockpit_unauth "${base}/ax/v1/cockpit"
+          probe scheduler_unauth "${base}/ax/command/scheduler/status"
+
+      - name: Staging D1 persistence (read only)
+        env:
+          CF_ACCOUNT: ${{ vars.CLOUDFLARE_ACCOUNT_ID }}
+          CF_TOKEN: ${{ secrets.HABITAT_D1_API_TOKEN }}
+          STAGING_DB: ${{ vars.HABITAT_STAGING_D1_DATABASE_ID }}
+          PROD_DB: ${{ vars.HABITAT_D1_DATABASE_ID }}
+        run: |
+          set -euo pipefail
+          db="$(printf '%s' "${STAGING_DB}" | tr -d '[:space:]')"
+          prod="$(printf '%s' "${PROD_DB}" | tr -d '[:space:]')"
+          if [ -z "${db}" ] || [ "${db}" = "${prod}" ]; then
+            echo "::error::the staging database id is missing or equals production; refusing"
+            exit 1
+          fi
+          query() {
+            local sql="$1"
+            local payload
+            payload="$(jq -n --arg s "${sql}" '{sql:$s}')"
+            curl -sS --max-time 60 -X POST "https://api.cloudflare.com/client/v4/accounts/${CF_ACCOUNT}/d1/database/${db}/query" \
+              -H "Authorization: Bearer ${CF_TOKEN}" -H "Content-Type: application/json" --data "${payload}"
+          }
+          {
+            echo "## Staging D1 (read only)"
+            echo ""
+            echo "database: staging (\`${db:0:8}…\`), production id differs"
+            echo ""
+            echo "### tables"
+            query "SELECT name FROM sqlite_master WHERE type = 'table' AND name LIKE 'habitat_ax_opportunit%' ORDER BY name" | jq -c '.result[0].results'
+            echo "### counts by status"
+            query "SELECT status, COUNT(*) AS n FROM habitat_ax_opportunities GROUP BY status ORDER BY status" | jq -c '.result[0].results'
+            echo "### counts by kind"
+            query "SELECT kind, COUNT(*) AS n FROM habitat_ax_opportunities GROUP BY kind ORDER BY kind" | jq -c '.result[0].results'
+            echo "### oldest rows"
+            query "SELECT id, kind, status, substr(title, 1, 44) AS title, created_at FROM habitat_ax_opportunities ORDER BY created_at LIMIT 3" | jq -c '.result[0].results'
+            echo "### newest rows"
+            query "SELECT id, kind, status, substr(title, 1, 44) AS title, created_at FROM habitat_ax_opportunities ORDER BY created_at DESC LIMIT 3" | jq -c '.result[0].results'
+            echo "### events"
+            query "SELECT COUNT(*) AS events FROM habitat_ax_opportunity_events" | jq -c '.result[0].results'
+          } | tee -a "$GITHUB_STEP_SUMMARY"
+          echo "staging D1 read complete"

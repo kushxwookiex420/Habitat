@@ -10,10 +10,10 @@ import { clientSource, CONTROL_CENTER_PATH, registerControlCenter, renderControl
 
 test("the page exposes every required control-center section", () => {
   const html = renderControlCenter({ version: "0.5.0" });
-  for (const tab of ["chat", "workers", "tasks", "memory", "approvals", "missions", "agents", "device", "recovery", "security", "health"]) {
+  for (const tab of ["chat", "workers", "tasks", "memory", "approvals", "missions", "agents", "device", "browser", "cockpit", "recovery", "security", "health"]) {
     assert.match(html, new RegExp('data-tab="' + tab + '"'), "tab " + tab);
   }
-  assert.equal((html.match(/role="tab"/g) || []).length, 11);
+  assert.equal((html.match(/role="tab"/g) || []).length, 13);
   assert.match(html, /id="brain"/);
   assert.match(html, /viewport-fit=cover/);
   assert.match(html, /Version 0\.5\.0/);
@@ -53,7 +53,15 @@ test("every panel reads a real authenticated endpoint", () => {
     "/ax/command/scheduler/tick",
     "/ax/command/security/events",
     "/ax/command/security/integrity",
-    "/ax/command/objectives/"
+    "/ax/command/objectives/",
+    "/ax/v1/browser",
+    "/ax/v1/browser/history",
+    "/ax/v1/browser/captures/",
+    "/ax/v1/cockpit",
+    "/ax/v1/supervisor/incidents",
+    "/ax/v1/supervisor/scan",
+    "/ax/v1/consults",
+    "/ax/v1/session?sessionId="
   ]) {
     assert.ok(source.includes(path), "must call " + path);
   }

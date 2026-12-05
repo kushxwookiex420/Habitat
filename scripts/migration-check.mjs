@@ -64,7 +64,26 @@ export async function runMigrationChecks() {
       "habitat_ax_channel_rules",
       "habitat_ax_revenue_events",
       "habitat_ax_payouts",
-      "habitat_ax_treasury_accounts"
+      "habitat_ax_treasury_accounts",
+      "habitat_ax_approval_nonces",
+      "habitat_ax_workforce_workers",
+      "habitat_ax_workforce_leases",
+      "habitat_ax_workforce_executions",
+      "habitat_ax_workforce_recovery",
+      "habitat_ax_workforce_credentials",
+      "habitat_ax_workforce_auth_nonces",
+      "habitat_ax_workforce_operations",
+      "habitat_ax_workforce_reassignments",
+      "habitat_ax_browser_sessions",
+      "habitat_ax_browser_actions",
+      "habitat_ax_browser_captures",
+      "habitat_ax_consults",
+      "habitat_ax_work_sessions",
+      "habitat_ax_session_checkpoints",
+      "habitat_ax_session_decisions",
+      "habitat_ax_session_facts",
+      "habitat_ax_supervisor_incidents",
+      "habitat_ax_control_flags"
     ]) {
       check("fresh table " + name, freshTables.includes(name));
     }
@@ -76,6 +95,24 @@ export async function runMigrationChecks() {
       "habitat_ax_messages_correlation",
       "habitat_ax_messages_status_updated",
       "habitat_ax_cost_ledger_updated_at",
+      "habitat_ax_approval_nonces_mission",
+      "habitat_ax_approval_nonces_approval",
+      "habitat_ax_approval_nonces_expiry",
+      "habitat_ax_workforce_leases_active_task",
+      "habitat_ax_workforce_leases_worker",
+      "habitat_ax_workforce_leases_expiry",
+      "habitat_ax_workforce_leases_mission",
+      "habitat_ax_workforce_executions_task",
+      "habitat_ax_workforce_executions_state",
+      "habitat_ax_workforce_workers_state",
+      "habitat_ax_workforce_recovery_mission",
+      "habitat_ax_workforce_recovery_kind",
+      "habitat_ax_workforce_credentials_worker",
+      "habitat_ax_workforce_credentials_expiry",
+      "habitat_ax_workforce_auth_nonces_expiry",
+      "habitat_ax_workforce_operations_state",
+      "habitat_ax_workforce_operations_reference",
+      "habitat_ax_workforce_reassignments_mission",
       "habitat_ax_capabilities_kind",
       "habitat_ax_capabilities_state",
       "habitat_ax_access_requests_status",
@@ -83,7 +120,12 @@ export async function runMigrationChecks() {
       "habitat_ax_suppliers_layer",
       "habitat_ax_channel_rules_channel",
       "habitat_ax_revenue_events_state",
-      "habitat_ax_payouts_state"
+      "habitat_ax_payouts_state",
+      "habitat_ax_browser_sessions_client",
+      "habitat_ax_browser_sessions_state",
+      "habitat_ax_browser_actions_session",
+      "habitat_ax_browser_actions_decision",
+      "habitat_ax_browser_captures_session"
     ]) {
       check("fresh index " + name, freshIndexes.includes(name));
     }
