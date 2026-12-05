@@ -1,0 +1,109 @@
+name: Staging provider acceptance
+
+# Configuration-only acceptance for the free-only Ax provider policy.
+#
+# Manual only, staging only. It resolves provider configuration from a synthetic environment and
+# never plans, never runs a worker and never sends a model-provider request; the runner wraps `fetch`
+# and the report proves zero outbound calls. No secret is required or referenced: a missing key is
+# exactly what the no-key check asserts. Production is unreachable from here by construction - the
+# job refuses any ref other than staging/integration, and nothing in it can change a Render setting.
+
+on:
+  workflow_dispatch:
+    inputs:
+      confirm_nonproduction:
+        description: "Type staging to confirm the target is staging/integration, never production"
+        required: true
+        type: string
+      target_ref:
+        description: "Branch under test; must be exactly staging/integration"
+        required: false
+        default: "staging/integration"
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: staging-provider-acceptance
+  cancel-in-progress: false
+
+jobs:
+  acceptance:
+    name: Free-only policy (configuration only, zero provider requests)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Confirm the nonproduction target
+        env:
+          CONFIRM: ${{ inputs.confirm_nonproduction }}
+          TARGET: ${{ inputs.target_ref }}
+          REF: ${{ github.ref }}
+        run: |
+          set -euo pipefail
+          if [ "${CONFIRM}" != "staging" ]; then
+            echo "::error::confirm_nonproduction must be exactly 'staging'; nothing ran"
+            exit 1
+          fi
+          if [ "${TARGET}" != "staging/integration" ]; then
+            echo "::error::target_ref must be exactly staging/integration; nothing ran"
+            exit 1
+          fi
+          if [ "${REF}" != "refs/heads/staging/integration" ]; then
+            echo "::error::this workflow only runs from refs/heads/staging/integration, got ${REF}"
+            exit 1
+          fi
+          echo "confirmed: staging/integration only, no production target"
+
+      - name: Check out staging/integration
+        uses: actions/checkout@v4
+        with:
+          ref: staging/integration
+          persist-credentials: false
+
+      - name: Record the commit under test
+        run: git rev-parse HEAD
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Install dependencies
+        run: npm install --no-audit --no-fund
+
+      - name: Provider policy suites
+        run: |
+          set -uo pipefail
+          node --test tests/ax-zero-cost.test.mjs tests/ax-providers.test.mjs tests/ax-provider-resilience.test.mjs tests/no-secret-diagnostics.test.mjs > provider-tests.txt 2>&1
+          rc=$?
+          tail -30 provider-tests.txt
+          echo "node_exit=${rc}"
+          {
+            echo "### Provider policy suites"
+            echo ""
+            echo '```'
+            tail -12 provider-tests.txt
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+          exit "${rc}"
+
+      - name: Configuration acceptance matrix
+        run: |
+          set -o pipefail
+          node scripts/staging-provider-acceptance.mjs --json-out staging-provider-acceptance.json | tee acceptance.txt
+          {
+            echo "### Acceptance matrix"
+            echo ""
+            echo '```json'
+            cat staging-provider-acceptance.json
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload the machine-readable report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: staging-provider-acceptance
+          path: staging-provider-acceptance.json
+          if-no-files-found: warn
+          retention-days: 30
