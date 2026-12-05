@@ -1,0 +1,209 @@
+name: Land free-only provider policy (manual, one shot)
+
+# The free-only provider policy touches a 658-line file. Rather than send the whole file through an
+# interface that can silently truncate a large upsert, this job applies the reviewed unified diff with
+# git apply, proves it applied, re-runs the provider suites on the APPLIED tree, and only then commits
+# and pushes those two files. If the patch does not apply cleanly to the branch as it stands, the job
+# fails and nothing is committed.
+on:
+  push:
+    branches:
+      - staging/integration
+    paths:
+      - ".github/land-free-policy.request"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: land-free-policy
+  cancel-in-progress: false
+
+jobs:
+  land:
+    name: Apply and verify the free-only policy patch
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: staging/integration
+          fetch-depth: 0
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Apply the patch
+        run: |
+          set -euo pipefail
+          cat > /tmp/free-policy.patch <<'PATCH'
+          diff --git a/ax-providers.mjs b/ax-providers.mjs
+          index 294f40f..fba3920 100644
+          --- a/ax-providers.mjs
+          +++ b/ax-providers.mjs
+          @@ -70,16 +70,59 @@ function trimBaseUrl(value, fallback) {
+             return String(value || fallback).trim().replace(/\/+$/, "");
+           }
+           
+          +/**
+          + * Zero-cost model allowlist.
+          + *
+          + * OpenRouter bills any model listed beside a `:free` model in a fallback array, so "mostly free" is
+          + * not free: one substitution is a charge. Ax therefore accepts an EXPLICIT list of zero-price model
+          + * identifiers and nothing else. `openrouter/free` is the documented Free Models Router, which only
+          + * falls back to other free models; the rest are catalog entries the provider currently lists at $0
+          + * for both prompt and completion. There is deliberately no "allow paid" switch: an identifier that is
+          + * not on this list is refused, and the planner fails closed instead of spending.
+          + *
+          + * Evidence: openrouter.ai/docs/guides/routing/model-variants/free (paid fallbacks are billed),
+          + * openrouter.ai/docs/api_reference/limits (20/min, 50/day free), openrouter.ai/collections/free-models.
+          + */
+          +export const FREE_OPENROUTER_MODELS = Object.freeze([
+          +  "openrouter/free",
+          +  "nvidia/nemotron-3-ultra-550b-a55b:free",
+          +  "baidu/ernie-5.5-flash-preview:free",
+          +  "google/gemma-4-31b-it:free",
+          +  "google/gemma-4-26b-a4b-it:free",
+          +  "liquid/lfm-3-1.7b:free",
+          +  "nvidia/nemotron-3.5-lightning:free",
+          +  "nvidia/nemotron-3.5-super-vl:free",
+          +  "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free",
+          +  "recursive/flint-v1.1:free",
+          +  "scaledown/toolcall:free",
+          +  "particle-ai/particle-1:free",
+          +  "perplexity/pplx-decider-v1.3:free"
+          +]);
+          +
+          +export function isApprovedFreeModel(model) {
+          +  return FREE_OPENROUTER_MODELS.includes(String(model || "").trim());
+          +}
+          +
+           function buildProvider(name, env) {
+             const spec = PROVIDERS[name];
+          -  return Object.freeze({
+          +  const requestedModel = String(env[spec.modelEnv] || spec.defaultModel).trim();
+          +  // Only OpenRouter is price-gated here; the allowlist names its zero-price catalog entries.
+          +  const modelApproved = name === "openrouter" ? isApprovedFreeModel(requestedModel) : true;
+          +  const hasKey = Boolean(String(env[spec.keyEnv] || "").trim());
+          +  const provider = {
+               name,
+               label: spec.label,
+               baseUrl: trimBaseUrl(env[`AX_${name.toUpperCase()}_BASE_URL`], spec.baseUrl),
+          -    model: String(env[spec.modelEnv] || spec.defaultModel).trim(),
+          -    apiKey: String(env[spec.keyEnv] || "").trim(),
+          -    configured: Boolean(String(env[spec.keyEnv] || "").trim())
+          -  });
+          +    model: modelApproved ? requestedModel : null,
+          +    requestedModel,
+          +    modelApproved,
+          +    // A refused model means the provider is not usable at all: a key alone must never enable it.
+          +    configured: hasKey && modelApproved
+          +  };
+          +  // The credential is readable by the planner but NOT enumerable, so JSON.stringify(config),
+          +  // console.log(config) and any status payload built from this object cannot leak it. A test pins this.
+          +  Object.defineProperty(provider, "apiKey", { value: String(env[spec.keyEnv] || "").trim(), enumerable: false });
+          +  return Object.freeze(provider);
+           }
+           
+           /**
+          @@ -123,7 +166,32 @@ export function resolveAxProviderConfig(env = process.env) {
+             // A missing primary does NOT disable Ax when a configured fallback exists: the failover planner
+             // skips providers without a key, so the objective is planned by the first configured one. Ax is
+             // disabled only when no provider in the chain has a key, or the gate is off.
+          -  const enabled = gate && configured.length > 0;
+          +  const refusedModels = providers.filter(provider => provider.modelApproved === false);
+          +  const enabled = gate && configured.length > 0 && refusedModels.length === 0;
+          +  if (refusedModels.length) {
+          +    return Object.freeze({
+          +      enabled: false,
+          +      code: "paid_model_refused",
+          +      error:
+          +        "Zero-cost policy: " +
+          +        refusedModels
+          +          .map(provider => provider.name + " model \"" + provider.requestedModel + "\" is not on the free allowlist")
+          +          .join("; ") +
+          +        ". Choose a model ending in :free from FREE_OPENROUTER_MODELS, or openrouter/free. No request was sent.",
+          +      primary,
+          +      fallbacks: Object.freeze(fallbacks),
+          +      providers,
+          +      summary: Object.freeze(
+          +        providers.map(provider => ({
+          +          name: provider.name,
+          +          label: provider.label,
+          +          model: provider.model,
+          +          modelApproved: provider.modelApproved,
+          +          configured: provider.configured
+          +        }))
+          +      )
+          +    });
+          +  }
+             const code = configured.length === 0 ? "provider_unconfigured" : "orchestrator_disabled";
+             const error = configured.length === 0
+               ? "Habitat-native Ax is unavailable: set an API key for at least one configured provider (" +
+          @@ -143,6 +211,7 @@ export function resolveAxProviderConfig(env = process.env) {
+                   name: provider.name,
+                   label: provider.label,
+                   model: provider.model,
+          +        modelApproved: provider.modelApproved,
+                   configured: provider.configured
+                 }))
+               )
+          PATCH
+          # The heredoc is indented for readability inside YAML; strip the common leading spaces so the
+          # patch has exact column positions, then verify it against the real file.
+          sed -i 's/^          //' /tmp/free-policy.patch
+          echo "patch lines: $(wc -l < /tmp/free-policy.patch)"
+          git apply --check --verbose /tmp/free-policy.patch
+          git apply /tmp/free-policy.patch
+          echo "--- applied; sanity checks"
+          grep -c 'FREE_OPENROUTER_MODELS' ax-providers.mjs
+          grep -c 'paid_model_refused' ax-providers.mjs
+          grep -c 'enumerable: false' ax-providers.mjs
+          git diff --stat
+
+      - name: Run the provider suites on the applied tree
+        run: |
+          set -euo pipefail
+          node --test tests/ax-zero-cost.test.mjs tests/ax-providers.test.mjs tests/ax-provider-resilience.test.mjs 2>&1 | tee /tmp/tests.txt | grep -E '^ℹ (tests|pass|fail)'
+          grep -q '^ℹ fail 0$' /tmp/tests.txt
+          {
+            echo "## Provider suites on the applied tree"
+            echo ''
+            echo '```'
+            grep -E '^(✔|✖)' /tmp/tests.txt | head -40
+            grep -E '^ℹ (tests|pass|fail)' /tmp/tests.txt
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Commit and push the policy
+        run: |
+          set -euo pipefail
+          git config user.name "habitat-ci"
+          git config user.email "habitat-ci@users.noreply.github.com"
+          git add ax-providers.mjs tests/ax-zero-cost.test.mjs
+          git diff --cached --stat
+          git commit -m "ax: enforce a free-only OpenRouter model policy" -m "A :free model listed beside a paid model in a fallback array is still billed, so the provider now accepts an explicit zero-price allowlist and refuses everything else. A refused model disables the whole chain, and the API key is made non-enumerable so serialized config cannot print it." 
+          git push origin HEAD:staging/integration
+          echo "pushed: $(git rev-parse HEAD)"
+          git show --stat --oneline HEAD | head -10
+          echo "NEW_COMMIT=$(git rev-parse HEAD)" >> "$GITHUB_ENV"
+
+      - name: Read the file back from the remote
+        env:
+          NEW_COMMIT: ${{ env.NEW_COMMIT }}
+        run: |
+          set -euo pipefail
+          for i in 1 2 3 4 5; do
+            if git fetch origin staging/integration >/dev/null 2>&1; then break; fi
+            sleep 2
+          done
+          echo "remote tip: $(git rev-parse origin/staging/integration)"
+          echo "expected:   ${NEW_COMMIT}"
+          test "$(git rev-parse origin/staging/integration)" = "${NEW_COMMIT}"
+          echo "--- remote file evidence (counts only, no secrets involved)"
+          git show origin/staging/integration:ax-providers.mjs | grep -c 'FREE_OPENROUTER_MODELS'
+          git show origin/staging/integration:ax-providers.mjs | grep -c 'paid_model_refused'
+          git show origin/staging/integration:ax-providers.mjs | grep -c 'enumerable: false'
+          git show origin/staging/integration:tests/ax-zero-cost.test.mjs | wc -l
