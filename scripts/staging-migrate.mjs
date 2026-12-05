@@ -1,11 +1,11 @@
 #!/usr/bin/env node
 /**
- * Guarded application of migrations 0010-0016 to the non-production D1 database.
+ * Guarded application of migrations 0010 through the latest to the non-production D1 database.
  *
  * Order of operations is deliberate:
  *  1. validate the target and refuse production before any network request;
  *  2. take a D1 Time Travel bookmark (the recoverable snapshot) and refuse to migrate without one;
- *  3. apply 0010-0016 through the existing verifier (idempotent `IF NOT EXISTS` SQL);
+ *  3. apply 0010..latest through the existing verifier (idempotent `IF NOT EXISTS` SQL);
  *  4. verify every expected table/index exists and report the bookmark for restore.
  *
  * The token is read from the environment and never printed. Output is JSON; progress goes to stderr.
@@ -24,8 +24,14 @@ export const EXPECTED_TABLES = Object.freeze([
   "habitat_ax_mission_events", "habitat_ax_gateway_clients", "habitat_ax_gateway_nonces",
   "habitat_ax_gateway_audit", "habitat_ax_heartbeat_state", "habitat_ax_heartbeat_events",
   "habitat_ax_heartbeat_deliveries", "habitat_ax_gateway_rate_limits", "habitat_ax_mcp_subscriptions",
-  "habitat_ax_mcp_verifications", "habitat_ax_mcp_events", "habitat_ax_mcp_deliveries",
-  "habitat_ax_mcp_delivery_leases"
+  "habitat_ax_mcp_verifications",   "habitat_ax_mcp_events", "habitat_ax_mcp_deliveries",
+  "habitat_ax_mcp_delivery_leases",
+  // 0020 Ax Browser
+  "habitat_ax_browser_sessions", "habitat_ax_browser_actions", "habitat_ax_browser_captures",
+  // 0021 Ax cockpit
+  "habitat_ax_consults", "habitat_ax_work_sessions", "habitat_ax_session_checkpoints",
+  "habitat_ax_session_decisions", "habitat_ax_session_facts", "habitat_ax_supervisor_incidents",
+  "habitat_ax_control_flags"
 ]);
 export const EXPECTED_INDEXES = Object.freeze([
   "habitat_ax_workers_specialty", "habitat_ax_worker_assignments_active_task",
@@ -35,7 +41,14 @@ export const EXPECTED_INDEXES = Object.freeze([
   "habitat_ax_heartbeat_events_dedupe", "habitat_ax_heartbeat_events_pending",
   "habitat_ax_mcp_subscriptions_identity", "habitat_ax_mcp_events_event_id",
   "habitat_ax_mcp_events_name_seq", "habitat_ax_mcp_deliveries_identity",
-  "habitat_ax_mcp_deliveries_due", "habitat_ax_mcp_delivery_leases_expiry"
+  "habitat_ax_mcp_deliveries_due", "habitat_ax_mcp_delivery_leases_expiry",
+  "habitat_ax_browser_sessions_client", "habitat_ax_browser_sessions_state",
+  "habitat_ax_browser_actions_session", "habitat_ax_browser_actions_decision",
+  "habitat_ax_browser_captures_session",
+  "habitat_ax_consults_client", "habitat_ax_consults_status",
+  "habitat_ax_session_checkpoints_session", "habitat_ax_session_decisions_session",
+  "habitat_ax_session_facts_session", "habitat_ax_supervisor_incidents_status",
+  "habitat_ax_supervisor_incidents_severity"
 ]);
 
 function trimmed(value) {
