@@ -439,13 +439,18 @@ export function registerAxGateway(app, {
 
     const clientId = String(authenticatedClient.id);
     const { idempotencyKey, payloadHash, spec } = validated;
-    const reservation = await reserveSubmission({
-      query: repository.query,
-      clientId,
-      idempotencyKey,
-      payloadHash,
-      now: () => new Date(now()).toISOString()
-    });
+    let reservation;
+    try {
+      reservation = await reserveSubmission({
+        query: repository.query,
+        clientId,
+        idempotencyKey,
+        payloadHash,
+        now: () => new Date(now()).toISOString()
+      });
+    } catch {
+      return fail(res, req, 503, "chatgpt_submission_storage_unavailable");
+    }
     if (!reservation.ok) {
       const status = reservation.code === "idempotency_conflict" ? 409 : 503;
       return fail(res, req, status, reservation.code || "chatgpt_submission_unavailable");
@@ -477,12 +482,17 @@ export function registerAxGateway(app, {
       return fail(res, req, 503, submitted?.code || "mission_not_accepted");
     }
 
-    const attached = await attachMission({
-      query: repository.query,
-      clientId,
-      idempotencyKey,
-      missionId: submitted.missionId
-    });
+    let attached;
+    try {
+      attached = await attachMission({
+        query: repository.query,
+        clientId,
+        idempotencyKey,
+        missionId: submitted.missionId
+      });
+    } catch {
+      return fail(res, req, 503, "chatgpt_submission_storage_unavailable");
+    }
     if (!attached.ok) return fail(res, req, 503, attached.code || "mission_attachment_failed");
 
     const canonical = await missionRuntime.mission(submitted.missionId);
