@@ -111,6 +111,9 @@ test("a stored bookmark is returned and all numbered migrations are applied", as
   const report = await runStagingMigration({ env: env(), fetchImpl: sim.fetchImpl, rootDir: process.cwd() });
   assert.equal(report.ok, true, JSON.stringify(report));
   assert.match(report.recovery.timestamp, /^\\d{4}-\\d{2}-\\d{2}T/);
+  assert.ok(report.recovery.restore.includes(encodeURIComponent(report.recovery.timestamp)));
+  const restorePointRead = sim.calls.find((call) => call.method === "GET");
+  assert.ok(restorePointRead.url.includes("timestamp=" + encodeURIComponent(report.recovery.timestamp)));
   assert.equal(JSON.stringify(report).includes(BOOKMARK), false, "bookmark values are never persisted in workflow evidence");
   assert.deepEqual(report.applied, migrationFiles(process.cwd()).filter((name) => Number(name.slice(0, 4)) >= Number(FROM_MIGRATION)));
   assert.ok(report.applied.every((name) => Number(name.slice(0, 4)) >= 10));
