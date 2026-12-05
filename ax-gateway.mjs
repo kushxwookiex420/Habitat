@@ -1,5 +1,6 @@
 import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
 import { capabilitiesFingerprint, workforceOwnerStatement } from "./ax-worker-auth.mjs";
+import { validateSubmission, reserveSubmission, attachMission, chatgptOpenApi, CHATGPT_SUBMIT_PATH, CHATGPT_SPEC_PATH } from "./ax-chatgpt-contract.mjs";
 
 /**
  * Authenticated Ax ↔ Habitat gateway.
@@ -201,7 +202,7 @@ export function registerAxGateway(app, {
     return current.count > rateLimit.max;
   }
 
-  async function authenticate(req, res, scope) {
+  async function authenticate(req, res, scope, { nonceRequired = true } = {}) {
     if (!enabled) return { ok: false, response: fail(res, req, 503, "gateway_disabled") };
     if (!repository) return { ok: false, response: fail(res, req, 503, "gateway_not_configured") };
     const header = String(req.headers.authorization || "");
@@ -218,7 +219,7 @@ export function registerAxGateway(app, {
     if (scope && !client.scopes.includes(scope)) return { ok: false, response: fail(res, req, 403, "gateway_scope_required", { required: scope, granted: client.scopes }) };
 
     req.axClient = client;
-    if (String(req.method).toUpperCase() !== "GET") {
+    if (nonceRequired && String(req.method).toUpperCase() !== "GET") {
       const nonce = String(req.headers["x-ax-nonce"] || "").trim();
       const timestamp = Number(req.headers["x-ax-timestamp"]);
       if (!nonce || !/^[A-Za-z0-9_-]{16,128}$/.test(nonce)) return { ok: false, response: fail(res, req, 400, "gateway_nonce_required") };
@@ -230,11 +231,11 @@ export function registerAxGateway(app, {
     return { ok: true, client };
   }
 
-  function route(method, path, scope, handler) {
+  function route(method, path, scope, handler, authOptions = {}) {
     app[method](path, async (req, res) => {
       req.axRequestId = requestId();
       res.setHeader("X-Ax-Request-Id", req.axRequestId);
-      const auth = await authenticate(req, res, scope);
+      const auth = await authenticate(req, res, scope, authOptions);
       if (!auth.ok) return;
       try {
         await handler(req, res, auth.client);
@@ -426,6 +427,75 @@ export function registerAxGateway(app, {
       delivery: { received: true, executed: false, verified: false }
     }, 202, submitted.replay ? "duplicate" : "accepted");
   });
+
+  route("post", "/ax/v1/missions/:id/decision", "missions:approve", async (req, res) => {  // ChatGPT Actions cannot generate the gateway's timestamp/nonce headers. This dedicated
+  // adapter uses the durable body idempotency claim instead; all other POST routes retain nonce checks.
+  route("post", CHATGPT_SUBMIT_PATH, "missions:write", async (req, res, authenticatedClient) => {
+    if (!missionRuntime) return fail(res, req, 503, "missions_not_attached");
+    if (!repository || typeof repository.query !== "function") return fail(res, req, 503, "chatgpt_submission_storage_unavailable");
+
+    const validated = validateSubmission(req.body);
+    if (!validated.ok) return fail(res, req, 400, validated.code);
+
+    const clientId = String(authenticatedClient.id);
+    const { idempotencyKey, payloadHash, spec } = validated;
+    const reservation = await reserveSubmission({
+      query: repository.query,
+      clientId,
+      idempotencyKey,
+      payloadHash,
+      now: () => new Date(now()).toISOString()
+    });
+    if (!reservation.ok) {
+      const status = reservation.code === "idempotency_conflict" ? 409 : 503;
+      return fail(res, req, status, reservation.code || "chatgpt_submission_unavailable");
+    }
+
+    const missionKey = "chatgpt:" + clientId + ":" + idempotencyKey;
+    let submitted = null;
+    if (reservation.replay && reservation.missionId) {
+      const existing = await missionRuntime.mission(reservation.missionId);
+      if (existing.ok) {
+        submitted = {
+          ok: true,
+          replay: true,
+          missionId: reservation.missionId,
+          mission: existing.mission,
+          approvals: existing.mission?.approvals || []
+        };
+      }
+    }
+    // A null reservation mission id is a recoverable interruption. Intake is deterministic and
+    // insert-if-absent, so concurrent/retried requests converge on the same persisted mission.
+    if (!submitted) {
+      submitted = await missionRuntime.intake(spec, {
+        submittedBy: "gateway:" + clientId,
+        idempotencyKey: missionKey
+      });
+    }
+    if (!submitted?.ok || !submitted.missionId) {
+      return fail(res, req, 503, submitted?.code || "mission_not_accepted");
+    }
+
+    const attached = await attachMission({
+      query: repository.query,
+      clientId,
+      idempotencyKey,
+      missionId: submitted.missionId
+    });
+    if (!attached.ok) return fail(res, req, 503, attached.code || "mission_attachment_failed");
+
+    const canonical = await missionRuntime.mission(submitted.missionId);
+    const mission = canonical.ok ? canonical.mission : submitted.mission;
+    const duplicate = reservation.replay === true || submitted.replay === true;
+    return ok(res, req, {
+      missionId: submitted.missionId,
+      status: mission?.status || "planned",
+      duplicate,
+      approvals: mission?.approvals || submitted.approvals || [],
+      delivery: { received: true, executed: false, verified: false }
+    }, 202, duplicate ? "duplicate" : "accepted");
+  }, { nonceRequired: false });
 
   route("post", "/ax/v1/missions/:id/decision", "missions:approve", async (req, res) => {
     if (!missionRuntime) return fail(res, req, 503, "missions_not_attached");
@@ -1213,6 +1283,12 @@ export function registerAxGateway(app, {
   route("get", "/ax/v1/audit", "status:read", async (req, res) => {
     const entries = await repository.listAudit({ limit: Math.min(200, Number(req.query.limit) || 50) });
     return ok(res, req, { entries, count: entries.length });
+  });
+
+  app.get(CHATGPT_SPEC_PATH, (_req, res) => {
+    if (!enabled) return res.status(503).json({ ok: false, code: "gateway_disabled", requestId: requestId() });
+    res.setHeader("cache-control", "public, max-age=300");
+    return res.json(chatgptOpenApi(OPENAPI));
   });
 
   app.get("/ax/v1/openapi.json", (_req, res) => {

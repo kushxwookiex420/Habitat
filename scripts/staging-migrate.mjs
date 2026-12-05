@@ -31,7 +31,9 @@ export const EXPECTED_TABLES = Object.freeze([
   // 0021 Ax cockpit
   "habitat_ax_consults", "habitat_ax_work_sessions", "habitat_ax_session_checkpoints",
   "habitat_ax_session_decisions", "habitat_ax_session_facts", "habitat_ax_supervisor_incidents",
-  "habitat_ax_control_flags"
+  "habitat_ax_control_flags",
+  // 0024 ChatGPT submission reservations
+  "habitat_ax_chatgpt_submissions"
 ]);
 export const EXPECTED_INDEXES = Object.freeze([
   "habitat_ax_workers_specialty", "habitat_ax_worker_assignments_active_task",
@@ -48,7 +50,8 @@ export const EXPECTED_INDEXES = Object.freeze([
   "habitat_ax_consults_client", "habitat_ax_consults_status",
   "habitat_ax_session_checkpoints_session", "habitat_ax_session_decisions_session",
   "habitat_ax_session_facts_session", "habitat_ax_supervisor_incidents_status",
-  "habitat_ax_supervisor_incidents_severity"
+  "habitat_ax_supervisor_incidents_severity",
+  "habitat_ax_chatgpt_submissions_mission"
 ]);
 
 function trimmed(value) {

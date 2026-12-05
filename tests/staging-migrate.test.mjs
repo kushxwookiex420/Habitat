@@ -72,7 +72,7 @@ test("no bookmark means no migration and no write", async () => {
   assert.equal(sim.calls.some((call) => call.method === "POST"), false);
 });
 
-test("a stored bookmark is returned and only 0010-0016 are applied", async () => {
+test("a stored bookmark is returned and all numbered migrations are applied", async () => {
   const sim = d1Sim();
   const report = await runStagingMigration({ env: env(), fetchImpl: sim.fetchImpl, rootDir: process.cwd() });
   assert.equal(report.ok, true, JSON.stringify(report));
@@ -95,16 +95,16 @@ test("an explicit scope applies only the authorised files", async () => {
     env: {
       ...env(),
       STAGING_MIGRATE_FROM: "0020",
-      STAGING_MIGRATE_EXPECT: "0020_ax_browser.sql,0021_ax_cockpit.sql,0022_ax_opportunities.sql,0023_ax_work_orders.sql"
+      STAGING_MIGRATE_EXPECT: "0020_ax_browser.sql,0021_ax_cockpit.sql,0022_ax_opportunities.sql,0023_ax_work_orders.sql,0024_chatgpt_submissions.sql"
     },
     fetchImpl: sim.fetchImpl,
     rootDir: process.cwd()
   });
   assert.equal(report.ok, true, JSON.stringify(report));
   assert.equal(report.fromMigration, "0020");
-  assert.deepEqual(report.applied, ["0020_ax_browser.sql", "0021_ax_cockpit.sql", "0022_ax_opportunities.sql", "0023_ax_work_orders.sql"]);
+  assert.deepEqual(report.applied, ["0020_ax_browser.sql", "0021_ax_cockpit.sql", "0022_ax_opportunities.sql", "0023_ax_work_orders.sql", "0024_chatgpt_submissions.sql"]);
   const ddl = sim.calls.filter((call) => call.method === "POST" && /CREATE (TABLE|INDEX)/i.test(call.sql || ""));
-  assert.equal(ddl.length, 4, "one statement batch per scoped migration file, nothing else");
+  assert.equal(ddl.length, 5, "one statement batch per scoped migration file, nothing else");
   assert.deepEqual(report.missingTables, []);
   assert.deepEqual(report.missingIndexes, []);
 });

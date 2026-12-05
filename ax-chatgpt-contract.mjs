@@ -52,7 +52,7 @@ export function validateSubmission(body) {
   return {
     ok: true,
     idempotencyKey: key,
-    payloadHash: hashPayload({ objective, acceptanceCriteria, project: spec.project || null, tasks: spec.tasks || null }),
+    payloadHash: hashPayload({ objective, acceptanceCriteria, project: spec.project || null, tasks: spec.tasks || null, constraints: spec.constraints || null }),
     spec: { objective, acceptanceCriteria, project: spec.project, tasks: spec.tasks, constraints: spec.constraints }
   };
 }

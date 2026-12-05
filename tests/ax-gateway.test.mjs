@@ -13,6 +13,7 @@ import { approvalSigningFields } from "../ax-mission-policy.mjs";
 import { issueClientToken, registerAxGateway } from "../ax-gateway.mjs";
 import { createHeartbeatRepository } from "../d1-heartbeat-repository.mjs";
 import { createHeartbeatMonitor } from "../ax-heartbeat.mjs";
+import { validateSubmission, reserveSubmission } from "../ax-chatgpt-contract.mjs";
 
 const quiet = { log() {}, warn() {}, error() {} };
 const NOW = Date.parse("2026-11-24T18:00:00.000Z");
@@ -53,6 +54,8 @@ async function harness({ gatewayEnabled = true, rateLimit = { windowMs: 60_000, 
 
   const gatewayRepo = createGatewayRepository({ query, now });
   await gatewayRepo.initialize();
+  await query("CREATE TABLE IF NOT EXISTS habitat_ax_chatgpt_submissions (client_id TEXT NOT NULL, idempotency_key TEXT NOT NULL, payload_hash TEXT NOT NULL, mission_id TEXT, created_at TEXT NOT NULL, PRIMARY KEY (client_id, idempotency_key))");
+  await query("CREATE INDEX IF NOT EXISTS habitat_ax_chatgpt_submissions_mission ON habitat_ax_chatgpt_submissions (mission_id)");
   const ownerVerifier = createOwnerAttestation({ secret: SECRET, now: () => NOW });
   const heartbeatRepository = createHeartbeatRepository({ query, now });
   await heartbeatRepository.initialize();
@@ -519,6 +522,148 @@ test("gateway: an approval releases only the action it was signed for, and tampe
     assert.equal(task.error, "approval_action_changed");
     assert.equal(calls.byTask.d1 || 0, 0, "the gateway path never invoked the executor for the tampered task");
     assert.notEqual(final.mission.status, "completed");
+  } finally {
+    h.server.close();
+    h.db.close();
+  }
+});
+
+
+function chatgptSubmission(key = "mission020_key_0001", objective = "Complete a verified Habitat milestone") {
+  return {
+    idempotencyKey: key,
+    spec: { objective, acceptanceCriteria: ["The mission is persisted and can be read back."] }
+  };
+}
+
+async function postChatgpt(h, token, body) {
+  return fetch(h.base + "/ax/v1/chatgpt/missions", {
+    method: "POST",
+    headers: { authorization: "Bearer " + token, "content-type": "application/json" },
+    body: JSON.stringify(body)
+  });
+}
+
+test("ChatGPT route accepts without nonce, replays the original mission and rejects changed payloads", async () => {
+  const h = await harness();
+  try {
+    const issued = await client(h);
+    const body = chatgptSubmission();
+    const firstResponse = await postChatgpt(h, issued.token, body);
+    assert.equal(firstResponse.status, 202);
+    const first = await firstResponse.json();
+    assert.equal(first.duplicate, false);
+    const before = await h.missionRuntime.mission(first.missionId);
+    assert.equal(before.ok, true);
+
+    const replayResponse = await postChatgpt(h, issued.token, body);
+    assert.equal(replayResponse.status, 202);
+    const replay = await replayResponse.json();
+    assert.equal(replay.duplicate, true);
+    assert.equal(replay.missionId, first.missionId);
+    const after = await h.missionRuntime.mission(first.missionId);
+    assert.deepEqual(after.mission, before.mission);
+
+    const conflictResponse = await postChatgpt(h, issued.token, chatgptSubmission(body.idempotencyKey, "A materially different mission objective"));
+    assert.equal(conflictResponse.status, 409);
+    assert.equal((await conflictResponse.json()).code, "idempotency_conflict");
+
+    const audit = await h.gatewayRepo.listAudit({ limit: 20 });
+    assert.ok(audit.some(entry => entry.clientId === issued.clientId && entry.path === "/ax/v1/chatgpt/missions" && entry.status === 202));
+  } finally {
+    h.server.close();
+    h.db.close();
+  }
+});
+
+test("ChatGPT route still requires authentication and missions:write", async () => {
+  const h = await harness();
+  try {
+    assert.equal((await postChatgpt(h, "", chatgptSubmission())).status, 401);
+    const readOnly = await client(h, ["status:read"]);
+    const refused = await postChatgpt(h, readOnly.token, chatgptSubmission("mission020_readonly_01"));
+    assert.equal(refused.status, 403);
+    assert.equal((await refused.json()).code, "gateway_scope_required");
+  } finally {
+    h.server.close();
+    h.db.close();
+  }
+});
+
+test("concurrent ChatGPT submissions converge and client identities remain isolated", async () => {
+  const h = await harness();
+  try {
+    const firstClient = await client(h);
+    const secondClient = await client(h);
+    const body = chatgptSubmission("mission020_concurrent_01");
+    const responses = await Promise.all(Array.from({ length: 8 }, () => postChatgpt(h, firstClient.token, body)));
+    assert.ok(responses.every(response => response.status === 202));
+    const results = await Promise.all(responses.map(response => response.json()));
+    assert.equal(new Set(results.map(result => result.missionId)).size, 1);
+
+    const isolatedResponse = await postChatgpt(h, secondClient.token, body);
+    assert.equal(isolatedResponse.status, 202);
+    const isolated = await isolatedResponse.json();
+    assert.notEqual(isolated.missionId, results[0].missionId);
+  } finally {
+    h.server.close();
+    h.db.close();
+  }
+});
+
+test("ChatGPT route resumes after mission creation but before reservation attachment", async () => {
+  const h = await harness();
+  try {
+    const issued = await client(h);
+    const body = chatgptSubmission("mission020_recovery_01");
+    const validated = validateSubmission(body);
+    assert.equal(validated.ok, true);
+    const reservation = await reserveSubmission({
+      query: h.query,
+      clientId: issued.clientId,
+      idempotencyKey: validated.idempotencyKey,
+      payloadHash: validated.payloadHash,
+      now: () => new Date(NOW).toISOString()
+    });
+    assert.equal(reservation.ok, true);
+    assert.equal(reservation.missionId, null);
+
+    const createdBeforeInterruption = await h.missionRuntime.intake(validated.spec, {
+      submittedBy: "gateway:" + issued.clientId,
+      idempotencyKey: "chatgpt:" + issued.clientId + ":" + validated.idempotencyKey
+    });
+    assert.equal(createdBeforeInterruption.ok, true);
+    const missionBefore = await h.missionRuntime.mission(createdBeforeInterruption.missionId);
+
+    // Simulate process interruption: the mission exists, but the reservation row still has mission_id=NULL.
+    const response = await postChatgpt(h, issued.token, body);
+    assert.equal(response.status, 202);
+    const resumed = await response.json();
+    assert.equal(resumed.missionId, createdBeforeInterruption.missionId);
+    assert.equal(resumed.duplicate, true);
+    const missionAfter = await h.missionRuntime.mission(resumed.missionId);
+    assert.deepEqual(missionAfter.mission, missionBefore.mission);
+
+    const rows = await h.query(
+      "SELECT mission_id FROM habitat_ax_chatgpt_submissions WHERE client_id = ? AND idempotency_key = ?",
+      [issued.clientId, validated.idempotencyKey]
+    );
+    assert.equal(rows[0].mission_id, createdBeforeInterruption.missionId);
+  } finally {
+    h.server.close();
+    h.db.close();
+  }
+});
+
+test("ChatGPT OpenAPI endpoint exposes only the four approved paths", async () => {
+  const h = await harness();
+  try {
+    const response = await fetch(h.base + "/ax/v1/chatgpt/openapi.json");
+    assert.equal(response.status, 200);
+    const schema = await response.json();
+    assert.equal(Object.keys(schema.paths).length, 4);
+    assert.ok(schema.paths["/ax/v1/chatgpt/missions"]);
+    assert.equal(schema.paths["/ax/v1/browser"], undefined);
   } finally {
     h.server.close();
     h.db.close();

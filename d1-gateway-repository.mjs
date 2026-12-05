@@ -45,6 +45,7 @@ export function createGatewayRepository({ query, now = () => new Date().toISOStr
   return Object.freeze({
     durable: true,
     adapter: "sql",
+    query,
 
     initialize() {
       if (!initializing) {
