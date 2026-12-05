@@ -669,3 +669,20 @@ test("ChatGPT OpenAPI endpoint exposes only the four approved paths", async () =
     h.db.close();
   }
 });
+
+
+test("ChatGPT route fails closed with 503 when the reservation migration is absent", async () => {
+  const h = await harness();
+  try {
+    const issued = await client(h);
+    await h.query("DROP TABLE habitat_ax_chatgpt_submissions");
+    const response = await postChatgpt(h, issued.token, chatgptSubmission("mission020_schema_missing_01"));
+    assert.equal(response.status, 503);
+    assert.equal((await response.json()).code, "chatgpt_submission_storage_unavailable");
+    const listed = await h.missionRuntime.missions({ limit: 10 });
+    assert.equal(listed.missions.length, 0, "no mission intake occurs without the reservation store");
+  } finally {
+    h.server.close();
+    h.db.close();
+  }
+});
