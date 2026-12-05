@@ -26,16 +26,7 @@ on:
         required: false
         default: "main"
         type: string
-  push:
-    branches: ["main"]
-    paths:
-      - ".github/workflows/artifact_001.yml"
-      - "scripts/render-artifact-001.sh"
-      - "scripts/vice-city-release-gate.mjs"
-      - "visual-qa.mjs"
-      - "scripts/assemble-vice-city-files.sh"
-      - "assets/**"
-      - "docs/VICE_CITY_FILES_VIDEO_QA.md"
+  # A push to main no longer starts production content work. Manual dispatch only.
 
 concurrency:
   group: vice-city-files-video-production
@@ -108,6 +99,12 @@ jobs:
           echo "Habitat did not become healthy"
           exit 1
 
+      - name: Require the content API credential
+        env:
+          HABITAT_CONTENT_API_TOKEN: ${{ secrets.HABITAT_CONTENT_API_TOKEN }}
+        run: |
+          test -n "$HABITAT_CONTENT_API_TOKEN" || { echo "HABITAT_CONTENT_API_TOKEN is not configured for this repository"; exit 1; }
+
       - name: Create content mission
         env:
           OBJECTIVE: "${{ inputs.objective || 'Create Artifact 001: Vice City 6: The Next Big Leap' }}"
@@ -116,7 +113,7 @@ jobs:
           jq -n --arg objective "$OBJECTIVE" '{project:"ViceCityFiles",objective:$objective,platform:"tiktok",format:"9:16"}' > /tmp/job-request.json
           curl --retry 6 --retry-all-errors --retry-delay 8 --retry-max-time 180 --max-time 240 -sS -f -X POST \
             https://habitat-1-szzd.onrender.com/content/jobs \
-            -H 'content-type: application/json' --data-binary @/tmp/job-request.json > /tmp/job.json
+            -H "authorization: Bearer ${{ secrets.HABITAT_CONTENT_API_TOKEN }}" -H 'content-type: application/json' --data-binary @/tmp/job-request.json > /tmp/job.json
           cat /tmp/job.json
           python - <<'PY'
           import json
@@ -130,21 +127,21 @@ jobs:
         run: |
           set -e
           id=$(cat /tmp/job_id)
-          curl --retry 6 --retry-all-errors --retry-delay 8 --retry-max-time 180 --max-time 240 -sS -f -X POST "https://habitat-1-szzd.onrender.com/content/jobs/$id/research"             -H 'content-type: application/json' -d '{}' > /tmp/research.json
+          curl --retry 6 --retry-all-errors --retry-delay 8 --retry-max-time 180 --max-time 240 -sS -f -X POST "https://habitat-1-szzd.onrender.com/content/jobs/$id/research"             -H "authorization: Bearer ${{ secrets.HABITAT_CONTENT_API_TOKEN }}" -H 'content-type: application/json' -d '{}' > /tmp/research.json
           cat /tmp/research.json
 
       - name: Script
         run: |
           set -e
           id=$(cat /tmp/job_id)
-          curl --retry 6 --retry-all-errors --retry-delay 8 --retry-max-time 180 --max-time 240 -sS -f -X POST "https://habitat-1-szzd.onrender.com/content/jobs/$id/script"             -H 'content-type: application/json' -d '{}' > /tmp/script.json
+          curl --retry 6 --retry-all-errors --retry-delay 8 --retry-max-time 180 --max-time 240 -sS -f -X POST "https://habitat-1-szzd.onrender.com/content/jobs/$id/script"             -H "authorization: Bearer ${{ secrets.HABITAT_CONTENT_API_TOKEN }}" -H 'content-type: application/json' -d '{}' > /tmp/script.json
           cat /tmp/script.json
 
       - name: Render plan
         run: |
           set -e
           id=$(cat /tmp/job_id)
-          curl --retry 6 --retry-all-errors --retry-delay 8 --retry-max-time 180 --max-time 240 -sS -f -X POST "https://habitat-1-szzd.onrender.com/content/jobs/$id/render-plan"             -H 'content-type: application/json' -d '{}' > /tmp/plan.json
+          curl --retry 6 --retry-all-errors --retry-delay 8 --retry-max-time 180 --max-time 240 -sS -f -X POST "https://habitat-1-szzd.onrender.com/content/jobs/$id/render-plan"             -H "authorization: Bearer ${{ secrets.HABITAT_CONTENT_API_TOKEN }}" -H 'content-type: application/json' -d '{}' > /tmp/plan.json
           cat /tmp/plan.json
 
       - name: Render real MP4 locally

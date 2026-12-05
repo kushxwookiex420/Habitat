@@ -4,6 +4,10 @@ import express from "express";
 import { once } from "node:events";
 import { registerContentEngine } from "../content-engine.mjs";
 
+// The content surface is owner-token gated; this suite exercises the durable handlers.
+process.env.HABITAT_CONTENT_API_TOKEN = "test-content-token";
+const OWNER = { authorization: "Bearer test-content-token" };
+
 function makeApp(repository) {
   const app = express();
   app.use(express.json());
@@ -50,7 +54,7 @@ test("content job survives a new app instance and can continue research from D1-
   await withServer(makeApp(repository), async base => {
     const response = await fetch(base + "/content/jobs", {
       method:"POST",
-      headers:{"content-type":"application/json"},
+      headers:{"content-type":"application/json",...OWNER},
       body:JSON.stringify({project:"ViceCityFiles",objective:"test durable resume",platform:"tiktok",format:"9:16"})
     });
     assert.equal(response.status,200);
@@ -64,7 +68,7 @@ test("content job survives a new app instance and can continue research from D1-
   await withServer(makeApp(repository), async base => {
     const response = await fetch(base + "/content/jobs/" + encodeURIComponent(jobId) + "/research", {
       method:"POST",
-      headers:{"content-type":"application/json"},
+      headers:{"content-type":"application/json",...OWNER},
       body:"{}"
     });
     const body = await response.json();

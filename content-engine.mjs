@@ -13,6 +13,7 @@ import { runVisualQA } from "./visual-qa.mjs";
 import { normalizeViceCityScript } from "./vice-city-script-fallback.mjs";
 import { DEJAVU_REGULAR, DEJAVU_BOLD } from "./font-paths.mjs";
 import { publishTikTokDirect, uploadTikTokToInbox, registerTikTokPublisher, tiktokConfig } from "./tiktok-publisher.mjs";
+import { protectContentRoutes } from "./content-auth.mjs";
 
 
 
@@ -143,6 +144,9 @@ function cryptoRandomState() {
 
 export function registerContentEngine(app, deps) {
   const { nowIso, makeTaskId, taskStore, workerRegistry, brainChat, contentJobRepository, secretVault, getDispatchLeaseRepository } = deps;
+  // Every /content route below (and the TikTok publisher routes registered on the next line) is
+  // behind the owner token. The guard fails closed, so an unconfigured deployment serves nothing.
+  protectContentRoutes(app);
   const contentJobs = new Map();
   const tiktokOAuthStates = new Map();
   registerTikTokPublisher(app, (id) => contentJobs.get(id), secretVault);
