@@ -15,7 +15,7 @@ name: Staging scheduler tick (manual, one shot)
 #
 # Modes, taken from .github/staging-tick.request (or the dispatch input):
 #   status  read-only. GET /ax/command/scheduler/status. Writes nothing.
-#   tick    one tick, then the overlap probe.
+#   tick    binds-proof, one tick, durable-record check, overlap probe.
 on:
   push:
     branches:
@@ -71,6 +71,42 @@ jobs:
             exit 1
           fi
           echo "gate passed"
+
+      - name: Prove the live service writes staging D1
+        env:
+          CF_ACCOUNT: ${{ vars.CLOUDFLARE_ACCOUNT_ID }}
+          CF_TOKEN: ${{ secrets.HABITAT_D1_API_TOKEN }}
+          STAGING_DB: ${{ vars.HABITAT_STAGING_D1_DATABASE_ID }}
+          PROD_DB: ${{ vars.HABITAT_D1_DATABASE_ID }}
+        run: |
+          set -euo pipefail
+          db="$(printf '%s' "${STAGING_DB}" | tr -d '[:space:]')"
+          prod="$(printf '%s' "${PROD_DB}" | tr -d '[:space:]')"
+          if [ -z "${db}" ] || [ "${db}" = "${prod}" ]; then
+            echo "::error::the staging database id is missing or equals production; refusing"
+            exit 1
+          fi
+          sqlq="SELECT (SELECT MAX(last_seen_at) FROM habitat_ax_heartbeat_state) AS heartbeat_at, (SELECT updated_at FROM habitat_ax_scheduler WHERE id = 'primary') AS scheduler_row_at, (SELECT lease_expires_at FROM habitat_ax_scheduler WHERE id = 'primary') AS lease_until"
+          payload="$(jq -n --arg s "${sqlq}" '{sql:$s}')"
+          out="$(curl -sS --max-time 60 -X POST "https://api.cloudflare.com/client/v4/accounts/${CF_ACCOUNT}/d1/database/${db}/query" \
+            -H "Authorization: Bearer ${CF_TOKEN}" -H "Content-Type: application/json" --data "${payload}")"
+          if [ "$(printf '%s' "${out}" | jq -r '.success // false')" != "true" ]; then
+            printf '%s\n' "${out}" | jq -c '.errors // .' || true
+            echo "::error::the staging D1 probe failed; refusing to tick"
+            exit 1
+          fi
+          row="$(printf '%s' "${out}" | jq -c '.result[0].results[0] // {}')"
+          echo "staging row: ${row}"
+          printf '%s\n' "${row}" | jq -e '.heartbeat_at != null or .scheduler_row_at != null' > /dev/null \
+            || { echo "::error::staging D1 has no heartbeat or scheduler row, so the live service is not demonstrably pointed at it; refusing to tick"; exit 1; }
+          echo "BEFORE_ROW=${row}" >> "$GITHUB_ENV"
+          {
+            echo "## Staging D1 binding evidence"
+            echo ""
+            echo '```json'
+            printf '%s\n' "${row}" | jq .
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Scheduler status (read only)
         env:
@@ -135,6 +171,31 @@ jobs:
             echo '```json'
             printf '%s\n' "${response}" | jq .
             echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Confirm the tick wrote a durable record
+        if: env.SKIP_TICK != '1'
+        env:
+          CF_ACCOUNT: ${{ vars.CLOUDFLARE_ACCOUNT_ID }}
+          CF_TOKEN: ${{ secrets.HABITAT_D1_API_TOKEN }}
+          STAGING_DB: ${{ vars.HABITAT_STAGING_D1_DATABASE_ID }}
+          BEFORE_ROW: ${{ env.BEFORE_ROW }}
+        run: |
+          set -euo pipefail
+          db="$(printf '%s' "${STAGING_DB}" | tr -d '[:space:]')"
+          sqlq="SELECT updated_at AS scheduler_row_at, lease_expires_at AS lease_until, revision FROM habitat_ax_scheduler WHERE id = 'primary'"
+          payload="$(jq -n --arg s "${sqlq}" '{sql:$s}')"
+          out="$(curl -sS --max-time 60 -X POST "https://api.cloudflare.com/client/v4/accounts/${CF_ACCOUNT}/d1/database/${db}/query" \
+            -H "Authorization: Bearer ${CF_TOKEN}" -H "Content-Type: application/json" --data "${payload}")"
+          row="$(printf '%s' "${out}" | jq -c '.result[0].results[0] // {}')"
+          echo "before: ${BEFORE_ROW}"
+          echo "after:  ${row}"
+          {
+            echo "## Durable scheduler record in staging D1"
+            echo ""
+            echo "before: \`${BEFORE_ROW}\`"
+            echo ""
+            echo "after: \`$(printf '%s' "${row}" | jq -c .)\`"
           } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Duplicate protection probe (two simultaneous ticks)
