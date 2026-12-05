@@ -48,6 +48,12 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 12
     steps:
+      - name: Check out staging/integration
+        uses: actions/checkout@v4
+        with:
+          ref: staging/integration
+          persist-credentials: false
+
       - name: Confirm the nonproduction target
         env:
           EVENT: ${{ github.event_name }}
@@ -79,12 +85,6 @@ jobs:
             exit 1
           fi
           echo "confirmed: staging/integration only, no production target"
-
-      - name: Check out staging/integration
-        uses: actions/checkout@v4
-        with:
-          ref: staging/integration
-          persist-credentials: false
 
       - name: Record the commit under test
         run: git rev-parse HEAD
