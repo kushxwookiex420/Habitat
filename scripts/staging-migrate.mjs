@@ -67,7 +67,7 @@ function validate(env) {
   if (!ACCOUNT_ID.test(accountId)) return { ok: false, code: "malformed_account_id", error: "CLOUDFLARE_ACCOUNT_ID must be the 32-character account id." };
   if (!UUID.test(databaseId)) return { ok: false, code: "malformed_database_id", error: "The target database id must be a D1 UUID." };
   if (!UUID.test(productionId)) return { ok: false, code: "production_id_unavailable", error: "PRODUCTION_D1_DATABASE_ID must be a D1 UUID; refusing without an isolation guard." };
-  if (databaseId === productionId) return { ok: false, code: "staging_is_production", error: "The target equals production. Nothing was sent." };
+  if (databaseId.toLowerCase() === productionId.toLowerCase()) return { ok: false, code: "staging_is_production", error: "The target equals production. Nothing was sent." };
   return { ok: true, accountId, token, databaseId, productionId };
 }
 
