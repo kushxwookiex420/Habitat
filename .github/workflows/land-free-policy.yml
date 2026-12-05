@@ -1,9 +1,9 @@
 name: Land free-only provider policy (manual, one shot)
 
-# Applies the reviewed free-only provider policy with an assertion-based transform (a unified-diff
-# heredoc was mangled by YAML indentation), re-runs the provider suites on the APPLIED tree, commits
-# only those two files and pushes. Every anchor must match exactly once or the job fails with the
-# file untouched, so the branch cannot receive a half-applied policy.
+# Applies the reviewed free-only provider policy to ax-providers.mjs with an assertion-based
+# transform (a unified-diff heredoc was mangled by YAML indentation), verifies the applied diff,
+# runs the provider suites with Node's own exit code as the gate, then commits only those files and
+# reads the committed file back. Any failure leaves the branch untouched.
 on:
   push:
     branches:
@@ -21,9 +21,9 @@ concurrency:
 
 jobs:
   land:
-    name: Apply and verify the free-only policy
+    name: Apply, verify and land the free-only policy
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
         with:
@@ -34,73 +34,66 @@ jobs:
         with:
           node-version: "22"
 
-      - name: Apply the policy and write the test
+      - name: Apply the policy
         run: |
           set -euo pipefail
           node scripts/apply-free-policy.mjs
-          echo "--- changed files"
+          echo "--- git status"
           git status --porcelain
 
-      - name: Add the zero-cost test
+      - name: Verify the applied diff
         run: |
           set -euo pipefail
-          if [ -f tests/ax-zero-cost.test.mjs ]; then echo "test already present"; exit 0; fi
-          cat > tests/ax-zero-cost.test.mjs <<'TESTEOF'
-          import test from "node:test";
-          import assert from "node:assert/strict";
-          import { FREE_OPENROUTER_MODELS, isApprovedFreeModel, resolveAxProviderConfig } from "../ax-providers.mjs";
-          const KEY = "sk-or-v1-not-a-real-key-0000000000000000";
-          const config = env => resolveAxProviderConfig({ AX_ORCHESTRATOR_ENABLED: "true", ...env });
-          test("only explicit zero-price identifiers are approved", () => {
-            assert.equal(isApprovedFreeModel("openrouter/free"), true);
-            assert.equal(isApprovedFreeModel("baidu/ernie-5.5-flash-preview:free"), true);
-            assert.equal(isApprovedFreeModel("openai/gpt-4o"), false);
-            assert.equal(isApprovedFreeModel("anthropic/claude-3.5-sonnet"), false);
-            assert.equal(isApprovedFreeModel("someone/unknown-model:free"), false);
-            assert.ok(FREE_OPENROUTER_MODELS.every(m => m === "openrouter/free" || m.endsWith(":free")));
-          });
-          test("a paid model with a valid key is refused", () => {
-            const r = config({ AX_PROVIDER: "openrouter", OPENROUTER_API_KEY: KEY, AX_OPENROUTER_MODEL: "openai/gpt-4o" });
-            assert.equal(r.enabled, false); assert.equal(r.code, "paid_model_refused");
-            assert.equal(r.primary.model, null); assert.equal(r.primary.configured, false);
-            assert.match(r.error, /not on the free allowlist/);
-          });
-          test("a free model with a key enables the planner", () => {
-            const r = config({ AX_PROVIDER: "openrouter", OPENROUTER_API_KEY: KEY, AX_OPENROUTER_MODEL: "openrouter/free" });
-            assert.equal(r.enabled, true); assert.equal(r.code, null); assert.equal(r.primary.modelApproved, true);
-          });
-          test("a paid fallback refuses the whole chain", () => {
-            const r = resolveAxProviderConfig({ AX_ORCHESTRATOR_ENABLED: "true", AX_PROVIDER: "openai", AX_MODEL: "gpt-4o-mini", OPENROUTER_API_KEY: KEY, AX_OPENROUTER_MODEL: "openai/gpt-4o", AX_PROVIDER_FALLBACKS: "openrouter" });
-            assert.equal(r.enabled, false); assert.equal(r.code, "paid_model_refused");
-          });
-          test("no key reports provider_unconfigured", () => {
-            const r = config({ AX_PROVIDER: "openrouter", AX_OPENROUTER_MODEL: "openrouter/free" });
-            assert.equal(r.code, "provider_unconfigured");
-          });
-          test("the gate cannot enable a refused model", () => {
-            const r = resolveAxProviderConfig({ AX_ORCHESTRATOR_ENABLED: "false", AX_PROVIDER: "openrouter", OPENROUTER_API_KEY: KEY, AX_OPENROUTER_MODEL: "openai/gpt-4o" });
-            assert.equal(r.enabled, false); assert.equal(r.code, "paid_model_refused");
-          });
-          test("no config, summary or error contains the key", () => {
-            for (const env of [
-              { AX_PROVIDER: "openrouter", OPENROUTER_API_KEY: KEY, AX_OPENROUTER_MODEL: "openai/gpt-4o" },
-              { AX_PROVIDER: "openrouter", OPENROUTER_API_KEY: KEY, AX_OPENROUTER_MODEL: "openrouter/free" },
-              { AX_PROVIDER: "openrouter" }
-            ]) {
-              const r = config(env);
-              assert.equal(JSON.stringify(r).includes(KEY), false);
-              assert.equal(JSON.stringify(r.summary).includes(KEY), false);
-            }
-          });
-          TESTEOF
-          sed -i 's/^          //' tests/ax-zero-cost.test.mjs
-          node --test tests/ax-zero-cost.test.mjs 2>&1 | grep -E '^(✔|✖|ℹ (tests|pass|fail))'
+          echo "--- whitespace and conflict check"
+          git diff --check
+          echo "--- changed application file must be exactly one"
+          test "$(git diff --name-only -- ax-providers.mjs | wc -l)" = "1"
+          echo "--- each transformation present exactly once"
+          test "$(grep -c 'export const FREE_OPENROUTER_MODELS' ax-providers.mjs)" = "1"
+          test "$(grep -c 'export function isApprovedFreeModel' ax-providers.mjs)" = "1"
+          test "$(grep -c 'code: "paid_model_refused"' ax-providers.mjs)" = "1"
+          test "$(grep -c 'enumerable: false' ax-providers.mjs)" = "1"
+          test "$(grep -c 'const refusedModels = providers.filter' ax-providers.mjs)" = "1"
+          echo "--- no secret material in the change"
+          if git diff | grep -nE 'sk-or-v1-[A-Za-z0-9]{10,}|OPENROUTER_API_KEY=.+'; then echo "::error::secret-like material in the diff"; exit 1; fi
+          echo "--- diff shape"
+          git diff --numstat -- ax-providers.mjs
+          git diff --stat
 
-      - name: Run all provider suites on the applied tree
+      - name: Run the provider suites (Node exit code is the gate)
         run: |
-          set -euo pipefail
-          node --test tests/ax-zero-cost.test.mjs tests/ax-providers.test.mjs tests/ax-provider-resilience.test.mjs 2>&1 | tee /tmp/tests.txt | grep -E '^ℹ (tests|pass|fail)'
-          grep -q '^ℹ fail 0$' /tmp/tests.txt
+          set -uo pipefail
+          node --test tests/ax-zero-cost.test.mjs tests/ax-providers.test.mjs tests/ax-provider-resilience.test.mjs > /tmp/tests.txt 2>&1
+          rc=$?
+          echo "--- last 60 lines of node --test"
+          tail -60 /tmp/tests.txt
+          echo "node exit code: ${rc}"
+          {
+            echo "## Provider suites"
+            echo ''
+            echo '```'
+            tail -30 /tmp/tests.txt
+            echo '```'
+            echo "exit code: ${rc}"
+          } >> "$GITHUB_STEP_SUMMARY"
+          exit "${rc}"
+
+      - name: Run the related Ax suites (Node exit code is the gate)
+        run: |
+          set -uo pipefail
+          node --test tests/ax-command.test.mjs tests/ax-command-bridge.test.mjs tests/command-authorization.test.mjs tests/ax-opportunities.test.mjs > /tmp/ax.txt 2>&1
+          rc=$?
+          tail -40 /tmp/ax.txt
+          echo "node exit code: ${rc}"
+          {
+            echo "## Related Ax suites"
+            echo ''
+            echo '```'
+            tail -20 /tmp/ax.txt
+            echo '```'
+            echo "exit code: ${rc}"
+          } >> "$GITHUB_STEP_SUMMARY"
+          exit "${rc}"
 
       - name: Commit and push
         run: |
@@ -109,17 +102,22 @@ jobs:
           git config user.email "habitat-ci@users.noreply.github.com"
           git add ax-providers.mjs tests/ax-zero-cost.test.mjs
           git diff --cached --stat
-          git commit -m "ax: enforce a free-only OpenRouter model policy" -m "A :free model listed beside a paid model in a fallback array is still billed, so the provider accepts an explicit zero-price allowlist and refuses everything else; a refused model disables the whole chain. The API key is non-enumerable so serialized config cannot print it."
+          git commit -m "ax: enforce a free-only OpenRouter model policy" -m "A :free model listed beside a paid model in a fallback array is still billed, so the provider accepts an explicit zero-price allowlist and refuses everything else; a refused model disables the whole chain. The API key is made non-enumerable so serialized config cannot print it."
           git push origin HEAD:staging/integration
-          echo "NEW_COMMIT=$(git rev-parse HEAD)" >> "$GITHUB_ENV"
+          echo "PUSHED_SHA=$(git rev-parse HEAD)" | tee -a "$GITHUB_ENV"
 
-      - name: Verify the remote contents
+      - name: Read the committed file back from GitHub
         run: |
           set -euo pipefail
           git fetch origin staging/integration
-          echo "remote tip: $(git rev-parse origin/staging/integration)"
-          echo "this commit: ${NEW_COMMIT}"
-          test "$(git rev-parse origin/staging/integration)" = "${NEW_COMMIT}"
-          echo "FREE_OPENROUTER_MODELS: $(git show origin/staging/integration:ax-providers.mjs | grep -c FREE_OPENROUTER_MODELS)"
-          echo "paid_model_refused: $(git show origin/staging/integration:ax-providers.mjs | grep -c paid_model_refused)"
-          echo "enumerable false: $(git show origin/staging/integration:ax-providers.mjs | grep -c 'enumerable: false')"
+          echo "remote tip:       $(git rev-parse origin/staging/integration)"
+          echo "pushed commit:    ${PUSHED_SHA}"
+          test "$(git rev-parse origin/staging/integration)" = "${PUSHED_SHA}"
+          git show "origin/staging/integration:ax-providers.mjs" > /tmp/remote-providers.mjs
+          echo "local  sha256: $(sha256sum ax-providers.mjs | cut -d' ' -f1)"
+          echo "remote sha256: $(sha256sum /tmp/remote-providers.mjs | cut -d' ' -f1)"
+          test "$(sha256sum ax-providers.mjs | cut -d' ' -f1)" = "$(sha256sum /tmp/remote-providers.mjs | cut -d' ' -f1)"
+          echo "allowlist blocks: $(grep -c 'export const FREE_OPENROUTER_MODELS' /tmp/remote-providers.mjs)"
+          echo "paid gate blocks:  $(grep -c 'code: "paid_model_refused"' /tmp/remote-providers.mjs)"
+          echo "non-enumerable:    $(grep -c 'enumerable: false' /tmp/remote-providers.mjs)"
+          git show --stat --oneline "${PUSHED_SHA}" | head -12
