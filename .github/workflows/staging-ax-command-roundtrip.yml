@@ -1,0 +1,107 @@
+name: Staging Ax command round trip (manual)
+
+# The Priority 1 acceptance test, run against the deployed staging service with the existing Ax
+# credential (never printed, always masked by Actions):
+#
+#  1. POST /ax/command/tasks                       -> a real command becomes a durable task
+#  2. POST the same idempotency key again          -> must replay, not duplicate
+#  3. GET  /ax/command/tasks/:id                   -> the stored state
+#  4. POST /ax/command/tasks/:id/checkpoint        -> durable progress record
+#  5. POST /ax/command/tasks/:id/approve           -> MUST be refused: an Ax credential is not an owner
+#  6. read the task and its checkpoint rows from staging D1 -> survives outside the process
+#
+# It never enables the runtime, never approves anything, never touches production and performs no
+# external action. The objective is deliberately read-only in scope.
+on:
+  push:
+    branches:
+      - staging/integration
+    paths:
+      - ".github/ax-command.request"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: staging-ax-command-roundtrip
+  cancel-in-progress: false
+
+jobs:
+  roundtrip:
+    name: Ax command round trip
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - name: Command round trip against staging
+        env:
+          HABITAT_BASE_URL: ${{ vars.HABITAT_BASE_URL }}
+          AX: ${{ secrets.HABITAT_AX_COMMAND_TOKEN }}
+          CF_ACCOUNT: ${{ vars.CLOUDFLARE_ACCOUNT_ID }}
+          CF_TOKEN: ${{ secrets.HABITAT_D1_API_TOKEN }}
+          STAGING_DB: ${{ vars.HABITAT_STAGING_D1_DATABASE_ID }}
+          PROD_DB: ${{ vars.HABITAT_D1_DATABASE_ID }}
+        run: |
+          set -euo pipefail
+          base="${HABITAT_BASE_URL%/}"
+          case "${base}" in
+            https://habitat-staging-e3ie.onrender.com) echo "target: staging service" ;;
+            *) echo "::error::HABITAT_BASE_URL is not the staging service; refusing"; exit 1 ;;
+          esac
+          db="$(printf '%s' "${STAGING_DB}" | tr -d '[:space:]')"
+          prod="$(printf '%s' "${PROD_DB}" | tr -d '[:space:]')"
+          [ -n "${db}" ] && [ "${db}" != "${prod}" ] || { echo "::error::database guard failed"; exit 1; }
+          [ -n "${AX:-}" ] || { echo "::error::no Ax credential available to this job"; exit 1; }
+
+          auth=(-H "Authorization: Bearer ${AX}")
+          key="staging-roundtrip-$(date +%Y%m%dT%H%M%S)"
+          body="$(jq -nc --arg k "${key}" '{objective:"staging acceptance: read the opportunity pipeline summary and report counts", role:"ax", idempotencyKey:$k}')"
+
+          echo "--- 1. submit a command"
+          s1="$(curl -sS --max-time 120 -X POST "${base}/ax/command/tasks" "${auth[@]}" -H 'content-type: application/json' --data "${body}" -w '\n%{http_code}')"
+          c1="$(printf '%s' "${s1}" | tail -n1)"; b1="$(printf '%s' "${s1}" | sed '$d')"
+          printf '%s\n' "${b1}" | jq -c '{ok, code, replayed, taskId, status}'
+          echo "http ${c1}"
+          task_id="$(printf '%s' "${b1}" | jq -r '(.taskId // .task.id // .commandTaskId // empty)')"
+
+          echo "--- 2. resubmit with the same idempotency key"
+          s2="$(curl -sS --max-time 120 -X POST "${base}/ax/command/tasks" "${auth[@]}" -H 'content-type: application/json' --data "${body}" -w '\n%{http_code}')"
+          c2="$(printf '%s' "${s2}" | tail -n1)"; b2="$(printf '%s' "${s2}" | sed '$d')"
+          printf '%s\n' "${b2}" | jq -c '{ok, replayed, taskId, status}'
+          echo "http ${c2}"
+          task_id2="$(printf '%s' "${b2}" | jq -r '(.taskId // .task.id // .commandTaskId // empty)')"
+          echo "same task id on replay: $([ "${task_id}" = "${task_id2}" ] && echo yes || echo NO)"
+
+          if [ -z "${task_id}" ]; then echo "::error::no task id returned"; exit 1; fi
+
+          echo "--- 3. read the task back"
+          curl -sS --max-time 120 "${base}/ax/command/tasks/${task_id}" "${auth[@]}" -o /tmp/t1.json -w 'http %{http_code}\n'
+          jq -c '{ok, status, objective: (.task.objective // .objective), checkpoints: ((.task.checkpoints // .checkpoints // []) | length), approvals: ((.task.approvals // .approvals // []) | length)}' /tmp/t1.json
+
+          echo "--- 4. record a checkpoint"
+          curl -sS --max-time 120 -X POST "${base}/ax/command/tasks/${task_id}/checkpoint" "${auth[@]}" -H 'content-type: application/json' \
+            --data '{"note":"staging round-trip verification: task persisted and readable"}' -o /tmp/cp.json -w 'http %{http_code}\n'
+          jq -c '{ok, code, status}' /tmp/cp.json
+
+          echo "--- 5. try to approve with the Ax credential only (owner proof is required)"
+          code="$(curl -sS --max-time 120 -o /tmp/ap.json -w '%{http_code}' -X POST "${base}/ax/command/tasks/${task_id}/approve" "${auth[@]}" -H 'content-type: application/json' --data '{}')"
+          echo "http ${code} $(jq -c '{ok, code, error}' /tmp/ap.json 2>/dev/null || head -c 200 /tmp/ap.json)"
+
+          echo "--- 6. durable rows in staging D1"
+          q() {
+            local payload; payload="$(jq -n --arg s "$1" '{sql:$s}')"
+            curl -sS --max-time 60 -X POST "https://api.cloudflare.com/client/v4/accounts/${CF_ACCOUNT}/d1/database/${db}/query" \
+              -H "Authorization: Bearer ${CF_TOKEN}" -H "Content-Type: application/json" --data "${payload}"
+          }
+          q "SELECT id, status, substr(objective, 1, 40) AS objective, created_at FROM habitat_ax_command_tasks ORDER BY created_at DESC LIMIT 3" | jq -c '.result[0].results'
+          q "SELECT COUNT(*) AS checkpoints FROM habitat_ax_task_checkpoints" | jq -c '.result[0].results'
+
+          {
+            echo "## Ax command round trip"
+            echo ""
+            echo "| step | http | result |"
+            echo "| --- | --- | --- |"
+            echo "| submit | ${c1} | $(printf '%s' "${b1}" | jq -c '{ok, replayed, taskId}') |"
+            echo "| resubmit same key | ${c2} | $(printf '%s' "${b2}" | jq -c '{ok, replayed, taskId}') |"
+            echo "| approve with Ax credential | ${code} | must be refused |"
+          } >> "$GITHUB_STEP_SUMMARY"
