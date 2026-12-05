@@ -23,7 +23,7 @@ const SECRET = "owner-attestation-test-secret-0123456789";
 function queryFrom(db) {
   return async (sql, params = []) => {
     const statement = db.prepare(sql);
-    if (/^\s*select/i.test(sql)) return statement.all(...params);
+    if (/^\s*select/i.test(sql) || /\breturning\b/i.test(sql)) return statement.all(...params);
     return [{ changes: Number(statement.run(...params).changes || 0) }];
   };
 }
