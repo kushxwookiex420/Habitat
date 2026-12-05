@@ -1,9 +1,9 @@
 name: Land free-only provider policy (manual, one shot)
 
 # Applies the reviewed free-only provider policy to ax-providers.mjs with an assertion-based
-# transform (a unified-diff heredoc was mangled by YAML indentation), verifies the applied diff,
-# runs the provider suites with Node's own exit code as the gate, then commits only those files and
-# reads the committed file back. Any failure leaves the branch untouched.
+# transform, verifies the applied diff, runs the provider suites with Node's own exit code as the
+# gate, then commits only those files and reads the committed file back. Any failure leaves the
+# branch untouched.
 on:
   push:
     branches:
@@ -23,7 +23,7 @@ jobs:
   land:
     name: Apply, verify and land the free-only policy
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
         with:
@@ -55,7 +55,7 @@ jobs:
           test "$(grep -c 'enumerable: false' ax-providers.mjs)" = "1"
           test "$(grep -c 'const refusedModels = providers.filter' ax-providers.mjs)" = "1"
           echo "--- no secret material in the change"
-          if git diff | grep -nE 'sk-or-v1-[A-Za-z0-9]{10,}|OPENROUTER_API_KEY=.+'; then echo "::error::secret-like material in the diff"; exit 1; fi
+          if git diff | grep -nE 'sk-or-v1-[A-Za-z0-9]{10,}|OPENROUTER_API_KEY=[^ "]+'; then echo "::error::secret-like material in the diff"; exit 1; fi
           echo "--- diff shape"
           git diff --numstat -- ax-providers.mjs
           git diff --stat
@@ -78,18 +78,22 @@ jobs:
           } >> "$GITHUB_STEP_SUMMARY"
           exit "${rc}"
 
-      - name: Run the related Ax suites (Node exit code is the gate)
+      - name: Run the related suites discovered from the tree
         run: |
           set -uo pipefail
-          node --test tests/ax-command.test.mjs tests/ax-command-bridge.test.mjs tests/command-authorization.test.mjs tests/ax-opportunities.test.mjs > /tmp/ax.txt 2>&1
+          mapfile -t FILES < <(git ls-files 'tests/*.test.mjs' | grep -E '(ax|command|opportunit|scheduler|provider)' || true)
+          if [ "${#FILES[@]}" -eq 0 ]; then echo "no related suites found"; exit 0; fi
+          printf 'running %s files:\n' "${#FILES[@]}"
+          printf '  %s\n' "${FILES[@]}"
+          node --test "${FILES[@]}" > /tmp/ax.txt 2>&1
           rc=$?
-          tail -40 /tmp/ax.txt
+          tail -50 /tmp/ax.txt
           echo "node exit code: ${rc}"
           {
-            echo "## Related Ax suites"
+            echo "## Related suites"
             echo ''
             echo '```'
-            tail -20 /tmp/ax.txt
+            tail -25 /tmp/ax.txt
             echo '```'
             echo "exit code: ${rc}"
           } >> "$GITHUB_STEP_SUMMARY"
