@@ -11,7 +11,7 @@ function db() {
   database.exec(readFileSync(new URL("../migrations/" + CHATGPT_MIGRATION + ".sql", import.meta.url), "utf8"));
   const query = async (sql, params = []) => {
     const statement = database.prepare(sql);
-    if (/^\s*select/i.test(sql)) return statement.all(...params);
+    if (/^\s*select/i.test(sql) || /\breturning\b/i.test(sql)) return statement.all(...params);
     const info = statement.run(...params);
     return [{ changes: Number(info.changes || 0) }];
   };
@@ -37,11 +37,23 @@ test("a first submission claims the key; the same payload replays the same missi
   assert.equal(first.ok, true);
   assert.equal(first.replay, false);
   assert.equal(first.missionId, null);
-  await attachMission({ query, clientId: "chatgpt-staging", idempotencyKey: BODY.idempotencyKey, missionId: "msn_1" });
+  const attached = await attachMission({ query, clientId: "chatgpt-staging", idempotencyKey: BODY.idempotencyKey, missionId: "msn_1" });
+  assert.deepEqual(attached, { ok: true, attached: true });
+  const idempotentAttach = await attachMission({ query, clientId: "chatgpt-staging", idempotencyKey: BODY.idempotencyKey, missionId: "msn_1" });
+  assert.deepEqual(idempotentAttach, { ok: true, attached: false });
 
   const again = await reserveSubmission({ query, clientId: "chatgpt-staging", idempotencyKey: BODY.idempotencyKey, payloadHash: validateSubmission(BODY).payloadHash });
   assert.equal(again.replay, true);
   assert.equal(again.missionId, "msn_1");
+});
+
+test("attachment refuses to report success when a reservation points at another mission", async () => {
+  const { query } = db();
+  const payload = validateSubmission(BODY);
+  await reserveSubmission({ query, clientId: "chatgpt-staging", idempotencyKey: payload.idempotencyKey, payloadHash: payload.payloadHash });
+  assert.equal((await attachMission({ query, clientId: "chatgpt-staging", idempotencyKey: payload.idempotencyKey, missionId: "msn_1" })).ok, true);
+  const conflict = await attachMission({ query, clientId: "chatgpt-staging", idempotencyKey: payload.idempotencyKey, missionId: "msn_2" });
+  assert.deepEqual(conflict, { ok: false, code: "reservation_mission_mismatch" });
 });
 
 test("the same key with a different payload is a conflict, not a dedupe", async () => {
