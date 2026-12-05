@@ -1,0 +1,47 @@
+      - name: Run the related Ax suites (Node exit code is the gate)
+        run: |
+          set -uo pipefail
+          mapfile -t FILES < <(git ls-files 'tests/*.test.mjs' | grep -E '(ax|command|opportunit|scheduler|provider)' || true)
+          if [ "${#FILES[@]}" -eq 0 ]; then echo "no related suites found"; exit 0; fi
+          printf 'running %s files:\n' "${#FILES[@]}"
+          printf '  %s\n' "${FILES[@]}"
+          node --test "${FILES[@]}" > /tmp/ax.txt 2>&1
+          rc=$?
+          tail -40 /tmp/ax.txt
+          echo "node exit code: ${rc}"
+          {
+            echo "## Related Ax suites"
+            echo ''
+            echo '```'
+            tail -20 /tmp/ax.txt
+            echo '```'
+            echo "exit code: ${rc}"
+          } >> "$GITHUB_STEP_SUMMARY"
+          exit "${rc}"
+
+      - name: Commit and push
+        run: |
+          set -euo pipefail
+          git config user.name "habitat-ci"
+          git config user.email "habitat-ci@users.noreply.github.com"
+          git add ax-providers.mjs tests/ax-zero-cost.test.mjs
+          git diff --cached --stat
+          git commit -m "ax: enforce a free-only OpenRouter model policy" -m "A :free model listed beside a paid model in a fallback array is still billed, so the provider accepts an explicit zero-price allowlist and refuses everything else; a refused model disables the whole chain. The API key is made non-enumerable so serialized config cannot print it."
+          git push origin HEAD:staging/integration
+          echo "PUSHED_SHA=$(git rev-parse HEAD)" | tee -a "$GITHUB_ENV"
+
+      - name: Read the committed file back from GitHub
+        run: |
+          set -euo pipefail
+          git fetch origin staging/integration
+          echo "remote tip:       $(git rev-parse origin/staging/integration)"
+          echo "pushed commit:    ${PUSHED_SHA}"
+          test "$(git rev-parse origin/staging/integration)" = "${PUSHED_SHA}"
+          git show "origin/staging/integration:ax-providers.mjs" > /tmp/remote-providers.mjs
+          echo "local  sha256: $(sha256sum ax-providers.mjs | cut -d' ' -f1)"
+          echo "remote sha256: $(sha256sum /tmp/remote-providers.mjs | cut -d' ' -f1)"
+          test "$(sha256sum ax-providers.mjs | cut -d' ' -f1)" = "$(sha256sum /tmp/remote-providers.mjs | cut -d' ' -f1)"
+          echo "allowlist blocks: $(grep -c 'export const FREE_OPENROUTER_MODELS' /tmp/remote-providers.mjs)"
+          echo "paid gate blocks:  $(grep -c 'code: \"paid_model_refused\"' /tmp/remote-providers.mjs)"
+          echo "non-enumerable:    $(grep -c 'enumerable: false' /tmp/remote-providers.mjs)"
+          git show --stat --oneline "${PUSHED_SHA}" | head -12
