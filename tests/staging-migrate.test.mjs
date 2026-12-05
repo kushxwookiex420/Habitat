@@ -76,14 +76,14 @@ test("migration refuses a production id even when UUID casing differs", async ()
 test("missing 0024 prerequisites abort after read-only inspection and before bookmark or DDL", async () => {
   const sim = d1Sim({
     tables: [...P1_TABLES, "habitat_ax_gateway_clients", "habitat_ax_gateway_nonces"],
-    indexes: ["habitat_ax_gateway_clients_token"]
+    indexes: []
   });
   const before = [...sim.objects].sort();
   const report = await runStagingMigration({ env: env(), fetchImpl: sim.fetchImpl });
   assert.equal(report.ok, false);
   assert.equal(report.code, "preflight_schema_incomplete");
   assert.deepEqual(report.missing.tables, ["habitat_ax_missions"]);
-  assert.deepEqual(report.missing.indexes, []);
+  assert.deepEqual(report.missing.indexes, ["habitat_ax_gateway_clients_token"]);
   assert.equal(report.writesAttempted, false);
   assert.equal(sim.calls.length, 1, "only the read-only schema inspection runs");
   assert.match(sim.calls[0].sql, /^SELECT/);
@@ -195,5 +195,5 @@ test("an incomplete post-migration schema fails verification", async () => {
   const report = await runStagingMigration({ env: env(), fetchImpl, rootDir: process.cwd() });
   assert.ok(posts > 0);
   assert.equal(report.ok, false);
-  assert.equal(report.code, "p1_tables_missing", "the underlying verifier fails before readiness is claimed");
+  assert.equal(report.code, "readiness_schema_incomplete", "the post-migration readiness check catches missing migration objects");
 });
