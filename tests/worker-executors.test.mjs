@@ -38,6 +38,14 @@ test("the engineering worker reads real files and its digest is reproducible", a
   assert.equal(first.result.status, "completed");
   assert.ok(first.result.data.files > 10, "it really walked the tests directory");
   assert.deepEqual(first.result.evidence, second.evidence, "same inputs produce the same evidence");
+  // Regression: directory order is filesystem-defined, so the walk must sort before it counts or truncates.
+  // Three more identical runs must produce byte-identical evidence, not just two lucky ones.
+  let previous = second.evidence;
+  for (let run = 0; run < 3; run += 1) {
+    const next = await compute({ kind: "repo-analysis", dirs: ["tests"], taskId: "t1" });
+    assert.deepEqual(next.evidence, previous, "repeated identical runs keep the same evidence (run " + run + ")");
+    previous = next.evidence;
+  }
 });
 
 test("the engineering worker refuses a path outside the repository", async () => {
