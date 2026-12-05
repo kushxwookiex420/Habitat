@@ -64,12 +64,14 @@ export function validateSubmission(body) {
 export async function reserveSubmission({ query, clientId, idempotencyKey, payloadHash, now = () => new Date().toISOString() } = {}) {
   if (!clientId || !idempotencyKey || !payloadHash) return { ok: false, code: "reservation_arguments_required" };
   const at = now();
+  // RETURNING is important here: the production D1 row adapter returns rows, not DML metadata.
+  // A returned row is an unambiguous indication that this request inserted the claim.
   const inserted = await query(
     "INSERT INTO habitat_ax_chatgpt_submissions (client_id, idempotency_key, payload_hash, mission_id, created_at) " +
-    "VALUES (?, ?, ?, NULL, ?) ON CONFLICT (client_id, idempotency_key) DO NOTHING",
+    "VALUES (?, ?, ?, NULL, ?) ON CONFLICT (client_id, idempotency_key) DO NOTHING RETURNING client_id",
     [clientId, idempotencyKey, payloadHash, at]
   );
-  const changes = Number(Array.isArray(inserted) ? inserted[0]?.changes : inserted?.changes) || 0;
+  const claimed = Array.isArray(inserted) && inserted.length === 1;
   const rows = await query(
     "SELECT client_id, idempotency_key, payload_hash, mission_id FROM habitat_ax_chatgpt_submissions WHERE client_id = ? AND idempotency_key = ? LIMIT 1",
     [clientId, idempotencyKey]
@@ -77,17 +79,31 @@ export async function reserveSubmission({ query, clientId, idempotencyKey, paylo
   const row = rows?.[0];
   if (!row) return { ok: false, code: "reservation_unavailable" };
   if (row.payload_hash !== payloadHash) return { ok: false, code: "idempotency_conflict" };
-  if (row.mission_id) return { ok: true, replay: true, missionId: row.mission_id, claimed: changes === 1 };
-  return { ok: true, replay: false, missionId: null, claimed: changes === 1, resume: true };
+  if (row.mission_id) return { ok: true, replay: true, missionId: row.mission_id, claimed };
+  return { ok: true, replay: false, missionId: null, claimed, resume: !claimed };
 }
 
 export async function attachMission({ query, clientId, idempotencyKey, missionId } = {}) {
+  const expectedMissionId = String(missionId || "");
+  if (!expectedMissionId || !clientId || !idempotencyKey) {
+    return { ok: false, code: "reservation_attachment_arguments_required" };
+  }
   const updated = await query(
-    "UPDATE habitat_ax_chatgpt_submissions SET mission_id = ? WHERE client_id = ? AND idempotency_key = ? AND mission_id IS NULL",
-    [String(missionId || ""), clientId, idempotencyKey]
+    "UPDATE habitat_ax_chatgpt_submissions SET mission_id = ? WHERE client_id = ? AND idempotency_key = ? AND mission_id IS NULL RETURNING mission_id",
+    [expectedMissionId, clientId, idempotencyKey]
   );
-  const changes = Number(Array.isArray(updated) ? updated[0]?.changes : updated?.changes) || 0;
-  return { ok: true, attached: changes === 1 };
+  // D1's row adapter exposes RETURNING rows but intentionally strips DML metadata. Always read
+  // the reservation back: zero updated rows is valid only when it already points at this mission.
+  const rows = await query(
+    "SELECT mission_id FROM habitat_ax_chatgpt_submissions WHERE client_id = ? AND idempotency_key = ? LIMIT 1",
+    [clientId, idempotencyKey]
+  );
+  const row = rows?.[0];
+  if (!row) return { ok: false, code: "reservation_not_found" };
+  if (row.mission_id !== expectedMissionId) {
+    return { ok: false, code: "reservation_mission_mismatch" };
+  }
+  return { ok: true, attached: Array.isArray(updated) && updated.length === 1 };
 }
 
 /** The filtered document: only these four operations are advertised, whatever the gateway can do. */
