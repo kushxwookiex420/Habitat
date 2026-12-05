@@ -35,15 +35,6 @@ export const EXPECTED_TABLES = Object.freeze([
   // 0024 ChatGPT submission reservations
   "habitat_ax_chatgpt_submissions"
 ]);
-export const REQUIRED_PREMIGRATION_TABLES = Object.freeze([
-  "habitat_ax_gateway_clients",
-  "habitat_ax_gateway_nonces",
-  "habitat_ax_missions"
-]);
-export const REQUIRED_PREMIGRATION_INDEXES = Object.freeze([
-  "habitat_ax_gateway_clients_token"
-]);
-
 export const EXPECTED_INDEXES = Object.freeze([
   "habitat_ax_workers_specialty", "habitat_ax_worker_assignments_active_task",
   "habitat_ax_worker_assignments_agent", "habitat_ax_worker_results_task",
@@ -62,6 +53,16 @@ export const EXPECTED_INDEXES = Object.freeze([
   "habitat_ax_supervisor_incidents_severity",
   "habitat_ax_chatgpt_submissions_mission"
 ]);
+
+// The runner's postcondition requires the complete pre-existing AX schema plus the P1
+// finance tables. Verify every one before any write, excluding only the two objects
+// that migration 0024 itself creates.
+export const REQUIRED_PREMIGRATION_TABLES = Object.freeze(
+  EXPECTED_TABLES.filter((name) => name !== "habitat_ax_chatgpt_submissions")
+);
+export const REQUIRED_PREMIGRATION_INDEXES = Object.freeze(
+  EXPECTED_INDEXES.filter((name) => name !== "habitat_ax_chatgpt_submissions_mission")
+);
 
 function trimmed(value) {
   return String(value ?? "").trim();
@@ -139,7 +140,10 @@ export async function runStagingMigration({ env = process.env, fetchImpl = fetch
   }
   const existingTables = new Set(preflight.after.tables || []);
   const existingIndexes = new Set(preflight.after.indexes || []);
-  const missingTablesBeforeWrite = REQUIRED_PREMIGRATION_TABLES.filter((name) => !existingTables.has(name));
+  const missingTablesBeforeWrite = [...new Set([
+    ...REQUIRED_PREMIGRATION_TABLES.filter((name) => !existingTables.has(name)),
+    ...(preflight.after.missingP1Tables || [])
+  ])];
   const missingIndexesBeforeWrite = REQUIRED_PREMIGRATION_INDEXES.filter((name) => !existingIndexes.has(name));
   if (missingTablesBeforeWrite.length || missingIndexesBeforeWrite.length) {
     return {
