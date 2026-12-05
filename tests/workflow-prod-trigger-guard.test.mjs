@@ -51,14 +51,15 @@ test("every content POST carries the owner credential", () => {
   }
 });
 
-test("no workflow push-triggers production content work", () => {
+test("no push-triggered workflow writes to the content API", () => {
   const offenders = [];
   for (const name of readdirSync(WORKFLOW_DIR).filter(file => file.endsWith(".yml"))) {
     const text = read(name);
     if (!/^\s{2}push:/m.test(text)) continue;
-    if (!text.includes("/content/jobs")) continue;
-    if (!text.includes("onrender.com") && !text.includes("HABITAT_CONTENT_BASE_URL")) continue;
-    offenders.push(name);
+    // A push may never create jobs or drive stages; a read-only status probe that asserts the guard
+    // is allowed (habitat-live-smoke checks 401 without a credential).
+    const writes = text.match(/curl[^\n]*-X POST[^\n]*\/content\//g) || [];
+    if (writes.length) offenders.push(name);
   }
-  assert.deepEqual(offenders, [], "these workflows push-trigger content calls: " + offenders.join(", "));
+  assert.deepEqual(offenders, [], "these push-triggered workflows POST to the content API: " + offenders.join(", "));
 });
