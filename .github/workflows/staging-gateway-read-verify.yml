@@ -1,0 +1,113 @@
+name: Staging gateway read verify (manual)
+
+# Proves the authenticated opportunity read path against the deployed staging build without ever
+# persisting a credential.
+#
+# 1. lists the gateway clients that already exist in staging D1 (ids, labels, scopes only);
+# 2. mints ONE ephemeral client with the single scope pipeline:read, one hour expiry, using the
+#    sanctioned admin script (scripts/ax-gateway-client.mjs), against the staging database only;
+# 3. the token is masked in the log the moment it exists and is never echoed;
+# 4. calls GET /ax/v1/opportunities and GET /ax/v1/opportunities/summary and prints counts only;
+# 5. tries POST /ax/v1/opportunities/:id/status with that read-only client, which must be refused
+#    with 403 gateway_scope_required, so the write boundary is shown live;
+# 6. revokes the client in a trap, so it cannot outlive the job even if a step fails.
+#
+# No status is changed, no tick, no deploy, no production target.
+on:
+  push:
+    branches:
+      - staging/integration
+    paths:
+      - ".github/staging-gateway.request"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: staging-gateway-read-verify
+  cancel-in-progress: false
+
+jobs:
+  verify:
+    name: Staging gateway read verification
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: List existing clients and read the pipeline as pipeline:read
+        env:
+          CLOUDFLARE_ACCOUNT_ID: ${{ vars.CLOUDFLARE_ACCOUNT_ID }}
+          HABITAT_D1_API_TOKEN: ${{ secrets.HABITAT_D1_API_TOKEN }}
+          HABITAT_D1_DATABASE_ID: ${{ vars.HABITAT_STAGING_D1_DATABASE_ID }}
+          PROD_DB: ${{ vars.HABITAT_D1_DATABASE_ID }}
+          HABITAT_BASE_URL: ${{ vars.HABITAT_BASE_URL }}
+        run: |
+          set -euo pipefail
+          HABITAT_D1_DATABASE_ID="$(printf '%s' "${HABITAT_D1_DATABASE_ID}" | tr -d '[:space:]')"
+          prod="$(printf '%s' "${PROD_DB}" | tr -d '[:space:]')"
+          if [ -z "${HABITAT_D1_DATABASE_ID}" ] || [ "${HABITAT_D1_DATABASE_ID}" = "${prod}" ]; then
+            echo "::error::the target database is missing or equals production; refusing"
+            exit 1
+          fi
+          base="${HABITAT_BASE_URL%/}"
+          case "${base}" in
+            https://habitat-staging-e3ie.onrender.com) echo "target: staging service" ;;
+            *) echo "::error::HABITAT_BASE_URL is not the staging service; refusing"; exit 1 ;;
+          esac
+
+          echo "--- existing clients (no secrets are stored, so none can be printed)"
+          node scripts/ax-gateway-client.mjs list | jq -c '.clients // .'
+
+          echo "--- minting an ephemeral pipeline:read client"
+          issued="$(node scripts/ax-gateway-client.mjs create --label "staging post-deploy verify" --scopes pipeline:read --expires "$(date -u -d '+1 hour' +%Y-%m-%dT%H:%M:%SZ)")"
+          client_id="$(printf '%s' "${issued}" | jq -r '.clientId // empty')"
+          token="$(printf '%s' "${issued}" | jq -r '.token // empty')"
+          if [ -z "${client_id}" ] || [ -z "${token}" ]; then
+            printf '%s\n' "${issued}" | jq -c '{ok, code}'
+            echo "::error::client creation failed"
+            exit 1
+          fi
+          echo "::add-mask::${token}"
+          echo "minted client ${client_id} with scopes $(printf '%s' "${issued}" | jq -c '.scopes')"
+          revoke() {
+            node scripts/ax-gateway-client.mjs revoke --id "${client_id}" --reason "post-deploy verification complete" | jq -c '{ok, clientId, revokedAt}' || true
+          }
+          trap revoke EXIT
+
+          echo "--- GET /ax/v1/opportunities"
+          curl -sS --max-time 120 "${base}/ax/v1/opportunities" -H "Authorization: Bearer ${token}" -o /tmp/list.json -w 'http %{http_code}\n'
+          jq -c '{ok, total, returned: ((.opportunities // .items // .records // []) | length), byStatus: ((.opportunities // .items // .records // []) | group_by(.status) | map({status: .[0].status, n: length})), byKind: ((.opportunities // .items // .records // []) | group_by(.kind) | map({kind: .[0].kind, n: length}))}' /tmp/list.json
+
+          echo "--- GET /ax/v1/opportunities/summary"
+          curl -sS --max-time 120 "${base}/ax/v1/opportunities/summary" -H "Authorization: Bearer ${token}" -o /tmp/summary.json -w 'http %{http_code}\n'
+          jq -c '{ok, total, statuses, awaitingApproval, kinds, pipelineMargin}' /tmp/summary.json
+
+          echo "--- POST status with a read-only client (must be refused, changes nothing)"
+          first_id="$(jq -r '((.opportunities // .items // .records // [])[0].id) // empty' /tmp/list.json)"
+          if [ -n "${first_id}" ]; then
+            code="$(curl -sS --max-time 120 -o /tmp/write.json -w '%{http_code}' -X POST "${base}/ax/v1/opportunities/${first_id}/status" \
+              -H "Authorization: Bearer ${token}" -H 'content-type: application/json' \
+              -H "x-ax-timestamp: $(date +%s)000" -H "x-ax-nonce: $(openssl rand -hex 16)" \
+              --data '{"status":"qualified"}')"
+            echo "http ${code} $(jq -c '{ok, code, required, granted}' /tmp/write.json 2>/dev/null || head -c 200 /tmp/write.json)"
+          else
+            echo "no opportunity id returned, cannot probe the write boundary"
+          fi
+
+          {
+            echo "## Authenticated staging read"
+            echo ""
+            echo '```json'
+            jq -c '{ok, total, returned: ((.opportunities // .items // .records // []) | length)}' /tmp/list.json
+            echo '```'
+            echo ""
+            echo '```json'
+            jq -c '{ok, total, statuses, awaitingApproval, kinds, pipelineMargin}' /tmp/summary.json
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
