@@ -259,6 +259,9 @@ export function createWorkOrderStore({ query, now = () => new Date().toISOString
       const checkpoint = {
         at,
         phase: "created",
+        // The mission task this order advances, so a verified completion can be projected back without a
+        // second lookup table.
+        missionTaskId: clean(spec.missionTaskId, 40) || null,
         resume: "GET /ax/v1/work-orders/" + id,
         note: "Re-read the work order to resume; the checkpoint is the durable record, not a transcript."
       };
@@ -286,7 +289,7 @@ export function createWorkOrderStore({ query, now = () => new Date().toISOString
       return { ok: true, workOrder: await get(record.id) };
     },
 
-    async assign({ id, workerId, leaseId = null, by = "habitat" } = {}) {
+    async assign({ id, workerId, leaseId = null, by = "habitat", recovery = null } = {}) {
       const record = await get(id);
       if (!record) return { ok: false, code: "work_order_not_found" };
       const worker = clean(workerId, 120);
@@ -302,7 +305,7 @@ export function createWorkOrderStore({ query, now = () => new Date().toISOString
       await query(
         "UPDATE habitat_ax_work_orders SET worker_id = ?, lease_id = ?, status = ?, updated_at = ?, checkpoint_json = ? WHERE id = ?",
         [worker, clean(leaseId, 120) || null, status, at,
-          JSON.stringify({ ...record.checkpoint, phase: status, workerId: worker, at }), record.id]
+          JSON.stringify({ ...record.checkpoint, phase: status, workerId: worker, at, ...(recovery ? { recoveries: Number(recovery) } : {}) }), record.id]
       );
       await event(record.id, "assigned", by, { workerId: worker, leaseId: clean(leaseId, 120) || null });
       return { ok: true, workOrder: await get(record.id) };
