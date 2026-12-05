@@ -35,6 +35,15 @@ export const EXPECTED_TABLES = Object.freeze([
   // 0024 ChatGPT submission reservations
   "habitat_ax_chatgpt_submissions"
 ]);
+export const REQUIRED_PREMIGRATION_TABLES = Object.freeze([
+  "habitat_ax_gateway_clients",
+  "habitat_ax_gateway_nonces",
+  "habitat_ax_missions"
+]);
+export const REQUIRED_PREMIGRATION_INDEXES = Object.freeze([
+  "habitat_ax_gateway_clients_token"
+]);
+
 export const EXPECTED_INDEXES = Object.freeze([
   "habitat_ax_workers_specialty", "habitat_ax_worker_assignments_active_task",
   "habitat_ax_worker_assignments_agent", "habitat_ax_worker_results_task",
@@ -72,8 +81,8 @@ function validate(env) {
 }
 
 /** GET the current D1 Time Travel bookmark; this is the pre-migration restore point. */
-async function readBookmark({ accountId, databaseId, token, fetchImpl }) {
-  const endpoint = "https://api.cloudflare.com/client/v4/accounts/" + accountId + "/d1/database/" + databaseId + "/time_travel/bookmark";
+async function readBookmark({ accountId, databaseId, token, fetchImpl, timestamp }) {
+  const endpoint = "https://api.cloudflare.com/client/v4/accounts/" + accountId + "/d1/database/" + databaseId + "/time_travel/bookmark?timestamp=" + encodeURIComponent(timestamp);
   let response;
   try {
     response = await fetchImpl(endpoint, { method: "GET", headers: { authorization: "Bearer " + token } });
@@ -88,7 +97,7 @@ async function readBookmark({ accountId, databaseId, token, fetchImpl }) {
   }
   const bookmark = String(body?.result?.bookmark || "").trim();
   if (!bookmark) return { ok: false, code: "backup_unavailable", error: "Time Travel bookmark response had no bookmark." };
-  return { ok: true, bookmark };
+  return { ok: true };
 }
 
 export async function runStagingMigration({ env = process.env, fetchImpl = fetch, rootDir = process.cwd(), log = () => {} } = {}) {
@@ -115,14 +124,46 @@ export async function runStagingMigration({ env = process.env, fetchImpl = fetch
     };
   }
 
-  const backup = await readBookmark({ ...target, fetchImpl });
-  if (!backup.ok) {
-    return { ...backup, mode: "migrate", databaseId: target.databaseId, note: "Refused to migrate without a recoverable snapshot; nothing was written." };
+  // Read-only schema preflight must pass before taking a restore point or issuing any DDL.
+  // The D1 query API uses HTTP POST even for SELECT; this call is strictly read-only SQL.
+  const preflight = await runD1StagingVerification({ env, mode: "verify", fetchImpl, rootDir });
+  if (!preflight.after) {
+    return {
+      ok: false,
+      code: "preflight_unavailable",
+      error: preflight.error || "Could not inspect the staging schema.",
+      mode: "migrate",
+      databaseId: target.databaseId,
+      writesAttempted: false
+    };
   }
-  log("bookmark captured (restore point recorded; value redacted from logs)");
+  const existingTables = new Set(preflight.after.tables || []);
+  const existingIndexes = new Set(preflight.after.indexes || []);
+  const missingTablesBeforeWrite = REQUIRED_PREMIGRATION_TABLES.filter((name) => !existingTables.has(name));
+  const missingIndexesBeforeWrite = REQUIRED_PREMIGRATION_INDEXES.filter((name) => !existingIndexes.has(name));
+  if (missingTablesBeforeWrite.length || missingIndexesBeforeWrite.length) {
+    return {
+      ok: false,
+      code: "preflight_schema_incomplete",
+      mode: "migrate",
+      databaseId: target.databaseId,
+      missing: { tables: missingTablesBeforeWrite, indexes: missingIndexesBeforeWrite },
+      writesAttempted: false,
+      note: "Read-only preflight failed. No bookmark request or migration DDL was sent."
+    };
+  }
+
+  // Persist only the timestamp in the workflow evidence. Cloudflare documents deterministic
+  // timestamp-to-bookmark conversion and accepts timestamp directly for restore.
+  const recoveryTimestamp = new Date().toISOString();
+  const backup = await readBookmark({ ...target, fetchImpl, timestamp: recoveryTimestamp });
+  if (!backup.ok) {
+    return { ...backup, mode: "migrate", databaseId: target.databaseId, writesAttempted: false, note: "Refused to migrate without a resolvable Time Travel restore point; nothing was written." };
+  }
+  log("Time Travel restore point verified at " + recoveryTimestamp + " (timestamp only; bookmark withheld)");
 
   const report = await runD1StagingVerification({ env, mode: "migrate", fromMigration: from, fetchImpl, rootDir, log });
-  if (!report.ok) return { ...report, backup: { bookmark: backup.bookmark, takenAt: new Date().toISOString() } };
+  if (!report.ok) return { ...report, recovery: { timestamp: recoveryTimestamp } };
 
   const tables = new Set(report.after?.tables || []);
   const indexes = new Set(report.after?.indexes || []);
@@ -141,7 +182,11 @@ export async function runStagingMigration({ env = process.env, fetchImpl = fetch
     after: report.after,
     missingTables,
     missingIndexes,
-    backup: { bookmark: backup.bookmark, takenAt: new Date().toISOString(), restore: "POST /accounts/{account_id}/d1/database/{database_id}/time_travel/restore?bookmark=<bookmark>" },
+    recovery: {
+      timestamp: recoveryTimestamp,
+      restore: "POST /accounts/{account_id}/d1/database/{database_id}/time_travel/restore?timestamp=" + encodeURIComponent(recoveryTimestamp),
+      retention: "Cloudflare D1 Time Travel retention applies; execute restore within the account's retention window."
+    },
     note: "No token, header, encryption key or credential value appears in this report. Production was never targeted."
   };
 }
