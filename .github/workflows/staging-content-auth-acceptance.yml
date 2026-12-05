@@ -1,0 +1,46 @@
+name: Staging content auth acceptance
+
+# Read-only acceptance for the /content guard. It runs where the owner credential lives, so the
+# plaintext token is read from the secret and sent as a header only; it is never printed.
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - ".github/staging-content-auth.request"
+
+permissions:
+  contents: read
+
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Confirm the nonproduction target
+        env:
+          BASE: ${{ vars.HABITAT_CONTENT_BASE_URL }}
+        run: |
+          set -euo pipefail
+          test -n "$BASE" || { echo "HABITAT_CONTENT_BASE_URL is not configured"; exit 1; }
+          case "$BASE" in
+            *habitat-1-szzd*|*production*) echo "refusing to probe the production host"; exit 1 ;;
+          esac
+          echo "probing a staging target"
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Require the owner credential
+        env:
+          TOKEN: ${{ secrets.HABITAT_CONTENT_API_TOKEN }}
+        run: |
+          test -n "$TOKEN" || { echo "HABITAT_CONTENT_API_TOKEN is not configured"; exit 1; }
+
+      - name: Probe all content routes, the credential and the scheduler boundary
+        env:
+          HABITAT_CONTENT_BASE_URL: ${{ vars.HABITAT_CONTENT_BASE_URL }}
+          HABITAT_CONTENT_API_TOKEN: ${{ secrets.HABITAT_CONTENT_API_TOKEN }}
+        run: node scripts/staging-content-auth-probe.mjs
