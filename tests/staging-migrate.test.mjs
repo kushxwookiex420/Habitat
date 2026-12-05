@@ -17,7 +17,7 @@ const env = () => ({
   PRODUCTION_D1_DATABASE_ID: PRODUCTION
 });
 
-function d1Sim({ bookmarkStatus = 200, tables = P1_TABLES, indexes = [] } = {}) {
+function d1Sim({ bookmarkStatus = 200, tables = [...P1_TABLES, "habitat_ax_gateway_clients", "habitat_ax_gateway_nonces", "habitat_ax_missions"], indexes = ["habitat_ax_gateway_clients_token"] } = {}) {
   const objects = new Set([
     ...tables.map((name) => "table:" + name),
     ...indexes.map((name) => "index:" + name),
@@ -73,20 +73,41 @@ test("migration refuses a production id even when UUID casing differs", async ()
   assert.equal(sim.calls.length, 0);
 });
 
+test("missing 0024 prerequisites abort after read-only inspection and before bookmark or DDL", async () => {
+  const sim = d1Sim({
+    tables: [...P1_TABLES, "habitat_ax_gateway_clients", "habitat_ax_gateway_nonces"],
+    indexes: ["habitat_ax_gateway_clients_token"]
+  });
+  const before = [...sim.objects].sort();
+  const report = await runStagingMigration({ env: env(), fetchImpl: sim.fetchImpl });
+  assert.equal(report.ok, false);
+  assert.equal(report.code, "preflight_schema_incomplete");
+  assert.deepEqual(report.missing.tables, ["habitat_ax_missions"]);
+  assert.deepEqual(report.missing.indexes, []);
+  assert.equal(report.writesAttempted, false);
+  assert.equal(sim.calls.length, 1, "only the read-only schema inspection runs");
+  assert.match(sim.calls[0].sql, /^SELECT/);
+  assert.deepEqual([...sim.objects].sort(), before, "the database object set remains unchanged");
+  assert.equal(sim.calls.some((call) => call.method === "GET"), false, "no bookmark request follows a failed preflight");
+  assert.equal(sim.calls.some((call) => /CREATE (TABLE|INDEX)/i.test(call.sql || "")), false, "no migration DDL is sent");
+});
+
 test("no bookmark means no migration and no write", async () => {
   const sim = d1Sim({ bookmarkStatus: 500 });
   const report = await runStagingMigration({ env: env(), fetchImpl: sim.fetchImpl });
   assert.equal(report.ok, false);
   assert.equal(report.code, "backup_unavailable");
-  assert.equal(sim.calls.length, 1, "only the failed bookmark read");
-  assert.equal(sim.calls.some((call) => call.method === "POST"), false);
+  assert.equal(sim.calls.length, 2, "one read-only schema query and the failed bookmark read");
+  assert.match(sim.calls[0].sql, /^SELECT/);
+  assert.equal(sim.calls.some((call) => call.method === "POST" && /CREATE (TABLE|INDEX)/i.test(call.sql || "")), false);
 });
 
 test("a stored bookmark is returned and all numbered migrations are applied", async () => {
   const sim = d1Sim();
   const report = await runStagingMigration({ env: env(), fetchImpl: sim.fetchImpl, rootDir: process.cwd() });
   assert.equal(report.ok, true, JSON.stringify(report));
-  assert.equal(report.backup.bookmark, BOOKMARK);
+  assert.match(report.recovery.timestamp, /^\\d{4}-\\d{2}-\\d{2}T/);
+  assert.equal(JSON.stringify(report).includes(BOOKMARK), false, "bookmark values are never persisted in workflow evidence");
   assert.deepEqual(report.applied, migrationFiles(process.cwd()).filter((name) => Number(name.slice(0, 4)) >= Number(FROM_MIGRATION)));
   assert.ok(report.applied.every((name) => Number(name.slice(0, 4)) >= 10));
   assert.deepEqual(report.missingTables, []);
@@ -163,6 +184,8 @@ test("an incomplete post-migration schema fails verification", async () => {
   let posts = 0;
   const fetchImpl = async (url, options = {}) => {
     if ((options.method || "GET") !== "GET") {
+      const sql = JSON.parse(options.body).sql;
+      if (/^SELECT\\s/i.test(sql)) return original(url, options);
       posts += 1;
       // Apply nothing, but keep the response shape valid.
       return { ok: true, status: 200, json: async () => ({ success: true, result: [{ results: [] }] }) };
