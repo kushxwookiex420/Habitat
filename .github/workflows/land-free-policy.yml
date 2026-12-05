@@ -77,7 +77,7 @@ jobs:
           } >> "$GITHUB_STEP_SUMMARY"
           exit "${rc}"
 
-      - name: Broader subset (informational: this job has no repository secrets)
+      - name: Broader subset (informational, no repository secrets)
         run: |
           set -uo pipefail
           mapfile -t FILES < <(git ls-files 'tests/*.test.mjs' | grep -E '(ax|command|opportunit|scheduler|provider)' || true)
