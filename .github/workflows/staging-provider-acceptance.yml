@@ -1,12 +1,18 @@
 name: Staging provider acceptance
 
-# Configuration-only acceptance for the free-only Ax provider policy.
+# Configuration-only acceptance for the free-only Ax provider policy, plus a read-only authenticated
+# probe of the staging routes.
 #
-# Manual only, staging only. It resolves provider configuration from a synthetic environment and
-# never plans, never runs a worker and never sends a model-provider request; the runner wraps `fetch`
-# and the report proves zero outbound calls. No secret is required or referenced: a missing key is
-# exactly what the no-key check asserts. Production is unreachable from here by construction - the
-# job refuses any ref other than staging/integration, and nothing in it can change a Render setting.
+# Triggers are deliberately narrow:
+#   * workflow_dispatch (once this file is on the default branch);
+#   * a push to staging/integration that touches .github/staging-provider-acceptance.request.
+# GitHub only registers workflow_dispatch for files on the default branch, and this file must not go
+# to main, so the request file is the working trigger. Its CONTENT must be exactly `staging`; any
+# other value fails the job before a single check runs. Deleting the request file disables the path.
+#
+# Nothing here can deploy, publish or write: permissions are contents:read, every HTTP call in the
+# probe is a GET, and no provider request is ever made. The base URL is asserted to be the staging
+# host, so a mis-set repository variable fails closed instead of touching production.
 
 on:
   workflow_dispatch:
@@ -20,6 +26,14 @@ on:
         required: false
         default: "staging/integration"
         type: string
+  push:
+    branches:
+      - staging/integration
+    paths:
+      - ".github/staging-provider-acceptance.request"
+      - ".github/workflows/staging-provider-acceptance.yml"
+      - "scripts/staging-provider-acceptance.mjs"
+      - "scripts/staging-authenticated-probe.mjs"
 
 permissions:
   contents: read
@@ -30,23 +44,34 @@ concurrency:
 
 jobs:
   acceptance:
-    name: Free-only policy (configuration only, zero provider requests)
+    name: Free-only policy and read-only route probe
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 12
     steps:
       - name: Confirm the nonproduction target
         env:
-          CONFIRM: ${{ inputs.confirm_nonproduction }}
-          TARGET: ${{ inputs.target_ref }}
+          EVENT: ${{ github.event_name }}
+          CONFIRM_INPUT: ${{ inputs.confirm_nonproduction }}
+          TARGET: ${{ inputs.target_ref || 'staging/integration' }}
           REF: ${{ github.ref }}
         run: |
           set -euo pipefail
+          if [ "${EVENT}" = "push" ]; then
+            REQUEST_FILE=".github/staging-provider-acceptance.request"
+            if [ ! -f "${REQUEST_FILE}" ]; then
+              echo "::error::no acceptance request file; nothing ran"
+              exit 1
+            fi
+            CONFIRM="$(tr -d '[:space:]' < "${REQUEST_FILE}")"
+          else
+            CONFIRM="${CONFIRM_INPUT}"
+          fi
           if [ "${CONFIRM}" != "staging" ]; then
-            echo "::error::confirm_nonproduction must be exactly 'staging'; nothing ran"
+            echo "::error::confirmation must be exactly 'staging'; nothing ran"
             exit 1
           fi
           if [ "${TARGET}" != "staging/integration" ]; then
-            echo "::error::target_ref must be exactly staging/integration; nothing ran"
+            echo "::error::target must be exactly staging/integration; nothing ran"
             exit 1
           fi
           if [ "${REF}" != "refs/heads/staging/integration" ]; then
@@ -99,11 +124,31 @@ jobs:
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
 
-      - name: Upload the machine-readable report
+      - name: Read-only authenticated probe (GET only, no provider request)
+        env:
+          STAGING_BASE_URL: ${{ vars.HABITAT_BASE_URL }}
+          AX_TOKEN: ${{ secrets.HABITAT_AX_COMMAND_TOKEN }}
+        run: |
+          set -o pipefail
+          # A token is optional here: the probe records 401 as evidence of the auth boundary rather
+          # than failing, so a credential without gateway scopes is reported honestly. The step only
+          # fails when a route answers outside its expected status set (e.g. a 5xx on a read route).
+          node scripts/staging-authenticated-probe.mjs --json-out staging-authenticated-probe.json | tee probe.txt
+          node -e '
+            const r = require("./staging-authenticated-probe.json");
+            const lines = ["### Route probe", "", "| route | status | expected |", "| --- | --- | --- |"];
+            for (const route of r.routes) lines.push("| " + route.path + " | " + (route.status ?? "error") + " | " + (route.expected || []).join("/") + " |");
+            lines.push("", "token provided: " + r.tokenProvided + " · authorised: " + r.summary.authorised.length + " · 401: " + r.summary.unauthorised + " · failed: " + r.summary.failed);
+            require("fs").appendFileSync(process.env.GITHUB_STEP_SUMMARY, lines.join("\n") + "\n");
+          '
+
+      - name: Upload the machine-readable reports
         if: always()
         uses: actions/upload-artifact@v4
         with:
           name: staging-provider-acceptance
-          path: staging-provider-acceptance.json
+          path: |
+            staging-provider-acceptance.json
+            staging-authenticated-probe.json
           if-no-files-found: warn
           retention-days: 30
