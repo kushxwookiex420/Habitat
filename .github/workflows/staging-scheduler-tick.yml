@@ -29,31 +29,32 @@ concurrency:
 
 jobs:
   tick:
+    # No colon-space in a step name: that is what broke the previous version and stopped the run at
+    # startup, before any job existed.
     name: One manual staging scheduler tick
     runs-on: ubuntu-latest
     timeout-minutes: 6
     steps:
       - uses: actions/checkout@v4
 
-      - name: Gate: staging base URL, exact confirmation, token present
+      - name: Confirm the target and that the token exists
         env:
           INPUT_CONFIRM: ${{ inputs.confirm || '' }}
-          REQUEST_FILE: .github/staging-tick.request
           HABITAT_BASE_URL: ${{ vars.HABITAT_BASE_URL }}
           AX_SCHEDULER_TOKEN: ${{ secrets.AX_SCHEDULER_TOKEN }}
         run: |
           set -euo pipefail
           confirm="${INPUT_CONFIRM}"
-          if [ -f "${REQUEST_FILE}" ]; then
-            confirm="$(tr -d '[:space:]' < "${REQUEST_FILE}")"
+          if [ -f .github/staging-tick.request ]; then
+            confirm="$(tr -d '[:space:]' < .github/staging-tick.request)"
           fi
+          echo "confirmation=${confirm}"
           if [ "${confirm}" != "tick" ]; then
-            echo "::error::confirmation must be exactly 'tick'; nothing was sent"
+            echo "::error::confirmation must be exactly tick; nothing was sent"
             exit 1
           fi
-          base="${HABITAT_BASE_URL%/}"
-          case "${base}" in
-            https://habitat-staging-e3ie.onrender.com) echo "target: staging service" ;;
+          case "${HABITAT_BASE_URL%/}" in
+            https://habitat-staging-e3ie.onrender.com) echo "target is the staging service" ;;
             *) echo "::error::HABITAT_BASE_URL is not the staging service; refusing"; exit 1 ;;
           esac
           if [ -z "${AX_SCHEDULER_TOKEN:-}" ]; then
@@ -62,7 +63,7 @@ jobs:
           fi
           echo "gate passed"
 
-      - name: One scheduler tick
+      - name: Run one scheduler tick
         env:
           HABITAT_BASE_URL: ${{ vars.HABITAT_BASE_URL }}
           AX_SCHEDULER_TOKEN: ${{ secrets.AX_SCHEDULER_TOKEN }}
@@ -76,29 +77,25 @@ jobs:
           printf '%s\n' "${response}" | jq .
           printf '%s\n' "${response}" | jq -e '.ok == true' > /dev/null
           {
-            echo "## Staging scheduler tick: PASS"
+            echo "## Staging scheduler tick PASS"
             echo ""
             echo '```json'
             printf '%s\n' "${response}" | jq .
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
 
-      - name: Duplicate protection probe (two simultaneous ticks)
+      - name: Probe duplicate protection with two simultaneous ticks
         env:
           HABITAT_BASE_URL: ${{ vars.HABITAT_BASE_URL }}
           AX_SCHEDULER_TOKEN: ${{ secrets.AX_SCHEDULER_TOKEN }}
         run: |
           set -euo pipefail
           base="${HABITAT_BASE_URL%/}"
-          hit() {
-            curl -sS --max-time 120 -o "/tmp/$1.json" -w '%{http_code}' \
-              -X POST "${base}/ax/command/scheduler/tick" \
-              -H "X-Scheduler-Token: ${AX_SCHEDULER_TOKEN}" \
-              -H "Content-Type: application/json" \
-              --data "{\"trigger\":\"$1\"}"
-          }
-          hit a > /tmp/a.code & hit b > /tmp/b.code & wait
-          a_code="$(cat /tmp/a.code)"; b_code="$(cat /tmp/b.code)"
+          curl -sS --max-time 120 -o /tmp/a.json -w '%{http_code}' -X POST "${base}/ax/command/scheduler/tick" -H "X-Scheduler-Token: ${AX_SCHEDULER_TOKEN}" -H "Content-Type: application/json" --data '{"trigger":"probe-a"}' > /tmp/a.code &
+          curl -sS --max-time 120 -o /tmp/b.json -w '%{http_code}' -X POST "${base}/ax/command/scheduler/tick" -H "X-Scheduler-Token: ${AX_SCHEDULER_TOKEN}" -H "Content-Type: application/json" --data '{"trigger":"probe-b"}' > /tmp/b.code &
+          wait
+          a_code="$(cat /tmp/a.code)"
+          b_code="$(cat /tmp/b.code)"
           a_ok="$(jq -r '.ok // empty' /tmp/a.json 2>/dev/null || true)"
           b_ok="$(jq -r '.ok // empty' /tmp/b.json 2>/dev/null || true)"
           {
@@ -112,7 +109,7 @@ jobs:
             if [ "${a_code}" = "409" ] || [ "${b_code}" = "409" ]; then
               echo "Result: one tick was refused with 409 tick_overlap, so the lease serialised them."
             else
-              echo "Result: both ticks were accepted; they did not overlap in time, so this probe proves nothing about the lease. Re-run to catch a real overlap."
+              echo "Result: both ticks were accepted, so they did not overlap in time and this probe proves nothing about the lease."
             fi
           } >> "$GITHUB_STEP_SUMMARY"
           echo "a=${a_code}/${a_ok} b=${b_code}/${b_ok}"
