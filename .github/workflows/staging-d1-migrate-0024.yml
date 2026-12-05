@@ -50,7 +50,7 @@ jobs:
             echo "::error::production database id is missing or malformed; refusing"
             exit 1
           fi
-          if [[ "$target" == "$production" ]]; then
+          if [[ "${target,,}" == "${production,,}" ]]; then
             echo "::error::staging target equals production; refusing"
             exit 1
           fi
