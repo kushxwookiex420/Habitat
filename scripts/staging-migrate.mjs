@@ -13,7 +13,7 @@
 
 import path from "node:path";
 import { pathToFileURL } from "node:url";
-import { runD1StagingVerification } from "./d1-staging-verify.mjs";
+import { migrationFiles, runD1StagingVerification } from "./d1-staging-verify.mjs";
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const ACCOUNT_ID = /^[0-9a-f]{32}$/i;
@@ -92,13 +92,33 @@ export async function runStagingMigration({ env = process.env, fetchImpl = fetch
   const target = validate(env);
   if (!target.ok) return { ...target, mode: "migrate" };
 
+  // An explicit scope keeps a targeted apply from ever reaching a migration the operator did not
+  // authorise: the file list is resolved and checked before the bookmark and before any SQL is sent.
+  const from = trimmed(env.STAGING_MIGRATE_FROM) || FROM_MIGRATION;
+  if (!/^\d{4}$/.test(from)) {
+    return { ok: false, code: "invalid_migration_scope", error: "STAGING_MIGRATE_FROM must be a four-digit migration prefix.", mode: "migrate" };
+  }
+  const expected = trimmed(env.STAGING_MIGRATE_EXPECT)
+    ? trimmed(env.STAGING_MIGRATE_EXPECT).split(",").map((name) => name.trim()).filter(Boolean)
+    : null;
+  const scoped = migrationFiles(rootDir).filter((name) => Number(name.slice(0, 4)) >= Number(from));
+  if (expected && (scoped.length !== expected.length || scoped.some((name, index) => name !== expected[index]))) {
+    return {
+      ok: false,
+      code: "scope_violation",
+      error: "the scoped list is " + (scoped.join(",") || "empty") + ", not the authorised " + expected.join(",") + "; nothing was written.",
+      mode: "migrate",
+      databaseId: target.databaseId
+    };
+  }
+
   const backup = await readBookmark({ ...target, fetchImpl });
   if (!backup.ok) {
     return { ...backup, mode: "migrate", databaseId: target.databaseId, note: "Refused to migrate without a recoverable snapshot; nothing was written." };
   }
   log("bookmark captured (restore point recorded; value redacted from logs)");
 
-  const report = await runD1StagingVerification({ env, mode: "migrate", fromMigration: FROM_MIGRATION, fetchImpl, rootDir, log });
+  const report = await runD1StagingVerification({ env, mode: "migrate", fromMigration: from, fetchImpl, rootDir, log });
   if (!report.ok) return { ...report, backup: { bookmark: backup.bookmark, takenAt: new Date().toISOString() } };
 
   const tables = new Set(report.after?.tables || []);
@@ -112,7 +132,7 @@ export async function runStagingMigration({ env = process.env, fetchImpl = fetch
     mode: "migrate",
     databaseId: target.databaseId,
     productionIdDiffers: true,
-    fromMigration: FROM_MIGRATION,
+    fromMigration: from,
     applied: report.applied,
     before: report.before,
     after: report.after,
