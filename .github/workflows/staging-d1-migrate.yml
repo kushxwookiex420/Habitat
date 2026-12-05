@@ -1,0 +1,109 @@
+name: Staging D1 migrate (manual)
+
+# Manual-only. Applies migrations to the NON-PRODUCTION D1 database by calling the reviewed
+# scripts/staging-migrate.mjs, which enforces: valid target -> staging != production -> Time Travel
+# bookmark -> idempotent apply -> table/index verification. Nothing here deploys or touches the
+# application, and there is no schedule or push trigger.
+#
+# Secrets reach the runner only through the existing repository variables/secret below. The token is
+# never echoed; the Time Travel bookmark is redacted from the printed report because this repository
+# is public and Actions logs are public. Retrieve the bookmark privately in Cloudflare D1 -> Time
+# Travel if a restore point is needed.
+
+on:
+  workflow_dispatch:
+    inputs:
+      confirm:
+        description: "Type nonprod to confirm the target is not production"
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: staging-d1-migrate
+  cancel-in-progress: false
+
+jobs:
+  migrate:
+    name: Guarded staging D1 migration
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Confirm non-production intent
+        env:
+          CONFIRM: ${{ inputs.confirm }}
+        run: |
+          set -euo pipefail
+          if [ "${CONFIRM}" != "nonprod" ]; then
+            echo "::error::confirm must be exactly 'nonprod'; nothing was sent"
+            exit 1
+          fi
+          echo "confirmed: non-production target"
+
+      - name: Check out the reviewed staging commit
+        uses: actions/checkout@v4
+        with:
+          ref: d1cd81d6845c4939c32dedfef52a7592da5a2e85
+          persist-credentials: false
+
+      - name: Verify the pinned tree contains the migrations
+        run: |
+          set -euo pipefail
+          test -f scripts/staging-migrate.mjs
+          test -f scripts/d1-staging-verify.mjs
+          test -f migrations/0020_ax_browser.sql
+          test -f migrations/0021_ax_cockpit.sql
+          echo "pinned commit and migrations present"
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Apply guarded staging migration
+        env:
+          CLOUDFLARE_ACCOUNT_ID: ${{ vars.CLOUDFLARE_ACCOUNT_ID }}
+          HABITAT_D1_API_TOKEN: ${{ secrets.HABITAT_D1_API_TOKEN }}
+          STAGING_D1_DATABASE_ID: ${{ vars.HABITAT_STAGING_D1_DATABASE_ID }}
+          PRODUCTION_D1_DATABASE_ID: ${{ vars.HABITAT_D1_DATABASE_ID }}
+        run: |
+          set -euo pipefail
+          # The repository variable carries stray whitespace; normalise before the guard sees it.
+          export STAGING_D1_DATABASE_ID="$(printf '%s' "${STAGING_D1_DATABASE_ID}" | tr -d '[:space:]')"
+          export PRODUCTION_D1_DATABASE_ID="$(printf '%s' "${PRODUCTION_D1_DATABASE_ID}" | tr -d '[:space:]')"
+          if [ -z "${STAGING_D1_DATABASE_ID}" ] || [ -z "${PRODUCTION_D1_DATABASE_ID}" ]; then
+            echo "::error::staging or production database id variable is empty; refusing"
+            exit 1
+          fi
+          if [ "${STAGING_D1_DATABASE_ID}" = "${PRODUCTION_D1_DATABASE_ID}" ]; then
+            echo "::error::target equals production; nothing was sent"
+            exit 1
+          fi
+          report="$(mktemp)"
+          status=0
+          node scripts/staging-migrate.mjs > "${report}" || status=$?
+          node - "${report}" <<'NODE'
+          const fs = require("fs");
+          let report;
+          try {
+            report = JSON.parse(fs.readFileSync(process.argv[2], "utf8"));
+          } catch {
+            console.error("MIGRATION_REPORT_UNREADABLE");
+            process.exit(2);
+          }
+          // Public repository: never print the restore bookmark, and shorten UUIDs to identifiers.
+          if (report.backup && report.backup.bookmark) {
+            report.backup.bookmark = "captured (redacted; see Cloudflare D1 -> Time Travel)";
+          }
+          const mask = (value) => typeof value === "string"
+            ? value.replace(/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/gi, (id) => id.slice(0, 8) + "…")
+            : value;
+          report.databaseId = mask(report.databaseId);
+          console.log(JSON.stringify(report, null, 2));
+          process.exit(report.ok === true ? 0 : 1);
+          NODE
+          redacted=$?
+          rm -f "${report}"
+          if [ "${status}" -ne 0 ]; then exit "${status}"; fi
+          exit "${redacted}"
