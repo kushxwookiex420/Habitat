@@ -63,6 +63,16 @@ test("migration refuses before any request when the target is production", async
   assert.equal(sim.calls.length, 0);
 });
 
+test("migration refuses a production id even when UUID casing differs", async () => {
+  const sim = d1Sim();
+  const report = await runStagingMigration({
+    env: { ...env(), STAGING_D1_DATABASE_ID: PRODUCTION.toUpperCase() },
+    fetchImpl: sim.fetchImpl
+  });
+  assert.equal(report.code, "staging_is_production");
+  assert.equal(sim.calls.length, 0);
+});
+
 test("no bookmark means no migration and no write", async () => {
   const sim = d1Sim({ bookmarkStatus: 500 });
   const report = await runStagingMigration({ env: env(), fetchImpl: sim.fetchImpl });
@@ -105,6 +115,23 @@ test("an explicit scope applies only the authorised files", async () => {
   assert.deepEqual(report.applied, ["0020_ax_browser.sql", "0021_ax_cockpit.sql", "0022_ax_opportunities.sql", "0023_ax_work_orders.sql", "0024_chatgpt_submissions.sql"]);
   const ddl = sim.calls.filter((call) => call.method === "POST" && /CREATE (TABLE|INDEX)/i.test(call.sql || ""));
   assert.equal(ddl.length, 5, "one statement batch per scoped migration file, nothing else");
+  assert.deepEqual(report.missingTables, []);
+  assert.deepEqual(report.missingIndexes, []);
+});
+
+test("an exact 0024-only scope never includes earlier migrations", async () => {
+  const sim = d1Sim({ tables: [...P1_TABLES, ...EXPECTED_TABLES], indexes: EXPECTED_INDEXES });
+  const report = await runStagingMigration({
+    env: {
+      ...env(),
+      STAGING_MIGRATE_FROM: "0024",
+      STAGING_MIGRATE_EXPECT: "0024_chatgpt_submissions.sql"
+    },
+    fetchImpl: sim.fetchImpl,
+    rootDir: process.cwd()
+  });
+  assert.equal(report.ok, true, JSON.stringify(report));
+  assert.deepEqual(report.applied, ["0024_chatgpt_submissions.sql"]);
   assert.deepEqual(report.missingTables, []);
   assert.deepEqual(report.missingIndexes, []);
 });
