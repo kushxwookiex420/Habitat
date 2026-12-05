@@ -23,7 +23,7 @@ jobs:
   land:
     name: Apply, verify and land the free-only policy
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@v4
         with:
@@ -63,8 +63,8 @@ jobs:
       - name: Run the provider suites (Node exit code is the gate)
         run: |
           set -uo pipefail
-          node --test tests/ax-zero-cost.test.mjs tests/ax-providers.test.mjs tests/ax-provider-resilience.test.mjs > /tmp/tests.txt 2>&1
-          rc=$?
+          rc=0
+          node --test tests/ax-zero-cost.test.mjs tests/ax-providers.test.mjs tests/ax-provider-resilience.test.mjs > /tmp/tests.txt 2>&1 || rc=$?
           echo "--- last 60 lines of node --test"
           tail -60 /tmp/tests.txt
           echo "node exit code: ${rc}"
@@ -83,11 +83,11 @@ jobs:
           set -uo pipefail
           mapfile -t FILES < <(git ls-files 'tests/*.test.mjs' | grep -E '(ax|command|opportunit|scheduler|provider)' || true)
           if [ "${#FILES[@]}" -eq 0 ]; then echo "no related suites found"; exit 0; fi
-          printf 'running %s files:\n' "${#FILES[@]}"
-          printf '  %s\n' "${FILES[@]}"
-          node --test "${FILES[@]}" > /tmp/ax.txt 2>&1
-          rc=$?
-          tail -50 /tmp/ax.txt
+          printf 'running %s files\n' "${#FILES[@]}"
+          rc=0
+          node --test "${FILES[@]}" > /tmp/ax.txt 2>&1 || rc=$?
+          echo "--- last 60 lines of related suites"
+          tail -60 /tmp/ax.txt
           echo "node exit code: ${rc}"
           {
             echo "## Related suites"
