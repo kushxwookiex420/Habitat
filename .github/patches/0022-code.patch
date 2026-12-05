@@ -1,0 +1,272 @@
+diff --git a/.github/workflows/staging-d1-0020-0021.yml b/.github/workflows/staging-d1-0020-0021.yml
+index c17073c..3bd2442 100644
+--- a/.github/workflows/staging-d1-0020-0021.yml
++++ b/.github/workflows/staging-d1-0020-0021.yml
+@@ -96,8 +96,8 @@ jobs:
+           HABITAT_D1_API_TOKEN: ${{ secrets.HABITAT_D1_API_TOKEN }}
+           STAGING_D1_DATABASE_ID: ${{ vars.HABITAT_STAGING_D1_DATABASE_ID }}
+           PRODUCTION_D1_DATABASE_ID: ${{ vars.HABITAT_D1_DATABASE_ID }}
+-          STAGING_MIGRATE_FROM: "0020"
+-          STAGING_MIGRATE_EXPECT: "0020_ax_browser.sql,0021_ax_cockpit.sql"
++          STAGING_MIGRATE_FROM: "0022"
++          STAGING_MIGRATE_EXPECT: "0022_ax_opportunities.sql"
+         run: |
+           set -euo pipefail
+           # The repository variable carries stray whitespace; normalise before the guard sees it.
+@@ -154,3 +154,19 @@ jobs:
+           export STAGING_D1_DATABASE_ID="$(printf '%s' "${STAGING_D1_DATABASE_ID}" | tr -d '[:space:]')"
+           export PRODUCTION_D1_DATABASE_ID="$(printf '%s' "${PRODUCTION_D1_DATABASE_ID}" | tr -d '[:space:]')"
+           node scripts/d1-staging-verify.mjs --mode verify
++
++      # Live proof: real rows written to and read back from the NON-PRODUCTION database, through a
++      # freshly built repository instance (what a restart does). It spends nothing, contacts nobody and
++      # labels everything it writes as a synthetic proof record.
++      - name: Live pipeline proof against staging D1
++        if: env.SKIP != '1'
++        env:
++          CLOUDFLARE_ACCOUNT_ID: ${{ vars.CLOUDFLARE_ACCOUNT_ID }}
++          HABITAT_D1_API_TOKEN: ${{ secrets.HABITAT_D1_API_TOKEN }}
++          STAGING_D1_DATABASE_ID: ${{ vars.HABITAT_STAGING_D1_DATABASE_ID }}
++          PRODUCTION_D1_DATABASE_ID: ${{ vars.HABITAT_D1_DATABASE_ID }}
++        run: |
++          set -euo pipefail
++          export STAGING_D1_DATABASE_ID="$(printf '%s' "${STAGING_D1_DATABASE_ID}" | tr -d '[:space:]')"
++          export PRODUCTION_D1_DATABASE_ID="$(printf '%s' "${PRODUCTION_D1_DATABASE_ID}" | tr -d '[:space:]')"
++          node scripts/staging-pipeline-proof.mjs
+diff --git a/ax-gateway.mjs b/ax-gateway.mjs
+index 18ddbe2..90ecd13 100644
+--- a/ax-gateway.mjs
++++ b/ax-gateway.mjs
+@@ -41,7 +41,10 @@ export const GATEWAY_SCOPES = Object.freeze([
+   "browser:action",
+   "cockpit:read",
+   "cockpit:write",
+-  "cockpit:operate"
++  "cockpit:operate",
++  "pipeline:read",
++  "pipeline:write",
++  "pipeline:approve"
+ ]);
+ 
+ export const SCOPE_DESCRIPTIONS = Object.freeze({
+@@ -61,7 +64,10 @@ export const SCOPE_DESCRIPTIONS = Object.freeze({
+   "browser:action": "Approve one parked consequential browser action. Requires a signed owner attestation for that exact action.",
+   "cockpit:read": "Read the cockpit: AI consultations, durable work-session context and supervision incidents.",
+   "cockpit:write": "Submit a consultation, write a checkpoint, decision or fact to the working session. Never executes a consequential action.",
+-  "cockpit:operate": "Run a supervision scan or activate the emergency stop. Requires an owner-held token; the stop halts supervision and new consultations, it does not kill the process."
++  "cockpit:operate": "Run a supervision scan or activate the emergency stop. Requires an owner-held token; the stop halts supervision and new consultations, it does not kill the process.",
++  "pipeline:read": "Read the opportunity pipeline: prospects and products with their evidence, economics and status.",
++  "pipeline:write": "Record research and move an opportunity along the non-owner edges of the pipeline. Cannot approve, contact or close.",
++  "pipeline:approve": "Owner-only: approve an opportunity, mark it contacted or close it won/lost. Without this scope a request is attributed to `ax`, so a claimed owner actor cannot self-approve."
+ });
+ 
+ const NONCE_WINDOW_MS = 5 * 60 * 1000;
+@@ -150,6 +156,8 @@ export function registerAxGateway(app, {
+   // The cockpit bundle: consult provider, durable sessions and supervision. Absent means every
+   // cockpit route answers 503; nothing here starts on its own.
+   cockpit = null,
++  // Durable opportunity pipeline. Absent means every pipeline route answers 503.
++  pipeline = null,
+   ownerVerifier = null,
+   rateLimit = { windowMs: 60_000, max: 60 },
+   now = () => Date.now(),
+@@ -1069,6 +1077,74 @@ export function registerAxGateway(app, {
+     return false;
+   };
+ 
++  // ── Opportunity pipeline ──────────────────────────────────────────────────────────────────────
++  // Durable revenue research: evidence, recomputed economics and the approval a record still needs.
++  // No route here contacts a customer, purchases anything or publishes.
++  const pipelineResult = (res, req, result, success = 200, outcome = "opportunity") => {
++    if (!result || result.ok === false) {
++      const detail = result || {};
++      return fail(res, req, detail.status || 503, detail.code || "opportunity_unavailable", detail.detail || {});
++    }
++    const { ok: _ok, ...body } = result;
++    return ok(res, req, body, success, outcome);
++  };
++  const pipelineReady = (res, req) => {
++    if (pipeline) return true;
++    fail(res, req, 503, "pipeline_not_configured");
++    return false;
++  };
++  // Attribution is decided by the token, not by the body: only a token holding pipeline:approve may
++  // act as the owner, so naming yourself "owner" in the payload cannot approve anything.
++  const pipelineActor = req => {
++    const requested = String(req.body?.actor || "").trim();
++    if (req.axClient?.scopes?.includes("pipeline:approve")) return requested || "owner:gateway";
++    return requested && !requested.startsWith("owner") ? requested : "ax";
++  };
++
++  route("get", "/ax/v1/opportunities", "pipeline:read", async (req, res) => {
++    if (!pipelineReady(res, req)) return;
++    return pipelineResult(res, req, await pipeline.list({
++      status: req.query.status ? String(req.query.status) : null,
++      kind: req.query.kind ? String(req.query.kind) : null,
++      limit: Math.min(200, Number(req.query.limit) || 50)
++    }));
++  });
++
++  route("get", "/ax/v1/opportunities/summary", "pipeline:read", async (req, res) => {
++    if (!pipelineReady(res, req)) return;
++    return pipelineResult(res, req, await pipeline.summary());
++  });
++
++  route("post", "/ax/v1/opportunities", "pipeline:write", async (req, res) => {
++    if (!pipelineReady(res, req)) return;
++    return pipelineResult(res, req, await pipeline.create({
++      kind: req.body?.kind,
++      title: req.body?.title,
++      source: req.body?.source,
++      sourceUrl: req.body?.sourceUrl || null,
++      evidence: req.body?.evidence || [],
++      economics: req.body?.economics || {},
++      confidence: req.body?.confidence ?? null,
++      nextAction: req.body?.nextAction || null,
++      approvalRequired: req.body?.approvalRequired ?? true,
++      dedupeKey: req.body?.dedupeKey || null,
++      actor: pipelineActor(req)
++    }), 201, "opportunity_created");
++  });
++
++  route("get", "/ax/v1/opportunities/:id", "pipeline:read", async (req, res) => {
++    if (!pipelineReady(res, req)) return;
++    return pipelineResult(res, req, await pipeline.get(req.params.id));
++  });
++
++  route("post", "/ax/v1/opportunities/:id/status", "pipeline:write", async (req, res) => {
++    if (!pipelineReady(res, req)) return;
++    return pipelineResult(res, req, await pipeline.setStatus(req.params.id, String(req.body?.status || ""), {
++      actor: pipelineActor(req),
++      note: req.body?.note || null
++    }), 200, "opportunity_status");
++  });
++
+   route("get", "/ax/v1/vision", "vision:read", async (req, res) => {
+     if (!visionReady(res, req)) return;
+     const includeHealth = String(req.query.health || "true").toLowerCase() !== "false";
+diff --git a/scripts/migration-rollback-check.mjs b/scripts/migration-rollback-check.mjs
+index 7ae03d0..5905618 100644
+--- a/scripts/migration-rollback-check.mjs
++++ b/scripts/migration-rollback-check.mjs
+@@ -257,6 +257,29 @@ export function cockpitRollbackStatements() {
+   ];
+ }
+ 
++/**
++ * 0022 is additive and independent: rolling it back removes the opportunity records and their
++ * append-only status history. No cockpit, browser, gateway or mission table is touched, and no
++ * opportunity was ever a source of truth for money or a customer relationship.
++ */
++export const OPPORTUNITY_TABLES = Object.freeze([
++  "habitat_ax_opportunity_events",
++  "habitat_ax_opportunities"
++]);
++
++export const OPPORTUNITY_INDEXES = Object.freeze([
++  "habitat_ax_opportunities_status",
++  "habitat_ax_opportunities_kind",
++  "habitat_ax_opportunity_events_opportunity"
++]);
++
++export function opportunityRollbackStatements() {
++  return [
++    ...OPPORTUNITY_INDEXES.map(name => "DROP INDEX IF EXISTS " + name),
++    ...OPPORTUNITY_TABLES.map(name => "DROP TABLE IF EXISTS " + name)
++  ];
++}
++
+ export async function runRollbackChecks() {
+   const files = await migrationFiles();
+   const before = files.filter(file => file.version <= 7);
+@@ -298,6 +321,7 @@ export async function runRollbackChecks() {
+     check("0019 creates every workforce identity table", WORKFORCE_IDENTITY_TABLES.every(name => tables(db).includes(name)));
+     check("0020 creates every Ax Browser table", BROWSER_TABLES.every(name => tables(db).includes(name)));
+     check("0021 creates every cockpit table", COCKPIT_TABLES.every(name => tables(db).includes(name)));
++    check("0022 creates every opportunity table", OPPORTUNITY_TABLES.every(name => tables(db).includes(name)));
+     // 0018 stands alone: a database that stops there still has a working lease layer.
+     check("0018 tables do not depend on 0019 tables", tables(db).includes("habitat_ax_workforce_leases") && tables(db).includes("habitat_ax_workforce_credentials"));
+ 
+@@ -344,6 +368,11 @@ export async function runRollbackChecks() {
+     check("0010 rollback removes every workforce table and index",
+       WORKFORCE_TABLES.every(name => !tables(db).includes(name)) &&
+       WORKFORCE_INDEXES.every(name => objects(db).every(item => item !== "index:" + name)));
++    for (const statement of opportunityRollbackStatements()) db.exec(statement);
++    check("0022 rollback removes every opportunity table and index",
++      OPPORTUNITY_TABLES.every(name => !tables(db).includes(name)) &&
++      OPPORTUNITY_INDEXES.every(name => objects(db).every(item => item !== "index:" + name)));
++    check("0022 rollback leaves the cockpit tables intact", COCKPIT_TABLES.every(name => tables(db).includes(name)));
+     for (const statement of cockpitRollbackStatements()) db.exec(statement);
+     check("0021 rollback removes every cockpit table and index",
+       COCKPIT_TABLES.every(name => !tables(db).includes(name)) &&
+diff --git a/server.mjs b/server.mjs
+index 739b957..7d6fe5f 100644
+--- a/server.mjs
++++ b/server.mjs
+@@ -35,6 +35,7 @@ import { createCockpitRepositoryFromQuery, createD1CockpitRepository } from "./a
+ import { createConsultService, createOpenAiProvider } from "./ax-consult.mjs";
+ import { createWorkSession } from "./ax-work-session.mjs";
+ import { createSupervisor } from "./ax-supervisor.mjs";
++import { createD1OpportunityRepository, createOpportunityService } from "./ax-opportunities.mjs";
+ import { createPlaywrightAdapter } from "./ax-playwright-adapter.mjs";
+ import { createHeartbeatMonitor, heartbeatEnabled, createWebhookNotifier, HEARTBEAT_FLAG, HEARTBEAT_INTERVAL_MS } from "./ax-heartbeat.mjs";
+ import { createD1HeartbeatRepository, HEARTBEAT_MIGRATION } from "./d1-heartbeat-repository.mjs";
+@@ -295,6 +296,26 @@ const supervisor = cockpitRepository ? createSupervisor({
+   log: console
+ }) : null;
+ 
++// Ax opportunity pipeline: durable, evidence-backed revenue research. Same D1 binding as the cockpit;
++// without migration 0022 every pipeline route answers 503. Recording an opportunity never contacts a
++// customer, spends money or publishes anything.
++let pipelineRepository = null;
++if (String(process.env.CLOUDFLARE_ACCOUNT_ID || "").trim() && String(process.env.HABITAT_D1_DATABASE_ID || "").trim() && String(process.env.HABITAT_D1_API_TOKEN || "").trim()) {
++  try {
++    const candidate = createD1OpportunityRepository({
++      accountId: process.env.CLOUDFLARE_ACCOUNT_ID,
++      databaseId: process.env.HABITAT_D1_DATABASE_ID,
++      apiToken: process.env.HABITAT_D1_API_TOKEN
++    });
++    const schema = await candidate.verifySchema();
++    if (schema.ok) pipelineRepository = candidate;
++    else console.warn("AX_PIPELINE_SCHEMA_MISSING", JSON.stringify({ migration: "0022_ax_opportunities", missing: schema.missing }));
++  } catch (error) {
++    console.warn("AX_PIPELINE_STORAGE_UNAVAILABLE", String(error?.message || error));
++  }
++}
++const pipelineService = pipelineRepository ? createOpportunityService({ repository: pipelineRepository }) : null;
++
+ registerAxGateway(app, {
+   enabled: gatewayEnabled(),
+   repository: gatewayRepository,
+@@ -311,6 +332,7 @@ registerAxGateway(app, {
+   vision: axVision,
+   browser: axBrowser,
+   cockpit: cockpitRepository ? { repository: cockpitRepository, consults: consultService, sessions: workSessions, supervisor } : null,
++  pipeline: pipelineService,
+   log: console
+ });
+ const deviceCommandBridge = registerDeviceCommandBridge(app, {
+diff --git a/tests/staging-migrate.test.mjs b/tests/staging-migrate.test.mjs
+index abe47df..020a0e6 100644
+--- a/tests/staging-migrate.test.mjs
++++ b/tests/staging-migrate.test.mjs
+@@ -95,16 +95,16 @@ test("an explicit scope applies only the authorised files", async () => {
+     env: {
+       ...env(),
+       STAGING_MIGRATE_FROM: "0020",
+-      STAGING_MIGRATE_EXPECT: "0020_ax_browser.sql,0021_ax_cockpit.sql"
++      STAGING_MIGRATE_EXPECT: "0020_ax_browser.sql,0021_ax_cockpit.sql,0022_ax_opportunities.sql"
+     },
+     fetchImpl: sim.fetchImpl,
+     rootDir: process.cwd()
+   });
+   assert.equal(report.ok, true, JSON.stringify(report));
+   assert.equal(report.fromMigration, "0020");
+-  assert.deepEqual(report.applied, ["0020_ax_browser.sql", "0021_ax_cockpit.sql"]);
++  assert.deepEqual(report.applied, ["0020_ax_browser.sql", "0021_ax_cockpit.sql", "0022_ax_opportunities.sql"]);
+   const ddl = sim.calls.filter((call) => call.method === "POST" && /CREATE (TABLE|INDEX)/i.test(call.sql || ""));
+-  assert.equal(ddl.length, 2, "one statement batch per scoped migration, nothing else");
++  assert.equal(ddl.length, 3, "one statement batch per scoped migration file, nothing else");
+   assert.deepEqual(report.missingTables, []);
+   assert.deepEqual(report.missingIndexes, []);
+ });
