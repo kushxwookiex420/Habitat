@@ -110,7 +110,7 @@ test("a timestamp restore point is verified and all numbered migrations are appl
   const sim = d1Sim();
   const report = await runStagingMigration({ env: env(), fetchImpl: sim.fetchImpl, rootDir: process.cwd() });
   assert.equal(report.ok, true, JSON.stringify(report));
-  assert.match(report.recovery.timestamp, /^\\d{4}-\\d{2}-\\d{2}T/);
+  assert.match(report.recovery.timestamp, /^\d{4}-\d{2}-\d{2}T/);
   assert.ok(report.recovery.restore.includes(encodeURIComponent(report.recovery.timestamp)));
   const restorePointRead = sim.calls.find((call) => call.method === "GET");
   assert.ok(restorePointRead.url.includes("timestamp=" + encodeURIComponent(report.recovery.timestamp)));
@@ -202,5 +202,5 @@ test("an incomplete post-migration schema fails verification", async () => {
   const report = await runStagingMigration({ env: env(), fetchImpl, rootDir: process.cwd() });
   assert.ok(posts > 0);
   assert.equal(report.ok, false);
-  assert.equal(report.code, "readiness_schema_incomplete", "the post-migration readiness check catches missing migration objects");
+  assert.equal(report.code, "preflight_schema_incomplete", "the post-migration readiness check catches missing migration objects");
 });
