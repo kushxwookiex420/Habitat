@@ -56,7 +56,7 @@ jobs:
           fi
           echo "staging isolation guard passed; database identifiers redacted"
 
-      - name: Bookmark, apply only migration 0024, and verify
+      - name: Apply only migration 0024 after schema and recovery preflight
         env:
           CLOUDFLARE_ACCOUNT_ID: ${{ vars.CLOUDFLARE_ACCOUNT_ID }}
           HABITAT_D1_API_TOKEN: ${{ secrets.HABITAT_D1_API_TOKEN }}
@@ -67,9 +67,10 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          node scripts/staging-migrate.mjs | jq 'if .backup then .backup |= del(.bookmark) end' > staging-migration-evidence.json
+          node scripts/staging-migrate.mjs > staging-migration-evidence.json
+          jq -e '.recovery.timestamp and .recovery.restore and ((.recovery | has("bookmark")) == false)' staging-migration-evidence.json >/dev/null
 
-      - name: Upload redacted migration evidence (bookmark withheld)
+      - name: Upload timestamp-only migration and recovery evidence
         if: always()
         uses: actions/upload-artifact@v4
         with:
