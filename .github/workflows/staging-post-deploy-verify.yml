@@ -2,9 +2,6 @@ name: Staging post-deploy verify (manual, read only)
 
 # Read-only verification of the deployed staging build. It never writes an opportunity, never changes a
 # status, never triggers a tick and never touches production.
-#
-# Triggered by a push to .github/staging-verify.request (workflow_dispatch needs the workflow on the
-# default branch, and this file lives on staging/integration).
 on:
   push:
     branches:
@@ -99,25 +96,16 @@ jobs:
             echo "database: staging (\`${db:0:8}…\`), production id differs"
             echo ""
             echo "### tables"
-            echo '```json'
             query "SELECT name FROM sqlite_master WHERE type = 'table' AND name LIKE 'habitat_ax_opportunit%' ORDER BY name" | jq -c '.result[0].results'
-            echo '```'
             echo "### counts by status"
-            echo '```json'
             query "SELECT status, COUNT(*) AS n FROM habitat_ax_opportunities GROUP BY status ORDER BY status" | jq -c '.result[0].results'
-            echo '```'
             echo "### counts by kind"
-            echo '```json'
             query "SELECT kind, COUNT(*) AS n FROM habitat_ax_opportunities GROUP BY kind ORDER BY kind" | jq -c '.result[0].results'
-            echo '```'
-            echo "### oldest and newest rows"
-            echo '```json'
-            query "SELECT id, kind, status, substr(title, 1, 48) AS title, created_at, updated_at FROM habitat_ax_opportunities ORDER BY created_at LIMIT 3" | jq -c '.result[0].results'
-            query "SELECT id, kind, status, substr(title, 1, 48) AS title, created_at, updated_at FROM habitat_ax_opportunities ORDER BY created_at DESC LIMIT 3" | jq -c '.result[0].results'
-            echo '```'
-            echo "### events recorded"
-            echo '```json'
+            echo "### oldest rows"
+            query "SELECT id, kind, status, substr(title, 1, 44) AS title, created_at FROM habitat_ax_opportunities ORDER BY created_at LIMIT 3" | jq -c '.result[0].results'
+            echo "### newest rows"
+            query "SELECT id, kind, status, substr(title, 1, 44) AS title, created_at FROM habitat_ax_opportunities ORDER BY created_at DESC LIMIT 3" | jq -c '.result[0].results'
+            echo "### events"
             query "SELECT COUNT(*) AS events FROM habitat_ax_opportunity_events" | jq -c '.result[0].results'
-            echo '```'
-          } >> "$GITHUB_STEP_SUMMARY"
+          } | tee -a "$GITHUB_STEP_SUMMARY"
           echo "staging D1 read complete"
