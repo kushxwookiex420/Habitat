@@ -66,7 +66,12 @@ jobs:
           set -euo pipefail
           export STAGING_D1_DATABASE_ID="$(printf '%s' "${STAGING_D1_DATABASE_ID}" | tr -d '[:space:]')"
           export PRODUCTION_D1_DATABASE_ID="$(printf '%s' "${PRODUCTION_D1_DATABASE_ID}" | tr -d '[:space:]')"
-          node scripts/staging-ingest-opportunities.mjs data/staging-research-batch-1.json | tee /tmp/ingest.json
+          : > /tmp/ingest.json
+          for batch in data/staging-research-batch-*.json; do
+            echo "-- $batch"
+            node scripts/staging-ingest-opportunities.mjs "$batch" | tee -a /tmp/ingest.json
+            echo >> /tmp/ingest.json
+          done
           {
             echo "## Opportunity ingest: PASS"
             echo ""
