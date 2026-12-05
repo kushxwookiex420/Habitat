@@ -35,6 +35,7 @@ import { createCockpitRepositoryFromQuery, createD1CockpitRepository } from "./a
 import { createConsultService, createOpenAiProvider } from "./ax-consult.mjs";
 import { createWorkSession } from "./ax-work-session.mjs";
 import { createSupervisor } from "./ax-supervisor.mjs";
+import { createD1OpportunityRepository, createOpportunityService } from "./ax-opportunities.mjs";
 import { createPlaywrightAdapter } from "./ax-playwright-adapter.mjs";
 import { createHeartbeatMonitor, heartbeatEnabled, createWebhookNotifier, HEARTBEAT_FLAG, HEARTBEAT_INTERVAL_MS } from "./ax-heartbeat.mjs";
 import { createD1HeartbeatRepository, HEARTBEAT_MIGRATION } from "./d1-heartbeat-repository.mjs";
@@ -295,6 +296,26 @@ const supervisor = cockpitRepository ? createSupervisor({
   log: console
 }) : null;
 
+// Ax opportunity pipeline: durable, evidence-backed revenue research. Same D1 binding as the cockpit;
+// without migration 0022 every pipeline route answers 503. Recording an opportunity never contacts a
+// customer, spends money or publishes anything.
+let pipelineRepository = null;
+if (String(process.env.CLOUDFLARE_ACCOUNT_ID || "").trim() && String(process.env.HABITAT_D1_DATABASE_ID || "").trim() && String(process.env.HABITAT_D1_API_TOKEN || "").trim()) {
+  try {
+    const candidate = createD1OpportunityRepository({
+      accountId: process.env.CLOUDFLARE_ACCOUNT_ID,
+      databaseId: process.env.HABITAT_D1_DATABASE_ID,
+      apiToken: process.env.HABITAT_D1_API_TOKEN
+    });
+    const schema = await candidate.verifySchema();
+    if (schema.ok) pipelineRepository = candidate;
+    else console.warn("AX_PIPELINE_SCHEMA_MISSING", JSON.stringify({ migration: "0022_ax_opportunities", missing: schema.missing }));
+  } catch (error) {
+    console.warn("AX_PIPELINE_STORAGE_UNAVAILABLE", String(error?.message || error));
+  }
+}
+const pipelineService = pipelineRepository ? createOpportunityService({ repository: pipelineRepository }) : null;
+
 registerAxGateway(app, {
   enabled: gatewayEnabled(),
   repository: gatewayRepository,
@@ -311,6 +332,7 @@ registerAxGateway(app, {
   vision: axVision,
   browser: axBrowser,
   cockpit: cockpitRepository ? { repository: cockpitRepository, consults: consultService, sessions: workSessions, supervisor } : null,
+  pipeline: pipelineService,
   log: console
 });
 const deviceCommandBridge = registerDeviceCommandBridge(app, {

@@ -95,16 +95,16 @@ test("an explicit scope applies only the authorised files", async () => {
     env: {
       ...env(),
       STAGING_MIGRATE_FROM: "0020",
-      STAGING_MIGRATE_EXPECT: "0020_ax_browser.sql,0021_ax_cockpit.sql"
+      STAGING_MIGRATE_EXPECT: "0020_ax_browser.sql,0021_ax_cockpit.sql,0022_ax_opportunities.sql"
     },
     fetchImpl: sim.fetchImpl,
     rootDir: process.cwd()
   });
   assert.equal(report.ok, true, JSON.stringify(report));
   assert.equal(report.fromMigration, "0020");
-  assert.deepEqual(report.applied, ["0020_ax_browser.sql", "0021_ax_cockpit.sql"]);
+  assert.deepEqual(report.applied, ["0020_ax_browser.sql", "0021_ax_cockpit.sql", "0022_ax_opportunities.sql"]);
   const ddl = sim.calls.filter((call) => call.method === "POST" && /CREATE (TABLE|INDEX)/i.test(call.sql || ""));
-  assert.equal(ddl.length, 2, "one statement batch per scoped migration, nothing else");
+  assert.equal(ddl.length, 3, "one statement batch per scoped migration file, nothing else");
   assert.deepEqual(report.missingTables, []);
   assert.deepEqual(report.missingIndexes, []);
 });

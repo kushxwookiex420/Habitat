@@ -257,6 +257,29 @@ export function cockpitRollbackStatements() {
   ];
 }
 
+/**
+ * 0022 is additive and independent: rolling it back removes the opportunity records and their
+ * append-only status history. No cockpit, browser, gateway or mission table is touched, and no
+ * opportunity was ever a source of truth for money or a customer relationship.
+ */
+export const OPPORTUNITY_TABLES = Object.freeze([
+  "habitat_ax_opportunity_events",
+  "habitat_ax_opportunities"
+]);
+
+export const OPPORTUNITY_INDEXES = Object.freeze([
+  "habitat_ax_opportunities_status",
+  "habitat_ax_opportunities_kind",
+  "habitat_ax_opportunity_events_opportunity"
+]);
+
+export function opportunityRollbackStatements() {
+  return [
+    ...OPPORTUNITY_INDEXES.map(name => "DROP INDEX IF EXISTS " + name),
+    ...OPPORTUNITY_TABLES.map(name => "DROP TABLE IF EXISTS " + name)
+  ];
+}
+
 export async function runRollbackChecks() {
   const files = await migrationFiles();
   const before = files.filter(file => file.version <= 7);
@@ -298,6 +321,7 @@ export async function runRollbackChecks() {
     check("0019 creates every workforce identity table", WORKFORCE_IDENTITY_TABLES.every(name => tables(db).includes(name)));
     check("0020 creates every Ax Browser table", BROWSER_TABLES.every(name => tables(db).includes(name)));
     check("0021 creates every cockpit table", COCKPIT_TABLES.every(name => tables(db).includes(name)));
+    check("0022 creates every opportunity table", OPPORTUNITY_TABLES.every(name => tables(db).includes(name)));
     // 0018 stands alone: a database that stops there still has a working lease layer.
     check("0018 tables do not depend on 0019 tables", tables(db).includes("habitat_ax_workforce_leases") && tables(db).includes("habitat_ax_workforce_credentials"));
 
@@ -344,6 +368,11 @@ export async function runRollbackChecks() {
     check("0010 rollback removes every workforce table and index",
       WORKFORCE_TABLES.every(name => !tables(db).includes(name)) &&
       WORKFORCE_INDEXES.every(name => objects(db).every(item => item !== "index:" + name)));
+    for (const statement of opportunityRollbackStatements()) db.exec(statement);
+    check("0022 rollback removes every opportunity table and index",
+      OPPORTUNITY_TABLES.every(name => !tables(db).includes(name)) &&
+      OPPORTUNITY_INDEXES.every(name => objects(db).every(item => item !== "index:" + name)));
+    check("0022 rollback leaves the cockpit tables intact", COCKPIT_TABLES.every(name => tables(db).includes(name)));
     for (const statement of cockpitRollbackStatements()) db.exec(statement);
     check("0021 rollback removes every cockpit table and index",
       COCKPIT_TABLES.every(name => !tables(db).includes(name)) &&

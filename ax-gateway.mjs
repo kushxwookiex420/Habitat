@@ -41,7 +41,10 @@ export const GATEWAY_SCOPES = Object.freeze([
   "browser:action",
   "cockpit:read",
   "cockpit:write",
-  "cockpit:operate"
+  "cockpit:operate",
+  "pipeline:read",
+  "pipeline:write",
+  "pipeline:approve"
 ]);
 
 export const SCOPE_DESCRIPTIONS = Object.freeze({
@@ -61,7 +64,10 @@ export const SCOPE_DESCRIPTIONS = Object.freeze({
   "browser:action": "Approve one parked consequential browser action. Requires a signed owner attestation for that exact action.",
   "cockpit:read": "Read the cockpit: AI consultations, durable work-session context and supervision incidents.",
   "cockpit:write": "Submit a consultation, write a checkpoint, decision or fact to the working session. Never executes a consequential action.",
-  "cockpit:operate": "Run a supervision scan or activate the emergency stop. Requires an owner-held token; the stop halts supervision and new consultations, it does not kill the process."
+  "cockpit:operate": "Run a supervision scan or activate the emergency stop. Requires an owner-held token; the stop halts supervision and new consultations, it does not kill the process.",
+  "pipeline:read": "Read the opportunity pipeline: prospects and products with their evidence, economics and status.",
+  "pipeline:write": "Record research and move an opportunity along the non-owner edges of the pipeline. Cannot approve, contact or close.",
+  "pipeline:approve": "Owner-only: approve an opportunity, mark it contacted or close it won/lost. Without this scope a request is attributed to `ax`, so a claimed owner actor cannot self-approve."
 });
 
 const NONCE_WINDOW_MS = 5 * 60 * 1000;
@@ -150,6 +156,8 @@ export function registerAxGateway(app, {
   // The cockpit bundle: consult provider, durable sessions and supervision. Absent means every
   // cockpit route answers 503; nothing here starts on its own.
   cockpit = null,
+  // Durable opportunity pipeline. Absent means every pipeline route answers 503.
+  pipeline = null,
   ownerVerifier = null,
   rateLimit = { windowMs: 60_000, max: 60 },
   now = () => Date.now(),
@@ -1068,6 +1076,74 @@ export function registerAxGateway(app, {
     fail(res, req, 503, "vision_not_configured");
     return false;
   };
+
+  // ── Opportunity pipeline ──────────────────────────────────────────────────────────────────────
+  // Durable revenue research: evidence, recomputed economics and the approval a record still needs.
+  // No route here contacts a customer, purchases anything or publishes.
+  const pipelineResult = (res, req, result, success = 200, outcome = "opportunity") => {
+    if (!result || result.ok === false) {
+      const detail = result || {};
+      return fail(res, req, detail.status || 503, detail.code || "opportunity_unavailable", detail.detail || {});
+    }
+    const { ok: _ok, ...body } = result;
+    return ok(res, req, body, success, outcome);
+  };
+  const pipelineReady = (res, req) => {
+    if (pipeline) return true;
+    fail(res, req, 503, "pipeline_not_configured");
+    return false;
+  };
+  // Attribution is decided by the token, not by the body: only a token holding pipeline:approve may
+  // act as the owner, so naming yourself "owner" in the payload cannot approve anything.
+  const pipelineActor = req => {
+    const requested = String(req.body?.actor || "").trim();
+    if (req.axClient?.scopes?.includes("pipeline:approve")) return requested || "owner:gateway";
+    return requested && !requested.startsWith("owner") ? requested : "ax";
+  };
+
+  route("get", "/ax/v1/opportunities", "pipeline:read", async (req, res) => {
+    if (!pipelineReady(res, req)) return;
+    return pipelineResult(res, req, await pipeline.list({
+      status: req.query.status ? String(req.query.status) : null,
+      kind: req.query.kind ? String(req.query.kind) : null,
+      limit: Math.min(200, Number(req.query.limit) || 50)
+    }));
+  });
+
+  route("get", "/ax/v1/opportunities/summary", "pipeline:read", async (req, res) => {
+    if (!pipelineReady(res, req)) return;
+    return pipelineResult(res, req, await pipeline.summary());
+  });
+
+  route("post", "/ax/v1/opportunities", "pipeline:write", async (req, res) => {
+    if (!pipelineReady(res, req)) return;
+    return pipelineResult(res, req, await pipeline.create({
+      kind: req.body?.kind,
+      title: req.body?.title,
+      source: req.body?.source,
+      sourceUrl: req.body?.sourceUrl || null,
+      evidence: req.body?.evidence || [],
+      economics: req.body?.economics || {},
+      confidence: req.body?.confidence ?? null,
+      nextAction: req.body?.nextAction || null,
+      approvalRequired: req.body?.approvalRequired ?? true,
+      dedupeKey: req.body?.dedupeKey || null,
+      actor: pipelineActor(req)
+    }), 201, "opportunity_created");
+  });
+
+  route("get", "/ax/v1/opportunities/:id", "pipeline:read", async (req, res) => {
+    if (!pipelineReady(res, req)) return;
+    return pipelineResult(res, req, await pipeline.get(req.params.id));
+  });
+
+  route("post", "/ax/v1/opportunities/:id/status", "pipeline:write", async (req, res) => {
+    if (!pipelineReady(res, req)) return;
+    return pipelineResult(res, req, await pipeline.setStatus(req.params.id, String(req.body?.status || ""), {
+      actor: pipelineActor(req),
+      note: req.body?.note || null
+    }), 200, "opportunity_status");
+  });
 
   route("get", "/ax/v1/vision", "vision:read", async (req, res) => {
     if (!visionReady(res, req)) return;
