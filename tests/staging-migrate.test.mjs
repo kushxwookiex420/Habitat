@@ -192,7 +192,7 @@ test("an incomplete post-migration schema fails verification", async () => {
   const fetchImpl = async (url, options = {}) => {
     if ((options.method || "GET") !== "GET") {
       const sql = JSON.parse(options.body).sql;
-      if (/^SELECT\\s/i.test(sql)) return original(url, options);
+      if (/^SELECT\s/i.test(sql)) return original(url, options);
       posts += 1;
       // Apply nothing, but keep the response shape valid.
       return { ok: true, status: 200, json: async () => ({ success: true, result: [{ results: [] }] }) };
@@ -202,5 +202,5 @@ test("an incomplete post-migration schema fails verification", async () => {
   const report = await runStagingMigration({ env: env(), fetchImpl, rootDir: process.cwd() });
   assert.ok(posts > 0);
   assert.equal(report.ok, false);
-  assert.equal(report.code, "preflight_schema_incomplete", "the post-migration readiness check catches missing migration objects");
+  assert.equal(report.code, "readiness_schema_incomplete", "the post-migration readiness check catches missing migration objects");
 });
