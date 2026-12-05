@@ -25,6 +25,8 @@ jobs:
     steps:
       - name: Verify deployed backend and renderer
         shell: bash
+        env:
+          CONTENT_TOKEN: ${{ secrets.HABITAT_CONTENT_API_TOKEN }}
         run: |
           set -euo pipefail
           BASE="https://habitat-1-szzd.onrender.com"
@@ -59,7 +61,23 @@ jobs:
           }
           wait_json "/health"
           wait_json "/product-demo/render/status"
-          wait_json "/content/publisher/status"
+          # /content is owner-token gated now. With a credential the smoke test proves the route works;
+          # without one it proves anonymous callers are rejected, so this check is meaningful in both states.
+          if [[ -n "$CONTENT_TOKEN" ]]; then
+            code="$(curl --silent --show-error --max-time 20 -H "authorization: Bearer $CONTENT_TOKEN" -o /tmp/content-status.json -w '%{http_code}' "$BASE/content/publisher/status" || true)"
+            if [[ "$code" != "200" ]]; then
+              echo "FAIL /content/publisher/status HTTP ${code:-network_error} with the owner credential"
+              exit 1
+            fi
+            echo "PASS /content/publisher/status HTTP 200 with the owner credential"
+          else
+            code="$(curl --silent --show-error --max-time 20 -o /dev/null -w '%{http_code}' "$BASE/content/publisher/status" || true)"
+            if [[ "$code" != "401" ]]; then
+              echo "FAIL /content/publisher/status must reject anonymous callers, got HTTP ${code:-network_error}"
+              exit 1
+            fi
+            echo "PASS /content/publisher/status rejects anonymous callers with HTTP 401"
+          fi
           wait_json "/auth/tiktok/status"
           curl --silent --show-error --max-time 20 "$BASE/auth/tiktok/status" | jq -e '.ok == true and has("configured") and has("connected") and has("tokenStorage")' >/dev/null
           echo "PASS /auth/tiktok/status returned safe connection diagnostics"
