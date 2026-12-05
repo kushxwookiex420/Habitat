@@ -81,7 +81,7 @@ function validate(env) {
   return { ok: true, accountId, token, databaseId, productionId };
 }
 
-/** GET the current D1 Time Travel bookmark; this is the pre-migration restore point. */
+/** Resolve the nearest D1 Time Travel bookmark at/before the supplied ISO timestamp. */
 async function readBookmark({ accountId, databaseId, token, fetchImpl, timestamp }) {
   const endpoint = "https://api.cloudflare.com/client/v4/accounts/" + accountId + "/d1/database/" + databaseId + "/time_travel/bookmark?timestamp=" + encodeURIComponent(timestamp);
   let response;
@@ -106,7 +106,7 @@ export async function runStagingMigration({ env = process.env, fetchImpl = fetch
   if (!target.ok) return { ...target, mode: "migrate" };
 
   // An explicit scope keeps a targeted apply from ever reaching a migration the operator did not
-  // authorise: the file list is resolved and checked before the bookmark and before any SQL is sent.
+  // authorise: the file list is resolved and checked before the restore-point lookup and any SQL is sent.
   const from = trimmed(env.STAGING_MIGRATE_FROM) || FROM_MIGRATION;
   if (!/^\d{4}$/.test(from)) {
     return { ok: false, code: "invalid_migration_scope", error: "STAGING_MIGRATE_FROM must be a four-digit migration prefix.", mode: "migrate" };
