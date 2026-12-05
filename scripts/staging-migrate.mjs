@@ -4,9 +4,9 @@
  *
  * Order of operations is deliberate:
  *  1. validate the target and refuse production before any network request;
- *  2. take a D1 Time Travel bookmark (the recoverable snapshot) and refuse to migrate without one;
- *  3. apply 0010..latest through the existing verifier (idempotent `IF NOT EXISTS` SQL);
- *  4. verify every expected table/index exists and report the bookmark for restore.
+ *  2. read-only preflight every existing schema prerequisite before requesting a restore point;
+ *  3. verify a timestamp-based D1 Time Travel restore point before any migration write;
+ *  4. apply only the explicitly scoped migrations and report the ISO timestamp for restore.
  *
  * The token is read from the environment and never printed. Output is JSON; progress goes to stderr.
  */
@@ -82,7 +82,7 @@ function validate(env) {
 }
 
 /** Resolve the nearest D1 Time Travel bookmark at/before the supplied ISO timestamp. */
-async function readBookmark({ accountId, databaseId, token, fetchImpl, timestamp }) {
+async function verifyTimestampRestorePoint({ accountId, databaseId, token, fetchImpl, timestamp }) {
   const endpoint = "https://api.cloudflare.com/client/v4/accounts/" + accountId + "/d1/database/" + databaseId + "/time_travel/bookmark?timestamp=" + encodeURIComponent(timestamp);
   let response;
   try {
@@ -160,9 +160,9 @@ export async function runStagingMigration({ env = process.env, fetchImpl = fetch
   // Persist only the timestamp in the workflow evidence. Cloudflare documents deterministic
   // timestamp-to-bookmark conversion and accepts timestamp directly for restore.
   const recoveryTimestamp = new Date().toISOString();
-  const backup = await readBookmark({ ...target, fetchImpl, timestamp: recoveryTimestamp });
-  if (!backup.ok) {
-    return { ...backup, mode: "migrate", databaseId: target.databaseId, writesAttempted: false, note: "Refused to migrate without a resolvable Time Travel restore point; nothing was written." };
+  const restorePoint = await verifyTimestampRestorePoint({ ...target, fetchImpl, timestamp: recoveryTimestamp });
+  if (!restorePoint.ok) {
+    return { ...restorePoint, mode: "migrate", databaseId: target.databaseId, writesAttempted: false, note: "Refused to migrate without a resolvable Time Travel restore point; nothing was written." };
   }
   log("Time Travel restore point verified at " + recoveryTimestamp + " (timestamp only; bookmark withheld)");
   const recovery = {
