@@ -428,7 +428,7 @@ export function registerAxGateway(app, {
     }, 202, submitted.replay ? "duplicate" : "accepted");
   });
 
-  route("post", "/ax/v1/missions/:id/decision", "missions:approve", async (req, res) => {  // ChatGPT Actions cannot generate the gateway's timestamp/nonce headers. This dedicated
+  // ChatGPT Actions cannot generate the gateway's timestamp/nonce headers. This dedicated
   // adapter uses the durable body idempotency claim instead; all other POST routes retain nonce checks.
   route("post", CHATGPT_SUBMIT_PATH, "missions:write", async (req, res, authenticatedClient) => {
     if (!missionRuntime) return fail(res, req, 503, "missions_not_attached");
