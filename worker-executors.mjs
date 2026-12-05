@@ -61,6 +61,9 @@ async function walk(rootDir, target, { maxFiles = EXECUTOR_LIMITS.maxFiles } = {
     if (!current.ok) continue;
     let entries;
     try { entries = await readdir(current.target, { withFileTypes: true }); } catch { continue; }
+    // Directory order is filesystem-defined, and the walk stops at `maxFiles`. Without a stable order the
+    // collected set near that cap (and therefore the file count) can differ between two identical runs.
+    entries = [...entries].sort((left, right) => left.name.localeCompare(right.name));
     for (const entry of entries) {
       if (entry.name.startsWith(".") || entry.name === "node_modules") continue;
       const child = path.join(current.target, entry.name);
@@ -136,7 +139,7 @@ async function repoAnalysis(job, { rootDir }) {
     if (!resolved.ok) return failure("path_outside_root", dir);
     files.push(...await walk(rootDir, dir));
   }
-  const unique = [...new Set(files)].slice(0, EXECUTOR_LIMITS.maxFiles);
+  const unique = [...new Set(files)].sort((left, right) => left.localeCompare(right)).slice(0, EXECUTOR_LIMITS.maxFiles);
   if (unique.length === 0) return blocked("nothing_to_analyze", dirs.join(","));
 
   let bytes = 0;
