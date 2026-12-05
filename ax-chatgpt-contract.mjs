@@ -1,0 +1,148 @@
+/**
+ * The ChatGPT-facing contract.
+ *
+ * ChatGPT Actions cannot compute a live timestamp or a single-use nonce, so the gateway's POST replay
+ * guard is unusable for a connector. This module keeps that guard intact and gives the connector one
+ * adapted route whose replay protection is an idempotency key carried in the JSON body, claimed
+ * atomically in `habitat_ax_chatgpt_submissions`.
+ *
+ * Rules:
+ *   - the claim is (client_id, idempotency_key); a concurrent duplicate cannot insert twice;
+ *   - same key + same payload returns the original mission (replay);
+ *   - same key + different payload is a conflict, never a silent dedupe;
+ *   - a claim row with no mission id is a crash between claim and creation, so the same client may resume it.
+ */
+
+import crypto from "node:crypto";
+
+export const CHATGPT_MIGRATION = "0024_chatgpt_submissions";
+export const CHATGPT_SUBMIT_PATH = "/ax/v1/chatgpt/missions";
+export const CHATGPT_SPEC_PATH = "/ax/v1/chatgpt/openapi.json";
+export const CHATGPT_VISIBLE_PATHS = Object.freeze([
+  "/ax/v1/status",
+  "/ax/v1/missions",
+  "/ax/v1/missions/{id}",
+  CHATGPT_SUBMIT_PATH
+]);
+export const IDEMPOTENCY_KEY = /^[A-Za-z0-9_-]{16,128}$/;
+
+export function hashPayload(value) {
+  const stable = (input) => {
+    if (Array.isArray(input)) return "[" + input.map(stable).join(",") + "]";
+    if (input && typeof input === "object") {
+      return "{" + Object.keys(input).sort().map(key => JSON.stringify(key) + ":" + stable(input[key])).join(",") + "}";
+    }
+    return JSON.stringify(input ?? null);
+  };
+  return crypto.createHash("sha256").update(stable(value)).digest("hex");
+}
+
+/** Shape validation before anything is written. Returns a code, never a credential or payload echo. */
+export function validateSubmission(body) {
+  const value = body && typeof body === "object" ? body : {};
+  const key = String(value.idempotencyKey || "").trim();
+  if (!IDEMPOTENCY_KEY.test(key)) return { ok: false, code: "idempotency_key_invalid" };
+  const spec = value.spec && typeof value.spec === "object" ? value.spec : value;
+  const objective = String(spec.objective || "").trim();
+  if (objective.length < 10) return { ok: false, code: "objective_required" };
+  const acceptanceCriteria = spec.acceptanceCriteria;
+  if (!Array.isArray(acceptanceCriteria) || acceptanceCriteria.length === 0) {
+    return { ok: false, code: "acceptance_criteria_required" };
+  }
+  return {
+    ok: true,
+    idempotencyKey: key,
+    payloadHash: hashPayload({ objective, acceptanceCriteria, project: spec.project || null, tasks: spec.tasks || null }),
+    spec: { objective, acceptanceCriteria, project: spec.project, tasks: spec.tasks, constraints: spec.constraints }
+  };
+}
+
+/**
+ * Claim the key, then decide replay vs conflict. The INSERT is the only atomic step that matters: whoever
+ * inserts owns the key, and everyone else reads the winner's row.
+ */
+export async function reserveSubmission({ query, clientId, idempotencyKey, payloadHash, now = () => new Date().toISOString() } = {}) {
+  if (!clientId || !idempotencyKey || !payloadHash) return { ok: false, code: "reservation_arguments_required" };
+  const at = now();
+  const inserted = await query(
+    "INSERT INTO habitat_ax_chatgpt_submissions (client_id, idempotency_key, payload_hash, mission_id, created_at) " +
+    "VALUES (?, ?, ?, NULL, ?) ON CONFLICT (client_id, idempotency_key) DO NOTHING",
+    [clientId, idempotencyKey, payloadHash, at]
+  );
+  const changes = Number(Array.isArray(inserted) ? inserted[0]?.changes : inserted?.changes) || 0;
+  const rows = await query(
+    "SELECT client_id, idempotency_key, payload_hash, mission_id FROM habitat_ax_chatgpt_submissions WHERE client_id = ? AND idempotency_key = ? LIMIT 1",
+    [clientId, idempotencyKey]
+  );
+  const row = rows?.[0];
+  if (!row) return { ok: false, code: "reservation_unavailable" };
+  if (row.payload_hash !== payloadHash) return { ok: false, code: "idempotency_conflict" };
+  if (row.mission_id) return { ok: true, replay: true, missionId: row.mission_id, claimed: changes === 1 };
+  return { ok: true, replay: false, missionId: null, claimed: changes === 1, resume: true };
+}
+
+export async function attachMission({ query, clientId, idempotencyKey, missionId } = {}) {
+  const updated = await query(
+    "UPDATE habitat_ax_chatgpt_submissions SET mission_id = ? WHERE client_id = ? AND idempotency_key = ? AND mission_id IS NULL",
+    [String(missionId || ""), clientId, idempotencyKey]
+  );
+  const changes = Number(Array.isArray(updated) ? updated[0]?.changes : updated?.changes) || 0;
+  return { ok: true, attached: changes === 1 };
+}
+
+/** The filtered document: only these four operations are advertised, whatever the gateway can do. */
+export function chatgptOpenApi(source) {
+  const paths = {};
+  for (const path of CHATGPT_VISIBLE_PATHS) {
+    if (source?.paths?.[path]) paths[path] = source.paths[path];
+  }
+  // The adapted submit route has no gateway equivalent (the gateway's POST requires nonce/timestamp
+  // headers a ChatGPT Action cannot produce), so its contract is declared here rather than copied.
+  paths[CHATGPT_SUBMIT_PATH] = {
+    post: {
+      tags: ["chatgpt"],
+      operationId: "submitChatgptMission",
+      summary: "Submit one mission with an idempotency key; a 202 is acceptance, not completion",
+      description: "Requires missions:write. Reuse the same idempotencyKey with the same payload to replay the original mission; a different payload with the same key returns 409.",
+      requestBody: {
+        required: true,
+        content: {
+          "application/json": {
+            schema: {
+              type: "object",
+              required: ["idempotencyKey", "spec"],
+              properties: {
+                idempotencyKey: { type: "string", pattern: "^[A-Za-z0-9_-]{16,128}$" },
+                spec: {
+                  type: "object",
+                  required: ["objective", "acceptanceCriteria"],
+                  properties: {
+                    objective: { type: "string", minLength: 10 },
+                    acceptanceCriteria: { type: "array", items: { type: "string" }, minItems: 1 },
+                    project: { type: "string" },
+                    tasks: { type: "array", items: { type: "object" } }
+                  }
+                }
+              }
+            }
+          }
+        }
+      },
+      responses: {
+        202: { description: "Accepted or replayed; body carries the mission id" },
+        401: { description: "Missing or invalid bearer credential" },
+        403: { description: "Bearer credential lacks missions:write" },
+        409: { description: "Idempotency key already used with a different payload" }
+      }
+    }
+  };
+  return {
+    ...source,
+    info: {
+      ...(source?.info || {}),
+      title: "Habitat — ChatGPT operations",
+      description: "Read Habitat status and missions, and submit one mission with an idempotency key. Approval, recovery, deployment and device operations are deliberately absent."
+    },
+    paths
+  };
+}
