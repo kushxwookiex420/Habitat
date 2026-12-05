@@ -96,7 +96,7 @@ test("missing 0024 prerequisites abort after read-only inspection and before boo
   assert.equal(sim.calls.some((call) => /CREATE (TABLE|INDEX)/i.test(call.sql || "")), false, "no migration DDL is sent");
 });
 
-test("no bookmark means no migration and no write", async () => {
+test("unavailable timestamp restore point means no migration and no write", async () => {
   const sim = d1Sim({ bookmarkStatus: 500 });
   const report = await runStagingMigration({ env: env(), fetchImpl: sim.fetchImpl });
   assert.equal(report.ok, false);
@@ -106,7 +106,7 @@ test("no bookmark means no migration and no write", async () => {
   assert.equal(sim.calls.some((call) => call.method === "POST" && /CREATE (TABLE|INDEX)/i.test(call.sql || "")), false);
 });
 
-test("a stored bookmark is returned and all numbered migrations are applied", async () => {
+test("a timestamp restore point is verified and all numbered migrations are applied", async () => {
   const sim = d1Sim();
   const report = await runStagingMigration({ env: env(), fetchImpl: sim.fetchImpl, rootDir: process.cwd() });
   assert.equal(report.ok, true, JSON.stringify(report));
