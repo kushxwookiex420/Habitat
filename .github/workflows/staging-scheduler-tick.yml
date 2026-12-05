@@ -1,12 +1,21 @@
 name: Staging scheduler tick (manual, one shot)
 
-# Runs EXACTLY ONE scheduler tick against the staging service, then probes duplicate protection by
+# Runs at most ONE scheduler tick against the staging service, then probes duplicate protection by
 # firing two ticks at the same moment. It never enables the schedule, never sets NEXUS_RUNTIME_ENABLED,
 # never runs the NEXUS tick and never deploys anything.
 #
 # Why this exists separately: the existing NEXUS scheduler workflow bundles the scheduler tick with a
 # NEXUS runtime tick that sets NEXUS_RUNTIME_ENABLED=true. That is not wanted while the runtime is meant
 # to stay off, so this workflow does the scheduler half only.
+#
+# Credentials (either one is enough, exactly as requireScheduler accepts them):
+#   AX_SCHEDULER_TOKEN  external scheduler token, compared against AX_SCHEDULER_TOKEN on the service
+#   HABITAT_AX_COMMAND_TOKEN  an Ax credential already provisioned on both sides; the route accepts any
+#                             verified Ax role, so no new secret has to be minted or copied by hand.
+#
+# Modes, taken from .github/staging-tick.request (or the dispatch input):
+#   status  read-only. GET /ax/command/scheduler/status. Writes nothing.
+#   tick    one tick, then the overlap probe.
 on:
   push:
     branches:
@@ -16,7 +25,7 @@ on:
   workflow_dispatch:
     inputs:
       confirm:
-        description: "Type tick to run exactly one staging scheduler tick"
+        description: "Type tick (or status) to run against staging"
         required: true
         type: string
 
@@ -29,73 +38,128 @@ concurrency:
 
 jobs:
   tick:
-    # No colon-space in a step name: that is what broke the previous version and stopped the run at
-    # startup, before any job existed.
-    name: One manual staging scheduler tick
+    name: Manual staging scheduler run
     runs-on: ubuntu-latest
     timeout-minutes: 6
     steps:
       - uses: actions/checkout@v4
 
-      - name: Confirm the target and that the token exists
+      - name: Check staging target, mode and credential
         env:
           INPUT_CONFIRM: ${{ inputs.confirm || '' }}
+          REQUEST_FILE: .github/staging-tick.request
           HABITAT_BASE_URL: ${{ vars.HABITAT_BASE_URL }}
           AX_SCHEDULER_TOKEN: ${{ secrets.AX_SCHEDULER_TOKEN }}
+          HABITAT_AX_COMMAND_TOKEN: ${{ secrets.HABITAT_AX_COMMAND_TOKEN }}
         run: |
           set -euo pipefail
-          confirm="${INPUT_CONFIRM}"
-          if [ -f .github/staging-tick.request ]; then
-            confirm="$(tr -d '[:space:]' < .github/staging-tick.request)"
+          mode="${INPUT_CONFIRM}"
+          if [ -f "${REQUEST_FILE}" ]; then
+            mode="$(tr -d '[:space:]' < "${REQUEST_FILE}")"
           fi
-          echo "confirmation=${confirm}"
-          if [ "${confirm}" != "tick" ]; then
-            echo "::error::confirmation must be exactly tick; nothing was sent"
-            exit 1
-          fi
-          case "${HABITAT_BASE_URL%/}" in
-            https://habitat-staging-e3ie.onrender.com) echo "target is the staging service" ;;
+          case "${mode}" in
+            tick|status) echo "mode: ${mode}" ;;
+            *) echo "::error::mode must be exactly 'tick' or 'status'; nothing was sent"; exit 1 ;;
+          esac
+          base="${HABITAT_BASE_URL%/}"
+          case "${base}" in
+            https://habitat-staging-e3ie.onrender.com) echo "target: staging service" ;;
             *) echo "::error::HABITAT_BASE_URL is not the staging service; refusing"; exit 1 ;;
           esac
-          if [ -z "${AX_SCHEDULER_TOKEN:-}" ]; then
-            echo "::error::AX_SCHEDULER_TOKEN repository secret is not set; the tick route requires it"
+          if [ -z "${AX_SCHEDULER_TOKEN:-}" ] && [ -z "${HABITAT_AX_COMMAND_TOKEN:-}" ]; then
+            echo "::error::neither AX_SCHEDULER_TOKEN nor HABITAT_AX_COMMAND_TOKEN is available to this job"
             exit 1
           fi
           echo "gate passed"
 
-      - name: Run one scheduler tick
+      - name: Scheduler status (read only)
         env:
           HABITAT_BASE_URL: ${{ vars.HABITAT_BASE_URL }}
           AX_SCHEDULER_TOKEN: ${{ secrets.AX_SCHEDULER_TOKEN }}
+          HABITAT_AX_COMMAND_TOKEN: ${{ secrets.HABITAT_AX_COMMAND_TOKEN }}
         run: |
           set -euo pipefail
           base="${HABITAT_BASE_URL%/}"
+          tmp="$(mktemp)"
+          if [ -n "${AX_SCHEDULER_TOKEN:-}" ]; then
+            code="$(curl -sS --max-time 120 -o "${tmp}" -w '%{http_code}' "${base}/ax/command/scheduler/status" -H "X-Scheduler-Token: ${AX_SCHEDULER_TOKEN}")"
+          else
+            code="$(curl -sS --max-time 120 -o "${tmp}" -w '%{http_code}' "${base}/ax/command/scheduler/status" -H "Authorization: Bearer ${HABITAT_AX_COMMAND_TOKEN}")"
+          fi
+          echo "status http ${code}"
+          jq -r 'if type=="object" then {ok: .ok, code: (.code // null), trigger: (.trigger // null), leaseHeld: (.leaseHeld // null), objectives: (.objectives // null), findings: (.findings // null), lastTickAt: (.lastTickAt // null)} else . end' "${tmp}" || cat "${tmp}"
+          {
+            echo "## Scheduler status (read only)"
+            echo ""
+            echo '```json'
+            jq -r 'if type=="object" then {ok: .ok, code: (.code // null), trigger: (.trigger // null), leaseHeld: (.leaseHeld // null), objectives: (.objectives // null), findings: (.findings // null), lastTickAt: (.lastTickAt // null)} else . end' "${tmp}" 2>/dev/null || cat "${tmp}"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Refuse a tick until the caller asked for one
+        env:
+          REQUEST_FILE: .github/staging-tick.request
+          INPUT_CONFIRM: ${{ inputs.confirm || '' }}
+        run: |
+          set -euo pipefail
+          mode="${INPUT_CONFIRM}"
+          if [ -f "${REQUEST_FILE}" ]; then mode="$(tr -d '[:space:]' < "${REQUEST_FILE}")"; fi
+          if [ "${mode}" != "tick" ]; then
+            echo "read-only mode '${mode}'; no tick was sent"
+            echo "SKIP_TICK=1" >> "$GITHUB_ENV"
+          fi
+
+      - name: One scheduler tick
+        if: env.SKIP_TICK != '1'
+        env:
+          HABITAT_BASE_URL: ${{ vars.HABITAT_BASE_URL }}
+          AX_SCHEDULER_TOKEN: ${{ secrets.AX_SCHEDULER_TOKEN }}
+          HABITAT_AX_COMMAND_TOKEN: ${{ secrets.HABITAT_AX_COMMAND_TOKEN }}
+        run: |
+          set -euo pipefail
+          base="${HABITAT_BASE_URL%/}"
+          if [ -n "${AX_SCHEDULER_TOKEN:-}" ]; then
+            auth=(-H "X-Scheduler-Token: ${AX_SCHEDULER_TOKEN}")
+          else
+            auth=(-H "Authorization: Bearer ${HABITAT_AX_COMMAND_TOKEN}")
+          fi
           response="$(curl -sS --max-time 120 -X POST "${base}/ax/command/scheduler/tick" \
-            -H "X-Scheduler-Token: ${AX_SCHEDULER_TOKEN}" \
+            "${auth[@]}" \
             -H "Content-Type: application/json" \
             --data '{"trigger":"github-actions-manual"}')"
           printf '%s\n' "${response}" | jq .
           printf '%s\n' "${response}" | jq -e '.ok == true' > /dev/null
           {
-            echo "## Staging scheduler tick PASS"
+            echo "## Staging scheduler tick: PASS"
             echo ""
             echo '```json'
             printf '%s\n' "${response}" | jq .
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
 
-      - name: Probe duplicate protection with two simultaneous ticks
+      - name: Duplicate protection probe (two simultaneous ticks)
+        if: env.SKIP_TICK != '1'
         env:
           HABITAT_BASE_URL: ${{ vars.HABITAT_BASE_URL }}
           AX_SCHEDULER_TOKEN: ${{ secrets.AX_SCHEDULER_TOKEN }}
+          HABITAT_AX_COMMAND_TOKEN: ${{ secrets.HABITAT_AX_COMMAND_TOKEN }}
         run: |
           set -euo pipefail
           base="${HABITAT_BASE_URL%/}"
-          curl -sS --max-time 120 -o /tmp/a.json -w '%{http_code}' -X POST "${base}/ax/command/scheduler/tick" -H "X-Scheduler-Token: ${AX_SCHEDULER_TOKEN}" -H "Content-Type: application/json" --data '{"trigger":"probe-a"}' > /tmp/a.code &
-          curl -sS --max-time 120 -o /tmp/b.json -w '%{http_code}' -X POST "${base}/ax/command/scheduler/tick" -H "X-Scheduler-Token: ${AX_SCHEDULER_TOKEN}" -H "Content-Type: application/json" --data '{"trigger":"probe-b"}' > /tmp/b.code &
-          wait
-          a_code="$(cat /tmp/a.code)"
-          b_code="$(cat /tmp/b.code)"
+          if [ -n "${AX_SCHEDULER_TOKEN:-}" ]; then
+            auth=(-H "X-Scheduler-Token: ${AX_SCHEDULER_TOKEN}")
+          else
+            auth=(-H "Authorization: Bearer ${HABITAT_AX_COMMAND_TOKEN}")
+          fi
+          hit() {
+            curl -sS --max-time 120 -o "/tmp/$1.json" -w '%{http_code}' \
+              -X POST "${base}/ax/command/scheduler/tick" \
+              "${auth[@]}" \
+              -H "Content-Type: application/json" \
+              --data "{\"trigger\":\"$1\"}"
+          }
+          hit a > /tmp/a.code & hit b > /tmp/b.code & wait
+          a_code="$(cat /tmp/a.code)"; b_code="$(cat /tmp/b.code)"
           a_ok="$(jq -r '.ok // empty' /tmp/a.json 2>/dev/null || true)"
           b_ok="$(jq -r '.ok // empty' /tmp/b.json 2>/dev/null || true)"
           {
@@ -109,7 +173,7 @@ jobs:
             if [ "${a_code}" = "409" ] || [ "${b_code}" = "409" ]; then
               echo "Result: one tick was refused with 409 tick_overlap, so the lease serialised them."
             else
-              echo "Result: both ticks were accepted, so they did not overlap in time and this probe proves nothing about the lease."
+              echo "Result: both ticks were accepted; they did not overlap in time, so this probe proves nothing about the lease. Re-run to catch a real overlap."
             fi
           } >> "$GITHUB_STEP_SUMMARY"
           echo "a=${a_code}/${a_ok} b=${b_code}/${b_ok}"
