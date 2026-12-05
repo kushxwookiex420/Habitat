@@ -127,7 +127,10 @@ jobs:
       - name: Read-only authenticated probe (GET only, no provider request)
         env:
           STAGING_BASE_URL: ${{ vars.HABITAT_BASE_URL }}
-          AX_TOKEN: ${{ secrets.HABITAT_AX_COMMAND_TOKEN }}
+          # A gateway client token is a different credential from the command token: the gateway
+          # resolves bearer tokens against habitat_ax_gateway_clients, so the command token only ever
+          # produces 401 here. When the read-scoped client exists, its secret is used first.
+          AX_TOKEN: ${{ secrets.AX_GATEWAY_READ_TOKEN || secrets.HABITAT_AX_COMMAND_TOKEN }}
         run: |
           set -o pipefail
           # A token is optional here: the probe records 401 as evidence of the auth boundary rather
