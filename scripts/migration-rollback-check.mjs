@@ -273,6 +273,25 @@ export const OPPORTUNITY_INDEXES = Object.freeze([
   "habitat_ax_opportunity_events_opportunity"
 ]);
 
+/**
+ * 0023 adds engineering work orders. Rolling it back discards the assignment and verification history with the
+ * orders, so the same export-first rule applies as for every other group.
+ */
+export const WORK_ORDER_TABLES = Object.freeze(["habitat_ax_work_order_events", "habitat_ax_work_orders"]);
+
+export const WORK_ORDER_INDEXES = Object.freeze([
+  "habitat_ax_work_order_events_order",
+  "habitat_ax_work_orders_status",
+  "habitat_ax_work_orders_worker"
+]);
+
+export function workOrderRollbackStatements() {
+  return [
+    ...WORK_ORDER_INDEXES.map(name => "DROP INDEX IF EXISTS " + name),
+    ...WORK_ORDER_TABLES.map(name => "DROP TABLE IF EXISTS " + name)
+  ];
+}
+
 export function opportunityRollbackStatements() {
   return [
     ...OPPORTUNITY_INDEXES.map(name => "DROP INDEX IF EXISTS " + name),
@@ -322,6 +341,7 @@ export async function runRollbackChecks() {
     check("0020 creates every Ax Browser table", BROWSER_TABLES.every(name => tables(db).includes(name)));
     check("0021 creates every cockpit table", COCKPIT_TABLES.every(name => tables(db).includes(name)));
     check("0022 creates every opportunity table", OPPORTUNITY_TABLES.every(name => tables(db).includes(name)));
+    check("0023 creates every work-order table", WORK_ORDER_TABLES.every(name => tables(db).includes(name)));
     // 0018 stands alone: a database that stops there still has a working lease layer.
     check("0018 tables do not depend on 0019 tables", tables(db).includes("habitat_ax_workforce_leases") && tables(db).includes("habitat_ax_workforce_credentials"));
 
@@ -368,6 +388,10 @@ export async function runRollbackChecks() {
     check("0010 rollback removes every workforce table and index",
       WORKFORCE_TABLES.every(name => !tables(db).includes(name)) &&
       WORKFORCE_INDEXES.every(name => objects(db).every(item => item !== "index:" + name)));
+    for (const statement of workOrderRollbackStatements()) db.exec(statement);
+    check("0023 rollback removes every work-order table and index",
+      WORK_ORDER_TABLES.every(name => !tables(db).includes(name)) &&
+      WORK_ORDER_INDEXES.every(name => objects(db).every(item => item !== "index:" + name)));
     for (const statement of opportunityRollbackStatements()) db.exec(statement);
     check("0022 rollback removes every opportunity table and index",
       OPPORTUNITY_TABLES.every(name => !tables(db).includes(name)) &&
@@ -407,6 +431,7 @@ export async function runRollbackChecks() {
     check("MCP events tables can be recreated after rollback", MCP_TABLES.every(name => tables(db).includes(name)));
     check("Ax Browser tables can be recreated after rollback", BROWSER_TABLES.every(name => tables(db).includes(name)));
     check("cockpit tables can be recreated after rollback", COCKPIT_TABLES.every(name => tables(db).includes(name)));
+    check("work-order tables can be recreated after rollback", WORK_ORDER_TABLES.every(name => tables(db).includes(name)));
     check("recreated P1 tables start empty", db.prepare("SELECT COUNT(*) AS n FROM habitat_ax_access_requests").get().n === 0);
     check("re-apply still preserves legacy rows", db.prepare("SELECT status FROM habitat_ax_objectives WHERE id = 'obj_legacy'").get()?.status === "executing");
   } finally {
