@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { runStagingMigration, FROM_MIGRATION, EXPECTED_TABLES } from "../scripts/staging-migrate.mjs";
+import { runStagingMigration, FROM_MIGRATION, EXPECTED_TABLES, EXPECTED_INDEXES } from "../scripts/staging-migrate.mjs";
 import { migrationFiles } from "../scripts/d1-staging-verify.mjs";
 import { P1_TABLES } from "../scripts/migration-rollback-check.mjs";
 
@@ -17,8 +17,12 @@ const env = () => ({
   PRODUCTION_D1_DATABASE_ID: PRODUCTION
 });
 
-function d1Sim({ bookmarkStatus = 200 } = {}) {
-  const objects = new Set([...P1_TABLES.map((name) => "table:" + name), "table:habitat_ax_capabilities"]);
+function d1Sim({ bookmarkStatus = 200, tables = P1_TABLES, indexes = [] } = {}) {
+  const objects = new Set([
+    ...tables.map((name) => "table:" + name),
+    ...indexes.map((name) => "index:" + name),
+    "table:habitat_ax_capabilities"
+  ]);
   const calls = [];
   const fetchImpl = async (url, options = {}) => {
     if ((options.method || "GET") === "GET") {
@@ -82,6 +86,48 @@ test("a stored bookmark is returned and only 0010-0016 are applied", async () =>
   assert.equal(serialised.includes(TOKEN), false);
   assert.equal(serialised.includes(ACCOUNT), false);
   assert.equal(sim.calls.some((call) => call.url.includes(PRODUCTION)), false);
+});
+
+test("an explicit scope applies only the authorised files", async () => {
+  // A real staging database already carries 0010-0019, so the readiness list can still be enforced.
+  const sim = d1Sim({ tables: [...P1_TABLES, ...EXPECTED_TABLES], indexes: EXPECTED_INDEXES });
+  const report = await runStagingMigration({
+    env: {
+      ...env(),
+      STAGING_MIGRATE_FROM: "0020",
+      STAGING_MIGRATE_EXPECT: "0020_ax_browser.sql,0021_ax_cockpit.sql"
+    },
+    fetchImpl: sim.fetchImpl,
+    rootDir: process.cwd()
+  });
+  assert.equal(report.ok, true, JSON.stringify(report));
+  assert.equal(report.fromMigration, "0020");
+  assert.deepEqual(report.applied, ["0020_ax_browser.sql", "0021_ax_cockpit.sql"]);
+  const ddl = sim.calls.filter((call) => call.method === "POST" && /CREATE (TABLE|INDEX)/i.test(call.sql || ""));
+  assert.equal(ddl.length, 2, "one statement batch per scoped migration, nothing else");
+  assert.deepEqual(report.missingTables, []);
+  assert.deepEqual(report.missingIndexes, []);
+});
+
+test("a scope that does not match the authorised list refuses before the bookmark", async () => {
+  const sim = d1Sim();
+  const report = await runStagingMigration({
+    env: { ...env(), STAGING_MIGRATE_FROM: "0020", STAGING_MIGRATE_EXPECT: "0020_ax_browser.sql" },
+    fetchImpl: sim.fetchImpl,
+    rootDir: process.cwd()
+  });
+  assert.equal(report.ok, false);
+  assert.equal(report.code, "scope_violation");
+  assert.match(report.error, /nothing was written/);
+  assert.equal(sim.calls.length, 0, "no bookmark request and no SQL");
+});
+
+test("a malformed scope prefix is refused", async () => {
+  const sim = d1Sim();
+  const report = await runStagingMigration({ env: { ...env(), STAGING_MIGRATE_FROM: "20" }, fetchImpl: sim.fetchImpl });
+  assert.equal(report.ok, false);
+  assert.equal(report.code, "invalid_migration_scope");
+  assert.equal(sim.calls.length, 0);
 });
 
 test("an incomplete post-migration schema fails verification", async () => {
