@@ -165,9 +165,14 @@ export async function runStagingMigration({ env = process.env, fetchImpl = fetch
     return { ...backup, mode: "migrate", databaseId: target.databaseId, writesAttempted: false, note: "Refused to migrate without a resolvable Time Travel restore point; nothing was written." };
   }
   log("Time Travel restore point verified at " + recoveryTimestamp + " (timestamp only; bookmark withheld)");
+  const recovery = {
+    timestamp: recoveryTimestamp,
+    restore: "POST /accounts/{account_id}/d1/database/{database_id}/time_travel/restore?timestamp=" + encodeURIComponent(recoveryTimestamp),
+    retention: "Cloudflare D1 Time Travel retention applies; execute restore within the account's retention window."
+  };
 
   const report = await runD1StagingVerification({ env, mode: "migrate", fromMigration: from, fetchImpl, rootDir, log });
-  if (!report.ok) return { ...report, recovery: { timestamp: recoveryTimestamp } };
+  if (!report.ok) return { ...report, recovery };
 
   const tables = new Set(report.after?.tables || []);
   const indexes = new Set(report.after?.indexes || []);
@@ -186,11 +191,7 @@ export async function runStagingMigration({ env = process.env, fetchImpl = fetch
     after: report.after,
     missingTables,
     missingIndexes,
-    recovery: {
-      timestamp: recoveryTimestamp,
-      restore: "POST /accounts/{account_id}/d1/database/{database_id}/time_travel/restore?timestamp=" + encodeURIComponent(recoveryTimestamp),
-      retention: "Cloudflare D1 Time Travel retention applies; execute restore within the account's retention window."
-    },
+    recovery,
     note: "No token, header, encryption key or credential value appears in this report. Production was never targeted."
   };
 }
