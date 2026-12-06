@@ -1,0 +1,126 @@
+name: One-shot staging NEXUS tick (owner-approved)
+
+on:
+  push:
+    branches: [staging/integration]
+    paths:
+      - ".github/nexus-tick.request"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: habitat-staging-one-shot-nexus-tick
+  cancel-in-progress: false
+
+jobs:
+  tick:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+
+      - name: Verify exact one-time request and staging-only database
+        shell: bash
+        env:
+          REQUEST: .github/nexus-tick.request
+          COMMIT_MESSAGE: ${{ github.event.head_commit.message }}
+          STAGING_DB: ${{ vars.HABITAT_STAGING_D1_DATABASE_ID }}
+          PRODUCTION_DB: ${{ vars.HABITAT_D1_DATABASE_ID }}
+          ACCOUNT: ${{ vars.CLOUDFLARE_ACCOUNT_ID }}
+          TOKEN: ${{ secrets.HABITAT_D1_API_TOKEN }}
+        run: |
+          set -euo pipefail
+          [[ "${GITHUB_REF}" == "refs/heads/staging/integration" ]] || { echo "::error::wrong branch"; exit 1; }
+          request="$(tr -d '[:space:]' < "$REQUEST")"
+          [[ "$request" == "run-one-nexus-tick-nonprod" ]] || { echo "::error::no exact one-shot request"; exit 1; }
+          [[ "$COMMIT_MESSAGE" == *"[run-one-nexus-tick-nonprod]"* ]] || { echo "::error::commit marker missing"; exit 1; }
+          uuid_re='^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$'
+          account_re='^[0-9a-fA-F]{32}$'
+          staging="$(printf '%s' "${STAGING_DB:-}" | tr -d '[:space:]')"
+          production="$(printf '%s' "${PRODUCTION_DB:-}" | tr -d '[:space:]')"
+          account="$(printf '%s' "${ACCOUNT:-}" | tr -d '[:space:]')"
+          [[ "$staging" =~ $uuid_re ]] || { echo "::error::staging database id missing or malformed"; exit 1; }
+          [[ "$production" =~ $uuid_re ]] || { echo "::error::production database id missing or malformed; refusing"; exit 1; }
+          [[ "${staging,,}" != "${production,,}" ]] || { echo "::error::staging id equals production id; refusing"; exit 1; }
+          [[ "$account" =~ $account_re ]] || { echo "::error::Cloudflare account id missing or malformed"; exit 1; }
+          [[ -n "${TOKEN:-}" ]] || { echo "::error::D1 token missing"; exit 1; }
+          echo "Staging-only database gate passed; values redacted."
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+
+      - name: Install dependencies without lifecycle scripts
+        run: npm ci --ignore-scripts
+
+      - name: Execute exactly one read-only-adapter NEXUS tick
+        shell: bash
+        env:
+          CLOUDFLARE_ACCOUNT_ID: ${{ vars.CLOUDFLARE_ACCOUNT_ID }}
+          HABITAT_D1_DATABASE_ID: ${{ vars.HABITAT_STAGING_D1_DATABASE_ID }}
+          HABITAT_D1_API_TOKEN: ${{ secrets.HABITAT_D1_API_TOKEN }}
+          NEXUS_RUNTIME_ENABLED: "true"
+        run: |
+          set -euo pipefail
+          set +e
+          node scripts/nexus-tick.mjs > /tmp/nexus-tick-report.json 2> /tmp/nexus-tick-stderr.log
+          rc=$?
+          set -e
+          if [[ ! -s /tmp/nexus-tick-report.json ]]; then
+            echo "::error::tick produced no machine-readable report"
+            exit 1
+          fi
+          jq -e '
+            .schemaVersion == 1 and
+            (.state == "ticked" or .state == "queue_stale") and
+            .tickRun.recorded == true and
+            (.tickRun.runId | type == "string" and length > 0) and
+            ((.tick.claimed // 0) <= 1) and
+            ((.tick.completed // 0) <= 1) and
+            ((.counters.claimed // .tick.claimed // 0) <= 1) and
+            ((.counters.completed // .tick.completed // 0) <= 1)
+          ' /tmp/nexus-tick-report.json > /dev/null || {
+            jq '{ok,state,reason,missing,tickRun,checkpoints,counters,tick:{ok,claimed,completed,failed},queue:{ok,eligible,blocked,stale}}' /tmp/nexus-tick-report.json || true
+            echo "::error::tick did not prove a single completed ledgered run; stop and investigate"
+            exit 1
+          }
+          if [[ "$rc" -ne 0 && "$rc" -ne 2 ]]; then
+            echo "::error::tick returned failure/disabled exit code ${rc}"
+            jq '{ok,state,tickRun,checkpoints,counters,tick:{ok,claimed,completed,failed},queue:{ok,eligible,blocked,stale}}' /tmp/nexus-tick-report.json
+            exit "$rc"
+          fi
+          jq '{ok,state,tickStartedAt,finishedAt,tickRun,checkpoints,counters,tick:{ok,claimed,completed,failed},queue:{ok,eligible,blocked,stale},staleQueue}' /tmp/nexus-tick-report.json
+          {
+            echo "## One-shot staging NEXUS tick"
+            echo ""
+            echo "Process-scoped execution switch only; Render service environment was not changed."
+            jq '{ok,state,tickStartedAt,finishedAt,tickRun,checkpoints,counters,tick:{ok,claimed,completed,failed},queue:{ok,eligible,blocked,stale},staleQueue}' /tmp/nexus-tick-report.json
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Confirm the same durable run is visible in live staging status
+        shell: bash
+        env:
+          HABITAT_BASE_URL: ${{ vars.HABITAT_BASE_URL }}
+        run: |
+          set -euo pipefail
+          base="${HABITAT_BASE_URL%/}"
+          [[ "$base" == "https://habitat-staging-e3ie.onrender.com" ]] || { echo "::error::live status target is not staging"; exit 1; }
+          expected="$(jq -r '.tickRun.runId' /tmp/nexus-tick-report.json)"
+          status="$(curl -fsS --max-time 120 "${base}/system/status")"
+          printf '%s\n' "$status" | jq -e --arg run "$expected" '
+            .ok == true and
+            .components.environment.name == "staging" and
+            .components.environment.databaseGuardActive == true and
+            .components.recovery.run.id == $run and
+            .components.workers.execution.canExecute == false
+          ' > /dev/null
+          printf '%s\n' "$status" | jq '{
+            commit,
+            recovery: .components.recovery,
+            execution: .components.workers.execution
+          }'
+          echo "The same durable tick record is visible; the Render executor remains disabled."
