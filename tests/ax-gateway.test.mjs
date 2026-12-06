@@ -767,3 +767,22 @@ test("github intake verifies the exact bytes and creates exactly one queued task
     h.server.close();
   }
 });
+
+test("the OpenAPI contract documents every registered task route", async () => {
+  const { OPENAPI } = await import("../ax-gateway.mjs");
+  const expected = {
+    "/ax/v1/github/events": ["post"],
+    "/ax/v1/tasks": ["get"],
+    "/ax/v1/tasks/claim-next": ["post"],
+    "/ax/v1/tasks/{id}": ["get"],
+    "/ax/v1/tasks/{id}/claim": ["post"],
+    "/ax/v1/tasks/{id}/progress": ["post"],
+    "/ax/v1/tasks/{id}/renew": ["post"],
+    "/ax/v1/tasks/{id}/complete": ["post"]
+  };
+  for (const [path, methods] of Object.entries(expected)) {
+    assert.ok(OPENAPI.paths[path], path + " is documented");
+    for (const method of methods) assert.ok(OPENAPI.paths[path][method], path + " " + method + " is documented");
+  }
+  assert.equal(OPENAPI.paths["/ax/v1/github/events"].post.parameters.length, 3);
+});

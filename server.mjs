@@ -24,6 +24,7 @@ import { createChatCommandAuthorizer } from "./command-auth.mjs";
 import { createWorkforceRuntime } from "./ax-workforce-runtime.mjs";
 import { createMissionRuntime } from "./ax-mission-runtime.mjs";
 import { registerAxGateway, gatewayEnabled, GATEWAY_FLAG, resolveClientToken } from "./ax-gateway.mjs";
+import { createTaskSweeper, resolveSweepInterval, sweeperEnabled, SWEEPER_INTERVAL_ENV } from "./ax-task-sweeper.mjs";
 import { createMcpEventsServer, registerMcpEvents, mcpEnabled, MCP_FLAG, MCP_SCOPE } from "./ax-mcp-events.mjs";
 import { createD1McpRepository, MCP_MIGRATION } from "./d1-mcp-repository.mjs";
 import { secretBoxFromEnv } from "./ax-secret-box.mjs";
@@ -185,6 +186,21 @@ if (mcpEvents) {
   }, Number(process.env.AX_MCP_DISPATCH_INTERVAL_MS) > 0 ? Math.max(10_000, Number(process.env.AX_MCP_DISPATCH_INTERVAL_MS)) : 30_000);
   mcpDispatchTimer.unref?.();
 }
+// Recovery supervisor: disabled unless explicitly enabled, and refused outright on an invalid
+// interval. A missing table or a transient D1 error is logged as a code and swallowed.
+const sweepInterval = resolveSweepInterval(process.env[SWEEPER_INTERVAL_ENV]);
+const taskSweeper = createTaskSweeper({
+  query: gatewayRepository && typeof gatewayRepository.query === "function" ? gatewayRepository.query : null,
+  enabled: sweeperEnabled(process.env),
+  intervalMs: sweepInterval.ok ? sweepInterval.intervalMs : 30_000,
+  log: console
+});
+if (sweeperEnabled(process.env) && !sweepInterval.ok) console.warn("AX_TASK_SWEEPER_CONFIG_INVALID", sweepInterval.code);
+taskSweeper.start();
+for (const signal of ["SIGTERM", "SIGINT"]) {
+  process.on(signal, () => { try { taskSweeper.stop(); } catch {} });
+}
+
 registerMcpEvents(app, {
   enabled: mcpEnabled(),
   server: mcpEvents,
