@@ -327,8 +327,8 @@ class HabitatOverlay(ctx: Context) : View(ctx) {
                 row(c, "LISTING OPT", "NOT LOADED", top + height * .525f, false)
             }
             3 -> {
-                row(c, "HABITAT CORE", coreStatus, top + height * .15f, coreStatus == "LIVE")
-                row(c, "WORKER API", meshStatus, top + height * .245f, meshStatus == "LIVE")
+                row(c, "HABITAT CORE", coreStatus, top + height * .15f, coreStatus == "API OK")
+                row(c, "WORKER API", meshStatus, top + height * .245f, meshStatus == "API OK")
                 row(c, "3D NEURAL RENDERER", "LOCAL", top + height * .34f, false)
                 row(c, "ALERTS", "NOT LOADED", top + height * .435f, false)
             }
