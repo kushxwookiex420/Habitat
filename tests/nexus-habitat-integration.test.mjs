@@ -358,3 +358,63 @@ test("Mission 036: submitted repo.inspect task reads an allowlisted file and dur
   assert.equal(read.body.task.status, "done");
   assert.deepEqual(read.body.task.result.evidence, stored.result.evidence);
 });
+
+
+test("Mission 036: an interrupted repo.inspect claim is recovered and completed once", async () => {
+  const h = harness();
+  await h.bridge.initialize();
+  const submitted = await invoke(h.app, "POST /ax/command/tasks", {
+    headers: { authorization: "Bearer " + AX },
+    body: {
+      objective: "README.md",
+      role: "ax",
+      adapter: "repo.inspect",
+      idempotencyKey: "mission-036-recovery-" + Date.now()
+    }
+  });
+  assert.equal(submitted.statusCode, 201);
+  const taskId = submitted.body.task.id;
+
+  // Simulate the durable row left behind when a worker process disappears after claiming.
+  // This is persisted state, not an in-memory mock of the recovery algorithm.
+  const interrupted = {
+    ...await h.taskRepo.get(taskId),
+    status: "working",
+    claimedBy: "worker-that-crashed",
+    fence: "fence-from-crashed-worker",
+    leaseUntil: "2000-01-01T00:00:00.000Z",
+    updatedAt: "2000-01-01T00:00:00.000Z"
+  };
+  h.db.prepare(
+    "UPDATE habitat_command_tasks SET record_json = ?, status = ?, updated_at = ? WHERE id = ?"
+  ).run(JSON.stringify(interrupted), "working", interrupted.updatedAt, taskId);
+
+  // The next worker tick must expire the old lease, requeue, reclaim and execute.
+  const tick = await h.bridge.nexus().worker.tick();
+  assert.equal(tick.ok, true);
+  assert.equal(tick.recovered, 1);
+  assert.equal(tick.claimed, 1);
+  assert.equal(tick.completed, 1);
+
+  const stored = await h.taskRepo.get(taskId);
+  assert.equal(stored.status, "done");
+  assert.equal(stored.attempts, 1);
+  assert.equal(stored.adapter, "repo.inspect");
+  assert.equal(stored.result.evidence.length, 1);
+
+  const content = await import("node:fs/promises").then(fs => fs.readFile("README.md"));
+  const bytes = content.subarray(0, 64 * 1024);
+  const digest = createHash("sha256").update(bytes).digest("hex");
+  assert.equal(
+    stored.result.evidence[0],
+    "repo.file:README.md#bytes=0-" + bytes.length + "@sha256:" + digest
+  );
+
+  // A further tick must not execute or complete the same task again.
+  const second = await h.bridge.nexus().worker.tick();
+  assert.equal(second.claimed, 0);
+  assert.equal(second.completed, 0);
+  const final = await h.taskRepo.get(taskId);
+  assert.equal(final.status, "done");
+  assert.deepEqual(final.result.evidence, stored.result.evidence);
+});
