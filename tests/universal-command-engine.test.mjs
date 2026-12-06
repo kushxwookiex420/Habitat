@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { createUniversalCommandEngine, normalizeState } from "../universal-command-engine.mjs";
+import { createUniversalCommandEngine, normalizeState, taskIdForKey } from "../universal-command-engine.mjs";
 import { createToolRegistry } from "../tool-registry.mjs";
 import { describeRoles } from "../agent-roles.mjs";
 
@@ -403,4 +403,140 @@ test("a reused idempotency key replays only the same intent", async () => {
   assert.equal(stored.objective, "Inspect the project README");
   assert.equal(stored.adapter, "repo.inspect");
   assert.deepEqual(stored.input, { path: "README.md" });
+});
+
+
+test("a reused key with the same objective, adapter, input and role replays the original task", async () => {
+  const { engine, repository } = setup();
+  const request = {
+    objective: "Inspect the project README",
+    role: "sentinel",
+    adapter: "repo.inspect",
+    input: { path: "README.md" },
+    idempotencyKey: "role-replay-1"
+  };
+  const first = await engine.submit(request);
+  assert.equal(first.ok, true);
+  assert.equal(first.replayed, false);
+  assert.equal(first.task.role, "sentinel");
+
+  const replay = await engine.submit({ ...request, objective: "  Inspect   the project README " });
+  assert.equal(replay.ok, true);
+  assert.equal(replay.replayed, true);
+  assert.equal(replay.task.id, first.task.id);
+  assert.equal(replay.task.role, "sentinel");
+  assert.equal(repository.rows.size, 1);
+});
+
+test("a reused key with a different valid role is an explicit conflict and leaves the original unchanged", async () => {
+  const { engine, repository } = setup();
+  const original = await engine.submit({
+    objective: "Inspect the project README",
+    role: "ax",
+    adapter: "repo.inspect",
+    input: { path: "README.md" },
+    idempotencyKey: "role-conflict-1"
+  });
+  assert.equal(original.ok, true);
+
+  const conflict = await engine.submit({
+    objective: "Inspect the project README",
+    role: "sentinel",
+    adapter: "repo.inspect",
+    input: { path: "README.md" },
+    idempotencyKey: "role-conflict-1"
+  });
+  assert.equal(conflict.ok, false);
+  assert.equal(conflict.code, "idempotency_conflict");
+  assert.equal(conflict.taskId, original.task.id);
+
+  assert.equal(repository.rows.size, 1, "a role conflict never creates a second task");
+  const stored = await repository.get(original.task.id);
+  assert.equal(stored.role, "ax", "the original task keeps the role it was created with");
+  assert.equal(stored.objective, "Inspect the project README");
+  assert.deepEqual(stored.input, { path: "README.md" });
+  assert.equal(stored.status, "queued");
+});
+
+function raceRepository(storedTask) {
+  let lookups = 0;
+  return {
+    lookups: () => lookups,
+    async get() {
+      lookups += 1;
+      return lookups === 1 ? null : structuredClone(storedTask);
+    },
+    async create() {
+      throw new Error("UNIQUE constraint failed: habitat_command_tasks.id");
+    },
+    async list() {
+      return [structuredClone(storedTask)];
+    },
+    async update() {
+      throw new Error("a conflicting race must not write");
+    }
+  };
+}
+
+test("concurrent-insert recovery compares role and refuses a different-role replay", async () => {
+  const key = "role-race-conflict-1";
+  const stored = {
+    id: taskIdForKey(key),
+    objective: "Inspect the project README",
+    role: "ax",
+    status: "queued",
+    adapter: "repo.inspect",
+    input: { path: "README.md" },
+    attempts: 0,
+    createdAt: "2026-11-21T12:00:00.000Z",
+    updatedAt: "2026-11-21T12:00:00.000Z",
+    statusHistory: [],
+    idempotencyKey: key
+  };
+  const repository = raceRepository(stored);
+  const engine = createUniversalCommandEngine({ repository, registry: createToolRegistry({ env: {} }) });
+
+  const outcome = await engine.submit({
+    objective: "Inspect the project README",
+    role: "sentinel",
+    adapter: "repo.inspect",
+    input: { path: "README.md" },
+    idempotencyKey: key
+  });
+  assert.equal(outcome.ok, false);
+  assert.equal(outcome.code, "idempotency_conflict");
+  assert.equal(outcome.taskId, stored.id);
+  assert.equal(repository.lookups(), 2, "the race path re-read the row before replaying");
+  assert.equal((await repository.list()).length, 1);
+});
+
+test("concurrent-insert recovery still replays when the raced row has the same intent and role", async () => {
+  const key = "role-race-replay-1";
+  const stored = {
+    id: taskIdForKey(key),
+    objective: "Inspect the project README",
+    role: "sentinel",
+    status: "queued",
+    adapter: "repo.inspect",
+    input: { path: "README.md" },
+    attempts: 0,
+    createdAt: "2026-11-21T12:00:00.000Z",
+    updatedAt: "2026-11-21T12:00:00.000Z",
+    statusHistory: [],
+    idempotencyKey: key
+  };
+  const repository = raceRepository(stored);
+  const engine = createUniversalCommandEngine({ repository, registry: createToolRegistry({ env: {} }) });
+
+  const outcome = await engine.submit({
+    objective: "Inspect the project README",
+    role: "sentinel",
+    adapter: "repo.inspect",
+    input: { path: "README.md" },
+    idempotencyKey: key
+  });
+  assert.equal(outcome.ok, true);
+  assert.equal(outcome.replayed, true);
+  assert.equal(outcome.task.id, stored.id);
+  assert.equal(outcome.task.role, "sentinel");
 });
