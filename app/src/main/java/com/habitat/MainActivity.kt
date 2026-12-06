@@ -39,7 +39,7 @@ class MainActivity : Activity() {
         override fun run() {
             brain.heartbeat { ok, _ ->
                 runOnUiThread {
-                    if (::ui.isInitialized) ui.setCoreStatus(if (ok) "LIVE" else "OFFLINE")
+                    if (::ui.isInitialized) ui.setCoreStatus(if (ok) "API OK" else "API OFFLINE")
                 }
             }
             heartbeatHandler.postDelayed(this, heartbeatIntervalMs)
@@ -396,7 +396,7 @@ class MainActivity : Activity() {
                 runOnUiThread {
                     when (result.state) {
                         BrainAdapter.State.CONNECTED -> {
-                            ui.setMeshStatus("LIVE")
+                            ui.setMeshStatus("API OK")
                             val lines = result.text.lines()
                             val status = lines.firstOrNull { it.startsWith("STATUS:") }
                                 ?.removePrefix("STATUS:")?.trim().orEmpty().ifEmpty { "UNKNOWN" }
@@ -409,7 +409,7 @@ class MainActivity : Activity() {
                             )
                         }
                         BrainAdapter.State.ERROR -> {
-                            ui.setMeshStatus("OFFLINE")
+                            ui.setMeshStatus("API OFFLINE")
                             ui.setWorkerDetail(
                             id, workerTitle(id), "ERROR",
                             listOf("Worker detail could not be loaded.", result.detail), false, false
@@ -501,7 +501,7 @@ class MainActivity : Activity() {
         ui.setCoreStatus("CHECKING")
         brain.heartbeat { ok, detail ->
             runOnUiThread {
-                ui.setCoreStatus(if (ok) "LIVE" else "OFFLINE")
+                ui.setCoreStatus(if (ok) "API OK" else "API OFFLINE")
                 if (ok) ui.addChatMessage("AX", "Android device heartbeat: VERIFIED")
             }
         }
