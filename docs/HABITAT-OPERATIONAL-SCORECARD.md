@@ -10,7 +10,7 @@ States: NOT STARTED (0%), IMPLEMENTED (≤25%), LOCALLY VERIFIED (≤65%), INTEG
 |---|---:|---|---:|---|---|
 | AX objective understanding and admission | 8 | IMPLEMENTED | 2 | `universal-command-engine.submit` admits with idempotency keys and strict adapter input schemas; 2067 tests | No objective→mission decomposition. Admission is task-level only. |
 | Persistent mission and task management | 10 | IMPLEMENTED | 2 | `habitat_command_tasks` durable store, status history, checkpoints, fenced transitions | No mission object, no dependencies, no mission-level verified completion. |
-| Authoritative bounded scheduler | 15 | LOCALLY VERIFIED | 10 | `createBoundedScheduler` with lock, tick-run ledger, failure threshold; missed ticks clamped at 144 with `missedBeyondWindow` | Route still serves the legacy scheduler; `reapStale` has no caller; no scheduler acceptance. |
+| Authoritative bounded scheduler | 15 | LOCALLY VERIFIED | 10 | `scripts/scheduler-unification-acceptance.mjs` 10/10 at `00966adf`: real bounded tick with durable ledger row, disabled refusal, emergency stop, duplicate rejection, stale-run reaping with durable ids, reaping failure -> `reap_failed`, stable public shape, 144-tick clamp with `missedBeyondWindow`, separate-process ledger read. Suite 2070/2070 on the same commit. | Never ticked on live staging; that needs an owner deployment. |
 | Nexus execution and independent verification | 15 | LOCALLY VERIFIED | 9 | `scripts/task-lifecycle-acceptance.mjs` 15/15 across two processes; completion records `verifiedBy: verifier:independent`; tamper and objective replay rejected | Not executed live; worker disabled; not yet driven through the scheduler. |
 | Durable artifact storage and restart persistence | 10 | LOCALLY VERIFIED | 6 | `ax-artifact-store.mjs` content-addressed store, manifests, integrity on every read; `scripts/artifact-store-acceptance.mjs` 11/11 across a process restart | Local backend only; `durable:false`; no cross-instance durability; no bucket. |
 | Supervisor, health and safe recovery decisions | 10 | LOCALLY VERIFIED | 6 | 13 subsystems, five states, live cycles verified on staging in Mission 041; durable ledger survived a real restart | Does not yet observe artifact storage, verification outcomes or scheduler ticks. |
@@ -18,7 +18,7 @@ States: NOT STARTED (0%), IMPLEMENTED (≤25%), LOCALLY VERIFIED (≤65%), INTEG
 | ChatGPT ↔ AX ↔ Nexus communication | 8 | IMPLEMENTED | 2 | Gateway, scoped `axg_` tokens, `/ax/v1/chatgpt/*`, durable `habitat_ax_messages` | No roundtrip, no connector, no AX→ChatGPT push. Owner action required. |
 | Android bridge and phone experience | 5 | IMPLEMENTED | 1 | Pairing, heartbeat, presence TTL, command ack, inbox notifications | Device offline; no physical roundtrip; no push transport. |
 | Security, failure containment and reliability | 9 | LOCALLY VERIFIED | 5 | Production guards, approval gates, execution controls, 2070/2070 tests, `npm run check` 0 | No integrated failure suite; database-outage and concurrent-tick scenarios untested end to end. |
-| **TOTAL** | **100** |  | **38** |  |  |
+| **TOTAL** | **100** |  | **45** |  |  |
 
 ## What the score does not claim
 
