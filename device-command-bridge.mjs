@@ -337,12 +337,17 @@ export function registerDeviceCommandBridge(app, {
   function resolveSupervisor() {
     if (supervisorRef) return supervisorRef;
     if (supervisorUnavailable) return null;
-    if (!query) { supervisorUnavailable = "d1_query_unavailable"; return null; }
+    // In a deployment `query` is an injection point for tests and embedders and is absent, exactly
+    // as for every other durable store here. The control-plane query above is derived from the same
+    // env and the same D1 database, so reusing it keeps the supervisor on that one database instead
+    // of unmounting itself in a real deployment.
+    const supervisorQuery = query || controlRowQuery;
+    if (!supervisorQuery) { supervisorUnavailable = "d1_query_unavailable"; return null; }
     const applyEnabled = String(env.HABITAT_SUPERVISOR_APPLY_RECOVERY || "").trim().toLowerCase() === "true";
     const allowedActions = String(env.HABITAT_SUPERVISOR_RECOVERY_ACTIONS || "")
       .split(",").map(item => item.trim()).filter(Boolean);
     supervisorRef = createSupervisorService({
-      repository: createQuerySupervisorRepository({ query }),
+      repository: createQuerySupervisorRepository({ query: supervisorQuery }),
       collectSignals: async () => {
         const signals = typeof improvementSignals === "function" ? await improvementSignals() : null;
         const status = signals?.systemStatus || null;
