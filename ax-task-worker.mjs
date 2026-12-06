@@ -59,55 +59,41 @@ const HANDLERS = { "queue.inspect": queueInspect, "ci.status": ciStatus };
 /**
  * One bounded worker tick. Returns a machine-readable outcome; never throws for task-level errors.
  */
-export async function runWorker({ query, workerId, env = {}, fetchImpl = globalThis.fetch, now = () => new Date().toISOString(), timeoutMs = HANDLER_TIMEOUT_MS }) {
+export async function runWorker({ query, workerId, env = {}, fetchImpl = globalThis.fetch, now = () => new Date().toISOString(), timeoutMs = HANDLER_TIMEOUT_MS, checkpoints } = {}) {
   if (!workerId) return { ok: false, code: "worker_id_missing" };
-  const claim = await claimNextTask({ query, owner: workerId, now: () => Date.parse(now()) });
-  if (!claim.ok) return { ok: true, status: "idle", code: claim.code || "no_claimable_task" };
+  const { executeOnce, createAdapter, createMemoryCheckpoints } = await import("./ax-runtime.mjs");
+  const store = checkpoints || createMemoryCheckpoints();
+  let produced = null;
 
-  const { taskId } = claim;
-  const fail = async (code, detail, state = "failed") => {
-    const note = code + ": " + detail;
-    if (state === "blocked") await recordProgress({ query, taskId, owner: workerId, state: "blocked", note });
-    else await completeTask({ query, taskId, owner: workerId, state, evidence: note });
-    return { ok: false, code, taskId, state };
-  };
+  // The runtime drives the claim, the checkpoint and the completion; the handler only supplies the
+  // observation. A handler is never invoked twice for one task.
+  const adapter = createAdapter({
+    name: "deterministic",
+    configured: true,
+    capabilities: ["invoke"],
+    invoke: async ({ taskId }) => {
+      const read = await readTask({ query, taskId });
+      if (!read.ok) throw new Error("task unreadable");
+      const { kind, args } = parseDirective(read.task);
+      if (!SUPPORTED_KINDS.includes(kind)) return { action: null, evidence: "unsupported task kind: " + (kind || "(none)") };
+      produced = { kind, outcome: await HANDLERS[kind]({ query, args, fetchImpl, token: env.GITHUB_TOKEN, repo: env.HABITAT_GITHUB_REPO, now }) };
+      return { action: { tool: kind, args: {} }, evidence: produced.outcome.evidence, result: produced.outcome.result };
+    }
+  });
 
-  const read = await readTask({ query, taskId });
-  if (!read.ok) return { ok: false, code: "task_unreadable", taskId };
-  if (Number(read.task.attempts) > MAX_ATTEMPTS) return fail("attempts_exhausted", "attempts=" + read.task.attempts, "timed_out");
+  const toolHandlers = Object.fromEntries(SUPPORTED_KINDS.map((kind) => [kind, async () => (produced && produced.outcome && produced.outcome.result) || {}]));
+  const outcome = await executeOnce({ query, workerId, agentId: "habitat-worker", adapter, checkpoints: store, toolHandlers, now, timeoutMs });
 
-  const { kind, args } = parseDirective(read.task);
-  if (!SUPPORTED_KINDS.includes(kind)) {
-    return fail("unsupported_task_kind", "kind=" + (kind || "(none)") + " requires an agent runtime", "blocked");
+  if (outcome.status === "completed") {
+    return { ok: true, status: "completed", taskId: outcome.taskId, kind: produced && produced.kind, result: produced && produced.outcome && produced.outcome.result, evidence: produced ? produced.outcome.evidence : outcome.evidence };
   }
-
-  await recordProgress({ query, taskId, owner: workerId, note: "handler " + kind + " started" });
-  let outcome;
-  try {
-    outcome = await withTimeout(HANDLERS[kind]({ query, args, fetchImpl, token: env.GITHUB_TOKEN, repo: env.HABITAT_GITHUB_REPO, now }), timeoutMs, kind);
-  } catch (error) {
-    return fail("handler_failed", String(error && error.message || error));
-  }
-
-  // Independent verification: the evidence must exist, be timestamped and carry the handler name.
-  const evidence = String(outcome.evidence || "");
-  if (!evidence.startsWith(kind + " ") || evidence.length < kind.length + 12) {
-    return fail("evidence_unverified", "handler returned no verifiable evidence");
-  }
-  await renewLease({ query, taskId, owner: workerId, now: () => Date.parse(now()) });
-  const done = await completeTask({ query, taskId, owner: workerId, state: "completed", evidence });
-  if (!done.ok) return { ok: false, code: done.code || "completion_refused", taskId };
-  const back = await readTask({ query, taskId });
-  const verified = back.ok && back.task.state === "completed" && String(back.task.last_error || "").includes(evidence.slice(0, kind.length + 12));
-  if (!verified) return { ok: false, code: "readback_mismatch", taskId };
-  return { ok: true, status: "completed", taskId, kind, result: outcome.result, evidence };
+  if (outcome.status === "idle") return outcome;
+  if (outcome.status === "blocked" && !produced) return { ok: false, code: "unsupported_task_kind", taskId: outcome.taskId, state: "blocked" };
+  // Handler-level failures keep their historical code so existing callers and tests stay valid.
+  const code = outcome.status === "failed" || outcome.status === "timed_out" ? "handler_failed" : (outcome.code || outcome.status);
+  return { ok: false, code, taskId: outcome.taskId, state: outcome.status };
 }
 
-/**
- * Bridge from the deterministic worker to the AX runtime: same ledger, same claim, but the execution
- * path goes through the wake coordinator, checkpoints and approval layer instead of the direct
- * handler call. Dynamic import keeps the worker usable when the runtime is not configured.
- */
 export async function runWorkerWithRuntime({ query, workerId, agentId = "habitat-worker", adapter, checkpoints, toolHandlers = {}, approvedTools = [], now, timeoutMs } = {}) {
   const { executeOnce, createWakeCoordinator } = await import("./ax-runtime.mjs");
   return executeOnce({

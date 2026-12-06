@@ -121,7 +121,8 @@ test("a handler timeout fails the task instead of completing it", async () => {
   const outcome = await runWorker({ query, workerId: "w-slow", env: { HABITAT_GITHUB_REPO: "kushxwookiex420/Habitat" }, fetchImpl: hang, timeoutMs: 25 });
   assert.equal(outcome.code, "handler_failed");
   const row = (await query("SELECT state FROM habitat_ax_task_deliveries WHERE delivery_id = ?", [outcome.taskId]))[0];
-  assert.equal(row.state, "failed");
+  // A timeout is its own terminal state now that the runtime owns completion.
+  assert.equal(row.state, "timed_out");
 });
 
 test("handlers are read-only and bounded", async () => {

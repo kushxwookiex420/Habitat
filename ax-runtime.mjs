@@ -110,7 +110,7 @@ export function createMemoryCheckpoints() {
 
 /* --------------------------------- tools --------------------------------- */
 
-export const TOOL_SCOPES = { "repo.read": "read", "ci.read": "read", "task.write": "write", "deploy": "consequential" };
+export const TOOL_SCOPES = { "repo.read": "read", "ci.read": "read", "queue.inspect": "read", "ci.status": "read", "task.write": "write", "deploy": "consequential" };
 
 /** Allowlisted tools only; consequential tools require explicit owner approval in the task. */
 export async function executeTool({ tool, args, approved = false, handlers = {} }) {
