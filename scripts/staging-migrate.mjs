@@ -64,6 +64,37 @@ export const REQUIRED_PREMIGRATION_INDEXES = Object.freeze(
   EXPECTED_INDEXES.filter((name) => name !== "habitat_ax_chatgpt_submissions_mission")
 );
 
+// Migrations 0022, 0023 and 0024 form a dependency chain. A scoped run starting at 0023 or 0024
+// skips the earlier files, so the objects those files create must be proven to exist first.
+// Objects are taken from the CREATE TABLE / CREATE INDEX statements in each migration file.
+export const MIGRATION_PREREQUISITES = Object.freeze({
+  "0022_ax_opportunities.sql": Object.freeze({
+    tables: Object.freeze(["habitat_ax_consults","habitat_ax_work_sessions","habitat_ax_session_checkpoints","habitat_ax_session_decisions","habitat_ax_session_facts","habitat_ax_supervisor_incidents","habitat_ax_control_flags"]),
+    indexes: Object.freeze(["habitat_ax_consults_client","habitat_ax_consults_status","habitat_ax_session_checkpoints_session","habitat_ax_session_decisions_session","habitat_ax_session_facts_session","habitat_ax_supervisor_incidents_status","habitat_ax_supervisor_incidents_severity"])
+  }),
+  "0023_ax_work_orders.sql": Object.freeze({
+    tables: Object.freeze(["habitat_ax_opportunities","habitat_ax_opportunity_events"]),
+    indexes: Object.freeze(["habitat_ax_opportunities_status","habitat_ax_opportunities_kind","habitat_ax_opportunity_events_opportunity"])
+  }),
+  "0024_chatgpt_submissions.sql": Object.freeze({
+    tables: Object.freeze(["habitat_ax_work_orders","habitat_ax_work_order_events"]),
+    indexes: Object.freeze(["habitat_ax_work_orders_status","habitat_ax_work_orders_worker","habitat_ax_work_order_events_order"])
+  })
+});
+
+/** Read-only prerequisite check for the scoped migration chain; never issues a write. */
+export function missingChainPrerequisites(scoped, existingTables, existingIndexes) {
+  const tables = new Set();
+  const indexes = new Set();
+  for (const name of scoped) {
+    const required = MIGRATION_PREREQUISITES[name];
+    if (!required) continue;
+    for (const table of required.tables) if (!existingTables.has(table)) tables.add(table);
+    for (const index of required.indexes) if (!existingIndexes.has(index)) indexes.add(index);
+  }
+  return { tables: [...tables].sort(), indexes: [...indexes].sort() };
+}
+
 function trimmed(value) {
   return String(value ?? "").trim();
 }
@@ -140,11 +171,16 @@ export async function runStagingMigration({ env = process.env, fetchImpl = fetch
   }
   const existingTables = new Set(preflight.after.tables || []);
   const existingIndexes = new Set(preflight.after.indexes || []);
+  const chainMissing = missingChainPrerequisites(scoped, existingTables, existingIndexes);
   const missingTablesBeforeWrite = [...new Set([
     ...REQUIRED_PREMIGRATION_TABLES.filter((name) => !existingTables.has(name)),
-    ...(preflight.after.missingP1Tables || [])
+    ...(preflight.after.missingP1Tables || []),
+    ...chainMissing.tables
   ])];
-  const missingIndexesBeforeWrite = REQUIRED_PREMIGRATION_INDEXES.filter((name) => !existingIndexes.has(name));
+  const missingIndexesBeforeWrite = [...new Set([
+    ...REQUIRED_PREMIGRATION_INDEXES.filter((name) => !existingIndexes.has(name)),
+    ...chainMissing.indexes
+  ])];
   if (missingTablesBeforeWrite.length || missingIndexesBeforeWrite.length) {
     return {
       ok: false,
