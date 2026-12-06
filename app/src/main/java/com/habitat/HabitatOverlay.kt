@@ -301,14 +301,14 @@ class HabitatOverlay(ctx: Context) : View(ctx) {
                     text(c, "SWIPE TO SCROLL", right - 28f, bottom - height * .025f,
                         s * .012f, Color.rgb(70, 190, 220), Paint.Align.RIGHT)
                 }
-                text(c, if (missionRunning) "AX EXECUTION LOOP  •  WORKERS ACTIVE" else "TEXT / VOICE COMMANDS ACTIVE",
+                text(c, "AX CORE  •  $coreStatus",
                     width / 2f, bottom - height * .025f, s * .015f, Color.rgb(70, 190, 220))
             }
             1 -> {
-                row(c, "AX", if (missionRunning) "ORCHESTRATOR  •  RUNNING" else "ORCHESTRATOR  •  READY", top + height * .15f, true)
-                row(c, "PRODUCT SCOUT", if (missionRunning) "WORKER  •  RUNNING" else "WORKER  •  READY", top + height * .245f, missionRunning)
-                row(c, "LISTING OPT", if (missionRunning) "WORKER  •  RUNNING" else "WORKER  •  READY", top + height * .34f, missionRunning)
-                row(c, "GROWTH OPS", if (missionComplete) "WORKER  •  COMPLETE" else if (missionRunning) "WORKER  •  RUNNING" else "WORKER  •  READY", top + height * .435f, missionComplete || missionRunning)
+                row(c, "AX", "TAP TO VERIFY", top + height * .15f, false)
+                row(c, "PRODUCT SCOUT", "TAP TO VERIFY", top + height * .245f, false)
+                row(c, "LISTING OPT", "TAP TO VERIFY", top + height * .34f, false)
+                row(c, "GROWTH OPS", "TAP TO VERIFY", top + height * .435f, false)
             }
             2 -> {
                 row(c, "SYSTEM CHECK", systemCheckTaskStatus, top + height * .15f, systemCheckTaskStatus != "NOT LOADED")
@@ -322,15 +322,15 @@ class HabitatOverlay(ctx: Context) : View(ctx) {
                 c.drawRoundRect(width * .22f, runTop, width * .78f, runTop + height * .065f, 20f, 20f, paint)
                 text(c, if (systemCheckTaskStatus.contains("RUNNING")) "SYSTEM CHECK  •  RUNNING" else "▶  RUN SYSTEM CHECK",
                     width / 2f, runTop + height * .041f, s * .020f, Color.WHITE)
-                row(c, "DROPPILOT", if (missionRunning) "MISSION  •  RUNNING" else if (missionComplete) "MISSION  •  COMPLETE" else "MISSION  •  READY", top + height * .335f, missionRunning || missionComplete)
-                row(c, "PRODUCT SCOUT", if (missionRunning) "ANALYZING" else "READY", top + height * .43f, missionRunning)
-                row(c, "LISTING OPT", if (missionRunning) "AUDITING" else "READY", top + height * .525f, missionRunning)
+                row(c, "DROPPILOT", if (missionRunning) "REQUEST IN PROGRESS" else if (missionComplete) "HANDOFF ACCEPTED" else "NOT LOADED", top + height * .335f, missionRunning || missionComplete)
+                row(c, "PRODUCT SCOUT", "NOT LOADED", top + height * .43f, false)
+                row(c, "LISTING OPT", "NOT LOADED", top + height * .525f, false)
             }
             3 -> {
-                row(c, "HABITAT CORE", "ONLINE", top + height * .15f, true)
-                row(c, "3D NEURAL RENDERER", "ONLINE", top + height * .245f, false)
-                row(c, "VOICE INPUT", "READY", top + height * .34f, false)
-                row(c, "ALERTS", "NONE", top + height * .435f, false)
+                row(c, "HABITAT CORE", coreStatus, top + height * .15f, coreStatus == "LIVE")
+                row(c, "WORKER API", meshStatus, top + height * .245f, meshStatus == "LIVE")
+                row(c, "3D NEURAL RENDERER", "LOCAL", top + height * .34f, false)
+                row(c, "ALERTS", "NOT LOADED", top + height * .435f, false)
             }
         }
     }
