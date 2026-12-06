@@ -39,7 +39,7 @@ function normalizeRel(value) {
 
 function within(prefixes, rel) {
   return prefixes.some(prefix => prefix === "*.mjs"
-    ? /^[A-Za-z0-9][A-Za-z0-9._-]*\\.mjs$/.test(rel)
+    ? /^[A-Za-z0-9][A-Za-z0-9._-]*\.mjs$/.test(rel)
     : rel === prefix || rel.startsWith(prefix + "/"));
 }
 
