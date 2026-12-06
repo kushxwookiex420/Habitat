@@ -1,0 +1,177 @@
+# Staging health watch — manual only, read-only, transition-only
+#
+# Deliberately `workflow_dispatch` with no `schedule:` entry. Nothing here runs until an owner starts it,
+# and adding a schedule is a separate, reviewed decision (see the Mission 042 dossier). The job cannot
+# enable the executor, the autonomy gate or the device bridge: it issues GET requests and opens an issue
+# when a condition *changes*.
+#
+# Cost: GitHub Actions minutes and a free-tier Render request. No paid service, no new account.
+#
+# What it reads (response bodies are never printed or uploaded):
+#   GET /health            liveness and the executor's own report
+#   GET /system/status     components.storage, components.device, components.scheduler,
+#                          components.recovery, components.workers.execution
+#
+# Alerting is state-based, not heartbeat-based. The previous snapshot lives in the Actions cache under a
+# rolling key; when nothing is cached the run records a baseline and stays silent, because a first
+# observation is not an incident.
+name: staging-health-watch
+
+on:
+  workflow_dispatch:
+    inputs:
+      base_url:
+        description: "Staging origin to read (no path, no credentials in the value)"
+        required: true
+        default: "https://habitat-staging-e3ie.onrender.com"
+      dry_run:
+        description: "Report transitions in the job summary without opening an issue"
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+  issues: write
+
+concurrency:
+  group: staging-health-watch
+  cancel-in-progress: false
+
+jobs:
+  watch:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Read staging (read-only, redacted)
+        id: read
+        env:
+          BASE_URL: ${{ inputs.base_url }}
+        run: |
+          set -uo pipefail
+          base="${BASE_URL%/}"
+          case "$base" in
+            https://*) ;;
+            *) echo "base_url must be https" >&2; exit 2 ;;
+          esac
+
+          health_code=$(curl -sS -o /tmp/health.json -w '%{http_code}' --max-time 25 "$base/health" || echo "000")
+          status_code=$(curl -sS -o /tmp/status.json -w '%{http_code}' --max-time 25 "$base/system/status" || echo "000")
+          echo "health_http=$health_code" >> "$GITHUB_OUTPUT"
+          echo "status_http=$status_code" >> "$GITHUB_OUTPUT"
+
+          # Extract only the booleans and state words the status contract defines. A body can carry
+          # device identifiers or queue details the watcher has no reason to publish.
+          jq -n \
+            --argjson healthHttp "${health_code:-0}" \
+            --argjson statusHttp "${status_code:-0}" \
+            --slurpfile health /tmp/health.json \
+            --slurpfile status /tmp/status.json \
+            'def safe(f): (try f catch null);
+             {
+               at: (now | todate),
+               healthHttp: $healthHttp,
+               statusHttp: $statusHttp,
+               appUp: ($healthHttp == 200),
+               storageState: safe($status[0].components.storage.state),
+               deviceState: safe($status[0].components.device.state),
+               paired: safe($status[0].components.device.paired),
+               schedulerState: safe($status[0].components.scheduler.state),
+               schedulerLastStatus: safe($status[0].components.scheduler.lastStatus),
+               recoveryState: safe($status[0].components.recovery.state),
+               recoveryLastResult: safe($status[0].components.recovery.lastResult),
+               executorEnabled: safe($status[0].components.workers.execution.configured)
+             }' > /tmp/now.json 2>/tmp/jq.err || true
+
+          if [ ! -s /tmp/now.json ]; then
+            jq -n --argjson h "${health_code:-0}" --argjson s "${status_code:-0}" \
+              '{at: (now|todate), healthHttp: $h, statusHttp: $s, appUp: ($h == 200)}' > /tmp/now.json
+          fi
+          cat /tmp/now.json
+
+      - name: Classify conditions
+        id: classify
+        run: |
+          set -uo pipefail
+          conditions=$(jq -c '
+            {
+              app_down: (.appUp == false),
+              d1_unavailable: (.storageState != null and .storageState != "ready"),
+              device_offline: (.paired != null and .paired > 0 and .deviceState == "paired_offline"),
+              scheduler_failing: (.schedulerState == "failing"),
+              recovery_degraded: (.recoveryState == "degraded"),
+              executor_unexpectedly_enabled: (.executorEnabled == true)
+            }' /tmp/now.json)
+          echo "conditions=$conditions" >> "$GITHUB_OUTPUT"
+          echo "$conditions"
+
+      # A rolling key: each run saves its own snapshot and restores the most recent one by prefix, so
+      # "previous" is the last observation rather than the first cache ever written (caches are immutable).
+      - name: Restore the previous snapshot
+        uses: actions/cache@v4
+        with:
+          path: /tmp/watch-prev
+          key: staging-health-watch-${{ github.run_number }}-${{ github.run_attempt }}
+          restore-keys: |
+            staging-health-watch-
+
+      - name: Decide whether this is a transition
+        id: decide
+        env:
+          CONDITIONS: ${{ steps.classify.outputs.conditions }}
+        run: |
+          set -uo pipefail
+          mkdir -p /tmp/watch-prev
+          now=$(jq -c --argjson c "${CONDITIONS:-{}}" '.conditions = $c' /tmp/now.json 2>/dev/null || echo '{}')
+          prev_file=/tmp/watch-prev/state.json
+          if [ ! -s "$prev_file" ]; then
+            echo "no previous snapshot: recording a baseline, no alert"
+            echo "transition=false" >> "$GITHUB_OUTPUT"
+            echo "summary=Baseline recorded. No alert on a first observation." >> "$GITHUB_OUTPUT"
+          else
+            # Only a condition whose value changed is news. An unchanged condition stays silent, so a
+            # device that is offline for a day is one alert, not hundreds.
+            changed=$(jq -c --slurpfile prev "$prev_file" '
+              (.conditions // {}) as $a | ($prev[0].conditions // {}) as $b
+              | [ ($a | keys[]) as $k | select(($a[$k] // false) != ($b[$k] // false)) | { ($k): ($a[$k] // false) } ] | add // {}' <<<"$now")
+            count=$(jq 'length' <<<"${changed:-{}}")
+            echo "changed=${changed:-{\}}" >> "$GITHUB_OUTPUT"
+            if [ "${count:-0}" -gt 0 ]; then
+              echo "transition=true" >> "$GITHUB_OUTPUT"
+            else
+              echo "transition=false" >> "$GITHUB_OUTPUT"
+              echo "summary=No condition changed." >> "$GITHUB_OUTPUT"
+            fi
+          fi
+          echo "$now" > "$prev_file"
+
+      - name: Report (job summary always)
+        if: always()
+        run: |
+          {
+            echo "## Staging health watch"
+            echo ""
+            echo "- observed at: $(jq -r '.at // "unknown"' /tmp/now.json)"
+            echo "- /health: ${{ steps.read.outputs.health_http }} · /system/status: ${{ steps.read.outputs.status_http }}"
+            echo "- conditions: \`${{ steps.classify.outputs.conditions }}\`"
+            echo "- transition: ${{ steps.decide.outputs.transition }}"
+            [ -n "${{ steps.decide.outputs.changed }}" ] && echo "- changed: \`${{ steps.decide.outputs.changed }}\`"
+            echo ""
+            echo "Only booleans and state words are shown; no response body, token or database id is kept."
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Open or update one issue for a risen condition
+        if: ${{ steps.decide.outputs.transition == 'true' && inputs.dry_run == false }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CHANGED: ${{ steps.decide.outputs.changed }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -uo pipefail
+          title="staging health watch: condition changed"
+          existing=$(gh issue list --repo "$REPO" --state open --search 'in:title "staging health watch"' --json number --jq '.[0].number // empty')
+          body=$(printf 'A staging health condition changed at %s.\n\n```json\n%s\n```\n\nRead-only observation; the watcher never enables the executor, the autonomy gate or the device bridge.\n' "$(jq -r '.at // "unknown"' /tmp/now.json)" "$CHANGED")
+          if [ -n "$existing" ]; then
+            gh issue comment "$existing" --repo "$REPO" --body "$body"
+          else
+            gh issue create --repo "$REPO" --title "$title" --body "$body"
+          fi
