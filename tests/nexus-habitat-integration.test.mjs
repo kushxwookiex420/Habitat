@@ -323,9 +323,10 @@ test("Mission 036: submitted repo.inspect task reads an allowlisted file and dur
   const submitted = await invoke(h.app, "POST /ax/command/tasks", {
     headers: { authorization: "Bearer " + AX },
     body: {
-      objective: "README.md",
+      objective: "Inspect the project README and record verifiable evidence",
       role: "ax",
       adapter: "repo.inspect",
+      input: { path: "README.md" },
       idempotencyKey: "mission-036-repo-read-" + Date.now()
     }
   });
@@ -366,9 +367,10 @@ test("Mission 036: an interrupted repo.inspect claim is recovered and completed 
   const submitted = await invoke(h.app, "POST /ax/command/tasks", {
     headers: { authorization: "Bearer " + AX },
     body: {
-      objective: "README.md",
+      objective: "Inspect the project README and record verifiable evidence",
       role: "ax",
       adapter: "repo.inspect",
+      input: { path: "README.md" },
       idempotencyKey: "mission-036-recovery-" + Date.now()
     }
   });
