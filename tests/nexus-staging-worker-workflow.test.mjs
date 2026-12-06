@@ -28,6 +28,8 @@ test("D1 preflight proves staging differs from production and existing worker sc
   assert.match(workflow, /staging,,\}.*production,,\}/s);
   assert.match(workflow, /habitat_command_tasks/);
   assert.match(workflow, /habitat_nexus_workers/);
+  assert.match(workflow, /habitat_command_tasks_status_updated_at/);
+  assert.match(workflow, /habitat_command_tasks_updated_at/);
 });
 
 test("worker tick is free-only and invokes the allowlisted one-shot runner", () => {
