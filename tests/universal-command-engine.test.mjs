@@ -326,3 +326,44 @@ test("derived priority never escapes the queue's range, even from hostile signal
     assert.ok(outcome.task.priority >= 0 && outcome.task.priority <= 100);
   }
 });
+
+
+test("read-only adapter input is persisted as bounded structured task data", async () => {
+  const { engine, repository } = setup();
+  const outcome = await engine.submit({
+    objective: "Inspect the project README",
+    adapter: "repo.inspect",
+    input: { path: "README.md" },
+    idempotencyKey: "typed-input-readme"
+  });
+  assert.equal(outcome.ok, true);
+  assert.deepEqual(outcome.task.input, { path: "README.md" });
+  assert.deepEqual(await repository.get(outcome.task.id), outcome.task);
+});
+
+test("adapter input rejects unknown fields, ambiguous paths, and input without an adapter", async () => {
+  const { engine, repository } = setup();
+  const cases = [
+    { objective: "Inspect files", adapter: "repo.inspect", input: { path: "README.md", shell: "id" } },
+    { objective: "Inspect files", adapter: "repo.inspect", input: { path: "README.md", dir: "tests" } },
+    { objective: "Inspect files", adapter: "repo.inspect", input: { path: "../secret" } },
+    { objective: "Inspect files", input: { path: "README.md" } },
+    { objective: "Inspect files", adapter: "runtime.health", input: { path: "README.md" } }
+  ];
+  for (const item of cases) {
+    const outcome = await engine.submit(item);
+    assert.equal(outcome.ok, false, JSON.stringify(item));
+    assert.equal(outcome.code, "invalid_input", JSON.stringify(item));
+  }
+  assert.equal(repository.rows.size, 0, "invalid adapter input must not create durable tasks");
+});
+
+test("adapter input rejects oversized and non-object payloads before task creation", async () => {
+  const { engine, repository } = setup();
+  for (const input of ["README.md", { path: "a".repeat(241) }, { path: "a".repeat(1025) }]) {
+    const outcome = await engine.submit({ objective: "Inspect the project", adapter: "repo.inspect", input });
+    assert.equal(outcome.ok, false);
+    assert.equal(outcome.code, "invalid_input");
+  }
+  assert.equal(repository.rows.size, 0);
+});
