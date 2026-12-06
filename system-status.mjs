@@ -18,6 +18,7 @@ import { summarizeWorkforce } from "./ax-workforce-status.mjs";
 import { databaseAllowed, stagingEnvironment, STAGING_ENVIRONMENT_VALUE } from "./staging-guard.mjs";
 import { summarizeIdentity } from "./ax-identity-status.mjs";
 import { describeFlag, describeNexusActivation, summarizeProviderReadiness } from "./activation-readiness.mjs";
+import { buildRecoveryStatus, buildSchedulerStatus } from "./recovery-status.mjs";
 
 const HEALTH_WINDOW_MS = 30 * 60 * 1000;
 const RUNNING_STATES = new Set(["working", "running", "delegated", "in_progress", "dispatched", "claimed"]);
@@ -261,7 +262,11 @@ export function buildSystemStatus({
   gateway = null,
   heartbeat = null,
   ownerAuthentication = null,
-  mcpEvents = null
+  mcpEvents = null,
+  // Recovery and scheduler state are supplied by the caller that actually observes them. Absent
+  // input is reported as "not mounted" / "not configured", never as a healthy component.
+  recovery = null,
+  scheduler = null
 } = {}) {
   const items = classifyWorkers({ registry, tasks, now });
   const counts = summarizeWorkerCounts(items);
@@ -316,6 +321,10 @@ export function buildSystemStatus({
       // Which environment this process was labelled as, and whether the production-database guard
       // was actually in force. Names and booleans only: the database id is never reported.
       environment: environmentReport(env),
+      // What recovery and scheduling are, versus what this process has actually done. Both report
+      // absence as absence; see recovery-status.mjs.
+      recovery: buildRecoveryStatus(recovery),
+      scheduler: buildSchedulerStatus({ env, observed: scheduler }),
       storage: {
         state: storageDurable ? "ready" : "degraded",
         taskRepositoryReady: storageDurable,
