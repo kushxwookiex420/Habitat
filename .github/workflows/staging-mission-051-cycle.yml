@@ -1,0 +1,352 @@
+name: Mission 051 interruption and recovery cycle (one shot)
+
+# Proves ONE staging task survives a real interruption of the one-shot tick after its durable
+# checkpoint, is reaped as an interrupted run, and is then recovered and completed exactly once by a
+# single supervised recovery tick.
+#
+# One-shot only: the sole trigger is a push that adds the exact request file. Every job refuses any
+# target but staging/integration, the staging host and a staging database id that differs from
+# production. It never enables the Render executor, never deploys, never migrates, never contacts
+# production, and never edits a task or checkpoint row: the interruption is a real SIGKILL of the
+# tick process before it would write completion.
+
+on:
+  push:
+    branches: [staging/integration]
+    paths:
+      - ".github/mission-051.request"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: habitat-mission-051-cycle
+  cancel-in-progress: false
+
+jobs:
+  admit:
+    name: Baseline, admit one Mission 051 task, prove idempotency
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      task_id: ${{ steps.admit.outputs.task_id }}
+      m050_updated_at: ${{ steps.admit.outputs.m050_updated_at }}
+      blocked_id: ${{ steps.admit.outputs.blocked_id }}
+      blocked_updated_at: ${{ steps.admit.outputs.blocked_updated_at }}
+      live_commit: ${{ steps.admit.outputs.live_commit }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+
+      - name: Verify the exact one-time request and the staging-only boundaries
+        shell: bash
+        env:
+          COMMIT_MESSAGE: ${{ github.event.head_commit.message }}
+          STAGING_DB: ${{ vars.HABITAT_STAGING_D1_DATABASE_ID }}
+          PRODUCTION_DB: ${{ vars.HABITAT_D1_DATABASE_ID }}
+          ACCOUNT: ${{ vars.CLOUDFLARE_ACCOUNT_ID }}
+          TOKEN: ${{ secrets.HABITAT_D1_API_TOKEN }}
+          AX: ${{ secrets.HABITAT_AX_COMMAND_TOKEN }}
+          BASE_URL: ${{ vars.HABITAT_BASE_URL }}
+        run: |
+          set -euo pipefail
+          [[ "${GITHUB_REF}" == "refs/heads/staging/integration" ]] || { echo "::error::wrong branch"; exit 1; }
+          request="$(tr -d '[:space:]' < .github/mission-051.request)"
+          [[ "$request" == "run-mission-051-cycle-nonprod" ]] || { echo "::error::no exact Mission 051 request"; exit 1; }
+          [[ "$COMMIT_MESSAGE" == *"[mission-051-cycle-nonprod]"* ]] || { echo "::error::commit marker missing"; exit 1; }
+          uuid_re='^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$'
+          account_re='^[0-9a-fA-F]{32}$'
+          staging="$(printf '%s' "${STAGING_DB:-}" | tr -d '[:space:]')"
+          production="$(printf '%s' "${PRODUCTION_DB:-}" | tr -d '[:space:]')"
+          account="$(printf '%s' "${ACCOUNT:-}" | tr -d '[:space:]')"
+          [[ "$staging" =~ $uuid_re ]] || { echo "::error::staging database id missing or malformed"; exit 1; }
+          [[ "$production" =~ $uuid_re ]] || { echo "::error::production database id missing; refusing"; exit 1; }
+          [[ "${staging,,}" != "${production,,}" ]] || { echo "::error::staging id equals production id; refusing"; exit 1; }
+          [[ "$account" =~ $account_re ]] || { echo "::error::Cloudflare account id missing or malformed"; exit 1; }
+          [[ -n "${TOKEN:-}" && -n "${AX:-}" ]] || { echo "::error::credentials missing"; exit 1; }
+          [[ "${BASE_URL%/}" == "https://habitat-staging-e3ie.onrender.com" ]] || { echo "::error::target is not the staging service"; exit 1; }
+          echo "Staging-only boundaries passed; identifiers redacted."
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Preflight the baseline and admit exactly one task
+        id: admit
+        shell: bash
+        env:
+          HABITAT_BASE_URL: ${{ vars.HABITAT_BASE_URL }}
+          HABITAT_AX_COMMAND_TOKEN: ${{ secrets.HABITAT_AX_COMMAND_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ vars.CLOUDFLARE_ACCOUNT_ID }}
+          HABITAT_D1_API_TOKEN: ${{ secrets.HABITAT_D1_API_TOKEN }}
+          STAGING_D1_DATABASE_ID: ${{ vars.HABITAT_STAGING_D1_DATABASE_ID }}
+          PRODUCTION_D1_DATABASE_ID: ${{ vars.HABITAT_D1_DATABASE_ID }}
+        run: |
+          set -euo pipefail
+          set +e
+          node scripts/mission-051-cycle.mjs preflight | tee /tmp/mission-051-preflight.json
+          rc=${PIPESTATUS[0]}
+          set -e
+          if [[ "$rc" -ne 0 ]]; then
+            echo "::error::baseline ambiguous or unsafe; nothing will be admitted or executed"
+            jq '{ok, problems}' /tmp/mission-051-preflight.json || true
+            exit "$rc"
+          fi
+          jq -e '.ok == true and (.problems | length == 0)' /tmp/mission-051-preflight.json > /dev/null
+          node scripts/mission-051-cycle.mjs admit | tee /tmp/mission-051-admit.json
+          jq -e '
+            .ok == true and
+            .identity.adapter == "runtime.health" and
+            .identity.status == "queued" and
+            .identity.attempts == 0 and
+            .generation.replay.replayed == true and
+            .generation.replay.sameTaskId == true and
+            .generation.rowsForKey == 1 and
+            (.queueBefore.eligible == 0) and
+            (.problems | length == 0)
+          ' /tmp/mission-051-admit.json > /dev/null
+          echo "task_id=$(jq -r '.identity.taskId' /tmp/mission-051-admit.json)" >> "$GITHUB_OUTPUT"
+          echo "m050_updated_at=$(jq -r '.mission050.updatedAt' /tmp/mission-051-preflight.json)" >> "$GITHUB_OUTPUT"
+          echo "blocked_id=$(jq -r '.blockedRow.id' /tmp/mission-051-preflight.json)" >> "$GITHUB_OUTPUT"
+          echo "blocked_updated_at=$(jq -r '.blockedRow.updated_at' /tmp/mission-051-preflight.json)" >> "$GITHUB_OUTPUT"
+          echo "live_commit=$(jq -r '.live.commit' /tmp/mission-051-preflight.json)" >> "$GITHUB_OUTPUT"
+          {
+            echo "## Mission 051 baseline and admission"
+            echo ""
+            jq '{live, queue, blockedRow, mission050, tables}' /tmp/mission-051-preflight.json
+            jq '{identity, generation, queueBefore, queueAfter}' /tmp/mission-051-admit.json
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  interrupt:
+    name: Claim, checkpoint, then interrupt the tick process
+    needs: admit
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      interrupted_run_id: ${{ steps.verify.outputs.interrupted_run_id }}
+      recovery_not_before: ${{ steps.verify.outputs.recovery_not_before }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+
+      - name: Re-assert the staging-only database boundary
+        shell: bash
+        env:
+          STAGING_DB: ${{ vars.HABITAT_STAGING_D1_DATABASE_ID }}
+          PRODUCTION_DB: ${{ vars.HABITAT_D1_DATABASE_ID }}
+          TOKEN: ${{ secrets.HABITAT_D1_API_TOKEN }}
+          ACCOUNT: ${{ vars.CLOUDFLARE_ACCOUNT_ID }}
+        run: |
+          set -euo pipefail
+          uuid_re='^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$'
+          staging="$(printf '%s' "${STAGING_DB:-}" | tr -d '[:space:]')"
+          production="$(printf '%s' "${PRODUCTION_DB:-}" | tr -d '[:space:]')"
+          [[ "$staging" =~ $uuid_re && "$production" =~ $uuid_re ]] || { echo "::error::database ids missing or malformed"; exit 1; }
+          [[ "${staging,,}" != "${production,,}" ]] || { echo "::error::staging id equals production id; refusing"; exit 1; }
+          [[ -n "${TOKEN:-}" && -n "${ACCOUNT:-}" ]] || { echo "::error::credentials missing"; exit 1; }
+          echo "Staging-only database gate passed; values redacted."
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Run one tick and kill it after the checkpoint, before completion
+        id: interrupt
+        shell: bash
+        env:
+          TASK_ID: ${{ needs.admit.outputs.task_id }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ vars.CLOUDFLARE_ACCOUNT_ID }}
+          HABITAT_D1_DATABASE_ID: ${{ vars.HABITAT_STAGING_D1_DATABASE_ID }}
+          HABITAT_D1_API_TOKEN: ${{ secrets.HABITAT_D1_API_TOKEN }}
+          STAGING_D1_DATABASE_ID: ${{ vars.HABITAT_STAGING_D1_DATABASE_ID }}
+          PRODUCTION_D1_DATABASE_ID: ${{ vars.HABITAT_D1_DATABASE_ID }}
+          NEXUS_RUNTIME_ENABLED: "true"
+          MISSION051_MARKER: /tmp/mission-051-kill.json
+        run: |
+          set -euo pipefail
+          set +e
+          node scripts/mission-051-cycle.mjs interrupt-tick > /tmp/mission-051-interrupt.log 2>&1
+          rc=$?
+          set -e
+          echo "child exit code: ${rc} (137 = SIGKILL)"
+          cat /tmp/mission-051-interrupt.log || true
+          if [[ "$rc" -ne 137 ]]; then
+            echo "::error::the tick process was not interrupted at the checkpoint boundary; stop and preserve evidence"
+            exit 1
+          fi
+          test -s /tmp/mission-051-kill.json || { echo "::error::no interruption marker was written"; exit 1; }
+          jq -e '.armed == true and (.killedBefore | startswith("UPDATE habitat_command_tasks"))' /tmp/mission-051-kill.json > /dev/null || {
+            echo "::error::the interruption did not land immediately before the completion write"
+            cat /tmp/mission-051-kill.json
+            exit 1
+          }
+          jq . /tmp/mission-051-kill.json
+          {
+            echo "## Interruption"
+            echo ""
+            echo "The one-shot tick process was SIGKILLed by its own transport guard after the checkpoint"
+            echo "committed and before the completion UPDATE was sent."
+            jq . /tmp/mission-051-kill.json
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Verify the interrupted state from D1 and the live service
+        id: verify
+        shell: bash
+        env:
+          TASK_ID: ${{ needs.admit.outputs.task_id }}
+          HABITAT_BASE_URL: ${{ vars.HABITAT_BASE_URL }}
+          HABITAT_AX_COMMAND_TOKEN: ${{ secrets.HABITAT_AX_COMMAND_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ vars.CLOUDFLARE_ACCOUNT_ID }}
+          HABITAT_D1_API_TOKEN: ${{ secrets.HABITAT_D1_API_TOKEN }}
+          STAGING_D1_DATABASE_ID: ${{ vars.HABITAT_STAGING_D1_DATABASE_ID }}
+          PRODUCTION_D1_DATABASE_ID: ${{ vars.HABITAT_D1_DATABASE_ID }}
+        run: |
+          set -euo pipefail
+          set +e
+          node scripts/mission-051-cycle.mjs verify-interrupted | tee /tmp/mission-051-interrupted.json
+          rc=${PIPESTATUS[0]}
+          set -e
+          if [[ "$rc" -ne 0 ]]; then
+            echo "::error::the interrupted state is not what this mission must recover from"
+            jq '{observed, problems}' /tmp/mission-051-interrupted.json || true
+            exit "$rc"
+          fi
+          echo "interrupted_run_id=$(jq -r '.observed.interruptedRun.runId' /tmp/mission-051-interrupted.json)" >> "$GITHUB_OUTPUT"
+          echo "recovery_not_before=$(jq -r '.observed.recoveryNotBefore' /tmp/mission-051-interrupted.json)" >> "$GITHUB_OUTPUT"
+          {
+            echo "## Interrupted state (durable)"
+            echo ""
+            jq '{observed: {taskId, taskStatus, attempts, fencePresent, leaseUntil, leaseExpired, resultPresent, completionTransitions, checkpoint, checkpointCount, interruptedRun, queueAfterInterrupt, liveStatus, recoveryNotBefore}, problems}' /tmp/mission-051-interrupted.json
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  recover:
+    name: One supervised recovery tick and independent verification
+    needs: [admit, interrupt]
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Wait for the default lease and reap windows
+        shell: bash
+        env:
+          RECOVERY_NOT_BEFORE: ${{ needs.interrupt.outputs.recovery_not_before }}
+        run: |
+          set -euo pipefail
+          echo "recovery window opens at ${RECOVERY_NOT_BEFORE}"
+          for _ in $(seq 1 180); do
+            now="$(date -u +%s)"
+            target="$(node -e 'const t=Date.parse(process.env.RECOVERY_NOT_BEFORE||""); if(!Number.isFinite(t)){console.error("bad recovery window");process.exit(1)}; console.log(Math.ceil(t/1000))')"
+            if [[ "$now" -ge "$target" ]]; then
+              echo "recovery window reached"
+              break
+            fi
+            sleep 10
+          done
+          node -e 'const t=Date.parse(process.env.RECOVERY_NOT_BEFORE||""); if(!Number.isFinite(t)){process.exit(1)}; if(Date.now()<t){console.error("window not reached");process.exit(1)}; console.log("window confirmed")'
+
+      - name: Re-assert the staging-only database boundary
+        shell: bash
+        env:
+          STAGING_DB: ${{ vars.HABITAT_STAGING_D1_DATABASE_ID }}
+          PRODUCTION_DB: ${{ vars.HABITAT_D1_DATABASE_ID }}
+          TOKEN: ${{ secrets.HABITAT_D1_API_TOKEN }}
+          ACCOUNT: ${{ vars.CLOUDFLARE_ACCOUNT_ID }}
+        run: |
+          set -euo pipefail
+          uuid_re='^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$'
+          staging="$(printf '%s' "${STAGING_DB:-}" | tr -d '[:space:]')"
+          production="$(printf '%s' "${PRODUCTION_DB:-}" | tr -d '[:space:]')"
+          [[ "$staging" =~ $uuid_re && "$production" =~ $uuid_re ]] || { echo "::error::database ids missing or malformed"; exit 1; }
+          [[ "${staging,,}" != "${production,,}" ]] || { echo "::error::staging id equals production id; refusing"; exit 1; }
+          [[ -n "${TOKEN:-}" && -n "${ACCOUNT:-}" ]] || { echo "::error::credentials missing"; exit 1; }
+          echo "Staging-only database gate passed; values redacted."
+
+      - name: Execute exactly one recovery tick
+        id: tick
+        shell: bash
+        env:
+          CLOUDFLARE_ACCOUNT_ID: ${{ vars.CLOUDFLARE_ACCOUNT_ID }}
+          HABITAT_D1_DATABASE_ID: ${{ vars.HABITAT_STAGING_D1_DATABASE_ID }}
+          HABITAT_D1_API_TOKEN: ${{ secrets.HABITAT_D1_API_TOKEN }}
+          NEXUS_RUNTIME_ENABLED: "true"
+        run: |
+          set -euo pipefail
+          set +e
+          node scripts/nexus-tick.mjs > /tmp/mission-051-recovery.json 2> /tmp/mission-051-recovery.err
+          rc=$?
+          set -e
+          cat /tmp/mission-051-recovery.json || true
+          if [[ ! -s /tmp/mission-051-recovery.json ]]; then
+            echo "::error::the recovery tick produced no machine-readable report"
+            exit 1
+          fi
+          if [[ "$rc" -ne 0 && "$rc" -ne 2 ]]; then
+            echo "::error::the recovery tick returned failure/disabled exit code ${rc}"
+            jq '{ok,state,tickRun,checkpoints,counters,tick,queue}' /tmp/mission-051-recovery.json || true
+            exit "$rc"
+          fi
+          jq -e '
+            .schemaVersion == 1 and
+            (.tick.recovered == 1) and
+            (.tick.claimed == 1) and
+            (.tick.completed == 1) and
+            (.checkpoints.mounted == true) and
+            (.checkpoints.resumed == 1) and
+            (.checkpoints.saved == 0) and
+            (.checkpoints.failed == 0) and
+            (.tickRun.recorded == true) and
+            ((.tickRun.reaped // 0) >= 1)
+          ' /tmp/mission-051-recovery.json > /dev/null || {
+            echo "::error::the recovery tick did not recover, resume from the checkpoint and complete exactly one task"
+            jq '{ok,state,tickRun,checkpoints,counters,tick,queue}' /tmp/mission-051-recovery.json || true
+            exit 1
+          }
+          echo "recovery_run_id=$(jq -r '.tickRun.runId' /tmp/mission-051-recovery.json)" >> "$GITHUB_OUTPUT"
+          {
+            echo "## One supervised recovery tick"
+            echo ""
+            echo "Process-scoped execution switch only; the Render service environment was not changed."
+            jq '{ok,state,tickRun,checkpoints,counters,tick,queue,staleQueue}' /tmp/mission-051-recovery.json
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Verify exactly-once completion and live status
+        shell: bash
+        env:
+          TASK_ID: ${{ needs.admit.outputs.task_id }}
+          INTERRUPTED_RUN: ${{ needs.interrupt.outputs.interrupted_run_id }}
+          RECOVERY_RUN: ${{ steps.tick.outputs.recovery_run_id }}
+          M050_UPDATED_AT: ${{ needs.admit.outputs.m050_updated_at }}
+          BLOCKED_ID: ${{ needs.admit.outputs.blocked_id }}
+          BLOCKED_UPDATED_AT: ${{ needs.admit.outputs.blocked_updated_at }}
+          EXPECTED_COMMIT: ${{ needs.admit.outputs.live_commit }}
+          HABITAT_BASE_URL: ${{ vars.HABITAT_BASE_URL }}
+          HABITAT_AX_COMMAND_TOKEN: ${{ secrets.HABITAT_AX_COMMAND_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ vars.CLOUDFLARE_ACCOUNT_ID }}
+          HABITAT_D1_API_TOKEN: ${{ secrets.HABITAT_D1_API_TOKEN }}
+          STAGING_D1_DATABASE_ID: ${{ vars.HABITAT_STAGING_D1_DATABASE_ID }}
+          PRODUCTION_D1_DATABASE_ID: ${{ vars.HABITAT_D1_DATABASE_ID }}
+        run: |
+          set -euo pipefail
+          set +e
+          node scripts/mission-051-cycle.mjs verify-recovered --interrupted-run "$INTERRUPTED_RUN" --recovery-run "$RECOVERY_RUN" | tee /tmp/mission-051-recovered.json
+          rc=${PIPESTATUS[0]}
+          set -e
+          if [[ "$rc" -ne 0 ]]; then
+            echo "::error::the recovered state is not exactly-once; evidence preserved"
+            jq '{observed, problems}' /tmp/mission-051-recovered.json || true
+            exit "$rc"
+          fi
+          {
+            echo "## Recovery verification"
+            echo ""
+            jq '{observed: {taskId, taskStatus, attempts, lastTransition, resultSummary, resultEvidence, evidenceObservedAt, checkpoint, checkpointCount, interruptedRun, recoveryRun, idempotency, queueAfterRecovery, liveStatus, mission050, blockedRow}, problems}' /tmp/mission-051-recovered.json
+          } >> "$GITHUB_STEP_SUMMARY"
