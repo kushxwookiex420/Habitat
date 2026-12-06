@@ -177,6 +177,41 @@ function validateAdapter(adapter) {
   return { ok: true, adapter: name };
 }
 
+/** Adapter input is data, not authority. Each read-only adapter gets a tiny strict schema. */
+function validateAdapterInput(adapter, input) {
+  if (input === undefined || input === null) return { ok: true, input: null };
+  if (!adapter) return { ok: false, error: "input requires an explicit read-only adapter." };
+  if (!input || typeof input !== "object" || Array.isArray(input) || Object.getPrototypeOf(input) !== Object.prototype) {
+    return { ok: false, error: "input must be a plain object." };
+  }
+  const schemas = {
+    "repo.inspect": ["path", "dir"],
+    "task.inspect": ["taskId"],
+    "runtime.health": []
+  };
+  const allowed = schemas[adapter] || [];
+  const keys = Object.keys(input);
+  if (keys.some(key => !allowed.includes(key))) {
+    return { ok: false, error: "input contains a field not allowed for " + adapter + "." };
+  }
+  if (adapter === "repo.inspect") {
+    if (keys.length !== 1 || !["path", "dir"].includes(keys[0])) {
+      return { ok: false, error: "repo.inspect input requires exactly one of path or dir." };
+    }
+    const value = input[keys[0]];
+    if (typeof value !== "string" || !value.trim() || value.length > 240) {
+      return { ok: false, error: "repo.inspect path/dir must be a non-empty string of at most 240 characters." };
+    }
+  }
+  if (adapter === "task.inspect" && keys.length && (typeof input.taskId !== "string" || !input.taskId.trim() || input.taskId.length > 128)) {
+    return { ok: false, error: "task.inspect taskId must be a non-empty string of at most 128 characters." };
+  }
+  if (Buffer.byteLength(JSON.stringify(input), "utf8") > 1024) {
+    return { ok: false, error: "input exceeds the 1024-byte limit." };
+  }
+  return { ok: true, input: structuredClone(input) };
+}
+
 function validateObjective(objective) {
     const text = String(objective || "").trim();
     if (text.length < 3) return { ok: false, error: "An objective of at least 3 characters is required." };
@@ -196,7 +231,7 @@ function validateObjective(objective) {
     return { ok: true, priority: numeric };
   }
 
-  async function submit({ objective, requestedBy = "owner", role = "ax", idempotencyKey = null, adapter = null, priority, signals = null } = {}) {
+  async function submit({ objective, requestedBy = "owner", role = "ax", idempotencyKey = null, adapter = null, input = null, priority, signals = null } = {}) {
     const checked = validateObjective(objective);
     if (!checked.ok) return failure("invalid_objective", checked.error);
     // An explicit owner priority always wins. Without one, the planner's signals produce a suggested
@@ -208,6 +243,8 @@ function validateObjective(objective) {
     // Only an explicit, exact, allowlisted read-only adapter may be bound at submission time.
     const adapterCheck = validateAdapter(adapter);
     if (!adapterCheck.ok) return failure("adapter_not_allowed", adapterCheck.error);
+    const inputCheck = validateAdapterInput(adapterCheck.adapter, input);
+    if (!inputCheck.ok) return failure("invalid_input", inputCheck.error);
     const chosen = getRole(role);
     if (!chosen) return failure("unknown_role", `Unknown role "${role}". Use one of the registered roles.`);
 
@@ -243,6 +280,7 @@ function validateObjective(objective) {
       idempotencyKey: key || null
     };
     if (adapterCheck.adapter) task.adapter = adapterCheck.adapter;
+    if (inputCheck.input) task.input = inputCheck.input;
     try {
       await repository.create(task);
     } catch (error) {
