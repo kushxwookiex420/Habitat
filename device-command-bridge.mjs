@@ -1233,6 +1233,25 @@ export function registerDeviceCommandBridge(app, {
     messageChannel: () => messages,
     // Read-only identity facts for /system/status: name, digest and persistence, never a provider.
     identityStatus: () => identity.status(),
+    // Read-only scheduler health for /system/status. The scheduler owns its own freshness verdict;
+    // this exposes it and says "unavailable" when the durable record cannot be read, so an operator
+    // never sees an unreadable store presented as a healthy scheduler.
+    async schedulerStatus() {
+      let scheduler = null;
+      try {
+        scheduler = resolveScheduler();
+      } catch (error) {
+        return { ok: false, code: "scheduler_unavailable" };
+      }
+      if (!scheduler) return { ok: false, code: "scheduler_not_configured" };
+      try {
+        const status = await scheduler.status();
+        if (status?.ok === false) return { ok: false, code: status.code || "scheduler_status_unavailable" };
+        return { ok: true, scheduler: status?.scheduler || null };
+      } catch (error) {
+        return { ok: false, code: "scheduler_status_unavailable" };
+      }
+    },
     async initialize({ startWorker = true } = {}) {
       if (initialized) {
         // A deferred or failed Nexus startup is retryable without restarting the process.

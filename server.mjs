@@ -1896,6 +1896,17 @@ async function collectSystemStatus() {
   }
 
   const bridgeStatus = deviceCommandBridge.status();
+  // Scheduler health comes from its durable record through the bridge. A failed read is reported as
+  // `unavailable`, never omitted and never upgraded to health; a stale success stays stale.
+  let schedulerStatus = null;
+  try {
+    schedulerStatus = typeof deviceCommandBridge.schedulerStatus === "function"
+      ? await deviceCommandBridge.schedulerStatus()
+      : null;
+  } catch (error) {
+    schedulerStatus = { ok: false, code: "scheduler_status_unavailable" };
+    console.warn("STATUS_SCHEDULER_FAILED", String(error?.message || error));
+  }
   let identity = null;
   try {
     identity = typeof deviceCommandBridge.identityStatus === "function" ? await deviceCommandBridge.identityStatus() : null;
@@ -1950,6 +1961,8 @@ async function collectSystemStatus() {
     // Identity is reported apart from whichever provider supplies intelligence.
     identity,
     missions: await missionRuntime.status(),
+    // Observed scheduler verdict from the durable record; absence means the bridge did not report it.
+    scheduler: schedulerStatus,
     // Mount facts only; the gateway refuses every request unless its own flag is on.
     gateway: { enabled: gatewayEnabled(), repository: gatewayRepository !== null, flag: GATEWAY_FLAG },
     ownerAuthentication: ownerVerifier ? {
