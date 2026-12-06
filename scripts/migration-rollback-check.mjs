@@ -298,6 +298,14 @@ export function workOrderRollbackStatements() {
  */
 export const CHATGPT_TABLES = Object.freeze(["habitat_ax_chatgpt_submissions"]);
 export const CHATGPT_INDEXES = Object.freeze(["habitat_ax_chatgpt_submissions_mission"]);
+export const TASK_DELIVERY_TABLES = Object.freeze(["habitat_ax_task_deliveries"]);
+export const TASK_DELIVERY_INDEXES = Object.freeze(["habitat_ax_task_deliveries_due", "habitat_ax_task_deliveries_mission"]);
+export function taskDeliveryRollbackStatements() {
+  return [
+    ...TASK_DELIVERY_INDEXES.map(name => "DROP INDEX IF EXISTS " + name),
+    ...TASK_DELIVERY_TABLES.map(name => "DROP TABLE IF EXISTS " + name)
+  ];
+}
 
 export function chatgptRollbackStatements() {
   return [
@@ -356,6 +364,7 @@ export async function runRollbackChecks() {
     check("0021 creates every cockpit table", COCKPIT_TABLES.every(name => tables(db).includes(name)));
     check("0022 creates every opportunity table", OPPORTUNITY_TABLES.every(name => tables(db).includes(name)));
     check("0023 creates every work-order table", WORK_ORDER_TABLES.every(name => tables(db).includes(name)));
+    check("0025 creates the task delivery ledger", TASK_DELIVERY_TABLES.every(name => tables(db).includes(name)) && TASK_DELIVERY_INDEXES.every(name => objects(db).includes("index:" + name)));
     check("0024 creates every ChatGPT submission table", CHATGPT_TABLES.every(name => tables(db).includes(name)) && CHATGPT_INDEXES.every(name => objects(db).includes("index:" + name)));
     // 0018 stands alone: a database that stops there still has a working lease layer.
     check("0018 tables do not depend on 0019 tables", tables(db).includes("habitat_ax_workforce_leases") && tables(db).includes("habitat_ax_workforce_credentials"));
@@ -403,6 +412,11 @@ export async function runRollbackChecks() {
     check("0010 rollback removes every workforce table and index",
       WORKFORCE_TABLES.every(name => !tables(db).includes(name)) &&
       WORKFORCE_INDEXES.every(name => objects(db).every(item => item !== "index:" + name)));
+    for (const statement of taskDeliveryRollbackStatements()) db.exec(statement);
+    check("0025 rollback removes the task delivery ledger and its indexes",
+      TASK_DELIVERY_TABLES.every(name => !tables(db).includes(name)) &&
+      TASK_DELIVERY_INDEXES.every(name => objects(db).every(item => item !== "index:" + name)));
+    check("0025 rollback leaves the ChatGPT submission table intact", CHATGPT_TABLES.every(name => tables(db).includes(name)));
     for (const statement of chatgptRollbackStatements()) db.exec(statement);
     check("0024 rollback removes every ChatGPT submission table and index",
       CHATGPT_TABLES.every(name => !tables(db).includes(name)) && CHATGPT_INDEXES.every(name => objects(db).every(item => item !== "index:" + name)));

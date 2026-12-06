@@ -21,13 +21,15 @@ const env = () => ({
 // matches the applied staging schema that a scoped 0024 run depends on.
 const CHAIN_TABLES = [
   "habitat_ax_opportunities", "habitat_ax_opportunity_events",
-  "habitat_ax_work_orders", "habitat_ax_work_order_events"
+  "habitat_ax_work_orders", "habitat_ax_work_order_events",
+  "habitat_ax_chatgpt_submissions", "habitat_ax_task_deliveries"
 ];
 const CHAIN_INDEXES = [
   "habitat_ax_opportunities_status", "habitat_ax_opportunities_kind",
   "habitat_ax_opportunity_events_opportunity",
   "habitat_ax_work_orders_status", "habitat_ax_work_orders_worker",
-  "habitat_ax_work_order_events_order"
+  "habitat_ax_work_order_events_order",
+  "habitat_ax_chatgpt_submissions_mission", "habitat_ax_task_deliveries_due", "habitat_ax_task_deliveries_mission"
 ];
 
 function d1Sim({
@@ -149,16 +151,16 @@ test("an explicit scope applies only the authorised files", async () => {
     env: {
       ...env(),
       STAGING_MIGRATE_FROM: "0020",
-      STAGING_MIGRATE_EXPECT: "0020_ax_browser.sql,0021_ax_cockpit.sql,0022_ax_opportunities.sql,0023_ax_work_orders.sql,0024_chatgpt_submissions.sql"
+      STAGING_MIGRATE_EXPECT: "0020_ax_browser.sql,0021_ax_cockpit.sql,0022_ax_opportunities.sql,0023_ax_work_orders.sql,0024_chatgpt_submissions.sql,0025_ax_task_deliveries.sql"
     },
     fetchImpl: sim.fetchImpl,
     rootDir: process.cwd()
   });
   assert.equal(report.ok, true, JSON.stringify(report));
   assert.equal(report.fromMigration, "0020");
-  assert.deepEqual(report.applied, ["0020_ax_browser.sql", "0021_ax_cockpit.sql", "0022_ax_opportunities.sql", "0023_ax_work_orders.sql", "0024_chatgpt_submissions.sql"]);
+  assert.deepEqual(report.applied, ["0020_ax_browser.sql", "0021_ax_cockpit.sql", "0022_ax_opportunities.sql", "0023_ax_work_orders.sql", "0024_chatgpt_submissions.sql", "0025_ax_task_deliveries.sql"]);
   const ddl = sim.calls.filter((call) => call.method === "POST" && /CREATE (TABLE|INDEX)/i.test(call.sql || ""));
-  assert.equal(ddl.length, 5, "one statement batch per scoped migration file, nothing else");
+  assert.equal(ddl.length, 6, "one statement batch per scoped migration file, nothing else");
   assert.deepEqual(report.missingTables, []);
   assert.deepEqual(report.missingIndexes, []);
 });
@@ -169,13 +171,13 @@ test("an exact 0024-only scope never includes earlier migrations", async () => {
     env: {
       ...env(),
       STAGING_MIGRATE_FROM: "0024",
-      STAGING_MIGRATE_EXPECT: "0024_chatgpt_submissions.sql"
+      STAGING_MIGRATE_EXPECT: "0024_chatgpt_submissions.sql,0025_ax_task_deliveries.sql"
     },
     fetchImpl: sim.fetchImpl,
     rootDir: process.cwd()
   });
   assert.equal(report.ok, true, JSON.stringify(report));
-  assert.deepEqual(report.applied, ["0024_chatgpt_submissions.sql"]);
+  assert.deepEqual(report.applied, ["0024_chatgpt_submissions.sql", "0025_ax_task_deliveries.sql"]);
   assert.deepEqual(report.missingTables, []);
   assert.deepEqual(report.missingIndexes, []);
 });
@@ -202,7 +204,7 @@ test("a malformed scope prefix is refused", async () => {
 });
 
 test("an incomplete post-migration schema fails verification", async () => {
-  const sim = d1Sim();
+  const sim = d1Sim({ omit: ["habitat_ax_task_deliveries", "habitat_ax_task_deliveries_due", "habitat_ax_task_deliveries_mission"] });
   const original = sim.fetchImpl;
   let posts = 0;
   const fetchImpl = async (url, options = {}) => {
@@ -216,9 +218,9 @@ test("an incomplete post-migration schema fails verification", async () => {
     return original(url, options);
   };
   const report = await runStagingMigration({ env: env(), fetchImpl, rootDir: process.cwd() });
-  assert.ok(posts > 0);
+  assert.ok(posts > 0, "the scoped 0025 objects are allowed to be created by the run");
   assert.equal(report.ok, false);
-  assert.equal(report.code, "readiness_schema_incomplete", "the post-migration readiness check catches missing migration objects");
+  assert.equal(report.code, "readiness_schema_incomplete", "the post-migration readiness check catches the missing schema");
 });
 
 test("a missing 0022/0023 prerequisite aborts before the bookmark and before any DDL", async () => {
@@ -236,7 +238,7 @@ test("a missing 0022/0023 prerequisite aborts before the bookmark and before any
     return inner(url, options);
   };
   const report = await runStagingMigration({
-    env: { ...env(), STAGING_MIGRATE_FROM: "0024", STAGING_MIGRATE_EXPECT: "0024_chatgpt_submissions.sql" },
+    env: { ...env(), STAGING_MIGRATE_FROM: "0024", STAGING_MIGRATE_EXPECT: "0024_chatgpt_submissions.sql,0025_ax_task_deliveries.sql" },
     fetchImpl,
     rootDir: process.cwd()
   });
@@ -262,7 +264,7 @@ async function runScopedWithOmit(omit) {
     return inner(url, options);
   };
   const report = await runStagingMigration({
-    env: { ...env(), STAGING_MIGRATE_FROM: "0024", STAGING_MIGRATE_EXPECT: "0024_chatgpt_submissions.sql" },
+    env: { ...env(), STAGING_MIGRATE_FROM: "0024", STAGING_MIGRATE_EXPECT: "0024_chatgpt_submissions.sql,0025_ax_task_deliveries.sql" },
     fetchImpl,
     rootDir: process.cwd()
   });
