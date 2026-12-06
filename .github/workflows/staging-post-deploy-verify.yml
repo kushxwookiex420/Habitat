@@ -50,6 +50,44 @@ jobs:
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
 
+      - name: System status and execution safety (read only)
+        env:
+          HABITAT_BASE_URL: ${{ vars.HABITAT_BASE_URL }}
+        run: |
+          set -euo pipefail
+          base="${HABITAT_BASE_URL%/}"
+          body="$(curl -sS --max-time 180 "${base}/system/status")"
+          printf '%s\n' "${body}" | jq '{
+            ok, commit, secretsExposed,
+            environment: .components.environment,
+            storage: .components.storage,
+            recovery: .components.recovery,
+            scheduler: .components.scheduler,
+            execution: .components.workers.execution,
+            device: .components.device
+          }'
+          printf '%s\n' "${body}" | jq -e '
+            .ok == true and
+            .secretsExposed == false and
+            .components.environment.name == "staging" and
+            .components.environment.databaseGuardActive == true and
+            .components.storage.durable == true and
+            .components.workers.execution.canExecute == false
+          ' > /dev/null
+          {
+            echo "## System status (read only; execution must remain off)"
+            echo ""
+            printf '%s\n' "${body}" | jq '{
+              ok, commit, secretsExposed,
+              environment: .components.environment,
+              storage: .components.storage,
+              recovery: .components.recovery,
+              scheduler: .components.scheduler,
+              execution: .components.workers.execution,
+              device: .components.device
+            }'
+          } >> "$GITHUB_STEP_SUMMARY"
+
       - name: Boundary refusals (no credential, must not change data)
         env:
           HABITAT_BASE_URL: ${{ vars.HABITAT_BASE_URL }}
