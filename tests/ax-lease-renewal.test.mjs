@@ -102,3 +102,34 @@ test("a handler error after lease loss is recorded as recovery, not failure", as
   const row = (await readTask({ query, taskId: outcome.taskId })).task;
   assert.equal(row.state, "running", "a stale owner must not write a terminal state");
 });
+
+test("a throwing checkpoint store still stops the renewal timer", async () => {
+  const { query } = ledger();
+  await seed(query, "d-cp");
+  let renewals = 0;
+  const checkpoints = { load: async () => { throw new Error("load failed"); }, save: async () => { throw new Error("save failed"); }, history: async () => [], transfer: async () => ({ ok: false }) };
+  await assert.rejects(() => executeOnce(base(query, { checkpoints, renewEveryMs: 10, renewLeaseFn: async () => { renewals += 1; return { ok: true }; } })));
+  const settled = renewals;
+  await new Promise((resolve) => setTimeout(resolve, 80));
+  assert.equal(renewals, settled, "no timer survives a thrown checkpoint error");
+});
+
+test("a throwing renewal stops execution without a false success", async () => {
+  const { query } = ledger();
+  await seed(query, "d-renewthrow");
+  const outcome = await executeOnce(base(query, { renewEveryMs: 10, renewLeaseFn: async () => { throw new Error("network"); } }));
+  assert.notEqual(outcome.status, "completed");
+  const row = (await readTask({ query, taskId: outcome.taskId })).task;
+  assert.equal(row.state, "running", "the stale owner leaves the task for recovery");
+});
+
+test("memory checkpoints preserve owner across save, transfer and load", async () => {
+  const store = createMemoryCheckpoints();
+  await store.save({ threadId: "t", checkpointId: "c1", owner: "worker-a", step: "load", state: { completed: [] } });
+  assert.equal((await store.load("t")).owner, "worker-a");
+  assert.equal((await store.save({ threadId: "t", checkpointId: "c2", owner: "worker-b", step: "action" })).code, "checkpoint_conflict");
+  assert.equal((await store.transfer({ threadId: "t", fromOwner: "worker-x", toOwner: "worker-b" })).code, "checkpoint_conflict");
+  assert.equal((await store.transfer({ threadId: "t", fromOwner: "worker-a", toOwner: "worker-b" })).ok, true);
+  assert.equal((await store.load("t")).owner, "worker-b");
+  assert.equal((await store.save({ threadId: "t", checkpointId: "c3", owner: "worker-b", step: "observation" })).ok, true);
+});

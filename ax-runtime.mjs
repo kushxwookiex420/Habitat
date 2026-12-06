@@ -92,24 +92,32 @@ export function createLocalAdapter({ name = "local", executable } = {}) {
 /** In-memory checkpoint store with the same contract a D1 store would implement. */
 export function createMemoryCheckpoints() {
   const threads = new Map();
+  const latest = (threadId) => {
+    const list = threads.get(threadId) || [];
+    return list.length ? list[list.length - 1] : null;
+  };
   return {
-    async save({ threadId, checkpointId, parentId, state, step }) {
+    async save({ threadId, checkpointId, parentId, owner = "runtime", state, step, payload = {} }) {
       const list = threads.get(threadId) || [];
+      const current = latest(threadId);
+      if (current && current.owner !== owner) return { ok: false, code: "checkpoint_conflict" };
       if (list.some((item) => item.checkpointId === checkpointId)) return { ok: true, duplicate: true };
-      list.push({ checkpointId, parentId: parentId || null, state, step, at: new Date().toISOString() });
+      list.push({ checkpointId, parentId: parentId || null, owner, state, step, payload, at: new Date().toISOString() });
       threads.set(threadId, list);
       return { ok: true, duplicate: false };
     },
     async load(threadId) {
-      const list = threads.get(threadId) || [];
-      return list.length ? { ...list[list.length - 1], steps: list.length } : null;
+      const current = latest(threadId);
+      return current ? { ...current, steps: (threads.get(threadId) || []).length } : null;
     },
     async history(threadId) { return [...(threads.get(threadId) || [])]; },
     async transfer({ threadId, fromOwner, toOwner }) {
-      const current = await this.load(threadId);
+      const current = latest(threadId);
       if (!current) return { ok: false, code: "checkpoint_missing" };
       if (current.owner !== fromOwner) return { ok: false, code: "checkpoint_conflict" };
-      await this.save({ threadId, checkpointId: threadId + ":transfer:" + Date.now(), parentId: current.checkpointId, owner: toOwner, state: current.state, step: "transfer" });
+      const list = threads.get(threadId) || [];
+      list.push({ checkpointId: threadId + ":transfer:" + Date.now(), parentId: current.checkpointId, owner: toOwner, state: current.state, step: "transfer", payload: {}, at: new Date().toISOString() });
+      threads.set(threadId, list);
       return { ok: true, owner: toOwner };
     }
   };
@@ -190,6 +198,7 @@ export async function executeOnce({
   }, Math.max(100, Number(renewEveryMs) || 5000));
   if (typeof renewTimer.unref === "function") renewTimer.unref();
   const stopRenewal = () => clearInterval(renewTimer);
+  try {
 
   const freeze = async (state, note) => {
     stopRenewal();
@@ -271,7 +280,9 @@ export async function executeOnce({
   const read = await readTask({ query, taskId });
   const confirmed = read.ok && read.task.state === "completed" && String(read.task.last_error || "").includes("tool " + action.tool);
   return confirmed ? { ok: true, status: "completed", taskId, evidence, checkpointId } : { ok: false, status: "recovering", code: "readback_mismatch", taskId };
+  } finally { stopRenewal(); }
 }
+
 
 /** Resume: steps already recorded as completed are never re-executed. */
 export async function resume({ checkpoints, threadId, steps }) {
