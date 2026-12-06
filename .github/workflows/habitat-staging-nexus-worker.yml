@@ -107,10 +107,19 @@ jobs:
           [[ "${staging,,}" != "${production,,}" ]] || { echo "::error::staging D1 equals production; refusing"; exit 1; }
           [[ -n "$token" ]] || { echo "::error::D1 token missing"; exit 1; }
 
-          sql="SELECT name FROM sqlite_master WHERE type='table' AND name IN ('habitat_command_tasks','habitat_nexus_workers') ORDER BY name"
-          payload="$(jq -n --arg sql "$sql" '{sql:$sql}')"
-          response="$(curl -fsS --max-time 60 -X POST             "https://api.cloudflare.com/client/v4/accounts/$account/d1/database/$staging/query"             -H "Authorization: Bearer $token"             -H "Content-Type: application/json"             --data "$payload")"
-          printf '%s' "$response" | jq -e '
+          query_d1() {
+            local sql="$1"
+            local payload
+            payload="$(jq -n --arg sql "$sql" '{sql:$sql}')"
+            curl -fsS --max-time 60 -X POST \
+              "https://api.cloudflare.com/client/v4/accounts/$account/d1/database/$staging/query" \
+              -H "Authorization: Bearer $token" \
+              -H "Content-Type: application/json" \
+              --data "$payload"
+          }
+
+          tables="$(query_d1 "SELECT name FROM sqlite_master WHERE type='table' AND name IN ('habitat_command_tasks','habitat_nexus_workers') ORDER BY name")"
+          printf '%s' "$tables" | jq -e '
             .success == true and
             ([.result[0].results[].name] | index("habitat_command_tasks") != null) and
             ([.result[0].results[].name] | index("habitat_nexus_workers") != null)
@@ -119,9 +128,17 @@ jobs:
             exit 1
           }
 
-          queue_sql="SELECT status, COUNT(*) AS n FROM habitat_command_tasks GROUP BY status ORDER BY status"
-          queue_payload="$(jq -n --arg sql "$queue_sql" '{sql:$sql}')"
-          queue="$(curl -fsS --max-time 60 -X POST             "https://api.cloudflare.com/client/v4/accounts/$account/d1/database/$staging/query"             -H "Authorization: Bearer $token"             -H "Content-Type: application/json"             --data "$queue_payload")"
+          indexes="$(query_d1 "SELECT name FROM sqlite_master WHERE type='index' AND name IN ('habitat_command_tasks_status_updated_at','habitat_command_tasks_updated_at') ORDER BY name")"
+          printf '%s' "$indexes" | jq -e '
+            .success == true and
+            ([.result[0].results[].name] | index("habitat_command_tasks_status_updated_at") != null) and
+            ([.result[0].results[].name] | index("habitat_command_tasks_updated_at") != null)
+          ' >/dev/null || {
+            echo "::error::required staging task indexes are absent; refusing to let the worker run schema initialization"
+            exit 1
+          }
+
+          queue="$(query_d1 "SELECT status, COUNT(*) AS n FROM habitat_command_tasks GROUP BY status ORDER BY status")"
           printf '%s' "$queue" | jq -e '.success == true' >/dev/null
           printf '%s' "$queue" | jq -c '.result[0].results // []'
           echo "staging D1 identity and existing task/worker tables verified; identifiers and credentials redacted"
