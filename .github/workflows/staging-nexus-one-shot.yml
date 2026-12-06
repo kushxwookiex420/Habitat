@@ -115,7 +115,7 @@ jobs:
             .ok == true and
             .components.environment.name == "staging" and
             .components.environment.databaseGuardActive == true and
-            .components.recovery.run.id == $run and
+            .components.recovery.lastRun.runId == $run and
             .components.workers.execution.canExecute == false
           ' > /dev/null
           printf '%s\n' "$status" | jq '{
