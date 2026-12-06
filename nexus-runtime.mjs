@@ -696,7 +696,7 @@ export function createNexusWorker({
     // write, and completion remains fenced, so the checkpoint can only shorten a replay.
     if (checkpointStore) {
       try {
-        await checkpointStore.save({
+        const saved = await checkpointStore.save({
           threadId: String(task.id),
           checkpointId: String(task.id) + ":verified",
           owner: CHECKPOINT_OWNER,
@@ -705,10 +705,15 @@ export function createNexusWorker({
           step: "verified",
           payload: { adapter: name, result: completionResult }
         });
+        if (saved?.ok === false) throw new Error(saved.code || "checkpoint_store_rejected");
         checkpointCounters.saved += 1;
       } catch (error) {
         checkpointCounters.failed += 1;
-        log.warn?.("NEXUS_WORKER: checkpoint not saved: " + String(error?.message || error).slice(0, 160));
+        const reason = String(error?.message || error).slice(0, 160);
+        log.warn?.("NEXUS_WORKER: checkpoint not saved: " + reason);
+        // Do not mark a task complete when its verified result was not durably recorded.
+        // The fenced failure path preserves an honest outcome and allows the normal retry policy.
+        return failTask(task, "checkpoint persistence failed: " + reason);
       }
     }
     const outcome = await engine.complete({

@@ -283,3 +283,41 @@ test("a configured free provider is reported as a free route, not as a paid one"
   assert.equal(none.activeProvider, null);
   assert.equal(none.freeRoute, false);
 });
+
+
+test("a tick does not complete a task when checkpoint persistence fails", async () => {
+  const d1 = sqlite();
+  const repository = createD1CommandTaskRepository({
+    accountId: CREDS.CLOUDFLARE_ACCOUNT_ID, databaseId: CREDS.HABITAT_D1_DATABASE_ID,
+    apiToken: CREDS.HABITAT_D1_API_TOKEN, fetchImpl: d1.fetchImpl
+  });
+  await repository.initialize();
+  await repository.create(queuedTask("cmd_ckpt_write_failure"));
+
+  let ran = 0;
+  const checkpoints = {
+    async load() { return null; },
+    async save() { throw new Error("checkpoint write unavailable"); }
+  };
+  const adapters = {
+    "runtime.health": async () => {
+      ran += 1;
+      return { ok: true, summary: "runtime healthy", evidence: ["runtime: ok"] };
+    }
+  };
+
+  const { report } = await runTick({
+    env: { ...CREDS }, fetchImpl: d1.fetchImpl, log: quiet, adapters, checkpoints
+  });
+
+  assert.equal(ran, 1);
+  assert.equal(report.checkpoints.mounted, true);
+  assert.equal(report.checkpoints.failed, 1);
+  assert.equal(report.tick.completed, 0, "a task cannot complete without its durable checkpoint");
+  const stored = await repository.get("cmd_ckpt_write_failure");
+  assert.notEqual(stored.status, "done");
+  assert.equal(
+    d1.db.prepare("SELECT checkpoint_id FROM habitat_ax_run_checkpoints WHERE thread_id = 'cmd_ckpt_write_failure'").get(),
+    undefined
+  );
+});
