@@ -45,17 +45,37 @@ jobs:
       - name: Check out the reviewed staging commit
         uses: actions/checkout@v4
         with:
-          ref: d1cd81d6845c4939c32dedfef52a7592da5a2e85
+          ref: fc66df1b56e842d4c3f8d82481966b02aba9f77b
           persist-credentials: false
 
-      - name: Verify the pinned tree contains the migrations
+      - name: Verify the exact reviewed staging migration set
         run: |
           set -euo pipefail
+          test "$(git rev-parse HEAD)" = "fc66df1b56e842d4c3f8d82481966b02aba9f77b"
           test -f scripts/staging-migrate.mjs
           test -f scripts/d1-staging-verify.mjs
-          test -f migrations/0020_ax_browser.sql
-          test -f migrations/0021_ax_cockpit.sql
-          echo "pinned commit and migrations present"
+          for migration in \
+            0010_ax_workforce.sql \
+            0011_ax_missions.sql \
+            0012_ax_gateway.sql \
+            0013_ax_heartbeat.sql \
+            0014_ax_gateway_rate_limits.sql \
+            0015_ax_mcp_events.sql \
+            0016_ax_mcp_delivery_leases.sql \
+            0017_ax_approval_nonces.sql \
+            0018_ax_workforce_v1.sql \
+            0019_ax_workforce_identity.sql \
+            0020_ax_browser.sql \
+            0021_ax_cockpit.sql \
+            0022_ax_opportunities.sql \
+            0023_ax_work_orders.sql \
+            0024_chatgpt_submissions.sql \
+            0025_ax_task_deliveries.sql \
+            0026_ax_run_checkpoints.sql \
+            0027_ax_wake_admissions.sql; do
+            test -f "migrations/$migration"
+          done
+          echo "reviewed staging commit and all 18 authorised migrations present"
 
       - uses: actions/setup-node@v4
         with:
@@ -67,6 +87,8 @@ jobs:
           HABITAT_D1_API_TOKEN: ${{ secrets.HABITAT_D1_API_TOKEN }}
           STAGING_D1_DATABASE_ID: ${{ vars.HABITAT_STAGING_D1_DATABASE_ID }}
           PRODUCTION_D1_DATABASE_ID: ${{ vars.HABITAT_D1_DATABASE_ID }}
+          STAGING_MIGRATE_FROM: "0010"
+          STAGING_MIGRATE_EXPECT: "0010_ax_workforce.sql,0011_ax_missions.sql,0012_ax_gateway.sql,0013_ax_heartbeat.sql,0014_ax_gateway_rate_limits.sql,0015_ax_mcp_events.sql,0016_ax_mcp_delivery_leases.sql,0017_ax_approval_nonces.sql,0018_ax_workforce_v1.sql,0019_ax_workforce_identity.sql,0020_ax_browser.sql,0021_ax_cockpit.sql,0022_ax_opportunities.sql,0023_ax_work_orders.sql,0024_chatgpt_submissions.sql,0025_ax_task_deliveries.sql,0026_ax_run_checkpoints.sql,0027_ax_wake_admissions.sql"
         run: |
           set -euo pipefail
           # The repository variable carries stray whitespace; normalise before the guard sees it.
