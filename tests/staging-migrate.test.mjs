@@ -22,14 +22,17 @@ const env = () => ({
 const CHAIN_TABLES = [
   "habitat_ax_opportunities", "habitat_ax_opportunity_events",
   "habitat_ax_work_orders", "habitat_ax_work_order_events",
-  "habitat_ax_chatgpt_submissions", "habitat_ax_task_deliveries"
+  "habitat_ax_chatgpt_submissions", "habitat_ax_task_deliveries",
+  "habitat_ax_run_checkpoints", "habitat_ax_wake_admissions"
 ];
 const CHAIN_INDEXES = [
   "habitat_ax_opportunities_status", "habitat_ax_opportunities_kind",
   "habitat_ax_opportunity_events_opportunity",
   "habitat_ax_work_orders_status", "habitat_ax_work_orders_worker",
   "habitat_ax_work_order_events_order",
-  "habitat_ax_chatgpt_submissions_mission", "habitat_ax_task_deliveries_due", "habitat_ax_task_deliveries_mission"
+  "habitat_ax_chatgpt_submissions_mission", "habitat_ax_task_deliveries_due", "habitat_ax_task_deliveries_mission",
+  "habitat_ax_run_checkpoints_thread", "habitat_ax_wake_admissions_agent",
+  "habitat_ax_wake_admissions_task", "habitat_ax_wake_admissions_one_claim"
 ];
 
 function d1Sim({
@@ -151,16 +154,16 @@ test("an explicit scope applies only the authorised files", async () => {
     env: {
       ...env(),
       STAGING_MIGRATE_FROM: "0020",
-      STAGING_MIGRATE_EXPECT: "0020_ax_browser.sql,0021_ax_cockpit.sql,0022_ax_opportunities.sql,0023_ax_work_orders.sql,0024_chatgpt_submissions.sql,0025_ax_task_deliveries.sql"
+      STAGING_MIGRATE_EXPECT: "0020_ax_browser.sql,0021_ax_cockpit.sql,0022_ax_opportunities.sql,0023_ax_work_orders.sql,0024_chatgpt_submissions.sql,0025_ax_task_deliveries.sql,0026_ax_run_checkpoints.sql,0027_ax_wake_admissions.sql"
     },
     fetchImpl: sim.fetchImpl,
     rootDir: process.cwd()
   });
   assert.equal(report.ok, true, JSON.stringify(report));
   assert.equal(report.fromMigration, "0020");
-  assert.deepEqual(report.applied, ["0020_ax_browser.sql", "0021_ax_cockpit.sql", "0022_ax_opportunities.sql", "0023_ax_work_orders.sql", "0024_chatgpt_submissions.sql", "0025_ax_task_deliveries.sql"]);
+  assert.deepEqual(report.applied, ["0020_ax_browser.sql", "0021_ax_cockpit.sql", "0022_ax_opportunities.sql", "0023_ax_work_orders.sql", "0024_chatgpt_submissions.sql", "0025_ax_task_deliveries.sql", "0026_ax_run_checkpoints.sql", "0027_ax_wake_admissions.sql"]);
   const ddl = sim.calls.filter((call) => call.method === "POST" && /CREATE (TABLE|INDEX)/i.test(call.sql || ""));
-  assert.equal(ddl.length, 6, "one statement batch per scoped migration file, nothing else");
+  assert.equal(ddl.length, 8, "one statement batch per scoped migration file, nothing else");
   assert.deepEqual(report.missingTables, []);
   assert.deepEqual(report.missingIndexes, []);
 });
@@ -171,13 +174,13 @@ test("an exact 0024-only scope never includes earlier migrations", async () => {
     env: {
       ...env(),
       STAGING_MIGRATE_FROM: "0024",
-      STAGING_MIGRATE_EXPECT: "0024_chatgpt_submissions.sql,0025_ax_task_deliveries.sql"
+      STAGING_MIGRATE_EXPECT: "0024_chatgpt_submissions.sql,0025_ax_task_deliveries.sql,0026_ax_run_checkpoints.sql,0027_ax_wake_admissions.sql"
     },
     fetchImpl: sim.fetchImpl,
     rootDir: process.cwd()
   });
   assert.equal(report.ok, true, JSON.stringify(report));
-  assert.deepEqual(report.applied, ["0024_chatgpt_submissions.sql", "0025_ax_task_deliveries.sql"]);
+  assert.deepEqual(report.applied, ["0024_chatgpt_submissions.sql", "0025_ax_task_deliveries.sql", "0026_ax_run_checkpoints.sql", "0027_ax_wake_admissions.sql"]);
   assert.deepEqual(report.missingTables, []);
   assert.deepEqual(report.missingIndexes, []);
 });
@@ -238,7 +241,7 @@ test("a missing 0022/0023 prerequisite aborts before the bookmark and before any
     return inner(url, options);
   };
   const report = await runStagingMigration({
-    env: { ...env(), STAGING_MIGRATE_FROM: "0024", STAGING_MIGRATE_EXPECT: "0024_chatgpt_submissions.sql,0025_ax_task_deliveries.sql" },
+    env: { ...env(), STAGING_MIGRATE_FROM: "0024", STAGING_MIGRATE_EXPECT: "0024_chatgpt_submissions.sql,0025_ax_task_deliveries.sql,0026_ax_run_checkpoints.sql,0027_ax_wake_admissions.sql" },
     fetchImpl,
     rootDir: process.cwd()
   });
@@ -264,7 +267,7 @@ async function runScopedWithOmit(omit) {
     return inner(url, options);
   };
   const report = await runStagingMigration({
-    env: { ...env(), STAGING_MIGRATE_FROM: "0024", STAGING_MIGRATE_EXPECT: "0024_chatgpt_submissions.sql,0025_ax_task_deliveries.sql" },
+    env: { ...env(), STAGING_MIGRATE_FROM: "0024", STAGING_MIGRATE_EXPECT: "0024_chatgpt_submissions.sql,0025_ax_task_deliveries.sql,0026_ax_run_checkpoints.sql,0027_ax_wake_admissions.sql" },
     fetchImpl,
     rootDir: process.cwd()
   });

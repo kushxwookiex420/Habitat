@@ -1,0 +1,133 @@
+name: Staging D1 migrations 0023-0027 (owner request)
+
+# This workflow is intentionally push-requested from staging/integration only.
+# The checked-in request defaults to "disabled". Changing it to the exact
+# apply token is a separate owner action and is the only way to execute DDL.
+on:
+  push:
+    branches: [staging/integration]
+    paths:
+      - ".github/staging-migration.request"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: habitat-staging-d1-migrations-0023-0027
+  cancel-in-progress: false
+
+jobs:
+  migrate:
+    if: github.ref == 'refs/heads/staging/integration'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Require the explicit owner request
+        id: gate
+        shell: bash
+        env:
+          REQUEST_FILE: .github/staging-migration.request
+        run: |
+          set -euo pipefail
+          mode="$(tr -d '[:space:]' < "$REQUEST_FILE")"
+          if [[ "$mode" != "apply-0023-0027-nonprod" ]]; then
+            echo "execute=false" >> "$GITHUB_OUTPUT"
+            echo "No migration requested. The request file is disabled; no database access or writes occurred." >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          echo "execute=true" >> "$GITHUB_OUTPUT"
+          echo "Explicit staging migration request received. Isolation checks are still mandatory." >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Validate staging-only database identity and credentials
+        if: steps.gate.outputs.execute == 'true'
+        shell: bash
+        env:
+          TARGET: ${{ vars.HABITAT_STAGING_D1_DATABASE_ID }}
+          PRODUCTION: ${{ vars.HABITAT_D1_DATABASE_ID }}
+          ACCOUNT: ${{ vars.CLOUDFLARE_ACCOUNT_ID }}
+          TOKEN: ${{ secrets.HABITAT_D1_API_TOKEN }}
+        run: |
+          set -euo pipefail
+          target="$(printf '%s' "${TARGET:-}" | tr -d '[:space:]')"
+          production="$(printf '%s' "${PRODUCTION:-}" | tr -d '[:space:]')"
+          account="$(printf '%s' "${ACCOUNT:-}" | tr -d '[:space:]')"
+          uuid_re='^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$'
+          account_re='^[0-9a-fA-F]{32}$'
+          [[ "$target" =~ $uuid_re ]] || { echo "::error::staging D1 id missing or malformed"; exit 1; }
+          [[ "$production" =~ $uuid_re ]] || { echo "::error::production D1 id missing or malformed; cannot prove isolation"; exit 1; }
+          [[ "${target,,}" != "${production,,}" ]] || { echo "::error::staging target equals production; refusing"; exit 1; }
+          [[ "$account" =~ $account_re ]] || { echo "::error::Cloudflare account id missing or malformed"; exit 1; }
+          [[ -n "${TOKEN:-}" ]] || { echo "::error::D1 API token is missing"; exit 1; }
+          echo "staging database identity verified; identifiers and credentials redacted"
+
+      - name: Run read-only staging preflight
+        if: steps.gate.outputs.execute == 'true'
+        env:
+          CLOUDFLARE_ACCOUNT_ID: ${{ vars.CLOUDFLARE_ACCOUNT_ID }}
+          CLOUDFLARE_API_TOKEN: ${{ secrets.HABITAT_D1_API_TOKEN }}
+          STAGING_D1_DATABASE_ID: ${{ vars.HABITAT_STAGING_D1_DATABASE_ID }}
+          PRODUCTION_D1_DATABASE_ID: ${{ vars.HABITAT_D1_DATABASE_ID }}
+          STAGING_D1_CONFIRM: provision
+          NEXUS_RUNTIME_ENABLED: ""
+        run: node scripts/staging-preflight.mjs
+
+      - name: Apply exactly migrations 0023 through 0027 and verify
+        if: steps.gate.outputs.execute == 'true'
+        shell: bash
+        env:
+          CLOUDFLARE_ACCOUNT_ID: ${{ vars.CLOUDFLARE_ACCOUNT_ID }}
+          HABITAT_D1_API_TOKEN: ${{ secrets.HABITAT_D1_API_TOKEN }}
+          STAGING_D1_DATABASE_ID: ${{ vars.HABITAT_STAGING_D1_DATABASE_ID }}
+          PRODUCTION_D1_DATABASE_ID: ${{ vars.HABITAT_D1_DATABASE_ID }}
+          STAGING_MIGRATE_FROM: "0023"
+          STAGING_MIGRATE_EXPECT: "0023_ax_work_orders.sql,0024_chatgpt_submissions.sql,0025_ax_task_deliveries.sql,0026_ax_run_checkpoints.sql,0027_ax_wake_admissions.sql"
+        run: |
+          set -euo pipefail
+          set +e
+          node scripts/staging-migrate.mjs > staging-migration-evidence.raw.json 2> staging-migration-runner.log
+          runner_status=$?
+          set -e
+          if [[ "$runner_status" -ne 0 ]]; then
+            jq 'del(.databaseId)' staging-migration-evidence.raw.json > staging-migration-evidence.json || true
+            rm -f staging-migration-evidence.raw.json
+            echo "::error::staging migration runner failed; inspect the redacted evidence artifact"
+            exit "$runner_status"
+          fi
+          target="$(printf '%s' "$STAGING_D1_DATABASE_ID" | tr -d '[:space:]')"
+          jq -e --arg target "$target" '
+            .ok == true and
+            .mode == "migrate" and
+            .fromMigration == "0023" and
+            .databaseId == $target and
+            .productionIdDiffers == true and
+            .applied == [
+              "0023_ax_work_orders.sql",
+              "0024_chatgpt_submissions.sql",
+              "0025_ax_task_deliveries.sql",
+              "0026_ax_run_checkpoints.sql",
+              "0027_ax_wake_admissions.sql"
+            ] and
+            (.recovery.timestamp | type == "string") and
+            (.recovery.restore | type == "string") and
+            ((.recovery | has("bookmark")) == false)
+          ' staging-migration-evidence.raw.json > /dev/null
+          jq 'del(.databaseId)' staging-migration-evidence.raw.json > staging-migration-evidence.json
+          rm -f staging-migration-evidence.raw.json
+          echo "All five authorized migrations applied and the resulting schema verified."
+
+      - name: Upload redacted migration and recovery evidence
+        if: always() && steps.gate.outputs.execute == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: habitat-staging-migrations-0023-0027
+          path: |
+            staging-migration-evidence.json
+            staging-migration-runner.log
+          if-no-files-found: warn
+          retention-days: 30

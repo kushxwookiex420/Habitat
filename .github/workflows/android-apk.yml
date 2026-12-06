@@ -23,8 +23,7 @@ jobs:
         with:
           distribution: temurin
           java-version: "17"
-      # setup-android@v3 currently tries to install the removed "tools" package and aborts before the
-      # build. The runner already ships the SDK; select it and install only the two pinned packages.
+
       - name: Select the preinstalled Android SDK
         run: |
           set -euo pipefail
@@ -32,7 +31,6 @@ jobs:
           test -d "$SDK" || { echo "::error::preinstalled Android SDK not found"; exit 1; }
           echo "ANDROID_SDK_ROOT=$SDK" >> "$GITHUB_ENV"
           echo "ANDROID_HOME=$SDK" >> "$GITHUB_ENV"
-          # GITHUB_PATH only affects later steps, so resolve the binary for this one explicitly.
           SDKMANAGER=""
           for candidate in "$SDK/cmdline-tools/latest/bin/sdkmanager" "$SDK/cmdline-tools/16.0/bin/sdkmanager" "$SDK/tools/bin/sdkmanager"; do
             if [ -x "$candidate" ]; then SDKMANAGER="$candidate"; break; fi
@@ -40,16 +38,16 @@ jobs:
           [ -n "$SDKMANAGER" ] || { echo "::error::sdkmanager not found under $SDK"; exit 1; }
           echo "$(dirname "$SDKMANAGER")" >> "$GITHUB_PATH"
           "$SDKMANAGER" --install "platforms;android-35" "build-tools;34.0.0"
+
       - uses: gradle/actions/setup-gradle@v4
         with:
-          # The repository intentionally has no wrapper jar; pin the same Gradle line as the docs.
           gradle-version: "8.10.2"
-      - name: Build debug APK
-        run: gradle :app:assembleDebug --no-daemon --console=plain
 
-      # A cache of the runner's generated keystore did not survive between jobs, so three builds
-      # produced three certificates. The identity now comes from the repository keystore, and this
-      # step fails the build if the APK's certificate is not the expected one.
+      - name: Build debug APK against staging only
+        env:
+          HABITAT_STAGING_BASE_URL: https://habitat-staging-e3ie.onrender.com
+        run: gradle :app:assembleDebug -PhabitatBaseUrl="$HABITAT_STAGING_BASE_URL" --no-daemon --console=plain
+
       - name: Verify the signing identity is the repository's
         run: |
           set -euo pipefail
@@ -66,8 +64,10 @@ jobs:
             exit 1
           fi
           echo "::notice::Signed by the repository debug identity $ACTUAL"
+
       - name: Build signed release when the owner has configured signing
         env:
+          HABITAT_STAGING_BASE_URL: https://habitat-staging-e3ie.onrender.com
           HABITAT_KEYSTORE_BASE64: ${{ secrets.HABITAT_KEYSTORE_BASE64 }}
           HABITAT_KEYSTORE_PASSWORD: ${{ secrets.HABITAT_KEYSTORE_PASSWORD }}
           HABITAT_KEY_ALIAS: ${{ secrets.HABITAT_KEY_ALIAS }}
@@ -81,14 +81,41 @@ jobs:
           KS="$RUNNER_TEMP/owner.jks"
           printf '%s' "$HABITAT_KEYSTORE_BASE64" | base64 -d > "$KS"
           export HABITAT_KEYSTORE_FILE="$KS"
-          gradle :app:assembleRelease --no-daemon --console=plain
+          gradle :app:assembleRelease -PhabitatBaseUrl="$HABITAT_STAGING_BASE_URL" --no-daemon --console=plain
           rm -f "$KS"
+
+      - name: Verify every APK is pinned to staging, never production
+        env:
+          STAGING_BASE_URL: https://habitat-staging-e3ie.onrender.com
+          PRODUCTION_BASE_URL: https://habitat-1-szzd.onrender.com
+        run: |
+          set -euo pipefail
+          found=0
+          while IFS= read -r -d '' apk; do
+            found=1
+            dex_files="$(unzip -Z1 "$apk" | grep -E '^classes[0-9]*[.]dex$' || true)"
+            [ -n "$dex_files" ] || { echo "::error::No DEX files found in $apk"; exit 1; }
+            has_staging=0
+            while IFS= read -r dex; do
+              dex_strings="$(unzip -p "$apk" "$dex" | strings)"
+              if printf '%s\n' "$dex_strings" | grep -Fq "$STAGING_BASE_URL"; then has_staging=1; fi
+              if printf '%s\n' "$dex_strings" | grep -Fq "$PRODUCTION_BASE_URL"; then
+                echo "::error::Production endpoint found in $apk; refusing to publish this artifact"
+                exit 1
+              fi
+            done <<< "$dex_files"
+            [ "$has_staging" -eq 1 ] || { echo "::error::Staging endpoint not found in $apk"; exit 1; }
+            echo "Verified staging-only endpoint in $(basename "$apk")"
+          done < <(find app/build/outputs/apk -name '*.apk' -print0)
+          [ "$found" -eq 1 ] || { echo "::error::No APK was built"; exit 1; }
+
       - name: Checksums
         run: |
           set -euo pipefail
           find app/build/outputs/apk -name '*.apk' -print0 | while IFS= read -r -d '' apk; do
             sha256sum "$apk" | tee "$apk.sha256"
           done
+
       - uses: actions/upload-artifact@v4
         with:
           name: habitat-apk

@@ -37,7 +37,11 @@ class MainActivity : Activity() {
     private val heartbeatIntervalMs = 60_000L
     private val heartbeatRunnable = object : Runnable {
         override fun run() {
-            brain.heartbeat()
+            brain.heartbeat { ok, _ ->
+                runOnUiThread {
+                    if (::ui.isInitialized) ui.setCoreStatus(if (ok) "API OK" else "API OFFLINE")
+                }
+            }
             heartbeatHandler.postDelayed(this, heartbeatIntervalMs)
         }
     }
@@ -392,6 +396,7 @@ class MainActivity : Activity() {
                 runOnUiThread {
                     when (result.state) {
                         BrainAdapter.State.CONNECTED -> {
+                            ui.setMeshStatus("API OK")
                             val lines = result.text.lines()
                             val status = lines.firstOrNull { it.startsWith("STATUS:") }
                                 ?.removePrefix("STATUS:")?.trim().orEmpty().ifEmpty { "UNKNOWN" }
@@ -403,10 +408,13 @@ class MainActivity : Activity() {
                                 lines.contains("CAN RUN CHECK: YES")
                             )
                         }
-                        BrainAdapter.State.ERROR -> ui.setWorkerDetail(
+                        BrainAdapter.State.ERROR -> {
+                            ui.setMeshStatus("API OFFLINE")
+                            ui.setWorkerDetail(
                             id, workerTitle(id), "ERROR",
                             listOf("Worker detail could not be loaded.", result.detail), false, false
-                        )
+                            )
+                        }
                         else -> Unit
                     }
                 }
@@ -490,8 +498,10 @@ class MainActivity : Activity() {
         // Register this live Android client with Ax before the System Check runs,
         // then refresh the heartbeat every 60 seconds so the backend's 120-second
         // liveness window never expires while Habitat is running.
+        ui.setCoreStatus("CHECKING")
         brain.heartbeat { ok, detail ->
             runOnUiThread {
+                ui.setCoreStatus(if (ok) "API OK" else "API OFFLINE")
                 if (ok) ui.addChatMessage("AX", "Android device heartbeat: VERIFIED")
             }
         }
