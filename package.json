@@ -41,7 +41,8 @@
     "nonce:benchmark": "node scripts/benchmark-approval-nonces.mjs",
     "milestone:acceptance": "node scripts/milestone-001-acceptance.mjs",
     "milestone:engineering": "node scripts/milestone-002-engineering-demo.mjs",
-    "supervisor:acceptance": "node scripts/supervisor-acceptance.mjs"
+    "supervisor:acceptance": "node scripts/supervisor-acceptance.mjs",
+    "task:acceptance": "node scripts/task-lifecycle-acceptance.mjs"
   },
   "dependencies": {
     "dejavu-fonts-ttf": "^2.37.3",

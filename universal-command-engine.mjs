@@ -165,7 +165,7 @@ export function createUniversalCommandEngine({
     return null;
   }
 
-  const SUBMIT_ADAPTERS = Object.freeze(["repo.inspect", "task.inspect", "runtime.health"]);
+  const SUBMIT_ADAPTERS = Object.freeze(["repo.inspect", "task.inspect", "runtime.health", "contained.artifact"]);
 
 function validateAdapter(adapter) {
   if (adapter === null || adapter === undefined) return { ok: true, adapter: null };
@@ -187,7 +187,10 @@ function validateAdapterInput(adapter, input) {
   const schemas = {
     "repo.inspect": ["path", "dir"],
     "task.inspect": ["taskId"],
-    "runtime.health": []
+    "runtime.health": [],
+    // The contained artifact capability takes its content from the admitted task, so the whole
+    // request is bound to the objective and digestible by an independent verifier afterwards.
+    "contained.artifact": ["name", "content"]
   };
   const allowed = schemas[adapter] || [];
   const keys = Object.keys(input);
@@ -205,6 +208,14 @@ function validateAdapterInput(adapter, input) {
   }
   if (adapter === "task.inspect" && keys.length && (typeof input.taskId !== "string" || !input.taskId.trim() || input.taskId.length > 128)) {
     return { ok: false, error: "task.inspect taskId must be a non-empty string of at most 128 characters." };
+  }
+  if (adapter === "contained.artifact") {
+    if (typeof input.content !== "string" || !input.content.trim()) {
+      return { ok: false, error: "contained.artifact input requires non-empty string content." };
+    }
+    if (input.name !== undefined && (typeof input.name !== "string" || !/^[A-Za-z0-9._-]{1,64}$/.test(input.name) || input.name.includes(".."))) {
+      return { ok: false, error: "contained.artifact name must match [A-Za-z0-9._-]{1,64} without '..'." };
+    }
   }
   if (Buffer.byteLength(JSON.stringify(input), "utf8") > 1024) {
     return { ok: false, error: "input exceeds the 1024-byte limit." };
