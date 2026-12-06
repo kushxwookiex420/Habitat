@@ -67,7 +67,7 @@ test("checkpoint ids are stable and conflict detection is explicit", async () =>
 });
 
 test("the checkpoint migration is additive and names no production identifier", () => {
-  const sql = readFileSync(new URL("../migrations/0026_ax_run_checkpoints.sql", import.meta.url), "utf8");
+  const sql = readFileSync(new URL("../docs/proposals/0026_ax_run_checkpoints.sql", import.meta.url), "utf8");
   const statements = sql.split("\n").filter((line) => /^(CREATE|ALTER|DROP|INSERT|UPDATE|DELETE)\b/i.test(line.trim()));
   for (const statement of statements) {
     assert.match(statement, /^CREATE (TABLE|INDEX) IF NOT EXISTS habitat_ax_/, "only additive, prefixed objects: " + statement);
