@@ -94,6 +94,10 @@ export async function intakeGithubEvent({
   if (admit) {
     try {
       const admission = await admit({ taskId, replay: false, directive: authorized.directive, issueNumber: authorized.issueNumber, deliveryId });
+      if (admission && admission.unavailable) {
+        // The admissions table does not exist yet. Say so instead of pretending admission happened.
+        return { ok: true, replay: false, taskId, state: "queued", admissionUnavailable: true };
+      }
       if (admission && admission.ok === false) {
         // The admission was refused, so the task it would have owned is removed rather than orphaned.
         await query("DELETE FROM habitat_ax_task_deliveries WHERE delivery_id = ? AND state = 'queued'", [taskId]);

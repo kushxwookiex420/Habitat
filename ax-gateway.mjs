@@ -462,13 +462,13 @@ export function registerAxGateway(app, {
               admissionKey: admissionKeyFor({ source: "github", issue: issueNumber, directive })
             });
           } catch (error) {
-            if (/no such table/i.test(String(error && error.message))) return { ok: true, skipped: true };
+            if (/no such table/i.test(String(error && error.message))) return { ok: true, admitted: false, unavailable: true };
             throw error;
           }
         }
       });
       if (!accepted.ok) return res.status(403).json({ ok: false, error: accepted.code });
-      return res.status(202).json({ ok: true, taskId: accepted.taskId, state: accepted.state, duplicate: accepted.replay === true });
+      return res.status(202).json({ ok: true, taskId: accepted.taskId, state: accepted.state, duplicate: accepted.replay === true, ...(accepted.admissionUnavailable ? { admission: "unavailable" } : {}) });
     } catch (error) {
       log.error?.("AX_GITHUB_INTAKE_FAILED", String(error?.message || error).slice(0, 160));
       return res.status(500).json({ ok: false, error: "intake_failed" });
