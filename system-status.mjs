@@ -324,7 +324,9 @@ export function buildSystemStatus({
       // What recovery and scheduling are, versus what this process has actually done. Both report
       // absence as absence; see recovery-status.mjs.
       recovery: buildRecoveryStatus(recovery),
-      scheduler: buildSchedulerStatus({ env, observed: scheduler }),
+      // The scheduler's own verdict, bounded by the same clock this report is stamped with, so a
+      // historic success cannot be reported as current health.
+      scheduler: buildSchedulerStatus({ env, observed: scheduler, nowMs: now }),
       storage: {
         state: storageDurable ? "ready" : "degraded",
         taskRepositoryReady: storageDurable,

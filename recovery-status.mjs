@@ -117,52 +117,199 @@ function flagEnabled(value) {
   return TRUE_VALUES.has(String(value ?? "").trim().toLowerCase());
 }
 
+// The scheduler's own contract owns the interval and the freshness multiplier; these defaults mirror
+// `ax-scheduler.mjs` so a caller that omits them still gets the same rule instead of a second, weaker
+// opinion. They never override a value the scheduler reported.
+const DEFAULT_TICK_INTERVAL_MS = 60_000;
+const FRESHNESS_MULTIPLIER = 2.5;
+const SCHEDULER_STATES = new Set(["healthy", "stale", "degraded", "failed", "never_run"]);
+
+function positiveNumber(value) {
+  const number = Number(value);
+  return Number.isFinite(number) && number > 0 ? number : null;
+}
+
+function countOrNull(value) {
+  if (value === null || value === undefined || value === "") return null;
+  const number = Number(value);
+  return Number.isFinite(number) ? number : null;
+}
+
+/**
+ * Accept either the scheduler service's own answer (`{ ok, scheduler: {...} }`) or a flat observation.
+ * The service's verdict (`status`, `healthy`, `missedTicks`, `tickIntervalMs`) is carried through as
+ * the scheduler's own judgement; this layer never re-derives it from different assumptions.
+ */
+function schedulerObservation(input) {
+  if (!input || typeof input !== "object") return null;
+  const inner = input.scheduler && typeof input.scheduler === "object" ? input.scheduler : input;
+  return {
+    ...inner,
+    ok: input.ok !== false,
+    reportedState: SCHEDULER_STATES.has(inner.status) ? inner.status : null
+  };
+}
+
 /**
  * Scheduler and executor are two different gates and are reported separately on purpose. A deployment
  * can tick every five minutes and still be forbidden to execute anything (which is exactly the
- * staging shape: scheduler on, `NEXUS_RUNTIME_ENABLED` off). Collapsing them into one "nexus enabled"
- * boolean is how a queued task looks healthy while nothing drains it.
+ * staging shape: scheduler ticking, `NEXUS_RUNTIME_ENABLED` off). Collapsing them into one "nexus
+ * enabled" boolean is how a queued task looks healthy while nothing drains it.
+ *
+ * The freshness rule is what makes `healthy` mean *now*: a successful tick older than 2.5 intervals is
+ * `stale`, never `healthy`, whatever an older record carries. A run that never happened is
+ * `never_run`; a store that cannot be read is `unavailable`; neither is reported as health.
  */
-export function buildSchedulerStatus({ env = {}, observed = null } = {}) {
-  const source = observed && typeof observed === "object" ? observed : {};
-  const executorEnabled = flagEnabled(source.executorEnabled ?? env.NEXUS_RUNTIME_ENABLED);
-  const configured = source.configured === true;
-  const enabled = source.enabled === true;
-  const lastRunAt = timestamp(source.lastRunAt);
+export function buildSchedulerStatus({ env = {}, observed = null, nowMs = Date.now() } = {}) {
+  const executorEnabled = flagEnabled(env.NEXUS_RUNTIME_ENABLED);
+  const source = schedulerObservation(observed);
+  const executorDetail = executorEnabled
+    ? "The executor gate is on; queued command objectives can claim and run."
+    : "The executor gate is off; the scheduler may tick but no queued task will execute.";
+
+  if (!source) {
+    return {
+      state: "not_configured",
+      configured: false,
+      enabled: false,
+      schedule: null,
+      lastRunAt: null,
+      lastStatus: null,
+      ageMs: null,
+      fresh: null,
+      staleAfterMs: null,
+      tickIntervalMs: null,
+      missedTicks: null,
+      staleQueue: null,
+      nextExpectedAt: null,
+      tickCount: null,
+      failures: null,
+      serviceState: null,
+      code: null,
+      executorEnabled,
+      executorDetail,
+      detail: "No scheduler is configured for this process, so no tick result is claimed."
+    };
+  }
+
+  if (!source.ok && source.code === "scheduler_not_configured") {
+    // No store exists at all. That is a deployment fact, not a broken scheduler.
+    return {
+      state: "not_configured",
+      configured: false,
+      enabled: false,
+      schedule: null,
+      lastRunAt: null,
+      lastStatus: null,
+      ageMs: null,
+      fresh: null,
+      staleAfterMs: null,
+      tickIntervalMs: null,
+      missedTicks: null,
+      staleQueue: null,
+      nextExpectedAt: null,
+      tickCount: null,
+      failures: null,
+      serviceState: null,
+      code: null,
+      executorEnabled,
+      executorDetail,
+      detail: "No scheduler is configured for this process, so no tick result is claimed."
+    };
+  }
+
+  if (!source.ok) {
+    // The scheduler is configured but its durable record could not be read. No timestamp is claimed:
+    // an unreadable store is not evidence of either a healthy or an unhealthy tick.
+    return {
+      state: "unavailable",
+      configured: source.configured !== false,
+      enabled: source.enabled === undefined ? true : source.enabled === true,
+      schedule: text(source.schedule, 60),
+      lastRunAt: null,
+      lastStatus: null,
+      ageMs: null,
+      fresh: null,
+      staleAfterMs: null,
+      tickIntervalMs: null,
+      missedTicks: null,
+      staleQueue: null,
+      nextExpectedAt: null,
+      tickCount: null,
+      failures: null,
+      serviceState: null,
+      code: text(source.code, 60) || "scheduler_status_unavailable",
+      executorEnabled,
+      executorDetail,
+      detail: "The scheduler store could not be read, so no tick result is claimed."
+    };
+  }
+
+  // `configured` means a scheduler exists for this deployment; `enabled` means it is switched on.
+  // A mounted contract that does not say otherwise is enabled: its ticks are triggered externally (a
+  // cron job or workflow), not by a flag this process owns.
+  const configured = source.configured !== false;
+  const enabled = source.enabled === undefined ? true : source.enabled === true;
+  const intervalMs = positiveNumber(source.tickIntervalMs) || DEFAULT_TICK_INTERVAL_MS;
+  const staleAfterMs = Math.round(intervalMs * FRESHNESS_MULTIPLIER);
+  const lastRunAt = timestamp(source.lastRunAt ?? source.lastSuccessAt);
+  const lastStartAt = timestamp(source.lastStartAt);
   const lastStatus = ["ok", "failed", "skipped"].includes(source.lastStatus) ? source.lastStatus : null;
-  const missedTicks = Number.isFinite(Number(source.missedTicks)) ? Number(source.missedTicks) : null;
-  const staleQueue = Number.isFinite(Number(source.staleQueue)) ? Number(source.staleQueue) : null;
+  const ageMs = lastRunAt === null ? null : Math.max(0, nowMs - Date.parse(lastRunAt));
+  const fresh = ageMs !== null && ageMs <= staleAfterMs;
+  const missedTicks = countOrNull(source.missedTicks);
+  const staleQueue = countOrNull(source.staleQueue);
+  const tickCount = countOrNull(source.tickCount);
+  const failures = countOrNull(source.failures);
+  const everRan = Boolean(lastRunAt || lastStartAt || (tickCount !== null && tickCount > 0));
 
   let state;
   if (!configured) state = "not_configured";
   else if (!enabled) state = "disabled";
-  else if (lastStatus === "failed") state = "failing";
-  else if (lastRunAt) state = "running";
-  else state = "enabled_never_ran";
+  else if (lastStatus === "failed" || source.reportedState === "failed") state = "failed";
+  else if (!everRan) state = "never_run";
+  // The freshness gate comes before degraded: a recorded success that is too old is stale even when
+  // the record says "healthy" and even when it also missed ticks, so a scheduler that stopped hours
+  // ago is reported as not-current rather than merely behind.
+  else if (!fresh || source.reportedState === "stale") state = "stale";
+  else if ((missedTicks !== null && missedTicks > 1) || source.reportedState === "degraded") state = "degraded";
+  else state = "healthy";
 
   return {
     state,
-    // `configured` means a scheduler exists for this deployment; `enabled` means it is switched on.
     configured,
     enabled,
     schedule: text(source.schedule, 60),
+    // Only a success timestamp is a run record. An in-flight start is reflected in the state, never
+    // presented as a completed run.
     lastRunAt,
     lastStatus,
+    ageMs,
+    fresh: lastRunAt === null ? null : fresh,
+    staleAfterMs,
+    tickIntervalMs: intervalMs,
     missedTicks,
     staleQueue,
+    nextExpectedAt: lastRunAt === null ? null : new Date(Date.parse(lastRunAt) + intervalMs).toISOString(),
+    tickCount,
+    failures,
+    serviceState: source.reportedState,
+    code: state === "failed" ? text(source.code, 60) : null,
     // Executor state is reported next to, never instead of, scheduler state.
     executorEnabled,
-    executorDetail: executorEnabled
-      ? "The executor gate is on; queued command objectives can claim and run."
-      : "The executor gate is off; the scheduler may tick but no queued task will execute.",
+    executorDetail,
     detail: state === "not_configured"
       ? "No scheduler is configured for this process, so no tick result is claimed."
       : state === "disabled"
         ? "A scheduler is configured but not enabled."
-        : state === "failing"
+        : state === "failed"
           ? "The most recent scheduler tick failed."
-          : state === "running"
-            ? "The most recent scheduler tick is recorded."
-            : "The scheduler is enabled but no run has been observed."
+          : state === "never_run"
+            ? "The scheduler is configured but no tick has ever been recorded."
+            : state === "degraded"
+              ? "The scheduler has missed more than one expected tick."
+              : state === "stale"
+                ? "The last successful tick is older than the freshness window, so it is not current health."
+                : "The last successful tick is recent and no failure is recorded."
   };
 }

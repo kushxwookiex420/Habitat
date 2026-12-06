@@ -79,14 +79,96 @@ test("recovery status copies no payload, token or arbitrary caller field", () =>
   assert.equal(status.capabilities.handoffReconciliation.detail, "3 handoffs reconciled");
 });
 
-test("scheduler is reported separately from the executor gate", () => {
-  const off = buildSchedulerStatus({ env: { NEXUS_RUNTIME_ENABLED: "false" }, observed: { configured: true, enabled: true, lastStatus: "ok", lastRunAt: "2026-12-06T07:05:00.000Z" } });
-  assert.equal(off.state, "running");
-  assert.equal(off.enabled, true);
-  assert.equal(off.executorEnabled, false, "a ticking scheduler does not enable execution");
-  assert.equal(off.lastRunAt, "2026-12-06T07:05:00.000Z");
+const iso = (ms) => new Date(ms).toISOString();
+const FRESH_INTERVAL_MS = 60_000;
 
-  const on = buildSchedulerStatus({ env: { NEXUS_RUNTIME_ENABLED: "true" }, observed: { configured: true, enabled: false } });
+function serviceStatus(overrides = {}) {
+  return {
+    ok: true,
+    scheduler: {
+      lastStartAt: iso(NOW - 60_000),
+      lastSuccessAt: iso(NOW - 30_000),
+      lastStatus: "ok",
+      status: "healthy",
+      healthy: true,
+      missedTicks: 0,
+      tickIntervalMs: FRESH_INTERVAL_MS,
+      tickCount: 4,
+      failures: 0,
+      ...overrides
+    }
+  };
+}
+
+test("a fresh successful tick is healthy, and a scheduler never enables execution", () => {
+  const fresh = buildSchedulerStatus({ env: { NEXUS_RUNTIME_ENABLED: "false" }, nowMs: NOW, observed: serviceStatus() });
+  assert.equal(fresh.state, "healthy");
+  assert.equal(fresh.fresh, true);
+  assert.equal(fresh.executorEnabled, false, "a ticking scheduler does not enable execution");
+  assert.equal(fresh.lastRunAt, iso(NOW - 30_000));
+  assert.equal(fresh.nextExpectedAt, iso(NOW + 30_000), "next tick is measured from the last success");
+  assert.equal(fresh.tickCount, 4);
+});
+
+test("a historic success is stale, even when the record itself says healthy", () => {
+  // The failure this prevents: a scheduler that stopped 25 minutes ago still claiming health because
+  // a success is on file. 2.5 x a 60s interval is 150s, so this record is far outside the window.
+  const historic = serviceStatus({
+    lastStartAt: iso(NOW - 25 * 60_000),
+    lastSuccessAt: iso(NOW - 25 * 60_000),
+    status: "healthy",
+    healthy: true
+  });
+  const status = buildSchedulerStatus({ env: {}, nowMs: NOW, observed: historic });
+  assert.equal(status.state, "stale");
+  assert.equal(status.fresh, false);
+  assert.equal(status.ageMs, 25 * 60_000);
+  assert.equal(status.staleAfterMs, 150_000);
+  assert.equal(status.lastStatus, "ok", "the historical result is reported, not hidden");
+});
+
+test("the freshness boundary is inclusive, and one millisecond past it is not healthy", () => {
+  const edge = serviceStatus({ lastSuccessAt: iso(NOW - 150_000) });
+  assert.equal(buildSchedulerStatus({ nowMs: NOW, observed: edge }).state, "healthy");
+  const past = serviceStatus({ lastSuccessAt: iso(NOW - 150_001) });
+  assert.equal(buildSchedulerStatus({ nowMs: NOW, observed: past }).state, "stale");
+});
+
+test("missed ticks are degraded, and a failed tick is failed even with a fresh success", () => {
+  const degraded = buildSchedulerStatus({ nowMs: NOW, observed: serviceStatus({ missedTicks: 3 }) });
+  assert.equal(degraded.state, "degraded");
+  assert.equal(degraded.missedTicks, 3);
+
+  const reported = buildSchedulerStatus({ nowMs: NOW, observed: serviceStatus({ status: "degraded", missedTicks: null }) });
+  assert.equal(reported.state, "degraded", "the scheduler's own degraded verdict is respected");
+
+  const failed = buildSchedulerStatus({ nowMs: NOW, observed: serviceStatus({ lastStatus: "failed", status: "failed" }) });
+  assert.equal(failed.state, "failed");
+  assert.equal(failed.fresh, true, "failure is reported even though a recent success exists");
+});
+
+test("a scheduler that never ran is never_run and claims no result", () => {
+  const never = buildSchedulerStatus({
+    nowMs: NOW,
+    observed: { ok: true, scheduler: { lastStartAt: null, lastSuccessAt: null, lastStatus: null, status: "never_run", missedTicks: null, tickIntervalMs: FRESH_INTERVAL_MS, tickCount: 0, failures: 0 } }
+  });
+  assert.equal(never.state, "never_run");
+  assert.equal(never.lastRunAt, null);
+  assert.equal(never.fresh, null);
+  assert.equal(never.nextExpectedAt, null);
+});
+
+test("an unreadable scheduler store is unavailable and claims no run", () => {
+  const unavailable = buildSchedulerStatus({ nowMs: NOW, observed: { ok: false, code: "scheduler_status_unavailable" } });
+  assert.equal(unavailable.state, "unavailable");
+  assert.equal(unavailable.code, "scheduler_status_unavailable");
+  assert.equal(unavailable.lastRunAt, null, "an unreadable store is not evidence of any run");
+  assert.equal(unavailable.fresh, null);
+  assert.equal(unavailable.executorEnabled, false);
+});
+
+test("scheduler is reported separately from the executor gate", () => {
+  const on = buildSchedulerStatus({ env: { NEXUS_RUNTIME_ENABLED: "true" }, nowMs: NOW, observed: { configured: true, enabled: false } });
   assert.equal(on.state, "disabled");
   assert.equal(on.executorEnabled, true, "executor state is independent of scheduler state");
 
@@ -109,9 +191,21 @@ test("system status carries both components and defaults them truthfully", () =>
     env: { NEXUS_RUNTIME_ENABLED: "false" },
     now: NOW,
     recovery: { admissionSweep: { mounted: true, lastResult: "ok", lastRunAt: "2026-12-06T07:00:00.000Z" } },
-    scheduler: { configured: true, enabled: true, lastStatus: "ok", lastRunAt: "2026-12-06T07:05:00.000Z", missedTicks: 0, staleQueue: 0 }
+    scheduler: serviceStatus()
   });
   assert.equal(observed.components.recovery.state, "observed");
-  assert.equal(observed.components.scheduler.state, "running");
+  assert.equal(observed.components.scheduler.state, "healthy");
   assert.equal(observed.components.scheduler.executorEnabled, false);
+});
+
+test("system status cannot turn a stale scheduler into current health", () => {
+  const status = buildSystemStatus({
+    env: {},
+    now: NOW,
+    scheduler: serviceStatus({ lastSuccessAt: iso(NOW - 3 * 60 * 60_000), status: "healthy", healthy: true })
+  });
+  assert.equal(status.components.scheduler.state, "stale");
+  assert.equal(status.components.scheduler.fresh, false);
+  // Recovery is untouched by scheduler freshness.
+  assert.equal(status.components.recovery.state, "not_mounted");
 });
