@@ -102,7 +102,7 @@ function harness({ adapters = null, owner = OWNER, withOwnerToken = true, nexusE
   };
   const baseAdapters = buildReadOnlyNexusAdapters({
     rootDir: process.cwd(),
-    allowedPrefixes: ["src", "tests", "docs", "app/src", "README.md", "package.json"],
+    allowedPrefixes: ["src", "tests", "docs", "scripts", "app/src", "*.mjs", "README.md", "package.json"],
     taskRepository: taskRepo,
     d1Query: query
   });
