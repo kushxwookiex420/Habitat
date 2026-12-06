@@ -96,6 +96,26 @@ async function main() {
   check("expired leases are recovered to a terminal timeout", expired.task.state === "timed_out" && expired.task.attempts === 3, expired.task.state);
   check("a timed-out task cannot be completed successfully", (await completeTask({ query, taskId: failing.taskId, owner: "worker.2", state: "completed" })).ok === false);
 
+  // Discovery path: workers claim without knowing ids.
+  check("claim-next reports an empty queue safely", (await claimNextTask({ query, owner: "worker.next" })).code === "no_claimable_task");
+  const taskA = await intakeGithubEvent({ ...base, deliveryId: "d-3", payload: payload("/habitat-task next a") });
+  const taskB = await intakeGithubEvent({ ...base, deliveryId: "d-4", payload: payload("/habitat-task next b") });
+  const firstNext = await claimNextTask({ query, owner: "worker.next" });
+  check("claim-next claims the oldest queued task", firstNext.ok && firstNext.taskId === taskA.taskId, firstNext.taskId);
+  const secondNext = await claimNextTask({ query, owner: "worker.rival" });
+  check("a competing worker receives a different task", secondNext.ok && secondNext.taskId === taskB.taskId && secondNext.taskId !== firstNext.taskId);
+  check("claim-next cannot double-claim a live task", (await claimNextTask({ query, owner: "worker.third" })).code === "no_claimable_task");
+  const blockedWrite = await recordProgress({ query, taskId: firstNext.taskId, owner: "worker.next", state: "blocked", note: "owner approval required" });
+  check("a blocked task is recorded durably", blockedWrite.ok && blockedWrite.state === "blocked");
+  check("claim-next never returns a blocked task", (await claimNextTask({ query, owner: "worker.fourth" })).code === "no_claimable_task");
+  check("a blocked task resumes only through an explicit claim", (await claimTask({ query, taskId: firstNext.taskId, owner: "worker.resume" })).ok);
+  const resumed = await readTask({ query, taskId: firstNext.taskId });
+  check("attempts stay consistent across reclaim", resumed.task.state === "running" && resumed.task.attempts === 2, "attempts=" + resumed.task.attempts);
+  check("a stale owner cannot complete a reclaimed task", (await completeTask({ query, taskId: firstNext.taskId, owner: "worker.next", state: "completed" })).ok === false);
+  check("the current owner can fail the task with evidence", (await completeTask({ query, taskId: firstNext.taskId, owner: "worker.resume", state: "failed", evidence: "acceptance failure evidence" })).ok);
+  const failedRead = await readTask({ query, taskId: firstNext.taskId });
+  check("a failed task never reports success", failedRead.task.state === "failed" && /acceptance failure evidence/.test(failedRead.task.last_error));
+
   database.close();
   const ok = checks.every((item) => item.ok);
   process.stdout.write(JSON.stringify({ ok, status: ok ? "pass" : "fail", checks }, null, 2) + "\n");
