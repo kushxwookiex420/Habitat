@@ -11,7 +11,7 @@
  * - tools: allowlisted scopes, owner approval for consequential actions.
  * - watchdog: verifies the ledger lease, never the adapter’s claim.
  */
-import { claimNextTask, completeTask, readTask, recordProgress } from "./ax-task-deliveries.mjs";
+import { claimNextTask, claimTask, completeTask, readTask, recordProgress, renewLease } from "./ax-task-deliveries.mjs";
 
 export const RUN_STATES = ["queued", "admitted", "running", "waiting", "approval_required", "blocked", "recovering", "completed", "failed", "timed_out", "cancelled"];
 
@@ -142,17 +142,43 @@ export async function verifyRun({ query, taskId, now = () => new Date().toISOStr
  */
 export async function executeOnce({
   query, coordinator, agentId, adapter, checkpoints, wakeKey, toolHandlers = {}, approvedTools = [],
-  workerId, now = () => new Date().toISOString(), timeoutMs = 20000, approve = false
+  workerId, now = () => new Date().toISOString(), timeoutMs = 20000, approve = false,
+  renewEveryMs = 5000, renewLeaseFn = renewLease, claimTaskId = null, stopAfterObserve = false, finishOwned = false, leaseMs = null, resumeOwned = false
 } = {}) {
   const wake = coordinator
     ? coordinator.admit({ source: "runtime", key: wakeKey || workerId, agentId })
     : { id: workerId, duplicate: false };
   if (coordinator && !coordinator.capacity(agentId)) return { ok: true, status: "waiting", code: "agent_busy", wake: wake.id };
 
-  const claim = await claimNextTask({ query, owner: workerId, now: () => Date.parse(now()) });
-  if (!claim.ok) return { ok: true, status: "idle", code: claim.code || "no_claimable_task" };
+  const leaseArgs = leaseMs ? { leaseMs } : {};
+  let claim;
+  if (finishOwned || resumeOwned) {
+    // Finishing work this worker already owns: verify the lease, never re-claim it.
+    const current = await readTask({ query, taskId: claimTaskId });
+    if (!current.ok) return { ok: false, status: "not_owner", code: "task_not_found", taskId: claimTaskId };
+    if (current.task.lease_owner !== workerId) return { ok: false, status: "not_owner", code: "lease_not_owned", taskId: claimTaskId };
+    claim = { ok: true, taskId: current.task.delivery_id || claimTaskId };
+  } else if (claimTaskId) {
+    claim = await claimTask({ query, taskId: claimTaskId, owner: workerId, now: () => Date.parse(now()), ...leaseArgs });
+  } else {
+    claim = await claimNextTask({ query, owner: workerId, now: () => Date.parse(now()), ...leaseArgs });
+  }
+  if (!claim.ok && !claimTaskId) return { ok: true, status: "idle", code: claim.code || "no_claimable_task" };
+  if (!claim.ok && claimTaskId) return { ok: false, status: "not_owner", code: claim.code || "task_not_claimable", taskId: claimTaskId };
   const threadId = claim.taskId;
   const { taskId } = claim;
+
+  // Renew the lease while work is in flight. A failed renewal marks the execution lost, and every
+  // later write is refused before it can touch the ledger or the checkpoint store.
+  let leaseLost = false;
+  const renewTimer = setInterval(async () => {
+    try {
+      const renewed = await renewLeaseFn({ query, taskId, owner: workerId, now: () => Date.parse(now()) });
+      if (!renewed || renewed.ok === false) leaseLost = true;
+    } catch { leaseLost = true; }
+  }, Math.max(100, Number(renewEveryMs) || 5000));
+  if (typeof renewTimer.unref === "function") renewTimer.unref();
+  const stopRenewal = () => clearInterval(renewTimer);
 
   const freeze = async (state, note) => {
     if (state === "blocked" || state === "approval_required") await recordProgress({ query, taskId, owner: workerId, state: "blocked", note, now: () => now() });
@@ -168,22 +194,34 @@ export async function executeOnce({
 
   const checkpoint = await checkpoints.load(threadId);
   const completed = new Set((checkpoint && checkpoint.state && checkpoint.state.completed) || []);
-  await checkpoints.save({ threadId, checkpointId: threadId + ":start", parentId: checkpoint ? checkpoint.checkpointId : null, state: { completed: [...completed] }, step: "load" });
+  await checkpoints.save({ threadId, owner: workerId, checkpointId: threadId + ":start", parentId: checkpoint ? checkpoint.checkpointId : null, state: { completed: [...completed] }, step: "load" });
+
+  if (finishOwned) {
+    stopRenewal();
+    const recovered = "runtime " + adapter.name + " resumed " + threadId + " at " + now() + ": " + JSON.stringify(checkpoint ? checkpoint.state : {});
+    const finished = await completeTask({ query, taskId, owner: workerId, state: "completed", evidence: recovered, now });
+    if (!finished.ok) return { ok: false, status: "recovering", code: finished.code || "completion_refused", taskId };
+    const confirm = await readTask({ query, taskId });
+    return { ok: true, status: "completed", taskId, evidence: recovered, resumed: true, confirmed: confirm.ok && confirm.task.state === "completed" };
+  }
 
   let outcome;
+  let timeoutTimer = null;
   try {
     outcome = await Promise.race([
       adapter.invoke({ taskId, threadId, checkpoint }),
-      new Promise((_, reject) => setTimeout(() => reject(new RuntimeTimeout("adapter invocation timed out")), timeoutMs))
+      new Promise((_, reject) => { timeoutTimer = setTimeout(() => reject(new RuntimeTimeout("adapter invocation timed out")), timeoutMs); })
     ]);
   } catch (error) {
     if (error && (error.code === "runtime_timeout" || error instanceof RuntimeTimeout)) return freeze("timed_out", "runtime_timeout: " + error.message);
     return freeze("failed", (error.code || "adapter_failed") + ": " + error.message);
+  } finally {
+    if (timeoutTimer) clearTimeout(timeoutTimer);
   }
 
   const action = outcome && outcome.action;
   if (!action || !action.tool) {
-    await checkpoints.save({ threadId, checkpointId: threadId + ":action", parentId: threadId + ":start", state: { completed: [...completed] }, step: "action" });
+    await checkpoints.save({ threadId, owner: workerId, checkpointId: threadId + ":action", parentId: threadId + ":start", state: { completed: [...completed] }, step: "action" });
     return freeze("blocked", "approval_required: adapter returned no executable action");
   }
 
@@ -196,15 +234,20 @@ export async function executeOnce({
     return freeze("failed", "action_rejected: " + error.message);
   }
 
+  if (leaseLost) { stopRenewal(); return { ok: false, status: "recovering", code: "lease_lost", taskId }; }
+
   completed.add(action.tool);
   const checkpointId = threadId + ":obs:" + completed.size;
-  await checkpoints.save({ threadId, checkpointId, parentId: threadId + ":action", state: { completed: [...completed], observation }, step: "observation" });
+  await checkpoints.save({ threadId, owner: workerId, checkpointId, parentId: threadId + ":action", state: { completed: [...completed], observation }, step: "observation" });
   await recordProgress({ query, taskId, owner: workerId, note: "tool " + action.tool + " observed", now: () => now() });
+  if (stopAfterObserve) { stopRenewal(); return { ok: true, status: "running", taskId, checkpointId, evidence: String((outcome && outcome.evidence) || ""), paused: true }; }
 
+  if (leaseLost) { stopRenewal(); return { ok: false, status: "recovering", code: "lease_lost", taskId }; }
   const evidence = "runtime " + adapter.name + " tool " + action.tool + " at " + now() + ": " + String(outcome.evidence || JSON.stringify(observation)).slice(0, 200);
   const verified = await verifyRun({ query, taskId, now });
   if (!verified.ok) return { ok: false, status: "recovering", code: verified.code, taskId };
 
+  stopRenewal();
   const done = await completeTask({ query, taskId, owner: workerId, state: "completed", evidence, now });
   if (!done.ok) return { ok: false, status: "recovering", code: done.code || "completion_refused", taskId };
   const read = await readTask({ query, taskId });

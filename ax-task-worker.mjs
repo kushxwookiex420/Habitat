@@ -59,7 +59,7 @@ const HANDLERS = { "queue.inspect": queueInspect, "ci.status": ciStatus };
 /**
  * One bounded worker tick. Returns a machine-readable outcome; never throws for task-level errors.
  */
-export async function runWorker({ query, workerId, env = {}, fetchImpl = globalThis.fetch, now = () => new Date().toISOString(), timeoutMs = HANDLER_TIMEOUT_MS, checkpoints } = {}) {
+export async function runWorker({ query, workerId, env = {}, fetchImpl = globalThis.fetch, now = () => new Date().toISOString(), timeoutMs = HANDLER_TIMEOUT_MS, checkpoints, claimTaskId = null, stopAfterObserve = false, finishOwned = false, resumeOwned = false, leaseMs = null } = {}) {
   if (!workerId) return { ok: false, code: "worker_id_missing" };
   const { executeOnce, createAdapter, createMemoryCheckpoints } = await import("./ax-runtime.mjs");
   const store = checkpoints || createMemoryCheckpoints();
@@ -71,23 +71,25 @@ export async function runWorker({ query, workerId, env = {}, fetchImpl = globalT
     name: "deterministic",
     configured: true,
     capabilities: ["invoke"],
-    invoke: async ({ taskId }) => {
+    invoke: async ({ taskId, checkpoint }) => {
       const read = await readTask({ query, taskId });
       if (!read.ok) throw new Error("task unreadable");
       const { kind, args } = parseDirective(read.task);
       if (!SUPPORTED_KINDS.includes(kind)) return { action: null, evidence: "unsupported task kind: " + (kind || "(none)") };
+      const done = new Set((checkpoint && checkpoint.state && checkpoint.state.completed) || []);
+      if (done.has(kind)) return { action: { tool: kind, args: { skipped: true } }, evidence: "skipped previously completed " + kind };
       produced = { kind, outcome: await HANDLERS[kind]({ query, args, fetchImpl, token: env.GITHUB_TOKEN, repo: env.HABITAT_GITHUB_REPO, now }) };
       return { action: { tool: kind, args: {} }, evidence: produced.outcome.evidence, result: produced.outcome.result };
     }
   });
 
   const toolHandlers = Object.fromEntries(SUPPORTED_KINDS.map((kind) => [kind, async () => (produced && produced.outcome && produced.outcome.result) || {}]));
-  const outcome = await executeOnce({ query, workerId, agentId: "habitat-worker", adapter, checkpoints: store, toolHandlers, now, timeoutMs });
+  const outcome = await executeOnce({ query, workerId, agentId: "habitat-worker", adapter, checkpoints: store, toolHandlers, now, timeoutMs, claimTaskId, stopAfterObserve, finishOwned, resumeOwned, leaseMs });
 
   if (outcome.status === "completed") {
-    return { ok: true, status: "completed", taskId: outcome.taskId, kind: produced && produced.kind, result: produced && produced.outcome && produced.outcome.result, evidence: produced ? produced.outcome.evidence : outcome.evidence };
+    return { ok: true, status: "completed", taskId: outcome.taskId, kind: produced && produced.kind, result: produced && produced.outcome && produced.outcome.result, confirmed: outcome.confirmed === true, evidence: produced ? produced.outcome.evidence : outcome.evidence };
   }
-  if (outcome.status === "idle") return outcome;
+  if (outcome.status === "idle" || outcome.status === "running") return outcome;
   if (outcome.status === "blocked" && !produced) return { ok: false, code: "unsupported_task_kind", taskId: outcome.taskId, state: "blocked" };
   // Handler-level failures keep their historical code so existing callers and tests stay valid.
   const code = outcome.status === "failed" || outcome.status === "timed_out" ? "handler_failed" : (outcome.code || outcome.status);
