@@ -114,6 +114,10 @@ export const MIGRATION_CREATES = Object.freeze({
   "0028_ax_tick_runs.sql": Object.freeze({
     tables: Object.freeze(["habitat_ax_tick_runs"]),
     indexes: Object.freeze(["habitat_ax_tick_runs_lane_started", "habitat_ax_tick_runs_lane_outcome_started"])
+  }),
+  "0030_ax_mission_graph.sql": Object.freeze({
+    tables: Object.freeze(["habitat_ax_mission_graphs", "habitat_ax_mission_graph_tasks"]),
+    indexes: Object.freeze(["habitat_ax_mission_graph_tasks_state"])
   })
 });
 // 0022's own prerequisites (the 0021 cockpit objects) are part of the global pre-migration list,

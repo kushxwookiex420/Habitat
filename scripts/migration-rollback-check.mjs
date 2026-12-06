@@ -339,6 +339,19 @@ export function tickRunRollbackStatements() {
   ];
 }
 
+/**
+ * 0030 mission graph: sibling tables only. Every row references 0011's habitat_ax_missions(id), so the
+ * rollback must drop the graph before the mission aggregate it points at.
+ */
+export const MISSION_GRAPH_TABLES = Object.freeze(["habitat_ax_mission_graph_tasks", "habitat_ax_mission_graphs"]);
+export const MISSION_GRAPH_INDEXES = Object.freeze(["habitat_ax_mission_graph_tasks_state"]);
+export function missionGraphRollbackStatements() {
+  return [
+    ...MISSION_GRAPH_INDEXES.map(name => "DROP INDEX IF EXISTS " + name),
+    ...MISSION_GRAPH_TABLES.map(name => "DROP TABLE IF EXISTS " + name)
+  ];
+}
+
 /** 0027 durable wake admissions: additive, and the partial unique claim index drops with it. */
 export const ADMISSION_TABLES = Object.freeze(["habitat_ax_wake_admissions"]);
 export const ADMISSION_INDEXES = Object.freeze([
@@ -422,6 +435,7 @@ export async function runRollbackChecks() {
     check("0023 creates every work-order table", WORK_ORDER_TABLES.every(name => tables(db).includes(name)));
     check("0025 creates the task delivery ledger", TASK_DELIVERY_TABLES.every(name => tables(db).includes(name)) && TASK_DELIVERY_INDEXES.every(name => objects(db).includes("index:" + name)));
     check("0028 creates the durable tick-run ledger", TICK_RUN_TABLES.every(name => tables(db).includes(name)) && TICK_RUN_INDEXES.every(name => objects(db).includes("index:" + name)));
+    check("0030 creates the mission graph tables and index", MISSION_GRAPH_TABLES.every(name => tables(db).includes(name)) && MISSION_GRAPH_INDEXES.every(name => objects(db).includes("index:" + name)));
     check("0024 creates every ChatGPT submission table", CHATGPT_TABLES.every(name => tables(db).includes(name)) && CHATGPT_INDEXES.every(name => objects(db).includes("index:" + name)));
     // 0018 stands alone: a database that stops there still has a working lease layer.
     check("0018 tables do not depend on 0019 tables", tables(db).includes("habitat_ax_workforce_leases") && tables(db).includes("habitat_ax_workforce_credentials"));
@@ -461,6 +475,11 @@ export async function runRollbackChecks() {
     check("0012 rollback removes every gateway table and index",
       GATEWAY_TABLES.every(name => !tables(db).includes(name)) &&
       GATEWAY_INDEXES.every(name => objects(db).every(item => item !== "index:" + name)));
+    for (const statement of missionGraphRollbackStatements()) db.exec(statement);
+    check("0030 rollback removes every mission graph table and index",
+      MISSION_GRAPH_TABLES.every(name => !tables(db).includes(name)) &&
+      MISSION_GRAPH_INDEXES.every(name => objects(db).every(item => item !== "index:" + name)));
+    check("0030 rollback leaves the 0011 mission aggregate intact", MISSION_TABLES.every(name => tables(db).includes(name)));
     for (const statement of missionRollbackStatements()) db.exec(statement);
     check("0011 rollback removes every mission table and index",
       MISSION_TABLES.every(name => !tables(db).includes(name)) &&
@@ -535,6 +554,7 @@ export async function runRollbackChecks() {
     check("P1 tables can be recreated after rollback", P1_TABLES.every(name => tables(db).includes(name)));
     check("workforce tables can be recreated after rollback", WORKFORCE_TABLES.every(name => tables(db).includes(name)));
     check("mission tables can be recreated after rollback", MISSION_TABLES.every(name => tables(db).includes(name)));
+    check("mission graph tables can be recreated after rollback", MISSION_GRAPH_TABLES.every(name => tables(db).includes(name)) && MISSION_GRAPH_INDEXES.every(name => objects(db).includes("index:" + name)));
     check("gateway tables can be recreated after rollback", GATEWAY_TABLES.every(name => tables(db).includes(name)));
     check("heartbeat tables can be recreated after rollback", HEARTBEAT_TABLES.every(name => tables(db).includes(name)));
     check("rate-limit table can be recreated after rollback", RATE_LIMIT_TABLES.every(name => tables(db).includes(name)));
@@ -556,6 +576,7 @@ export async function runRollbackChecks() {
     droppedTables: P1_TABLES.length,
     droppedWorkforceTables: WORKFORCE_TABLES.length,
     droppedMissionTables: MISSION_TABLES.length,
+    droppedMissionGraphTables: MISSION_GRAPH_TABLES.length,
     droppedGatewayTables: GATEWAY_TABLES.length,
     droppedHeartbeatTables: HEARTBEAT_TABLES.length,
     droppedRateLimitTables: RATE_LIMIT_TABLES.length,
