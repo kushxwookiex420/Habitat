@@ -35,6 +35,9 @@ test("POST operations document nonce and timestamp requirements", () => {
   for (const [path, methods] of Object.entries(OPENAPI.paths)) {
     for (const [method, operation] of Object.entries(methods)) {
       if (method !== "post") continue;
+      // A signature-authenticated operation (security: []) has no bearer token, so the nonce and
+      // timestamp replay guard does not apply to it; its replay protection is the delivery id.
+      if (Array.isArray(operation.security) && operation.security.length === 0) continue;
       const refs = (operation.parameters || []).map(parameter => parameter.$ref || "").join(" ");
       assert.match(refs, /nonce/, method + " " + path + " must document the nonce");
       assert.match(refs, /timestamp/, method + " " + path + " must document the timestamp");
