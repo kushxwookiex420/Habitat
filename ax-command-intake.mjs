@@ -211,18 +211,34 @@ export async function reconcileCommandHandoffs({ query, engine, limit = 20, now 
   if (!engine || typeof engine.submit !== "function") return { ok: false, code: "command_engine_unavailable" };
   const at = now();
   const size = Math.max(1, Math.min(100, Math.floor(Number(limit)) || 20));
+  // A stranded delivery is not only one whose lease expired. A row that reached `dispatched` and then
+  // lost its lease (the process died between the state write and the lease write, or a lease column was
+  // cleared) matched neither branch below, so it was invisible to every sweep and stayed dispatched
+  // forever while reporting a clean tick. A missing lease is treated as stale once the row has not moved
+  // for one lease window, which is the same threshold an expired lease uses, so a delivery that is
+  // genuinely mid-dispatch is never stolen.
+  const missingLeaseStaleBefore = new Date(Math.max(0, Date.parse(at) - Math.max(1_000, Number(leaseMs) || HANDOFF_LEASE_MS))).toISOString();
   const rows = await query(
-    "SELECT delivery_id, github_delivery_id FROM habitat_ax_task_deliveries " +
-    "WHERE state = ? AND lease_owner = ? AND lease_expires_at IS NOT NULL AND lease_expires_at <= ? " +
+    "SELECT delivery_id, github_delivery_id, lease_expires_at FROM habitat_ax_task_deliveries " +
+    "WHERE state = ? AND lease_owner = ? AND (" +
+    "(lease_expires_at IS NOT NULL AND lease_expires_at <= ?) OR " +
+    "(lease_expires_at IS NULL AND updated_at <= ?)) " +
     "ORDER BY updated_at ASC LIMIT ?",
-    [DELIVERY_STATE_DISPATCHED, DELIVERY_LANE, at, size]
+    [DELIVERY_STATE_DISPATCHED, DELIVERY_LANE, at, missingLeaseStaleBefore, size]
   );
   const results = [];
   for (const row of Array.isArray(rows) ? rows : []) {
     const outcome = await bridgeDeliveryToCommand({
       query, engine, taskId: row.delivery_id, deliveryId: row.github_delivery_id, now, leaseMs
     });
-    results.push({ deliveryId: row.delivery_id, ...outcome });
+    // Reported per row so a stranded delivery is visible in the tick output, not merged into a total.
+    results.push({ deliveryId: row.delivery_id, stranded: row.lease_expires_at ? "lease_expired" : "lease_missing", ...outcome });
   }
-  return { ok: true, attempted: results.length, recovered: results.filter(entry => entry.ok).length, results };
+  return {
+    ok: true,
+    attempted: results.length,
+    recovered: results.filter(entry => entry.ok).length,
+    strandedWithoutLease: results.filter(entry => entry.stranded === "lease_missing").length,
+    results
+  };
 }

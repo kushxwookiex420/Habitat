@@ -219,7 +219,11 @@ export function summarizeProviderReadiness({ env = {}, probe = null, preferred =
     inferenceVerified: Boolean(observed || (probe && probe.ok === true && probe.modelListed !== false)),
     activeProvider: primary?.provider || null,
     model: primary?.model || null,
-    freeRoute: primary?.model === "openrouter/free",
+    // Whether the route this process would actually use is a free one. This used to compare the
+    // active model to OpenRouter's free alias, which reported a configured free provider (Gemini,
+    // Groq) as a paid route simply because it was not OpenRouter. The provider spec's own `free`
+    // declaration is the fact; the alias is only its OpenRouter spelling.
+    freeRoute: primary ? (primary.free === true && providers.some(entry => entry.provider === primary.provider && entry.free === true)) : false,
     providers,
     blockedByPolicy: blocked.map(entry => entry.provider),
     // Never a value: the exact variable name an operator must set, and why.

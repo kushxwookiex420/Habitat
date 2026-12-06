@@ -316,6 +316,11 @@ export function createNexusWorker({
   // Called once when a task reaches a terminal failure. Best effort by contract: the task outcome is
   // already recorded, so a broken sink is logged and never re-thrown into execution.
   escalate = null,
+  // Optional durable checkpoint store ({load, save, transfer}). When absent, the worker behaves
+  // exactly as before: no checkpoint read, no checkpoint write, no resume. When present, a verified
+  // result is persisted before completion, so a process that dies between the two is resumed from the
+  // stored evidence on the next claim instead of running the adapter a second time.
+  checkpoints = null,
   now = () => new Date().toISOString(),
   log = console
 } = {}) {
@@ -337,6 +342,14 @@ export function createNexusWorker({
   let timer = null;
   let running = false;
   const counters = { claimed: 0, completed: 0, failed: 0, recovered: 0, exhausted: 0, stale: 0, renewals: 0 };
+  const checkpointStore = checkpoints && typeof checkpoints.load === "function" && typeof checkpoints.save === "function"
+    ? checkpoints
+    : null;
+  const checkpointCounters = { saved: 0, resumed: 0, failed: 0 };
+  // Command-lane checkpoints belong to the lane, not to a process. `workerId` is random per boot, so
+  // keying the store on it would make every restart look like foreign ownership and defeat resume.
+  // Stale-writer protection for this path is the task's lease fence, which the engine enforces.
+  const CHECKPOINT_OWNER = "nexus:command-lane";
   const renewals = new Map();
   // Adapter deadlines that are currently the only thing bounding a running task. Referenced while
   // the adapter runs, released when shutdown gives up on it (see stop()).
@@ -572,6 +585,47 @@ export function createNexusWorker({
       return failTask(task, name ? 'No adapter registered for "' + name + '".' : "Task has no adapter and cannot be executed.");
     }
 
+    // Resume before doing the work again. Only a checkpoint this adapter wrote at the `verified`
+    // boundary is accepted, and completion still goes through the same fenced engine call, so a
+    // takeover that happens in between wins. Any checkpoint problem is reported and ignored: the
+    // adapter run is the safe fallback, never a refusal to execute.
+    if (checkpointStore) {
+      try {
+        const prior = await checkpointStore.load(String(task.id));
+        const stored = prior && prior.payload ? prior.payload.result : null;
+        // Only a complete, usable result is resumable. A damaged or partial payload falls through to
+        // the adapter run rather than completing a task with evidence nobody verified.
+        const resumable = Boolean(prior)
+          && prior.step === "verified"
+          && prior.payload
+          && prior.payload.adapter === name
+          && stored
+          && typeof stored.summary === "string"
+          && stored.summary.trim().length >= 3
+          && Array.isArray(stored.evidence)
+          && stored.evidence.length > 0;
+        if (resumable) {
+          const resumed = await engine.complete({
+            taskId: task.id,
+            verifiedBy: workerId,
+            claim: { fence: task.fence ?? null, workerId },
+            result: prior.payload.result
+          });
+          if (resumed?.code === "stale_claim") {
+            counters.stale += 1;
+            return { ok: false, reason: "stale_claim", outcome: resumed };
+          }
+          if (resumed?.ok === false) return failTask(task, resumed.error || "completion rejected");
+          counters.completed += 1;
+          checkpointCounters.resumed += 1;
+          return { ok: true, outcome: resumed, resumed: true };
+        }
+      } catch (error) {
+        checkpointCounters.failed += 1;
+        log.warn?.("NEXUS_WORKER: checkpoint resume skipped: " + String(error?.message || error).slice(0, 160));
+      }
+    }
+
     startRenewal(task);
     let result;
     let timeout = null;
@@ -632,16 +686,36 @@ export function createNexusWorker({
       return { ok: false, reason: "shutdown_timeout" };
     }
 
+    const completionResult = {
+      summary: summary.slice(0, 2000),
+      decisions: Array.isArray(result?.decisions) ? result.decisions : [],
+      blockers: [],
+      evidence: evidence.slice(0, 20)
+    };
+    // Durable boundary: write the verified result before completing. The lease still bounds this
+    // write, and completion remains fenced, so the checkpoint can only shorten a replay.
+    if (checkpointStore) {
+      try {
+        await checkpointStore.save({
+          threadId: String(task.id),
+          checkpointId: String(task.id) + ":verified",
+          owner: CHECKPOINT_OWNER,
+          parentId: null,
+          state: { adapter: name },
+          step: "verified",
+          payload: { adapter: name, result: completionResult }
+        });
+        checkpointCounters.saved += 1;
+      } catch (error) {
+        checkpointCounters.failed += 1;
+        log.warn?.("NEXUS_WORKER: checkpoint not saved: " + String(error?.message || error).slice(0, 160));
+      }
+    }
     const outcome = await engine.complete({
       taskId: task.id,
       verifiedBy: workerId,
       claim: { fence: task.fence ?? null, workerId },
-      result: {
-        summary: summary.slice(0, 2000),
-        decisions: Array.isArray(result?.decisions) ? result.decisions : [],
-        blockers: [],
-        evidence: evidence.slice(0, 20)
-      }
+      result: completionResult
     });
     if (outcome?.code === "stale_claim") {
       counters.stale += 1;
@@ -743,6 +817,9 @@ export function createNexusWorker({
     lastTick: () => lastTick,
     heartbeat: () => ({ ...lastHeartbeat }),
     counters: () => ({ ...counters }),
+    // Checkpoint activity for this worker: whether a verified boundary was persisted, reused, or
+    // refused by the store. Reported, never inferred from the table's mere existence.
+    checkpoints: () => ({ mounted: checkpointStore !== null, ...checkpointCounters }),
     isRunning: () => running,
     isStarted: () => timer !== null,
     isStopped: () => stopped,
