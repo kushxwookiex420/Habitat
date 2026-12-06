@@ -3,6 +3,7 @@ import { createD1CommandTaskRepository, d1DatabaseEndpoint } from "./d1-command-
 import { createUniversalCommandEngine, TASK_STATES } from "./universal-command-engine.mjs";
 import { createToolRegistry } from "./tool-registry.mjs";
 import { READ_ONLY_ADAPTER_NAMES } from "./nexus-adapter-registration.mjs";
+import { CONTAINED_ADAPTER_NAMES } from "./ax-artifact-adapter.mjs";
 import { applyRiskGate, attemptTimeoutFor, readQueueCounts } from "./nexus-control-plane.mjs";
 
 /**
@@ -111,7 +112,11 @@ export const SIDE_EFFECTING_ADAPTERS_ENABLED = false;
 export function assertReadOnlyAdapters(adapters = {}) {
   const names = Object.keys(adapters || {});
   if (SIDE_EFFECTING_ADAPTERS_ENABLED) return names;
-  const offending = names.filter(name => !READ_ONLY_ADAPTER_NAMES.includes(name));
+  // Contained adapters are permitted: they write only inside one configured local directory, are
+  // idempotent on retry, and perform no network, shell or external action. Everything else must be
+  // read-only until idempotency protection for real side effects exists and is tested.
+  const allowed = [...READ_ONLY_ADAPTER_NAMES, ...CONTAINED_ADAPTER_NAMES];
+  const offending = names.filter(name => !allowed.includes(name));
   if (offending.length) {
     throw new Error(
       "Side-effecting adapters are disabled until idempotency protection is implemented and tested; refused: " +
@@ -325,6 +330,10 @@ export function createNexusWorker({
   // result is persisted before completion, so a process that dies between the two is resumed from the
   // stored evidence on the next claim instead of running the adapter a second time.
   checkpoints = null,
+  // Optional independent verifier ({ verify({ task, adapterName, result }) }). When present the worker
+  // will not complete a task on its own say-so: a rejected verification fails the task instead, and
+  // the completion records the verifier's identity rather than the worker's.
+  verifier = null,
   // Optional execution control plane ({gateClaim, gateTask, snapshot, audit}). When present, every
   // claim and every adapter run is gated by it. When absent, the worker behaves exactly as before.
   controls = null,
@@ -573,6 +582,25 @@ export function createNexusWorker({
     return { ok: false, reason: "failed", outcome };
   }
 
+  /**
+   * The worker's own opinion is not evidence. With a verifier configured, the verdict is re-derived
+   * from the filesystem and a rejection fails the task instead of completing it.
+   */
+  async function independentlyVerify(task, adapterName, result) {
+    if (!verifier) return { ok: true, verifierId: workerId, skipped: true };
+    try {
+      const verdict = await verifier.verify({ task, adapterName, result });
+      return {
+        ok: verdict?.verified === true,
+        verifierId: String(verdict?.verifierId || "verifier:independent"),
+        reason: verdict?.reason || null,
+        verdict
+      };
+    } catch (error) {
+      return { ok: false, verifierId: "verifier:independent", reason: "verifier_threw: " + String(error?.message || error).slice(0, 120) };
+    }
+  }
+
   async function execute(task) {
     const pending = (Array.isArray(task.approvals) ? task.approvals : []).filter(entry => entry.state === "requested");
     if (pending.length) {
@@ -641,9 +669,13 @@ export function createNexusWorker({
           && Array.isArray(stored.evidence)
           && stored.evidence.length > 0;
         if (resumable) {
+          const priorVerdict = await independentlyVerify(task, name, prior.payload.result);
+          if (!priorVerdict.ok) {
+            return failTask(task, "independent verification failed on resume: " + String(priorVerdict.reason || "unverified"));
+          }
           const resumed = await engine.complete({
             taskId: task.id,
-            verifiedBy: workerId,
+            verifiedBy: priorVerdict.verifierId,
             claim: { fence: task.fence ?? null, workerId },
             result: prior.payload.result
           });
@@ -729,6 +761,12 @@ export function createNexusWorker({
       blockers: [],
       evidence: evidence.slice(0, 20)
     };
+    // Completion is a claim until verification establishes the output exists. This runs after the
+    // lease re-check and before the checkpoint, so nothing durable says "done" on the worker's word.
+    const verdict = await independentlyVerify(task, name, completionResult);
+    if (!verdict.ok) {
+      return failTask(task, "independent verification failed: " + String(verdict.reason || "unverified"));
+    }
     // Durable boundary: write the verified result before completing. The lease still bounds this
     // write, and completion remains fenced, so the checkpoint can only shorten a replay.
     if (checkpointStore) {
@@ -755,7 +793,7 @@ export function createNexusWorker({
     }
     const outcome = await engine.complete({
       taskId: task.id,
-      verifiedBy: workerId,
+      verifiedBy: verdict.verifierId,
       claim: { fence: task.fence ?? null, workerId },
       result: completionResult
     });
@@ -904,6 +942,8 @@ export function createNexusWorker({
  */
 export function registerNexusRuntime(app, {
   env = process.env,
+  // Passed through to the worker; see createNexusWorker.verifier.
+  verifier = null,
   fetchImpl = fetch,
   repository = null,
   registry = null,
@@ -956,6 +996,7 @@ export function registerNexusRuntime(app, {
     repository: store, engine, query: d1Query, log,
     ...config,
     ...(controls ? { controls } : {}),
+    ...(verifier ? { verifier } : {}),
     ...(adapters ? { adapters } : {}),
     ...(typeof escalate === "function" ? { escalate } : {})
   }) : null);

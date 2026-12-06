@@ -8,6 +8,8 @@ import { createQuerySupervisorRepository } from "./ax-supervisor-repository.mjs"
 import { createD1Query, createD1RowQuery, registerNexusRuntime } from "./nexus-runtime.mjs";
 import { createFailureEscalator } from "./ax-failure-escalation.mjs";
 import { buildReadOnlyNexusAdapters, READ_ONLY_ADAPTER_NAMES, READ_ONLY_ADAPTER_PREFIXES } from "./nexus-adapter-registration.mjs";
+import { createTaskVerifier } from "./ax-task-verifier.mjs";
+import path from "node:path";
 import { createAxOrchestrator, resolveAxOrchestratorConfig } from "./ax-orchestrator.mjs";
 import { createImprovementMonitor } from "./ax-improvement.mjs";
 import {
@@ -1322,18 +1324,30 @@ export function registerDeviceCommandBridge(app, {
       nexusMount = { configured: false, reason: "command_store_unavailable" };
       log.warn?.("NEXUS_RUNTIME: disabled — no D1 command task store is configured");
     } else {
+      // The contained artifact directory is opt-in. Without it the worker still runs read-only
+      // adapters, but nothing can produce an output for the independent verifier to establish.
+      const artifactsDir = String(env.HABITAT_ARTIFACTS_DIR || "").trim();
+      const containedDir = path.isAbsolute(artifactsDir) ? artifactsDir : null;
       const adapterMap = adapters || buildReadOnlyNexusAdapters({
         rootDir: process.cwd(),
         allowedPrefixes: READ_ONLY_ADAPTER_PREFIXES,
         taskRepository: commandStore,
-        d1Query: runtimeQuery
+        d1Query: runtimeQuery,
+        ...(containedDir ? { artifactsDir: containedDir } : {})
       });
+      // Completion must be established by a second party, not reported by the worker that ran the
+      // adapter. Verification is only meaningful where there is an output to re-derive, so it is
+      // paired with the contained directory rather than silently claiming to verify everything.
+      const nexusVerifier = containedDir
+        ? createTaskVerifier({ artifactsDir: containedDir, rootDir: process.cwd() })
+        : null;
       nexusRuntime = registerNexusRuntime(app, {
         env,
         fetchImpl,
         repository: commandStore,
         query: runtimeQuery,
         controls,
+        verifier: nexusVerifier,
         engine: commandApi.engine,
         registry: commandApi.registry,
         adapters: adapterMap,

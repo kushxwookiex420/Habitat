@@ -13,6 +13,7 @@
 import { createReadOnlyAdapters } from "./nexus-adapters.mjs";
 import { createRepoHealthAdapter, REPO_HEALTH_ADAPTER, REPO_HEALTH_CHECKS, REPO_HEALTH_INPUT_FIELDS } from "./ax-workload-readonly.mjs";
 import { createUiAuditAdapter, UI_AUDIT_ADAPTER, UI_AUDIT_CHECKS, UI_AUDIT_INPUT_FIELDS } from "./ax-workload-ui-audit.mjs";
+import { CONTAINED_ARTIFACT_ADAPTER, createContainedArtifactAdapter } from "./ax-artifact-adapter.mjs";
 
 /**
  * Candidate mount set. `repo.test` is deliberately excluded until Ax accepts the namespace
@@ -140,6 +141,12 @@ export function buildReadOnlyNexusAdapters(options = {}) {
   const uiAuditAdapters = createUiAuditAdapter({ version: options.uiVersion || "unknown" });
   const all = { ...adapters, ...workloadAdapters, ...uiAuditAdapters };
   const registered = READ_ONLY_ADAPTER_NAMES.map(name => [name, all[name]]);
+  // The one adapter that produces an output, and only when a contained directory was configured.
+  // Without it a task can still run, but it can only ever return evidence strings.
+  if (options.artifactsDir) {
+    Object.assign(all, createContainedArtifactAdapter({ artifactsDir: options.artifactsDir }));
+    registered.push([CONTAINED_ARTIFACT_ADAPTER, all[CONTAINED_ARTIFACT_ADAPTER]]);
+  }
   const missing = registered.filter(([, adapter]) => typeof adapter !== "function").map(([name]) => name);
   if (missing.length) {
     throw new Error("Read-only adapter registration is incomplete: " + missing.join(", "));
