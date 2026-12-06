@@ -378,3 +378,38 @@ test("requiring signatures refuses an unsigned backup outright", async () => {
   source.db.close();
   target.db.close();
 });
+
+test("an accepted unsigned owner write is marked unattested, a signed one is left as signed", async () => {
+  const attestation = createOwnerAttestation({ secret: SECRET, now: () => NOW });
+  const { repository, db } = d1({ ownerVerifier: attestation, ownerPolicy: "optional" });
+  await repository.initialize();
+
+  // Optional policy still accepts an unsigned owner claim (route authentication is the boundary today),
+  // but the stored provenance must record that nothing signed it. Without this, an unsigned write is
+  // indistinguishable from an attested one afterwards, which is what made enforcement a blind flip.
+  const unsigned = ownerEntry({ key: "policy:unsigned" });
+  const accepted = await repository.put(unsigned, { expectedVersion: 0 });
+  assert.equal(accepted.ok, true);
+  const storedUnsigned = await repository.get({ project: "habitat", key: "policy:unsigned" });
+  assert.equal(storedUnsigned.provenance.attested, false, "an unsigned owner claim is recorded as unattested");
+  assert.equal(storedUnsigned.provenance.actor, "owner", "the claim itself is preserved, not rewritten");
+
+  // Idempotency is unchanged: provenance is not part of the write comparison, so re-putting the same
+  // content is still a no-op rather than a new version.
+  const again = await repository.put(unsigned, { expectedVersion: storedUnsigned.version });
+  assert.equal(again.unchanged, true);
+
+  const signedEntry = ownerEntry({ key: "policy:signed" });
+  const signed = signEntry(attestation, signedEntry);
+  const verified = await repository.put({ ...signedEntry, attestation: signed.attestation }, { expectedVersion: 0 });
+  assert.equal(verified.ok, true);
+  const storedSigned = await repository.get({ project: "habitat", key: "policy:signed" });
+  assert.equal(storedSigned.provenance.attested, undefined, "a verified claim is stored exactly as the caller wrote it");
+
+  // A non-owner source is never touched by the owner path.
+  const agentEntry = ownerEntry({ key: "policy:agent", provenance: { source: "ax", actor: "ax:worker", ref: "run-1", observedAt: "2026-11-24T16:00:00.000Z" } });
+  assert.equal((await repository.put(agentEntry, { expectedVersion: 0 })).ok, true);
+  const storedAgent = await repository.get({ project: "habitat", key: "policy:agent" });
+  assert.equal(storedAgent.provenance.attested, undefined);
+  db.close();
+});

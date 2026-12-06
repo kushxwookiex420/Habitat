@@ -175,6 +175,16 @@ export function createD1AxMemoryRepository({ accountId, databaseId, apiToken, fe
       const version = existing ? existing.version + 1 : 1;
       const createdAt = existing ? existing.createdAt : now;
 
+      // Record whether the owner claim was attested, not merely asserted. Under the optional policy an
+      // unsigned owner write is still accepted, but from this version on it is distinguishable after the
+      // fact: `provenance.attested: false` marks a claim that no verifier signed. That is what lets the
+      // owner review real traffic before flipping HABITAT_OWNER_ATTESTATION_ENFORCE to `required`, and it
+      // means an unsigned write cannot later be read as if it had been signed. A verified claim is left
+      // exactly as the caller wrote it, so existing signatures keep verifying.
+      const provenance = entry.provenance.source === "owner" && ownerCheck.unattested
+        ? { ...entry.provenance, attested: false }
+        : entry.provenance;
+
       // The version check above is only a fast path. This conditional statement is the security
       // boundary: a second writer that read the same version gets zero rows back and is told it
       // lost the race, so two concurrent decisions can never both be written.
@@ -190,7 +200,7 @@ export function createD1AxMemoryRepository({ accountId, databaseId, apiToken, fe
             entry.key,
             entry.kind,
             entry.statement,
-            JSON.stringify(entry.provenance),
+            JSON.stringify(provenance),
             entry.tags.join(","),
             entry.confidence,
             version,
@@ -207,7 +217,7 @@ export function createD1AxMemoryRepository({ accountId, databaseId, apiToken, fe
           [
             entry.kind,
             entry.statement,
-            JSON.stringify(entry.provenance),
+            JSON.stringify(provenance),
             entry.tags.join(","),
             entry.confidence,
             version,
@@ -232,7 +242,7 @@ export function createD1AxMemoryRepository({ accountId, databaseId, apiToken, fe
         key: entry.key,
         kind: entry.kind,
         statement: entry.statement,
-        provenance: entry.provenance,
+        provenance,
         version
       };
       await appendRevision(row, existing ? "updated" : "created", now);
