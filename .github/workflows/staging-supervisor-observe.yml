@@ -65,6 +65,9 @@ jobs:
           curl -fsS "$BASE/health" -o health.json
           commit="$(jq -r '.commit' health.json)"
           echo "serving commit $commit (expected $GITHUB_SHA)"
+          # The process start time proves this read was served by the process that answered, which is
+          # what makes a post-restart persistence check meaningful rather than a stale-instance read.
+          echo "process startedAt $(jq -r '.startedAt' health.json)"
           jq --arg sha "$GITHUB_SHA" -e '.habitat == "online" and .backend == "ready"' health.json > /dev/null
           echo "$commit" > serving-commit.txt
 
