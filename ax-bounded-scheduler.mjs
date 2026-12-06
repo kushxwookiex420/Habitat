@@ -494,10 +494,14 @@ export function createBoundedScheduler({
             maxAgeMs: facts.limits.maxTickDurationMs,
             finishedAt: startedAt
           });
+          // The ledger answers { ok, reaped, runIds }; older callers returned a bare array. Both are
+          // accepted so the ids are never silently dropped from the durable detail.
+          const ids = Array.isArray(reaped)
+            ? reaped.map(row => (typeof row === "string" ? row : row?.run_id || row?.runId))
+            : Array.isArray(reaped?.runIds) ? reaped.runIds : [];
           maintenance = {
-            ok: true,
-            reapedRunIds: (Array.isArray(reaped) ? reaped : []).map(row =>
-              typeof row === "string" ? row : row?.run_id || row?.runId).filter(Boolean).slice(0, 20)
+            ok: reaped?.ok !== false,
+            reapedRunIds: ids.filter(Boolean).map(String).slice(0, 20)
           };
         } catch (error) {
           maintenance = { ok: false, reapedRunIds: [], code: "reap_failed", error: clean(error?.message, 160) };
@@ -551,6 +555,13 @@ export function createBoundedScheduler({
       const maintenanceDetail = maintenance.ok
         ? (maintenance.reapedRunIds.length ? "reaped:" + maintenance.reapedRunIds.length + "(" + maintenance.reapedRunIds.join(",") + ")" : null)
         : "reap_failed";
+      // A maintenance failure decided earlier must not be undone by a successful runOnce: the tick
+      // did not complete its own lifecycle, so it stays failed.
+      if (!maintenance.ok) {
+        outcome = "failed";
+        failureCode = "reap_failed";
+      }
+
       await tickRuns.finish({
         runId: id,
         outcome,

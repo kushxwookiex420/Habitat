@@ -14,6 +14,9 @@
 
 export const SCHEDULER_COMPAT_VERSION = 1;
 
+/** Mirrors the legacy scheduler's clamp: at most this many missed ticks are reported as such. */
+export const MISSED_TICK_WINDOW = 144;
+
 const FAILURE_CODES = new Set([
   "disabled", "stopped", "paused", "overlap", "tick_run_conflict", "lock_unavailable",
   "duration_exceeded", "failure_threshold", "tick_ledger_unavailable", "scheduler_not_configured"
@@ -135,14 +138,17 @@ export function createSchedulerCompat({ bounded, legacy = null, autoEnable = tru
     const interval = Number(boundedStatus?.intervalMs || intervalMs) || intervalMs;
     const startedMs = boundedStatus?.lastRun?.startedAt ? Date.parse(boundedStatus.lastRun.startedAt) : NaN;
     const missedRaw = Number.isFinite(startedMs) ? Math.max(0, Math.floor((Date.now() - startedMs) / interval) - 1) : null;
+    // The legacy status surface reports at most MISSED_TICK_WINDOW missed ticks; the excess is the
+    // operator's real signal that a window was lost, so it is reported, not folded into the count.
+    const missedTicks = missedRaw === null ? 0 : Math.min(MISSED_TICK_WINDOW, missedRaw);
     return {
       ...(isObject(legacyStatus) ? legacyStatus : {}),
       ok: boundedStatus?.ok !== false,
       enabled: boundedStatus?.enabled === true,
       state: boundedStatus?.state || "unknown",
       intervalMs: interval,
-      missedTicks: Number(boundedStatus?.missedTicks || 0),
-      missedBeyondWindow: missedRaw === null ? null : Math.max(0, missedRaw - Number(boundedStatus?.missedTicks || 0)),
+      missedTicks,
+      missedBeyondWindow: missedRaw === null ? null : Math.max(0, missedRaw - MISSED_TICK_WINDOW),
       lastRun: boundedStatus?.lastRun || null,
       bounded: boundedStatus
     };
