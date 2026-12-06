@@ -102,3 +102,17 @@ export async function runWorker({ query, workerId, env = {}, fetchImpl = globalT
   if (!verified) return { ok: false, code: "readback_mismatch", taskId };
   return { ok: true, status: "completed", taskId, kind, result: outcome.result, evidence };
 }
+
+/**
+ * Bridge from the deterministic worker to the AX runtime: same ledger, same claim, but the execution
+ * path goes through the wake coordinator, checkpoints and approval layer instead of the direct
+ * handler call. Dynamic import keeps the worker usable when the runtime is not configured.
+ */
+export async function runWorkerWithRuntime({ query, workerId, agentId = "habitat-worker", adapter, checkpoints, toolHandlers = {}, approvedTools = [], now, timeoutMs } = {}) {
+  const { executeOnce, createWakeCoordinator } = await import("./ax-runtime.mjs");
+  return executeOnce({
+    query, workerId, agentId, adapter, checkpoints, toolHandlers, approvedTools,
+    now: now || (() => new Date().toISOString()), timeoutMs,
+    coordinator: createWakeCoordinator()
+  });
+}

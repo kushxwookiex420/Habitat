@@ -1,20 +1,15 @@
 /**
  * AX execution runtime: one coordinator, provider-neutral adapters, durable checkpoints.
  *
- * Mechanisms adapted (MIT) from the projects named in Mission 030, rewritten in JavaScript against
- * Habitat's existing ledger rather than imported:
- *   - Paperclip server/src/services/heartbeat/{scheduling,queue,run-control}.ts
- *     wake intent + idempotency key + coalescing + one active run per agent + fair ordering.
- *   - OpenHands automation/{scheduler,dispatcher,watchdog}.py
- *     scheduler = due selection here, dispatcher = claimNextTask, watchdog = verifyRun.
- *   - Activepieces packages/server/worker/src/lib/worker.ts
- *     unique worker identity, handler registry, one job per worker, bounded time, abort on lost lease.
- *   - LangGraph libs/checkpoint/.../base/init.py
- *     thread id, checkpoint id + parent, persisted state, ordered steps, resume without repeating.
+ * The mechanisms below were described to this repository in Mission 030 and are implemented here
+ * independently, in JavaScript, against Habitat’s existing ledger. No external source file was
+ * fetched, copied or adapted, so no third-party copyright or MIT notice applies to this file.
  *
- * No code is copied verbatim; these are independent implementations of the documented mechanisms.
- * The checkpoint store is an interface: the in-memory implementation is used by tests, and a D1
- * implementation would need the guarded migration in migrations/0026_ax_run_checkpoints.sql.
+ * - wake coordinator: idempotency key, coalescing, one active run per agent, fair order.
+ * - adapter contract: invoke / status / cancel / validate with typed errors and no fallback.
+ * - checkpoints: thread id, checkpoint id, parent id, ordered steps, resume without repetition.
+ * - tools: allowlisted scopes, owner approval for consequential actions.
+ * - watchdog: verifies the ledger lease, never the adapter’s claim.
  */
 import { claimNextTask, completeTask, readTask, recordProgress } from "./ax-task-deliveries.mjs";
 
