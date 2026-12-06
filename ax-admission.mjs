@@ -117,6 +117,10 @@ export async function sweepAdmissions({
     let reason = null;
     if (mapped && TERMINAL_ADMISSION_STATES.includes(mapped)) {
       target = mapped;
+    } else if (mapped === "admitted" && row.state !== "admitted") {
+      // A task can be re-queued after a retryable failure or lease expiry. Reflect that it is
+      // eligible again instead of leaving its admission falsely marked as actively claimed.
+      target = "admitted";
     } else if (mapped === "claimed" && row.state !== "claimed") {
       target = "claimed";
     } else if (mapped === null) {
