@@ -1,0 +1,152 @@
+name: Habitat staging NEXUS worker (read-only)
+
+# This workflow lives on main because GitHub only schedules workflows from the
+# default branch. It checks out staging/integration and is hard-pinned to the
+# staging Render host and non-production D1 database. It never deploys.
+#
+# Default is OFF. Scheduled execution requires the repository variable
+# HABITAT_STAGING_AUTONOMY_ENABLED=true. Manual execution requires an explicit
+# "staging" confirmation and run_once=true.
+on:
+  schedule:
+    - cron: "*/15 * * * *"
+  workflow_dispatch:
+    inputs:
+      confirm_staging:
+        description: "Type staging to confirm this is the non-production environment"
+        required: true
+        type: string
+      run_once:
+        description: "Run exactly one bounded read-only NEXUS tick"
+        required: true
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: habitat-staging-nexus-readonly
+  cancel-in-progress: false
+
+jobs:
+  tick:
+    if: >-
+      (github.event_name == 'schedule' && vars.HABITAT_STAGING_AUTONOMY_ENABLED == 'true') ||
+      (github.event_name == 'workflow_dispatch' && inputs.confirm_staging == 'staging' && inputs.run_once == true)
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - name: Checkout the reviewed staging implementation
+        uses: actions/checkout@v4
+        with:
+          ref: staging/integration
+          path: habitat
+          persist-credentials: false
+
+      - name: Verify staging service, deployed commit and safety boundary
+        working-directory: habitat
+        env:
+          HABITAT_BASE_URL: ${{ vars.HABITAT_BASE_URL }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          expected_base="https://habitat-staging-e3ie.onrender.com"
+          base="${HABITAT_BASE_URL%/}"
+          [[ "$base" == "$expected_base" ]] || {
+            echo "::error::HABITAT_BASE_URL is not the exact staging service; refusing"
+            exit 1
+          }
+          expected_commit="$(git rev-parse HEAD)"
+          health="$(curl -fsS --max-time 180 "$base/health")"
+          actual_commit="$(printf '%s' "$health" | jq -r '.commit // empty')"
+          [[ "$actual_commit" == "$expected_commit" ]] || {
+            echo "::error::staging service is not deployed at the checked-out staging commit"
+            echo "expected commit: $expected_commit"
+            echo "deployed commit: ${actual_commit:-missing}"
+            exit 1
+          }
+          status="$(curl -fsS --max-time 120 "$base/system/status")"
+          printf '%s' "$status" | jq -e '
+            .environment.name == "staging" and
+            .environment.databaseGuardActive == true and
+            .secretsExposed == false
+          ' >/dev/null || {
+            echo "::error::staging environment or database guard could not be verified"
+            exit 1
+          }
+          echo "staging host, deployed commit, environment marker and database guard verified"
+          {
+            echo "## Staging target"
+            echo ""
+            echo "- Host: staging service only"
+            echo "- Deployed commit: `$actual_commit`"
+            echo "- Environment marker: staging"
+            echo "- Database guard: active"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Verify staging D1 identity and existing worker tables (read only)
+        working-directory: habitat
+        env:
+          CF_ACCOUNT: ${{ vars.CLOUDFLARE_ACCOUNT_ID }}
+          CF_TOKEN: ${{ secrets.HABITAT_D1_API_TOKEN }}
+          STAGING_DB: ${{ vars.HABITAT_STAGING_D1_DATABASE_ID }}
+          PRODUCTION_DB: ${{ vars.HABITAT_D1_DATABASE_ID }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          account="$(printf '%s' "${CF_ACCOUNT:-}" | tr -d '[:space:]')"
+          token="${CF_TOKEN:-}"
+          staging="$(printf '%s' "${STAGING_DB:-}" | tr -d '[:space:]')"
+          production="$(printf '%s' "${PRODUCTION_DB:-}" | tr -d '[:space:]')"
+          uuid_re='^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$'
+          account_re='^[0-9a-fA-F]{32}$'
+          [[ "$account" =~ $account_re ]] || { echo "::error::Cloudflare account configuration missing or malformed"; exit 1; }
+          [[ "$staging" =~ $uuid_re ]] || { echo "::error::staging D1 id missing or malformed"; exit 1; }
+          [[ "$production" =~ $uuid_re ]] || { echo "::error::production D1 id missing; cannot prove isolation"; exit 1; }
+          [[ "${staging,,}" != "${production,,}" ]] || { echo "::error::staging D1 equals production; refusing"; exit 1; }
+          [[ -n "$token" ]] || { echo "::error::D1 token missing"; exit 1; }
+
+          sql="SELECT name FROM sqlite_master WHERE type='table' AND name IN ('habitat_command_tasks','habitat_nexus_workers') ORDER BY name"
+          payload="$(jq -n --arg sql "$sql" '{sql:$sql}')"
+          response="$(curl -fsS --max-time 60 -X POST             "https://api.cloudflare.com/client/v4/accounts/$account/d1/database/$staging/query"             -H "Authorization: Bearer $token"             -H "Content-Type: application/json"             --data "$payload")"
+          printf '%s' "$response" | jq -e '
+            .success == true and
+            ([.result[0].results[].name] | index("habitat_command_tasks") != null) and
+            ([.result[0].results[].name] | index("habitat_nexus_workers") != null)
+          ' >/dev/null || {
+            echo "::error::required staging worker tables are absent or unreadable; no worker tick was started"
+            exit 1
+          }
+
+          queue_sql="SELECT status, COUNT(*) AS n FROM habitat_command_tasks GROUP BY status ORDER BY status"
+          queue_payload="$(jq -n --arg sql "$queue_sql" '{sql:$sql}')"
+          queue="$(curl -fsS --max-time 60 -X POST             "https://api.cloudflare.com/client/v4/accounts/$account/d1/database/$staging/query"             -H "Authorization: Bearer $token"             -H "Content-Type: application/json"             --data "$queue_payload")"
+          printf '%s' "$queue" | jq -e '.success == true' >/dev/null
+          printf '%s' "$queue" | jq -c '.result[0].results // []'
+          echo "staging D1 identity and existing task/worker tables verified; identifiers and credentials redacted"
+
+      - name: Run one bounded NEXUS tick using read-only adapters only
+        working-directory: habitat
+        env:
+          CLOUDFLARE_ACCOUNT_ID: ${{ vars.CLOUDFLARE_ACCOUNT_ID }}
+          HABITAT_D1_DATABASE_ID: ${{ vars.HABITAT_STAGING_D1_DATABASE_ID }}
+          HABITAT_D1_API_TOKEN: ${{ secrets.HABITAT_D1_API_TOKEN }}
+          NEXUS_RUNTIME_ENABLED: "true"
+          NEXUS_FREE_ONLY: "true"
+          NEXUS_MAX_ATTEMPTS: "3"
+          NEXUS_HEARTBEAT_SECONDS: "60"
+          NEXUS_STALE_QUEUE_SECONDS: "900"
+        shell: bash
+        run: |
+          set -euo pipefail
+          node scripts/nexus-tick.mjs | tee nexus-tick-evidence.json
+
+      - name: Upload redacted tick evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: habitat-staging-nexus-tick
+          path: habitat/nexus-tick-evidence.json
+          if-no-files-found: warn
+          retention-days: 14
