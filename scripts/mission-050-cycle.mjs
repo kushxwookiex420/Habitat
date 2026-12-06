@@ -344,9 +344,10 @@ async function verify() {
     queueAfter: await queueSnapshot(query)
   };
 
+  // The command engine's terminal success word is "done" (TERMINAL_STATES = done|failed|cancelled).
   const problems = [];
-  if (observed.taskStatus !== "completed") problems.push("task status is not completed");
-  if (observed.lastTransition !== "completed") problems.push("last status transition is not completed");
+  if (observed.taskStatus !== "done") problems.push("task status is not done");
+  if (observed.lastTransition !== "done") problems.push("last status transition is not done");
   if (observed.adapter !== ADAPTER) problems.push("adapter is not " + ADAPTER);
   if (!observed.resultSummary) problems.push("completed task has no result summary");
   if (observed.checkpointCount < 1) problems.push("no durable checkpoint for the task");
@@ -360,7 +361,7 @@ async function verify() {
   if (observed.idempotency.rowsForKeyAfterReplay !== 1) problems.push("idempotency key matched " + observed.idempotency.rowsForKeyAfterReplay + " rows after replay");
   if (!observed.idempotency.replayReported) problems.push("post-completion resubmission did not replay");
   if (!observed.idempotency.replaySameTaskId) problems.push("post-completion replay returned a different task");
-  if (observed.idempotency.replayStatus !== "completed") problems.push("post-completion replay did not return the completed task");
+  if (observed.idempotency.replayStatus !== "done") problems.push("post-completion replay did not return the completed task");
   if (observed.liveStatus.environment !== "staging") problems.push("live status does not report the staging environment");
   if (observed.liveStatus.databaseGuardActive !== true) problems.push("live status does not report the staging database guard");
   if (observed.liveStatus.recoveryRunId !== runId) problems.push("live status does not report this tick run");

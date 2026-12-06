@@ -1,0 +1,94 @@
+name: Mission 050 re-verify one staging task cycle (one shot, read only)
+
+# Read-only re-check of the SAME Mission 050 task and tick run. It admits nothing, ticks nothing and
+# writes nothing: it reads the task, checkpoint and tick-run rows from staging D1, replays the fixed
+# idempotency key (a no-op replay), and compares the live staging status. It exists because the first
+# verification pass asserted the wrong terminal literal ("completed" instead of the engine's "done").
+
+on:
+  push:
+    branches: [staging/integration]
+    paths:
+      - ".github/mission-050-verify.request"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: habitat-mission-050-verify
+  cancel-in-progress: false
+
+jobs:
+  verify:
+    name: Read-only verification of the recorded cycle
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+
+      - name: Verify the exact one-time request and the staging-only boundaries
+        shell: bash
+        env:
+          COMMIT_MESSAGE: ${{ github.event.head_commit.message }}
+          STAGING_DB: ${{ vars.HABITAT_STAGING_D1_DATABASE_ID }}
+          PRODUCTION_DB: ${{ vars.HABITAT_D1_DATABASE_ID }}
+          ACCOUNT: ${{ vars.CLOUDFLARE_ACCOUNT_ID }}
+          TOKEN: ${{ secrets.HABITAT_D1_API_TOKEN }}
+          AX: ${{ secrets.HABITAT_AX_COMMAND_TOKEN }}
+          BASE_URL: ${{ vars.HABITAT_BASE_URL }}
+        run: |
+          set -euo pipefail
+          [[ "${GITHUB_REF}" == "refs/heads/staging/integration" ]] || { echo "::error::wrong branch"; exit 1; }
+          first="$(head -n1 .github/mission-050-verify.request | tr -d '[:space:]')"
+          [[ "$first" == "run-mission-050-verify-nonprod" ]] || { echo "::error::no exact Mission 050 verify request"; exit 1; }
+          [[ "$COMMIT_MESSAGE" == *"[mission-050-verify-nonprod]"* ]] || { echo "::error::commit marker missing"; exit 1; }
+          task="$(sed -n 's/^task=//p' .github/mission-050-verify.request | tr -d '[:space:]')"
+          run="$(sed -n 's/^run=//p' .github/mission-050-verify.request | tr -d '[:space:]')"
+          [[ "$task" =~ ^cmd_[0-9a-f]{24}$ ]] || { echo "::error::task id missing or malformed"; exit 1; }
+          [[ "$run" =~ ^tick_[0-9a-f-]{36}$ ]] || { echo "::error::tick run id missing or malformed"; exit 1; }
+          uuid_re='^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$'
+          account_re='^[0-9a-fA-F]{32}$'
+          staging="$(printf '%s' "${STAGING_DB:-}" | tr -d '[:space:]')"
+          production="$(printf '%s' "${PRODUCTION_DB:-}" | tr -d '[:space:]')"
+          account="$(printf '%s' "${ACCOUNT:-}" | tr -d '[:space:]')"
+          [[ "$staging" =~ $uuid_re ]] || { echo "::error::staging database id missing or malformed"; exit 1; }
+          [[ "$production" =~ $uuid_re ]] || { echo "::error::production database id missing; refusing"; exit 1; }
+          [[ "${staging,,}" != "${production,,}" ]] || { echo "::error::staging id equals production id; refusing"; exit 1; }
+          [[ "$account" =~ $account_re ]] || { echo "::error::Cloudflare account id missing or malformed"; exit 1; }
+          [[ -n "${TOKEN:-}" && -n "${AX:-}" ]] || { echo "::error::credentials missing"; exit 1; }
+          [[ "${BASE_URL%/}" == "https://habitat-staging-e3ie.onrender.com" ]] || { echo "::error::target is not the staging service"; exit 1; }
+          echo "Staging-only boundaries passed; identifiers redacted."
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Read the recorded task, checkpoint, tick run and live status
+        shell: bash
+        env:
+          HABITAT_BASE_URL: ${{ vars.HABITAT_BASE_URL }}
+          HABITAT_AX_COMMAND_TOKEN: ${{ secrets.HABITAT_AX_COMMAND_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ vars.CLOUDFLARE_ACCOUNT_ID }}
+          HABITAT_D1_API_TOKEN: ${{ secrets.HABITAT_D1_API_TOKEN }}
+          STAGING_D1_DATABASE_ID: ${{ vars.HABITAT_STAGING_D1_DATABASE_ID }}
+          PRODUCTION_D1_DATABASE_ID: ${{ vars.HABITAT_D1_DATABASE_ID }}
+        run: |
+          set -euo pipefail
+          task="$(sed -n 's/^task=//p' .github/mission-050-verify.request | tr -d '[:space:]')"
+          run="$(sed -n 's/^run=//p' .github/mission-050-verify.request | tr -d '[:space:]')"
+          set +e
+          node scripts/mission-050-cycle.mjs verify --task "$task" --run "$run" | tee /tmp/mission-050-verify.json
+          rc=${PIPESTATUS[0]}
+          set -e
+          if [[ "$rc" -ne 0 ]]; then
+            echo "::error::verification found a mismatch; see the problems array"
+            jq '{ok, problems}' /tmp/mission-050-verify.json || true
+            exit "$rc"
+          fi
+          {
+            echo "## Mission 050 verification"
+            echo ""
+            jq '{observed: {taskId, taskStatus, resultSummary, resultEvidence, checkpoint, tickRun, idempotency, liveStatus, queueAfter}, problems}' /tmp/mission-050-verify.json
+          } >> "$GITHUB_STEP_SUMMARY"
