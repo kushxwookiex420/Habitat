@@ -40,6 +40,15 @@ heartbeat("idle")            throttled again
 If any step throws, the tick records `{ok:false, stage:"tick", error}` in `lastTick`, writes an
 `error` heartbeat (never throttled), and returns it. A failed tick is never reported as an idle one.
 
+### Handoff reconciliation
+
+Before claiming work, one tick reconciles `dispatched` deliveries whose command-lane lease expired
+because the handoff worker died. Each row is re-driven through the same idempotent submit, so a
+delivery that already produced a task replays it and one that did not creates exactly one task; the
+tick report carries `handoffs` with the attempted and recovered counts. A missing delivery ledger
+(older schema) is reported there and never fails the tick. This is a step inside the existing tick,
+not a second scheduler, and it runs only when the tick itself is enabled.
+
 ### Exit codes (`scripts/nexus-tick.mjs`)
 
 | Code | Meaning | What an operator should do |

@@ -3,6 +3,7 @@ import { pathToFileURL } from "node:url";
 import { createD1CommandTaskRepository } from "../d1-command-task-repository.mjs";
 import {
   createD1Query,
+  createD1RowQuery,
   createNexusWorker,
   readQueueHealth,
   resolveNexusConfig,
@@ -10,6 +11,7 @@ import {
 } from "../nexus-runtime.mjs";
 import { createUniversalCommandEngine } from "../universal-command-engine.mjs";
 import { createToolRegistry } from "../tool-registry.mjs";
+import { reconcileCommandHandoffs } from "../ax-command-intake.mjs";
 import { buildReadOnlyNexusAdapters, READ_ONLY_ADAPTER_PREFIXES } from "../nexus-adapter-registration.mjs";
 
 /**
@@ -117,11 +119,22 @@ export async function runTick({ env = process.env, fetchImpl = fetch, rootDir = 
     const d1 = commandD1(env);
     const repository = createD1CommandTaskRepository({ ...d1, fetchImpl });
     const query = createD1Query({ ...d1, fetchImpl });
+    // Row-shaped view for the delivery ledger; the task repository consumes the raw D1 shape.
+    const rowQuery = createD1RowQuery({ ...d1, fetchImpl });
     // Idempotent DDL: a first run against an empty database is a supported case.
     await repository.initialize();
     await query(NEXUS_HEARTBEAT_TABLE_SQL);
 
     const engine = createUniversalCommandEngine({ repository, registry: createToolRegistry({ env }) });
+    // Recover crashed command handoffs before claiming work, so a reservation whose worker died is
+    // re-driven through the same idempotent submit and can be executed in this tick. Best effort:
+    // a missing delivery ledger (older schema) is reported, never allowed to fail the whole tick.
+    let handoffs = { ok: false, code: "handoff_reconcile_not_attempted" };
+    try {
+      handoffs = await reconcileCommandHandoffs({ query: rowQuery, engine });
+    } catch (error) {
+      handoffs = { ok: false, code: "handoff_reconcile_failed", error: String(error?.message || error).slice(0, 200) };
+    }
     const adapters = buildReadOnlyNexusAdapters({
       rootDir,
       allowedPrefixes: READ_ONLY_ADAPTER_PREFIXES,
@@ -150,6 +163,7 @@ export async function runTick({ env = process.env, fetchImpl = fetch, rootDir = 
         tickStartedAt: startedAt,
         finishedAt: new Date().toISOString(),
         tick,
+        handoffs,
         counters: worker.counters(),
         queue,
         staleQueue,
