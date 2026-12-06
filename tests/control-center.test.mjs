@@ -10,11 +10,12 @@ import { clientSource, CONTROL_CENTER_PATH, registerControlCenter, renderControl
 
 test("the page exposes every required control-center section", () => {
   const html = renderControlCenter({ version: "0.5.0" });
-  for (const tab of ["chat", "workers", "tasks", "memory", "approvals", "missions", "agents", "device", "browser", "cockpit", "control", "recovery", "security", "health"]) {
+  for (const tab of ["home", "chat", "workers", "tasks", "memory", "approvals", "missions", "agents", "device", "browser", "cockpit", "control", "test", "recovery", "security", "health"]) {
     assert.match(html, new RegExp('data-tab="' + tab + '"'), "tab " + tab);
   }
-  assert.equal((html.match(/role="tab"/g) || []).length, 14);
+  assert.equal((html.match(/role="tab"/g) || []).length, 16);
   assert.match(html, /id="brain"/);
+  assert.match(html, /id="ax-avatar"/);
   assert.match(html, /viewport-fit=cover/);
   assert.match(html, /Version 0\.5\.0/);
 });
@@ -52,6 +53,32 @@ test("the control tab is wired to the durable control routes and re-reads server
   assert.match(source, /"\/ax\/command\/control\/reset", \{[^}]*\}, true\)/);
   // A mutation re-reads the composed payload afterwards; success is reported from the response.
   assert.match(source, /render\(\);\s*\}\s*catch \(error\) \{\s*notify\(label \+ " refused: "/);
+});
+
+test("the Home and Test screens are wired to real state and owner authorization", () => {
+  const html = renderControlCenter({ version: "0.5.0" });
+  assert.match(html, /id="avatar-wrap"/);
+  assert.match(html, /id="avatar-caption"/);
+  const source = clientSource();
+  for (const path of [
+    "/ax/command/readiness",
+    "/ax/command/control/avatar",
+    "/ax/command/acceptance",
+    "/ax/command/acceptance/run",
+    "/ax/command/acceptance/reset"
+  ]) {
+    assert.ok(source.includes(path), "wired to " + path);
+  }
+  // Running or resetting a scenario is an owner action, not a command-token action.
+  assert.match(source, /ownerApi\("\/ax\/command\/acceptance\/run/);
+  assert.match(source, /ownerApi\("\/ax\/command\/acceptance\/reset/);
+  // The avatar is driven by the authenticated report; an absent report is offline, never activity.
+  assert.match(source, /__habitatAvatarState/);
+  assert.match(source, /AX state unavailable/);
+  assert.match(source, /mode: "offline", reason: "no avatar report"/);
+  assert.match(source, /awaiting_approval/);
+  // No external asset or CDN is fetched by the avatar renderer.
+  assert.doesNotMatch(source, /https?:\/\//);
 });
 
 test("the brain is a real 3D neural renderer, not a decorative sphere", () => {

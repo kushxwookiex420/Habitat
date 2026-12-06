@@ -101,3 +101,33 @@ task owned by a live worker answers `409 task_owned_by_worker`, which the page r
 3. Clear pending approvals oldest-first; an expired approval is not an approval.
 4. Use pause for planned stops and emergency stop only when execution must not continue.
 5. After an emergency stop, inspect the recovery row and the audit tail before resetting.
+
+## Home: AX presence and readiness (Mission 057)
+
+Home is the first tab and the owner's default landing screen. It reads four real endpoints:
+
+| Element | Source | Truthfulness rule |
+|---|---|---|
+| AX face | `GET /ax/command/control/avatar` | The avatar state machine maps the authenticated report to `idle`/`thinking`/`degraded`/`offline`. No heartbeat or an unreadable control plane renders grey **offline** with the factual reason; it never animates as if connected |
+| Readiness | `GET /ax/command/readiness` | One row per check (`ok`/`degraded`/`unavailable`/`unknown`) plus the blocker list. A 503 renders "Readiness unavailable" |
+| Execution | `GET /ax/command/cockpit` | Control state, queue/running, failed, blocked, approvals, scheduler; missing values read `unknown` |
+| Needs attention | `GET /ax/command/control/exceptions` | The three most important deduplicated exceptions, or a statement that the feed is unavailable |
+
+The face is a projection of those facts. It is not a claim of emotion or intelligence, and the page
+says so above the canvas. The canvas is capped at DPR 2, pauses its decorative motion under
+`prefers-reduced-motion`, and pulls no external asset or CDN.
+
+## Test: owner acceptance mode (Mission 057)
+
+Test runs safe scenarios against the real backend from the phone:
+
+1. `GET /ax/command/acceptance` lists the mounted scenarios, their risk label and recent runs.
+2. Each **Run** button calls `POST /ax/command/acceptance/run` with the **owner device** credential,
+   then renders the returned per-check results and the observed server state, and re-reads the list.
+3. **Reset sandbox** calls `POST /ax/command/acceptance/reset`. It cancels only cancellable
+   sandbox-tagged work, never a task a worker currently owns, and never deletes audit history. The
+   server's `removed` counts are what the page reports.
+
+Scenarios create tasks tagged as sandbox fixtures. They do not publish, contact anyone, spend money,
+change external accounts or touch production. A scenario that cannot be mounted answers 503 and the
+tab says so; nothing is simulated to look green.
