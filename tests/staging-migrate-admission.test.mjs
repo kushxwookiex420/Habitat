@@ -4,10 +4,11 @@ import { DatabaseSync } from "node:sqlite";
 import { readFileSync } from "node:fs";
 import { runStagingMigration, FROM_MIGRATION, EXPECTED_TABLES, EXPECTED_INDEXES } from "../scripts/staging-migrate.mjs";
 import { P1_TABLES } from "../scripts/migration-rollback-check.mjs";
+import { PRODUCTION_D1_DATABASE_ID } from "../staging-guard.mjs";
 
 const ACCOUNT = "e43f2644d05e76ecbcf537d67480d607";
 const STAGING = "baaa7965-c723-4d42-831c-a9530762f726";
-const PRODUCTION = "3a906029-bc64-4e2a-b648-163e34a2d502";
+const PRODUCTION = PRODUCTION_D1_DATABASE_ID;
 const TOKEN = "admission-runner-secret-never-print";
 const GUIDE = "0000001a-00000000-0000-0000-0000-000000000000";
 const NEW_TABLES = ["habitat_ax_run_checkpoints", "habitat_ax_wake_admissions"];
