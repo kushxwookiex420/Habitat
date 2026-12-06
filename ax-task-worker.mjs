@@ -86,6 +86,12 @@ export async function runWorker({ query, workerId, env = {}, fetchImpl = globalT
   const toolHandlers = Object.fromEntries(SUPPORTED_KINDS.map((kind) => [kind, async () => (produced && produced.outcome && produced.outcome.result) || {}]));
   const outcome = await executeOnce({ query, workerId, agentId: "habitat-worker", adapter, checkpoints: store, toolHandlers, now, timeoutMs, claimTaskId, stopAfterObserve, finishOwned, resumeOwned, leaseMs });
 
+  // Keep the admission row in step with the ledger; a missing table simply means intake never ran.
+  try {
+    const { transitionAdmission } = await import("./ax-intake.mjs");
+    if (outcome.taskId) await transitionAdmission({ query, taskId: outcome.taskId, state: outcome.status });
+  } catch { /* admission is advisory for callers that never used acceptDelivery */ }
+
   if (outcome.status === "completed") {
     return { ok: true, status: "completed", taskId: outcome.taskId, kind: produced && produced.kind, result: produced && produced.outcome && produced.outcome.result, confirmed: outcome.confirmed === true, evidence: produced ? produced.outcome.evidence : outcome.evidence };
   }

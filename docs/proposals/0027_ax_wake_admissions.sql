@@ -34,7 +34,17 @@ CREATE INDEX IF NOT EXISTS habitat_ax_wake_admissions_agent
 CREATE INDEX IF NOT EXISTS habitat_ax_wake_admissions_task
   ON habitat_ax_wake_admissions (task_id);
 
+
+-- Execution limit: at most one claimed admission per agent. This is the database-enforced form of
+-- the one-worker-per-agent policy; queued admissions for the same agent stay legal so a backlog is
+-- not silently discarded. Enforcement happens inside the intake transaction, so a rejected claim
+-- rolls back its task as well.
+CREATE UNIQUE INDEX IF NOT EXISTS habitat_ax_wake_admissions_one_claim
+  ON habitat_ax_wake_admissions (agent_id)
+  WHERE state = 'claimed';
+
 -- Rollback (safe, additive-only):
+--   DROP INDEX IF EXISTS habitat_ax_wake_admissions_one_claim;
 --   DROP INDEX IF EXISTS habitat_ax_wake_admissions_task;
 --   DROP INDEX IF EXISTS habitat_ax_wake_admissions_agent;
 --   DROP TABLE IF EXISTS habitat_ax_wake_admissions;

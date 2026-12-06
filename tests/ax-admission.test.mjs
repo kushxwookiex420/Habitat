@@ -71,7 +71,8 @@ test("the admission proposal is additive and prefixed", () => {
   const sql = readFileSync(new URL("../docs/proposals/0027_ax_wake_admissions.sql", import.meta.url), "utf8");
   const statements = sql.split("\n").filter((line) => /^(CREATE|ALTER|DROP|INSERT|UPDATE|DELETE)\b/i.test(line.trim()));
   assert.ok(statements.length >= 3);
-  for (const statement of statements) assert.match(statement, /^CREATE (TABLE|INDEX) IF NOT EXISTS habitat_ax_/);
+  for (const statement of statements) assert.match(statement, /^CREATE (UNIQUE )?(TABLE|INDEX) IF NOT EXISTS habitat_ax_/);
+  assert.match(sql, /WHERE state = 'claimed'/, "the execution limit is a partial unique index");
   assert.match(sql, /UNIQUE \(agent_id, admission_key\)/);
 });
 
