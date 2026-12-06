@@ -314,7 +314,7 @@ test("12. pairing and heartbeat still work through the mounted bridge", async ()
 });
 
 
-test("Mission 036: submitted repo.inspect task reads an allowlisted file and durably stores independently checkable evidence", async () => {
+test("Mission 036: submitted repo.inspect task reads an allowlisted source module and durably stores independently checkable evidence", async () => {
   const h = harness();
   await h.bridge.initialize();
 
@@ -323,7 +323,7 @@ test("Mission 036: submitted repo.inspect task reads an allowlisted file and dur
   const submitted = await invoke(h.app, "POST /ax/command/tasks", {
     headers: { authorization: "Bearer " + AX },
     body: {
-      objective: "Inspect the project README and record verifiable evidence",
+      objective: "Inspect the NEXUS runtime implementation and record verifiable evidence",
       role: "ax",
       adapter: "repo.inspect",
       input: { path: "nexus-runtime.mjs" },
@@ -350,7 +350,7 @@ test("Mission 036: submitted repo.inspect task reads an allowlisted file and dur
     stored.result.evidence[0],
     "repo.file:nexus-runtime.mjs#bytes=0-" + bytes.length + "@sha256:" + digest
   );
-  assert.match(stored.result.summary, /Read README\.md/);
+  assert.match(stored.result.summary, /Read nexus-runtime\.mjs/);
 
   // A separate API read confirms the completed result survived the worker tick.
   const read = await invoke(h.app, "GET /ax/command/tasks/" + taskId, {
@@ -368,7 +368,7 @@ test("Mission 036: an interrupted repo.inspect claim is recovered and completed 
   const submitted = await invoke(h.app, "POST /ax/command/tasks", {
     headers: { authorization: "Bearer " + AX },
     body: {
-      objective: "Inspect the project README and record verifiable evidence",
+      objective: "Inspect the NEXUS runtime implementation and record verifiable evidence",
       role: "ax",
       adapter: "repo.inspect",
       input: { path: "nexus-runtime.mjs" },
