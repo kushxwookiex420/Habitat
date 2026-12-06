@@ -3,6 +3,7 @@ import { capabilitiesFingerprint, workforceOwnerStatement } from "./ax-worker-au
 import { validateSubmission, reserveSubmission, attachMission, chatgptOpenApi, CHATGPT_SUBMIT_PATH, CHATGPT_SPEC_PATH } from "./ax-chatgpt-contract.mjs";
 import { admitOnce, admissionKeyFor } from "./ax-admission.mjs";
 import { claimNextTask, claimTask, completeTask, githubIntakeConfig, intakeGithubEvent, listTasks, readTask, recordProgress, renewLease, verifyGithubSignature } from "./ax-task-deliveries.mjs";
+import { bridgeDeliveryToCommand } from "./ax-command-intake.mjs";
 
 /**
  * Authenticated Ax ↔ Habitat gateway.
@@ -163,6 +164,10 @@ export function registerAxGateway(app, {
   cockpit = null,
   // Durable opportunity pipeline. Absent means every pipeline route answers 503.
   pipeline = null,
+  // Optional universal-command engine (or a provider for one). When present, an accepted GitHub
+  // delivery whose directive is the explicit `command adapter=… -- objective` form is queued as a
+  // typed command task. Absent keeps intake exactly as before: a delivery row and nothing else.
+  commandEngine = null,
   ownerVerifier = null,
   rateLimit = { windowMs: 60_000, max: 60 },
   now = () => Date.now(),
@@ -468,7 +473,35 @@ export function registerAxGateway(app, {
         }
       });
       if (!accepted.ok) return res.status(403).json({ ok: false, error: accepted.code });
-      return res.status(202).json({ ok: true, taskId: accepted.taskId, state: accepted.state, duplicate: accepted.replay === true, ...(accepted.admissionUnavailable ? { admission: "unavailable" } : {}) });
+      const engine = typeof commandEngine === "function" ? commandEngine() : commandEngine;
+      let command = null;
+      if (engine) {
+        try {
+          const bridged = await bridgeDeliveryToCommand({
+            query: repository.query,
+            engine,
+            taskId: accepted.taskId,
+            deliveryId,
+            now: () => new Date(now()).toISOString()
+          });
+          command = bridged.commandTaskId
+            ? { ok: true, taskId: bridged.commandTaskId, state: bridged.state, replayed: bridged.replayed === true }
+            : { ok: false, code: bridged.code || "command_not_bridged" };
+        } catch (error) {
+          // Intake already succeeded and is durable; a bridge failure is reported, not converted into
+          // a lost delivery. A redelivery replays the same idempotency key.
+          log.error?.("AX_COMMAND_BRIDGE_FAILED", String(error?.message || error).slice(0, 160));
+          command = { ok: false, code: "command_bridge_failed" };
+        }
+      }
+      return res.status(202).json({
+        ok: true,
+        taskId: accepted.taskId,
+        state: accepted.state,
+        duplicate: accepted.replay === true,
+        ...(accepted.admissionUnavailable ? { admission: "unavailable" } : {}),
+        ...(command ? { command } : {})
+      });
     } catch (error) {
       log.error?.("AX_GITHUB_INTAKE_FAILED", String(error?.message || error).slice(0, 160));
       return res.status(500).json({ ok: false, error: "intake_failed" });
