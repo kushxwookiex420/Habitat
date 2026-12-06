@@ -37,8 +37,8 @@ class HabitatOverlay(ctx: Context) : View(ctx) {
         val canRunCheck: Boolean
     )
     private val messages = mutableListOf(
-        "AX  •  Neural core online.",
-        "Ready. Give me a command or delegate a task."
+        "AX  •  Connection check pending.",
+        "Checking the live Habitat backend. Status will update from verified responses."
     )
     private val paint = Paint(Paint.ANTI_ALIAS_FLAG)
     private var animTick = 0L
