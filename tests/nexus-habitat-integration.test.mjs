@@ -102,7 +102,7 @@ function harness({ adapters = null, owner = OWNER, withOwnerToken = true, nexusE
   };
   const baseAdapters = buildReadOnlyNexusAdapters({
     rootDir: process.cwd(),
-    allowedPrefixes: ["src", "tests", "docs", "scripts", "app/src", "*.mjs", "nexus-runtime.mjs", "package.json"],
+    allowedPrefixes: ["src", "tests", "docs", "scripts", "app/src", "*.mjs", "README.md", "package.json"],
     taskRepository: taskRepo,
     d1Query: query
   });
@@ -318,7 +318,7 @@ test("Mission 036: submitted repo.inspect task reads an allowlisted file and dur
   const h = harness();
   await h.bridge.initialize();
 
-  // The objective is interpreted as a repository-relative path by repo.inspect.
+  // The typed input selects an allowlisted source module independently of the human objective.
   // This is deliberately a read-only operation: no shell, provider, or external service.
   const submitted = await invoke(h.app, "POST /ax/command/tasks", {
     headers: { authorization: "Bearer " + AX },
