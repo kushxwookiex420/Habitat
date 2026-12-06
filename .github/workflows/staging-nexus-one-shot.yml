@@ -52,10 +52,6 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: "22"
-          cache: npm
-
-      - name: Install dependencies without lifecycle scripts
-        run: npm ci --ignore-scripts
 
       - name: Execute exactly one read-only-adapter NEXUS tick
         shell: bash
