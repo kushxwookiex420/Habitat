@@ -246,3 +246,43 @@ test("a missing 0022/0023 prerequisite aborts before the bookmark and before any
   assert.equal(writes, 0, "no DDL or write was sent");
   assert.equal(bookmarkGets, 0, "no restore point was requested");
 });
+
+async function runScopedWithOmit(omit) {
+  const sim = d1Sim({ omit });
+  const inner = sim.fetchImpl;
+  let writes = 0;
+  let bookmarkGets = 0;
+  const fetchImpl = async (url, options = {}) => {
+    if ((options.method || "GET") === "GET") {
+      if (String(url).includes("time_travel/bookmark")) bookmarkGets += 1;
+      return inner(url, options);
+    }
+    const sql = String(JSON.parse(options.body).sql || "");
+    if (!/^\s*SELECT\s/i.test(sql)) writes += 1;
+    return inner(url, options);
+  };
+  const report = await runStagingMigration({
+    env: { ...env(), STAGING_MIGRATE_FROM: "0024", STAGING_MIGRATE_EXPECT: "0024_chatgpt_submissions.sql" },
+    fetchImpl,
+    rootDir: process.cwd()
+  });
+  return { report, writes, bookmarkGets };
+}
+
+test("a 0024-only scope is refused when a transitive 0023 opportunity table is missing", async () => {
+  const { report, writes, bookmarkGets } = await runScopedWithOmit(["habitat_ax_opportunities"]);
+  assert.equal(report.ok, false);
+  assert.equal(report.code, "preflight_schema_incomplete");
+  assert.ok((report.missing?.tables || []).includes("habitat_ax_opportunities"), "the transitive 0023 object is named");
+  assert.equal(writes, 0, "no DDL or write was sent");
+  assert.equal(bookmarkGets, 0, "no restore point was requested");
+});
+
+test("a 0024-only scope is refused when a transitive 0022 prerequisite object is missing", async () => {
+  const { report, writes, bookmarkGets } = await runScopedWithOmit(["habitat_ax_control_flags"]);
+  assert.equal(report.ok, false);
+  assert.equal(report.code, "preflight_schema_incomplete");
+  assert.ok((report.missing?.tables || []).includes("habitat_ax_control_flags"), "the 0022 object is named");
+  assert.equal(writes, 0, "no DDL or write was sent");
+  assert.equal(bookmarkGets, 0, "no restore point was requested");
+});

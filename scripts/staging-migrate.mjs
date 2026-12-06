@@ -64,35 +64,48 @@ export const REQUIRED_PREMIGRATION_INDEXES = Object.freeze(
   EXPECTED_INDEXES.filter((name) => name !== "habitat_ax_chatgpt_submissions_mission")
 );
 
-// Migrations 0022, 0023 and 0024 form a dependency chain. A scoped run starting at 0023 or 0024
-// skips the earlier files, so the objects those files create must be proven to exist first.
-// Objects are taken from the CREATE TABLE / CREATE INDEX statements in each migration file.
-export const MIGRATION_PREREQUISITES = Object.freeze({
+// Migrations 0022, 0023 and 0024 form a dependency chain. A run scoped to 0024 skips the
+// earlier files, so every object those files create must be proven to exist first. Resolution is
+// transitive: the prerequisites of a migration are the union of what all earlier chain
+// migrations create, and never include what the selected migration itself creates.
+export const MIGRATION_CREATES = Object.freeze({
   "0022_ax_opportunities.sql": Object.freeze({
-    tables: Object.freeze(["habitat_ax_consults","habitat_ax_work_sessions","habitat_ax_session_checkpoints","habitat_ax_session_decisions","habitat_ax_session_facts","habitat_ax_supervisor_incidents","habitat_ax_control_flags"]),
-    indexes: Object.freeze(["habitat_ax_consults_client","habitat_ax_consults_status","habitat_ax_session_checkpoints_session","habitat_ax_session_decisions_session","habitat_ax_session_facts_session","habitat_ax_supervisor_incidents_status","habitat_ax_supervisor_incidents_severity"])
-  }),
-  "0023_ax_work_orders.sql": Object.freeze({
     tables: Object.freeze(["habitat_ax_opportunities","habitat_ax_opportunity_events"]),
     indexes: Object.freeze(["habitat_ax_opportunities_status","habitat_ax_opportunities_kind","habitat_ax_opportunity_events_opportunity"])
   }),
-  "0024_chatgpt_submissions.sql": Object.freeze({
+  "0023_ax_work_orders.sql": Object.freeze({
     tables: Object.freeze(["habitat_ax_work_orders","habitat_ax_work_order_events"]),
     indexes: Object.freeze(["habitat_ax_work_orders_status","habitat_ax_work_orders_worker","habitat_ax_work_order_events_order"])
   })
 });
+// 0022's own prerequisites (the 0021 cockpit objects) are part of the global pre-migration list,
+// so the chain only has to add what the migrations between the scope start and 0024 create.
+const CHAIN = Object.freeze(["0022_ax_opportunities.sql","0023_ax_work_orders.sql","0024_chatgpt_submissions.sql"]);
 
-/** Read-only prerequisite check for the scoped migration chain; never issues a write. */
-export function missingChainPrerequisites(scoped, existingTables, existingIndexes) {
+/** Every object that must already exist for the selected migrations, transitively. */
+export function transitivePrerequisites(scoped) {
   const tables = new Set();
   const indexes = new Set();
   for (const name of scoped) {
-    const required = MIGRATION_PREREQUISITES[name];
-    if (!required) continue;
-    for (const table of required.tables) if (!existingTables.has(table)) tables.add(table);
-    for (const index of required.indexes) if (!existingIndexes.has(index)) indexes.add(index);
+    const position = CHAIN.indexOf(name);
+    if (position <= 0) continue;
+    for (let index = 0; index < position; index += 1) {
+      const created = MIGRATION_CREATES[CHAIN[index]];
+      if (!created) continue;
+      for (const table of created.tables) tables.add(table);
+      for (const key of created.indexes) indexes.add(key);
+    }
   }
   return { tables: [...tables].sort(), indexes: [...indexes].sort() };
+}
+
+/** Read-only prerequisite check for the scoped migration chain; never issues a write. */
+export function missingChainPrerequisites(scoped, existingTables, existingIndexes) {
+  const required = transitivePrerequisites(scoped);
+  return {
+    tables: required.tables.filter((name) => !existingTables.has(name)),
+    indexes: required.indexes.filter((name) => !existingIndexes.has(name))
+  };
 }
 
 function trimmed(value) {
