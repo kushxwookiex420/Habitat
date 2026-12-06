@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { rm } from "node:fs/promises";
+import { mkdir, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
 import {
   computeEconomics, createWorkerExecutors, EXECUTOR_LIMITS
@@ -32,19 +32,43 @@ test("economics is real arithmetic: fees, contribution, margin and break-even", 
 });
 
 test("the engineering worker reads real files and its digest is reproducible", async () => {
-  const { executors, compute } = kit({ t1: { kind: "repo-analysis", dirs: ["tests"] } });
-  const first = await executors["eng.repo"](ctx("t1"));
-  const second = await compute({ kind: "repo-analysis", dirs: ["tests"], taskId: "t1" });
-  assert.equal(first.result.status, "completed");
-  assert.ok(first.result.data.files > 10, "it really walked the tests directory");
-  assert.deepEqual(first.result.evidence, second.evidence, "same inputs produce the same evidence");
-  // Regression: directory order is filesystem-defined, so the walk must sort before it counts or truncates.
-  // Three more identical runs must produce byte-identical evidence, not just two lucky ones.
-  let previous = second.evidence;
-  for (let run = 0; run < 3; run += 1) {
-    const next = await compute({ kind: "repo-analysis", dirs: ["tests"], taskId: "t1" });
-    assert.deepEqual(next.evidence, previous, "repeated identical runs keep the same evidence (run " + run + ")");
-    previous = next.evidence;
+  // The digest describes whatever directory it analyses, so the reproducibility half of this test needs
+  // a directory nothing else can change. It used to hash the live `tests/` tree, which sibling test
+  // processes create and remove files in: under parallel execution the count moved between 202 and 203
+  // and the tree hash changed, so an otherwise correct walk failed intermittently on faster, wider
+  // machines. The fixture below is written by this test alone, so the assertion now tests the walk
+  // instead of the schedule. `dirs: ["tests"]` is still asserted to walk many real files.
+  const FIXTURE = ".scratch/worker-test-fixture";
+  const fixtureDir = path.join(ROOT, ".scratch", "worker-test-fixture");
+  await rm(fixtureDir, { recursive: true, force: true });
+  await mkdir(path.join(fixtureDir, "nested"), { recursive: true });
+  await writeFile(path.join(fixtureDir, "alpha.txt"), "alpha\n");
+  await writeFile(path.join(fixtureDir, "nested", "beta.txt"), "beta\n");
+  await writeFile(path.join(fixtureDir, "nested", "gamma.txt"), "gamma\n");
+
+  try {
+    const repoKit = kit({ t1: { kind: "repo-analysis", dirs: ["tests"] } });
+    const real = await repoKit.executors["eng.repo"](ctx("t1"));
+    assert.equal(real.result.status, "completed");
+    assert.ok(real.result.data.files > 10, "it really walked the tests directory");
+
+    const { executors, compute } = kit({ t1: { kind: "repo-analysis", dirs: [FIXTURE] } });
+    const first = await executors["eng.repo"](ctx("t1"));
+    const second = await compute({ kind: "repo-analysis", dirs: [FIXTURE], taskId: "t1" });
+    assert.equal(first.result.status, "completed");
+    assert.equal(first.result.data.files, 3, "the fixture has exactly three files");
+    assert.ok(first.result.evidence.includes("eng.files=3"), JSON.stringify(first.result.evidence));
+    assert.deepEqual(first.result.evidence, second.evidence, "same inputs produce the same evidence");
+    // Regression: directory order is filesystem-defined, so the walk must sort before it counts or
+    // truncates. Three more identical runs must produce byte-identical evidence, not two lucky ones.
+    let previous = second.evidence;
+    for (let run = 0; run < 3; run += 1) {
+      const next = await compute({ kind: "repo-analysis", dirs: [FIXTURE], taskId: "t1" });
+      assert.deepEqual(next.evidence, previous, "repeated identical runs keep the same evidence (run " + run + ")");
+      previous = next.evidence;
+    }
+  } finally {
+    await rm(fixtureDir, { recursive: true, force: true });
   }
 });
 

@@ -257,11 +257,18 @@ test("9. owner-device authentication remains enforced on approval routes", async
 
 test("10. graceful shutdown drains an in-flight adapter and persists completion", async () => {
   let delayed = 0;
+  // Signal the instant the adapter is actually running. The test used a 60ms sleep to guess that it
+  // was in flight, so on a loaded machine the timer drifted past the adapter's 250ms and shutdown found
+  // nothing to drain — the assertion then failed for a shutdown path that had behaved correctly. The
+  // promise makes "in flight" a fact instead of a schedule.
+  let markStarted;
+  const adapterStarted = new Promise(resolve => { markStarted = resolve; });
   const h = harness({
     adapters: base => ({
       ...base,
       "runtime.health": async task => {
         delayed += 1;
+        markStarted();
         await new Promise(resolve => setTimeout(resolve, 250));
         return base["runtime.health"](task);
       }
@@ -272,7 +279,10 @@ test("10. graceful shutdown drains an in-flight adapter and persists completion"
   const taskId = submitted.body.task.id;
 
   const tick = h.bridge.nexus().worker.tick();
-  await new Promise(resolve => setTimeout(resolve, 60));
+  await Promise.race([
+    adapterStarted,
+    new Promise((_, reject) => setTimeout(() => reject(new Error("the adapter never started")), 10_000))
+  ]);
   const started = Date.now();
   const stopped = await h.bridge.shutdown("test-drain");
   const elapsed = Date.now() - started;
