@@ -1905,7 +1905,17 @@ async function collectSystemStatus() {
       : null;
   } catch (error) {
     schedulerStatus = { ok: false, code: "scheduler_status_unavailable" };
-    console.warn("STATUS_SCHEDULER_FAILED", String(error?.message || error));
+  }
+  // Recovery health comes from the durable tick-run ledger, not from this process's mounts. A missing
+  // 0028 table or an unreadable store is reported as unavailable, never as "nothing to report".
+  let recoveryStatus = null;
+  try {
+    recoveryStatus = typeof deviceCommandBridge.recoveryStatus === "function"
+      ? await deviceCommandBridge.recoveryStatus()
+      : null;
+  } catch (error) {
+    recoveryStatus = { ok: false, code: "recovery_status_unavailable" };
+    console.warn("STATUS_RECOVERY_FAILED", String(error?.message || error));
   }
   let identity = null;
   try {
@@ -1963,6 +1973,7 @@ async function collectSystemStatus() {
     missions: await missionRuntime.status(),
     // Observed scheduler verdict from the durable record; absence means the bridge did not report it.
     scheduler: schedulerStatus,
+    recovery: recoveryStatus,
     // Mount facts only; the gateway refuses every request unless its own flag is on.
     gateway: { enabled: gatewayEnabled(), repository: gatewayRepository !== null, flag: GATEWAY_FLAG },
     ownerAuthentication: ownerVerifier ? {

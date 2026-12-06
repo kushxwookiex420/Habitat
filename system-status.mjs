@@ -121,6 +121,26 @@ export function classifyWorkers({ registry, tasks = [], now = Date.now(), health
   });
 }
 
+/**
+ * Task ledger counts by observed status. Only statuses present in the supplied list are counted; a
+ * missing task list is reported as zero total, never guessed from the worker registry.
+ */
+export function summarizeTaskStates(tasks = []) {
+  const list = Array.isArray(tasks) ? tasks : [];
+  const counts = { queued: 0, claimed: 0, running: 0, failed: 0, completed: 0, blocked: 0, other: 0 };
+  for (const task of list) {
+    const state = String(task?.status || "").trim().toLowerCase();
+    if (state === "queued" || state === "pending" || state === "admitted") counts.queued += 1;
+    else if (state === "claimed" || state === "dispatched") counts.claimed += 1;
+    else if (RUNNING_STATES.has(state)) counts.running += 1;
+    else if (state === "failed" || state === "exhausted" || state === "dead") counts.failed += 1;
+    else if (VERIFIED_STATES.has(state)) counts.completed += 1;
+    else if (UNAVAILABLE_STATES.has(state)) counts.blocked += 1;
+    else counts.other += 1;
+  }
+  return { total: list.length, ...counts };
+}
+
 export function summarizeWorkerCounts(items = []) {
   return {
     registered: items.length,
@@ -318,12 +338,14 @@ export function buildSystemStatus({
         detail: "Routes are reported from this process's mount facts; a missing route is reported, never assumed."
       },
       authentication: auth,
+      // Ledger counts only: what the caller's task list actually contains, by status.
+      tasks: summarizeTaskStates(tasks),
       // Which environment this process was labelled as, and whether the production-database guard
       // was actually in force. Names and booleans only: the database id is never reported.
       environment: environmentReport(env),
       // What recovery and scheduling are, versus what this process has actually done. Both report
       // absence as absence; see recovery-status.mjs.
-      recovery: buildRecoveryStatus(recovery),
+      recovery: buildRecoveryStatus(recovery, { nowMs: now }),
       // The scheduler's own verdict, bounded by the same clock this report is stamped with, so a
       // historic success cannot be reported as current health.
       scheduler: buildSchedulerStatus({ env, observed: scheduler, nowMs: now }),

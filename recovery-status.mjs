@@ -70,7 +70,46 @@ function capability(spec, observed) {
   };
 }
 
-export function buildRecoveryStatus(input = null) {
+// Recovery has no fixed interval of its own: it runs inside whatever tick invokes it. A durable run
+// older than this is not current, whatever its recorded outcome. Callers may supply `staleAfterMs`
+// (the scheduler does) so one deployment-wide rule governs both surfaces.
+const DEFAULT_RUN_FRESH_MS = 15 * 60 * 1000;
+const RUN_OUTCOMES = new Set(["ok", "failed", "interrupted", "incomplete", "running"]);
+
+function runSummary(run, { nowMs, staleAfterMs }) {
+  if (!run || typeof run !== "object") return null;
+  const outcome = RUN_OUTCOMES.has(run.outcome) ? run.outcome : null;
+  const startedAt = timestamp(run.startedAt);
+  const finishedAt = timestamp(run.finishedAt);
+  const at = finishedAt || startedAt;
+  const ageMs = at ? Math.max(0, Number(nowMs) - Date.parse(at)) : null;
+  const fresh = ageMs === null ? null : ageMs <= staleAfterMs;
+  const counters = run.counters && typeof run.counters === "object"
+    ? Object.fromEntries(Object.entries(run.counters).slice(0, 12).map(([key, value]) => [key, countOrNull(value)]))
+    : null;
+  return {
+    runId: text(run.runId, 120),
+    outcome,
+    startedAt,
+    finishedAt,
+    // `fresh: false` is the whole point: a recorded success from hours ago is history, not health.
+    ageMs,
+    fresh,
+    code: text(run.code, 60),
+    detail: text(run.detail, 200),
+    counters
+  };
+}
+
+/**
+ * Recovery status from a durable run record, not from the web process's own mounts.
+ *
+ * A record is only `observed` while it is recent. Older-than-window is `stale`; a recorded failure,
+ * interruption or incomplete close is `degraded`; an unreadable store is `unavailable`. None of those
+ * is ever reported as healthy, and `not_mounted` still means what it did: nothing ran here and no
+ * durable run exists to speak for it.
+ */
+export function buildRecoveryStatus(input = null, { nowMs = Date.now() } = {}) {
   const source = input && typeof input === "object" ? input : {};
   const capabilities = {};
   for (const spec of RECOVERY_CAPABILITIES) capabilities[spec.id] = capability(spec, source[spec.id]);
@@ -79,13 +118,42 @@ export function buildRecoveryStatus(input = null) {
   const observed = Object.values(capabilities).filter(item => item.state === "observed");
   const failing = observed.filter(item => item.lastResult === "failed");
   const unavailable = Object.values(capabilities).filter(item => item.state === "unavailable");
-  const lastSuccessfulRunAt = timestamp(source.lastSuccessfulRunAt);
+
+  const staleAfterMs = positiveNumber(source.staleAfterMs) || DEFAULT_RUN_FRESH_MS;
+  const lastRun = runSummary(source.run, { nowMs, staleAfterMs });
+  const runOutcome = lastRun?.outcome || null;
+  const runFailed = runOutcome === "failed" || runOutcome === "interrupted" || runOutcome === "incomplete";
+  const runOk = runOutcome === "ok" && lastRun.fresh === true;
+  const runStale = (runOutcome === "ok" || runOutcome === "running") && lastRun.fresh === false;
+  const runRunning = runOutcome === "running" && lastRun.fresh === true;
+  const lastSuccessfulRunAt = timestamp(source.lastSuccessfulRunAt)
+    || (runOutcome === "ok" ? lastRun.finishedAt : null);
 
   let state;
-  if (!mounted.length) state = "not_mounted";
-  else if (failing.length || unavailable.length) state = "degraded";
+  if (source.ok === false) state = "unavailable";
+  else if (runFailed || failing.length || unavailable.length) state = "degraded";
+  else if (runOk) state = "observed";
+  else if (runStale) state = "stale";
+  else if (runRunning) state = "running";
+  else if (!mounted.length) state = "not_mounted";
   else if (observed.length) state = "observed";
   else state = "mounted_unverified";
+
+  const detail = source.ok === false
+    ? "No durable recovery run could be read, so no recovery result is claimed."
+    : state === "degraded"
+      ? (runFailed
+        ? "The last durable recovery run ended " + runOutcome + "; recovery is not treated as healthy."
+        : "A recovery component is unavailable or its last run failed.")
+      : state === "stale"
+        ? "The last recovery run is older than the freshness window; it is history, not current health."
+        : state === "running"
+          ? "A recovery run is in progress; it has not reported a result yet."
+          : state === "observed"
+            ? "The last durable recovery run completed within the freshness window."
+            : state === "not_mounted"
+              ? "Recovery runs in the one-shot tick entrypoint; this process does not mount it, so it reports no recovery result rather than assuming one."
+              : "Recovery is mounted but has not reported a run in this process.";
 
   return {
     state,
@@ -95,19 +163,19 @@ export function buildRecoveryStatus(input = null) {
     mountedCount: mounted.length,
     observedCount: observed.length,
     lastSuccessfulRunAt,
+    lastRun,
+    staleAfterMs,
     // A run timestamp is only a success record when the last observed result was not a failure.
-    lastResult: observed.length ? (failing.length ? "failed" : "ok") : null,
-    lastFailure: failing.length
-      ? { capabilities: failing.map(item => item.id), code: failing[0].code || "recovery_failed", at: failing[0].lastRunAt }
-      : null,
+    lastResult: runOutcome
+      ? (runOutcome === "ok" ? "ok" : runOutcome === "running" ? null : "failed")
+      : observed.length ? (failing.length ? "failed" : "ok") : null,
+    lastFailure: runFailed
+      ? { capabilities: [], code: lastRun.code || "recovery_run_failed", at: lastRun.finishedAt || lastRun.startedAt }
+      : failing.length
+        ? { capabilities: failing.map(item => item.id), code: failing[0].code || "recovery_failed", at: failing[0].lastRunAt }
+        : null,
     capabilities,
-    detail: state === "not_mounted"
-      ? "Recovery runs in the one-shot tick entrypoint; this process does not mount it, so it reports no recovery result rather than assuming one."
-      : state === "degraded"
-        ? "A recovery component is unavailable or its last run failed."
-        : state === "observed"
-          ? "The last recovery run reported a result."
-          : "Recovery is mounted but has not reported a run in this process."
+    detail
   };
 }
 

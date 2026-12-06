@@ -307,6 +307,18 @@ export function checkpointRollbackStatements() {
   ];
 }
 
+/** 0028 durable tick runs: additive, diagnostics only. */
+export const TICK_RUN_TABLES = Object.freeze(["habitat_ax_tick_runs"]);
+export const TICK_RUN_INDEXES = Object.freeze([
+  "habitat_ax_tick_runs_lane_started", "habitat_ax_tick_runs_lane_outcome_started"
+]);
+export function tickRunRollbackStatements() {
+  return [
+    ...TICK_RUN_INDEXES.map(name => "DROP INDEX IF EXISTS " + name),
+    ...TICK_RUN_TABLES.map(name => "DROP TABLE IF EXISTS " + name)
+  ];
+}
+
 /** 0027 durable wake admissions: additive, and the partial unique claim index drops with it. */
 export const ADMISSION_TABLES = Object.freeze(["habitat_ax_wake_admissions"]);
 export const ADMISSION_INDEXES = Object.freeze([
@@ -389,6 +401,7 @@ export async function runRollbackChecks() {
     check("0022 creates every opportunity table", OPPORTUNITY_TABLES.every(name => tables(db).includes(name)));
     check("0023 creates every work-order table", WORK_ORDER_TABLES.every(name => tables(db).includes(name)));
     check("0025 creates the task delivery ledger", TASK_DELIVERY_TABLES.every(name => tables(db).includes(name)) && TASK_DELIVERY_INDEXES.every(name => objects(db).includes("index:" + name)));
+    check("0028 creates the durable tick-run ledger", TICK_RUN_TABLES.every(name => tables(db).includes(name)) && TICK_RUN_INDEXES.every(name => objects(db).includes("index:" + name)));
     check("0024 creates every ChatGPT submission table", CHATGPT_TABLES.every(name => tables(db).includes(name)) && CHATGPT_INDEXES.every(name => objects(db).includes("index:" + name)));
     // 0018 stands alone: a database that stops there still has a working lease layer.
     check("0018 tables do not depend on 0019 tables", tables(db).includes("habitat_ax_workforce_leases") && tables(db).includes("habitat_ax_workforce_credentials"));
@@ -436,6 +449,11 @@ export async function runRollbackChecks() {
     check("0010 rollback removes every workforce table and index",
       WORKFORCE_TABLES.every(name => !tables(db).includes(name)) &&
       WORKFORCE_INDEXES.every(name => objects(db).every(item => item !== "index:" + name)));
+    for (const statement of tickRunRollbackStatements()) db.exec(statement);
+    check("0028 rollback removes the tick-run table and its indexes",
+      TICK_RUN_TABLES.every(name => !tables(db).includes(name)) &&
+      TICK_RUN_INDEXES.every(name => objects(db).every(item => item !== "index:" + name)));
+    check("0028 rollback leaves the wake admissions intact", ADMISSION_TABLES.every(name => tables(db).includes(name)));
     for (const statement of admissionRollbackStatements()) db.exec(statement);
     check("0027 rollback removes every wake admission table and index",
       ADMISSION_TABLES.every(name => !tables(db).includes(name)) &&
