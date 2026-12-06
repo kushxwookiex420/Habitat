@@ -107,6 +107,15 @@ test("schedulerEnabled is only a boolean when the scheduler reported one", () =>
   assert.equal(payload.controls.schedulerEnabled, null);
 });
 
+test("workload readiness is a bounded copy and never relabelled as executable", () => {
+  const workloads = Array.from({ length: 30 }, (_, index) => ({ kind: "w" + index, executionReady: null, economics: { estimate: true } }));
+  const payload = buildCockpitPayload({ status: statusFixture(), workloads });
+  assert.equal(payload.workloads.length, 20);
+  assert.equal(payload.workloads[0].executionReady, null, "an undeclared readiness stays unknown");
+  payload.workloads.push({ kind: "mutated" });
+  assert.equal(workloads.length, 30);
+});
+
 test("the payload can never carry a credential", () => {
   const status = statusFixture();
   status.components.authentication = { axBridgeTokenConfigured: true, token: "should-not-be-copied" };

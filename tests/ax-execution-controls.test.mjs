@@ -162,13 +162,17 @@ test("concurrent claims are bounded by maxConcurrentTasks", async () => {
   assert.equal(second.limit, 1);
 });
 
-test("a saturated queue refuses new claims", async () => {
+test("a saturated queue refuses admission but never the claim that drains it", async () => {
   const { controls } = harness();
   await controls.setLimits({ maxQueueSize: 2 }, { by: "owner" });
-  assert.equal((await controls.gateClaim({ queueSize: 1, runningCount: 0 })).ok, true);
-  const saturated = await controls.gateClaim({ queueSize: 2, runningCount: 0 });
+  assert.equal((await controls.gateAdmission({ queueSize: 1 })).ok, true);
+  const saturated = await controls.gateAdmission({ queueSize: 2 });
   assert.equal(saturated.ok, false);
   assert.equal(saturated.code, "queue_saturated");
+  // At the cap the claim must still be allowed, or the queue could never drain.
+  assert.equal((await controls.gateClaim({ queueSize: 2, runningCount: 0 })).ok, true);
+  // An unreadable queue depth fails closed instead of admitting unbounded work.
+  assert.equal((await controls.gateAdmission({ queueSize: null })).code, "queue_state_unavailable");
 });
 
 test("consequential work is refused until an approval is granted, and refused when it is not", async () => {

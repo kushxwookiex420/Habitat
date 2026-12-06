@@ -28,10 +28,23 @@ test("the control tab is wired to the durable control routes and re-reads server
     "/ax/command/control/stop",
     "/ax/command/control/reset",
     "/ax/command/control/scheduler",
-    "/ax/command/control/cancel/"
+    "/ax/command/control/cancel/",
+    "/ax/command/control/workloads",
+    "/ax/command/tasks/",
+    "/ax/command/tasks?status=needs_approval",
+    "/approve",
+    "/deny",
+    "/ax/command/network/approvals",
+    "/ax/command/recovery",
+    "/ax/command/objectives",
+    "/ax/command/tools"
   ]) {
     assert.ok(source.includes(path), "wired to " + path);
   }
+  // Truthful status: the payload timestamp is shown and unknown stays unknown.
+  assert.match(source, /payload\.generatedAt \|\| "unknown"/);
+  assert.match(source, /execution readiness unknown/);
+  assert.match(source, /nothing here is reported as clear/);
   // Consequential actions use the owner-device path, never the plain command token.
   assert.match(source, /ownerApi\("\/ax\/command\/control\/cancel\//);
   // Stop/reset/scheduler are dispatched with the owner flag, which routes them through ownerApi.

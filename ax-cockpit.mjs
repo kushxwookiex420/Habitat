@@ -64,6 +64,7 @@ function coreFrom(status) {
  * @param {Array}      [input.events]     audit tail
  * @param {Array}      [input.exceptions] detected exceptions
  * @param {Array}      [input.failures]   bounded recent failures reported by the task owner
+ * @param {Array}      [input.workloads]  business-workload readiness from ax-workloads.mjs
  * @param {string}     [input.now]        caller-supplied timestamp
  */
 export function buildCockpitPayload({
@@ -75,6 +76,7 @@ export function buildCockpitPayload({
   events = [],
   exceptions = [],
   failures = [],
+  workloads = [],
   now = null
 } = {}) {
   const statusObject = objectOrNull(status);
@@ -101,6 +103,7 @@ export function buildCockpitPayload({
     events: copyList(events, 25),
     exceptions: copyList(exceptions, 25),
     failures: copyList(failures, 10),
+    workloads: copyList(workloads, 20),
     controls: {
       state: control?.state ?? null,
       limits: objectOrNull(control?.limits),

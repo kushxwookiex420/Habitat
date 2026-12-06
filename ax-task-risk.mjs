@@ -23,10 +23,14 @@ export const ADAPTER_RISK = Object.freeze({
   "task.inspect": "read_only"
 });
 
-/** Classes that may never run without a consumed owner approval. */
+/** Classes that may never run without an unconsumed owner approval. */
 export const APPROVAL_REQUIRED_RISK = Object.freeze(["consequential_external", "destructive_irreversible"]);
 
-const APPROVAL_GRANTED = new Set(["approved", "consumed"]);
+// Only an approved-but-not-yet-used grant authorizes a run. A `consumed` approval has already been
+// spent by an earlier execution, so honouring it again would let a retried or replayed task perform
+// a consequential action twice. Replay requires a fresh approval.
+const APPROVAL_GRANTED = new Set(["approved"]);
+const APPROVAL_CONSUMED = new Set(["consumed"]);
 const APPROVAL_DENIED = new Set(["denied", "cancelled"]);
 
 function clean(value, max = 200) {
@@ -78,6 +82,7 @@ export function canExecuteWithoutApproval(task = {}, { approvals = null } = {}) 
   let sawRequested = false;
   let sawExpired = false;
   let sawDenied = false;
+  let sawConsumed = false;
   for (const entry of entries) {
     const state = approvalState(entry);
     if (APPROVAL_GRANTED.has(state)) {
@@ -85,12 +90,15 @@ export function canExecuteWithoutApproval(task = {}, { approvals = null } = {}) 
     }
     if (state === "requested") sawRequested = true;
     else if (state === "expired") sawExpired = true;
+    else if (APPROVAL_CONSUMED.has(state)) sawConsumed = true;
     else if (APPROVAL_DENIED.has(state)) sawDenied = true;
   }
 
   // Expiry and refusal are terminal and must not be reported as "still waiting".
   if (sawExpired) return { ok: false, code: "approval_expired", riskClass, requiresApproval: true };
   if (sawDenied) return { ok: false, code: "approval_rejected", riskClass, requiresApproval: true };
+  // A spent grant is not a standing grant: refuse the replay and require a new decision.
+  if (sawConsumed) return { ok: false, code: "approval_consumed", riskClass, requiresApproval: true };
   if (sawRequested) return { ok: false, code: "approval_required", riskClass, requiresApproval: true };
   return { ok: false, code: "approval_required", riskClass, requiresApproval: true };
 }

@@ -304,8 +304,9 @@ export function createExecutionControls({ repository, now = () => new Date().toI
   }
 
   /**
-   * May a claim start? Paused/stopped refuse; so do a saturated queue and an exhausted concurrency
-   * budget. A read failure refuses with `control_unavailable`.
+   * May a claim start? Paused/stopped and an exhausted concurrency budget refuse. A saturated queue
+   * deliberately does NOT: refusing the claim that drains the queue is a deadlock. The queue cap is
+   * enforced at admission (`gateAdmission`) instead.
    */
   async function gateClaim({ queueSize = 0, runningCount = 0 } = {}) {
     let row;
@@ -319,10 +320,27 @@ export function createExecutionControls({ repository, now = () => new Date().toI
     if (Number(runningCount) >= row.limits.maxConcurrentTasks) {
       return { ok: false, code: "concurrency_limit", state: row.state, runningCount, limit: row.limits.maxConcurrentTasks };
     }
-    if (Number(queueSize) >= row.limits.maxQueueSize) {
-      return { ok: false, code: "queue_saturated", state: row.state, queueSize, limit: row.limits.maxQueueSize };
+    return { ok: true, code: null, state: row.state, queueSize, limits: { maxConcurrentTasks: row.limits.maxConcurrentTasks, maxQueueSize: row.limits.maxQueueSize } };
+  }
+
+  /**
+   * May new work be admitted? The queue cap belongs here: refusing an admission bounds the queue,
+   * while refusing a claim at the cap would make the queue undrainable. Paused and stopped still
+   * accept work so it can wait for the owner; only a saturated or unreadable queue refuses.
+   */
+  async function gateAdmission({ queueSize = null } = {}) {
+    let row;
+    try {
+      row = await loadRow({ create: true });
+    } catch (error) {
+      return { ok: false, code: "control_unavailable", error: clean(error?.message || error, 160) };
     }
-    return { ok: true, code: null, state: row.state, limits: { maxConcurrentTasks: row.limits.maxConcurrentTasks, maxQueueSize: row.limits.maxQueueSize } };
+    const size = queueSize === null || queueSize === undefined ? NaN : Number(queueSize);
+    if (!Number.isFinite(size)) return { ok: false, code: "queue_state_unavailable", state: row.state };
+    if (size >= row.limits.maxQueueSize) {
+      return { ok: false, code: "queue_saturated", state: row.state, queueSize: size, limit: row.limits.maxQueueSize };
+    }
+    return { ok: true, code: null, state: row.state, queueSize: size, limit: row.limits.maxQueueSize };
   }
 
   /**
@@ -440,6 +458,7 @@ export function createExecutionControls({ repository, now = () => new Date().toI
     setLimits,
     setScheduler,
     gateClaim,
+    gateAdmission,
     gateTask,
     evaluateInvariants,
     withinTaskDuration,

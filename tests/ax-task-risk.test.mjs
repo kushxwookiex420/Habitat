@@ -47,15 +47,20 @@ test("only consequential and destructive classes require approval", () => {
 });
 
 test("a granted approval unlocks consequential work", () => {
-  for (const state of ["approved", "consumed"]) {
-    const decision = canExecuteWithoutApproval(
-      { id: "cmd_1", adapter: "publish.site" },
-      { approvals: [{ taskId: "cmd_1", state }] }
-    );
-    assert.equal(decision.ok, true, state);
-    assert.equal(decision.approvalState, state);
-    assert.equal(decision.requiresApproval, true);
-  }
+  const decision = canExecuteWithoutApproval(
+    { id: "cmd_1", adapter: "publish.site" },
+    { approvals: [{ taskId: "cmd_1", state: "approved" }] }
+  );
+  assert.equal(decision.ok, true);
+  assert.equal(decision.approvalState, "approved");
+  assert.equal(decision.requiresApproval, true);
+  // A spent approval is not a standing grant: replaying it would run the action twice.
+  const replay = canExecuteWithoutApproval(
+    { id: "cmd_1", adapter: "publish.site" },
+    { approvals: [{ taskId: "cmd_1", state: "consumed" }] }
+  );
+  assert.equal(replay.ok, false);
+  assert.equal(replay.code, "approval_consumed");
   // The task's own approval list is used when none is passed explicitly.
   assert.equal(canExecuteWithoutApproval({ id: "cmd_1", adapter: "publish.site", approvals: [{ state: "approved" }] }).ok, true);
 });

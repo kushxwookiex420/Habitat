@@ -16,6 +16,8 @@
  * route.
  */
 
+import { WORKLOAD_LIBRARY, describeWorkloads } from "./ax-workloads.mjs";
+
 const CONTROL_STATUS_BY_CODE = Object.freeze({
   not_found: 404,
   invalid_state: 409,
@@ -23,6 +25,12 @@ const CONTROL_STATUS_BY_CODE = Object.freeze({
   invalid_limits: 400,
   unknown_limit: 400,
   task_owned_by_worker: 409,
+  // The engine refuses a fenced cancellation with `claim_required`; the surface code is the same
+  // documented refusal the runbook promises.
+  claim_required: 409,
+  approval_consumed: 409,
+  queue_saturated: 429,
+  queue_state_unavailable: 503,
   attempt_limit_reached: 409,
   conflict: 409,
   forbidden: 403,
@@ -32,7 +40,8 @@ const CONTROL_STATUS_BY_CODE = Object.freeze({
   cockpit_unavailable: 503,
   audit_unavailable: 503,
   task_store_unavailable: 503,
-  exceptions_unavailable: 503
+  exceptions_unavailable: 503,
+  workload_unavailable: 503
 });
 
 function statusFor(code) {
@@ -265,6 +274,36 @@ export function registerControlRoutes(app, deps = {}) {
     const items = Array.isArray(listed) ? listed : Array.isArray(listed?.exceptions) ? listed.exceptions : null;
     if (!items) return unavailable(res, "exceptions_unavailable", "The exception feed returned no readable list.");
     return res.json({ ok: true, count: items.length, exceptions: items.slice(0, limit) });
+  });
+
+  // Business-workload readiness. The definitions live in ax-workloads.mjs; this route only projects
+  // them, so there is no second catalogue. `executionReady` is reported as null when the workload
+  // module does not declare it: planning readiness is not execution readiness.
+  route("get", "/ax/command/control/workloads", [auth], (_req, res) => {
+    let summary;
+    try {
+      summary = describeWorkloads();
+    } catch (error) {
+      log?.warn?.("CONTROL_ROUTE: workload catalogue failed: " + String(error?.message || error).slice(0, 160));
+      return unavailable(res, "workload_unavailable", "The workload catalogue could not be read.");
+    }
+    const readiness = new Map((summary?.ready || []).map(item => [item.kind, item]));
+    const workloads = Object.values(WORKLOAD_LIBRARY).map(workload => {
+      const ready = readiness.get(workload.kind) || {};
+      return {
+        kind: workload.kind,
+        objective: workload.objective,
+        adapter: ready.adapter ?? workload.adapter ?? null,
+        riskClass: ready.riskClass ?? workload.riskClass ?? null,
+        requiresApproval: ready.requiresApproval ?? null,
+        externalActions: Array.isArray(workload.externalActions) ? workload.externalActions.length : null,
+        requiredEvidence: Array.isArray(workload.requiredEvidence) ? workload.requiredEvidence.slice(0, 8) : [],
+        economics: workload.economics ? { ...workload.economics, estimate: true } : null,
+        // Never inferred from `requiresApproval`: only an explicit declaration counts.
+        executionReady: typeof workload.executionReady === "boolean" ? workload.executionReady : null
+      };
+    });
+    return res.json({ ok: true, count: workloads.length, kinds: summary?.kinds || [], workloads });
   });
 
   route("get", "/ax/command/cockpit", [auth], async (_req, res) => {

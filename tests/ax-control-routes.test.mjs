@@ -108,6 +108,7 @@ test("every route is mounted behind the Ax credential", () => {
     "GET /ax/command/cockpit",
     "GET /ax/command/control/events",
     "GET /ax/command/control/exceptions",
+    "GET /ax/command/control/workloads",
     "POST /ax/command/control/cancel/:id",
     "POST /ax/command/control/limits",
     "POST /ax/command/control/pause",
@@ -296,6 +297,35 @@ test("a service without an auth middleware mounts deny-all, not open routes", as
   assert.equal(res.statusCode, 503);
   assert.equal(res.body.code, "control_auth_unconfigured");
   assert.equal(controls.calls.length, 0);
+});
+
+test("the workload catalogue is projected from ax-workloads and never claims execution readiness", async () => {
+  const app = fakeApp();
+  registerControlRoutes(app, deps());
+
+  const res = await dispatch(app, "GET", "/ax/command/control/workloads", { req: { headers: { authorization: "Bearer good" } } });
+
+  assert.equal(res.statusCode, 200);
+  assert.equal(res.body.count, 8);
+  assert.deepEqual(res.body.workloads.map(item => item.kind).sort(), [
+    "draft_creation", "lead_qualification", "listing_analysis", "product_analysis",
+    "profit_calculation", "research", "website_analysis", "workflow_tracking"
+  ]);
+  for (const workload of res.body.workloads) {
+    assert.equal(workload.economics.estimate, true, workload.kind + " economics are an estimate");
+    assert.equal(typeof workload.requiresApproval, "boolean");
+    assert.equal(workload.externalActions, 0);
+    assert.notEqual(workload.executionReady, true, "planning readiness is not execution readiness");
+  }
+  assert.equal(JSON.stringify(res.body).includes("Bearer"), false);
+});
+
+test("the workload catalogue still requires the Ax credential", async () => {
+  const app = fakeApp();
+  registerControlRoutes(app, deps());
+  const res = await dispatch(app, "GET", "/ax/command/control/workloads");
+  assert.equal(res.statusCode, 401);
+  assert.equal(res.body.code, "auth_required");
 });
 
 test("the cockpit route returns the composed payload and refuses when unmounted", async () => {

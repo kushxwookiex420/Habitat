@@ -3,6 +3,7 @@ import { createD1CommandTaskRepository, d1DatabaseEndpoint } from "./d1-command-
 import { createUniversalCommandEngine, TASK_STATES } from "./universal-command-engine.mjs";
 import { createToolRegistry } from "./tool-registry.mjs";
 import { READ_ONLY_ADAPTER_NAMES } from "./nexus-adapter-registration.mjs";
+import { applyRiskGate, attemptTimeoutFor, readQueueCounts } from "./nexus-control-plane.mjs";
 
 /**
  * NEXUS RUNTIME — the executor behind habitat_command_tasks.
@@ -189,11 +190,6 @@ export const NEXUS_SEIZE_SQL =
   "UPDATE habitat_command_tasks SET record_json = json_set(record_json, '$.claimedBy', ?, '$.fence', ?, '$.updatedAt', ?), " +
   "updated_at = ? WHERE id = ? AND status = 'working' " +
   "AND json_extract(record_json, '$.fence') IS ? RETURNING id";
-
-export const NEXUS_QUEUE_COUNTS_SQL =
-  // Two bounded counts for the control plane's claim gate. Nothing here mutates a row.
-  "SELECT SUM(CASE WHEN status = 'queued' THEN 1 ELSE 0 END) AS queued, " +
-  "SUM(CASE WHEN status = 'working' THEN 1 ELSE 0 END) AS working FROM habitat_command_tasks";
 
 export const NEXUS_EXPIRED_SQL =
   // Two cases are expired: a lease that has run out, and a 'working' row that never got a lease
@@ -513,12 +509,6 @@ export function createNexusWorker({
     return { requeued, exhausted, lost };
   }
 
-  async function queueCounts() {
-    const rows = await query(NEXUS_QUEUE_COUNTS_SQL, []);
-    const row = rows?.[0]?.results?.[0] || {};
-    return { queueSize: Number(row.queued || 0), runningCount: Number(row.working || 0) };
-  }
-
   async function claim() {
     const at = now();
     const leaseUntil = new Date(Date.now() + leaseMs).toISOString();
@@ -531,18 +521,6 @@ export function createNexusWorker({
     task.fence = fence;
     counters.claimed += 1;
     return task;
-  }
-
-  /** The live per-attempt ceiling: the smaller of the configured bound and the durable limit. */
-  async function attemptTimeout() {
-    if (!controls) return adapterTimeoutMs;
-    try {
-      const snapshot = await controls.snapshot();
-      const limit = Number(snapshot?.ok === false ? null : snapshot?.limits?.maxTaskDurationMs);
-      return Number.isFinite(limit) && limit > 0 ? Math.min(adapterTimeoutMs, limit) : adapterTimeoutMs;
-    } catch {
-      return adapterTimeoutMs;
-    }
   }
 
   function adapterFor(task) {
@@ -638,49 +616,8 @@ export function createNexusWorker({
 
     // Risk gate. The control plane owns the decision; this path only applies it, before any adapter
     // runs. Consequential or destructive work is parked for owner approval and never executed here.
-    if (controls) {
-      const decision = await controls.gateTask({ task, approvals: task.approvals });
-      if (decision && decision.ok === false) {
-        const parked = {
-          ...task,
-          status: "needs_approval",
-          updatedAt: now(),
-          approvalRequirement: {
-            code: decision.code || "approval_required",
-            riskClass: decision.riskClass || null,
-            requestedAt: now(),
-            source: "execution_controls"
-          }
-        };
-        // Parking always releases the fence, exactly like an approval request, so the owner's
-        // decision route can reach the task instead of seeing a worker-owned row.
-        delete parked.fence;
-        delete parked.claimedBy;
-        delete parked.leaseUntil;
-        try {
-          if (!task.fence) await repository.update(task.id, parked);
-          else if (typeof repository.transition === "function") {
-            await repository.transition(task.id, {
-              expect: { status: "working", fence: task.fence, claimedBy: workerId },
-              next: parked
-            });
-          } else {
-            await repository.update(task.id, parked);
-          }
-          await controls.audit({
-            event: "task.approval_required",
-            actor: workerId,
-            subject: String(task.id),
-            detail: decision.code || "approval_required",
-            outcome: "parked",
-            dedupeKey: "approval_required:" + task.id + ":" + (decision.code || "approval_required")
-          });
-        } catch (error) {
-          log.warn?.("NEXUS_WORKER: could not park task for approval: " + String(error?.message || error));
-        }
-        return { ok: false, reason: decision.code === "approval_rejected" || decision.code === "approval_expired" ? decision.code : "approval_pending" };
-      }
-    }
+    const gate = await applyRiskGate({ controls, repository, workerId, task, now, log });
+    if (!gate.ok) return { ok: false, reason: gate.reason };
 
     const { name, run } = adapter;
 
@@ -726,7 +663,7 @@ export function createNexusWorker({
     }
 
     startRenewal(task);
-    const attemptTimeoutMs = await attemptTimeout();
+    const attemptTimeoutMs = await attemptTimeoutFor(controls, adapterTimeoutMs);
     let result;
     let timeout = null;
     const controller = new AbortController();
@@ -870,7 +807,7 @@ export function createNexusWorker({
       // Recovery comes first: an expired row is not live work, and counting it as running before it
       // is requeued would make the concurrency bound refuse the very claim that resumes it.
       if (controlState !== "stopped") await recoverExpired();
-      const gate = controls ? await controls.gateClaim(await queueCounts()) : null;
+      const gate = controls ? await controls.gateClaim(await readQueueCounts(query)) : null;
       if (gate && gate.ok === false) {
         lastTick = { ok: true, at, skipped: true, reason: gate.code || "blocked", ...delta(), error: null, stage: "gated" };
         return lastTick;

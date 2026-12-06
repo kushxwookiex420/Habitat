@@ -131,6 +131,9 @@ export function registerUniversalCommandRoutes(app, {
   scheduler = null,
   cockpitProvider = null,
   exceptionProvider = null,
+  // Queue depth for the admission gate. Supplied by the mount so the cap is enforced where work
+  // enters the system, not at the claim that drains it.
+  admissionQueueCount = null,
   log = console,
   // Mission 10 capabilities. Each is a provider so a surface that is not mounted answers 503
   // instead of inventing state. None of these owns a second task store.
@@ -699,6 +702,20 @@ export function registerUniversalCommandRoutes(app, {
   route.get("/ax/command/tools", requireAx, (_req, res) => res.json(registryInstance.summary()));
 
   route.post("/ax/command/tasks", requireAx, guard(async (req, res) => {
+    // Queue cap at admission: a saturated queue refuses new work without blocking the claims that
+    // drain it. An unreadable queue depth fails closed rather than admitting unbounded work.
+    if (controls && typeof controls.gateAdmission === "function" && typeof admissionQueueCount === "function") {
+      let queueSize = null;
+      try { queueSize = await admissionQueueCount(); } catch { queueSize = null; }
+      const gate = await controls.gateAdmission({ queueSize });
+      if (gate && gate.ok === false) {
+        return res.status(gate.code === "queue_saturated" ? 429 : 503).json({
+          ok: false,
+          code: gate.code,
+          error: "New work is not being admitted: " + gate.code + "."
+        });
+      }
+    }
     const outcome = await engine.submit({
       objective: req.body?.objective,
       requestedBy: "ax",

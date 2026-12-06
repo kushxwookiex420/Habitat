@@ -1086,6 +1086,8 @@ function clientApp() {
    * Execution control. One read composes the cockpit payload from the modules that own each fact;
    * every mutation awaits the server and then re-reads, so a claimed success is never optimistic.
    */
+  let controlTask = null;
+
   async function renderControl() {
     const cards = [];
     let payload = null;
@@ -1099,6 +1101,16 @@ function clientApp() {
       return;
     }
 
+    // Each read is independent: a surface that is not mounted stays "unavailable" and never blocks
+    // the rest of the page or turns into an implied healthy value.
+    const [workloadsState, approvalTasks, networkApprovals, recoveryState, objectivesState, toolsState] = await Promise.all([
+      api("/ax/command/control/workloads").catch(() => null),
+      api("/ax/command/tasks?status=needs_approval&limit=20").catch(() => null),
+      api("/ax/command/network/approvals?status=pending&limit=20").catch(() => null),
+      api("/ax/command/recovery").catch(() => null),
+      api("/ax/command/objectives?limit=10").catch(() => null),
+      api("/ax/command/tools").catch(() => null)
+    ]);
     const controls = payload.controls || {};
     const scheduler = payload.scheduler || {};
     const state = controls.state || "unknown";
@@ -1110,7 +1122,13 @@ function clientApp() {
     summary.appendChild(row("Scheduler", scheduler.enabled === true ? "enabled" : scheduler.enabled === false ? "disabled" : "unknown", scheduler.enabled ? "good" : "warn"));
     summary.appendChild(row("Worker", payload.workers?.execution?.state || "unknown", payload.workers?.execution?.canExecute ? "good" : "warn"));
     summary.appendChild(row("Queue", payload.queue ? String(payload.queue.eligible ?? "?") + " eligible · " + String(payload.queue.stale ?? 0) + " stale" : "unknown"));
-    summary.appendChild(row("Tasks", payload.tasks ? String(payload.tasks.queued ?? "?") + " queued · " + String(payload.tasks.running ?? 0) + " running · " + String(payload.tasks.failed ?? 0) + " failed" : "unknown"));
+    summary.appendChild(row("Tasks", payload.tasks ? String(payload.tasks.queued ?? "?") + " queued · " + String(payload.tasks.running ?? 0) + " running · " + String(payload.tasks.failed ?? 0) + " failed · " + String(payload.tasks.blocked ?? 0) + " blocked" : "unknown"));
+    const adapterCount = Array.isArray(toolsState?.adapters) ? toolsState.adapters.length : Array.isArray(toolsState?.tools) ? toolsState.tools.length : null;
+    summary.appendChild(row("Adapters", adapterCount === null ? "unknown" : adapterCount + " registered"));
+    const recovery = recoveryState?.recovery || null;
+    summary.appendChild(row("Recovery", recovery ? String((recovery.unsettledRuns || []).length) + " unsettled run(s)" : "unknown"));
+    summary.appendChild(row("Next run", scheduler.nextExpectedAt || "unknown"));
+    summary.appendChild(row("Generated", payload.generatedAt || "unknown"));
     summary.appendChild(el("p", { class: "small muted", text: "Limits: " + [
       limits.maxConcurrentTasks !== undefined ? limits.maxConcurrentTasks + " concurrent" : null,
       limits.maxTaskDurationMs !== undefined ? Math.round(limits.maxTaskDurationMs / 1000) + "s per attempt" : null,
@@ -1139,22 +1157,140 @@ function clientApp() {
     summary.appendChild(el("p", { class: "small muted", text: "Pause blocks new claims and leaves running work untouched. Emergency stop freezes claims and recovery; recoverable work stays recoverable after Reset. Scheduler enable/disable never installs a timer." }));
     cards.push(summary);
 
-    const cancelCard = el("div", { class: "card" }, el("h2", { text: "Cancel a task" }));
-    const cancelInput = el("input", { id: "control-cancel-id", placeholder: "cmd_…", autocomplete: "off", spellcheck: "false" });
-    cancelCard.appendChild(cancelInput);
-    cancelCard.appendChild(el("div", { class: "actions" }, el("button", { class: "btn danger", type: "button", text: "Cancel task", onclick: async () => {
-      const taskId = (cancelInput.value || "").trim();
+    // ------------------------------------------------------------------ task inspector
+    const inspectorCard = el("div", { class: "card" }, el("h2", { text: "Task inspector" }));
+    const inspectInput = el("input", { id: "control-inspect-id", placeholder: "cmd_…", autocomplete: "off", spellcheck: "false" });
+    inspectorCard.appendChild(inspectInput);
+    inspectorCard.appendChild(el("div", { class: "actions" }, el("button", { class: "btn", type: "button", text: "Load task", onclick: async () => {
+      const taskId = (inspectInput.value || "").trim();
       if (!taskId) return notify("Enter a task id.");
       try {
-        const result = await ownerApi("/ax/command/control/cancel/" + encodeURIComponent(taskId), { method: "POST", body: { reason: "owner cancelled from the cockpit" } });
-        notify("Cancel confirmed: " + ((result.task && result.task.status) || result.status || "recorded"));
+        const detail = await api("/ax/command/tasks/" + encodeURIComponent(taskId));
+        controlTask = detail.task || detail;
+        notify("Task " + String(controlTask.status || "loaded") + ".");
         render();
       } catch (error) {
-        notify("Cancel refused: " + (error.code || error.message));
+        notify("Task read refused: " + (error.code || error.message));
       }
     } })));
-    cancelCard.appendChild(el("p", { class: "small muted", text: "A task owned by an active worker is refused (409) rather than cancelled behind its back." }));
-    cards.push(cancelCard);
+    if (!controlTask) {
+      inspectorCard.appendChild(el("p", { class: "small muted", text: "No task loaded. The inspector reads the durable row: lease, fence, evidence, blockers and whether cancellation is allowed." }));
+    } else {
+      const task = controlTask;
+      const status = String(task.status || "unknown");
+      const terminal = status === "done" || status === "failed" || status === "cancelled";
+      inspectorCard.appendChild(row("Id", String(task.id || "unknown")));
+      inspectorCard.appendChild(row("Status", status, terminal ? (status === "failed" ? "bad" : "good") : "warn"));
+      inspectorCard.appendChild(row("Adapter", String(task.adapter || "none")));
+      inspectorCard.appendChild(row("Attempts", String(task.attempts ?? 0) + " · max " + String(limits.maxAttempts ?? "unknown")));
+      inspectorCard.appendChild(row("Worker", task.claimedBy ? String(task.claimedBy) : "none"));
+      inspectorCard.appendChild(row("Lease", task.leaseUntil ? String(task.leaseUntil) : "none"));
+      inspectorCard.appendChild(row("Fenced", task.fence ? "yes · owned by a worker" : "no", task.fence ? "warn" : ""));
+      if (task.result && task.result.summary) inspectorCard.appendChild(el("p", { class: "small", text: "Result: " + String(task.result.summary) }));
+      const evidence = Array.isArray(task.result?.evidence) ? task.result.evidence : [];
+      if (evidence.length) {
+        inspectorCard.appendChild(el("p", { class: "small muted", text: "Evidence (" + evidence.length + "):" }));
+        const list = el("ul", {});
+        for (const line of evidence.slice(0, 10)) list.appendChild(el("li", { text: String(line) }));
+        inspectorCard.appendChild(list);
+      }
+      const blockers = Array.isArray(task.blockers) ? task.blockers : [];
+      if (blockers.length) inspectorCard.appendChild(el("p", { class: "small", text: "Blockers: " + blockers.join("; ") }));
+      if (task.error) inspectorCard.appendChild(el("p", { class: "small", text: "Error: " + String(task.error) }));
+      const cancellable = !terminal && !task.fence;
+      inspectorCard.appendChild(el("div", { class: "actions" }, el("button", { class: "btn danger", type: "button", text: cancellable ? "Cancel task" : "Not cancellable", disabled: !cancellable, onclick: async () => {
+        try {
+          const result = await ownerApi("/ax/command/control/cancel/" + encodeURIComponent(String(task.id)), { method: "POST", body: { reason: "owner cancelled from the task inspector" } });
+          notify("Cancel confirmed: " + ((result.task && result.task.status) || result.status || "recorded"));
+          controlTask = null;
+          render();
+        } catch (error) {
+          notify("Cancel refused: " + (error.code || error.message));
+        }
+      } })));
+      inspectorCard.appendChild(el("p", { class: "small muted", text: "A fenced task is owned by a live worker; cancellation is refused (409) so completion stays exactly-once." }));
+    }
+    cards.push(inspectorCard);
+
+    // ------------------------------------------------------------------ approvals
+    const approvalCard = el("div", { class: "card" }, el("h2", { text: "Waiting for owner approval" }));
+    const reasonInput = el("input", { id: "control-approval-reason", placeholder: "Reason (required to reject)", autocomplete: "off" });
+    const taskApprovals = Array.isArray(approvalTasks) ? approvalTasks : Array.isArray(approvalTasks?.tasks) ? approvalTasks.tasks : null;
+    const networkList = Array.isArray(networkApprovals) ? networkApprovals : Array.isArray(networkApprovals?.approvals) ? networkApprovals.approvals : null;
+    if (!taskApprovals && !networkList) {
+      approvalCard.appendChild(el("p", { class: "small muted", text: "Approvals unavailable. The task or network approval store could not be read; nothing here is reported as clear." }));
+    } else {
+      const items = (taskApprovals || []).slice(0, 10);
+      if (!items.length && !(networkList || []).length) approvalCard.appendChild(el("p", { class: "small muted", text: "No approval is waiting." }));
+      for (const task of items) {
+        const line = el("div", { class: "item" });
+        line.appendChild(row(String(task.objective || task.id || "task").slice(0, 90), String(task.status || "unknown"), "warn"));
+        const decide = async (path, label, body) => {
+          try {
+            const result = await ownerApi(path, { method: "POST", body });
+            notify(label + " confirmed: " + ((result.task && result.task.status) || result.status || "recorded"));
+            render();
+          } catch (error) {
+            notify(label + " refused: " + (error.code || error.message));
+          }
+        };
+        line.appendChild(el("div", { class: "actions" },
+          el("button", { class: "btn primary", type: "button", text: "Approve", onclick: () => decide("/ax/command/tasks/" + encodeURIComponent(String(task.id)) + "/approve", "Approve", {}) }),
+          el("button", { class: "btn danger", type: "button", text: "Reject", onclick: () => {
+            const reason = (reasonInput.value || "").trim();
+            if (!reason) return notify("A rejection needs a reason.");
+            decide("/ax/command/tasks/" + encodeURIComponent(String(task.id)) + "/deny", "Reject", { reason });
+          } })));
+        approvalCard.appendChild(line);
+      }
+      for (const item of (networkList || []).slice(0, 10)) {
+        const line = el("div", { class: "item" });
+        line.appendChild(row(String(item.kind || "network approval") + " · " + String(item.id || ""), String(item.status || "pending"), "warn"));
+        const decide = async (path, label) => {
+          try {
+            await ownerApi(path, { method: "POST", body: { reason: (reasonInput.value || "").trim() || null } });
+            notify(label + " confirmed.");
+            render();
+          } catch (error) {
+            notify(label + " refused: " + (error.code || error.message));
+          }
+        };
+        line.appendChild(el("div", { class: "actions" },
+          el("button", { class: "btn primary", type: "button", text: "Approve", onclick: () => decide("/ax/command/network/approvals/" + encodeURIComponent(String(item.id)) + "/approve", "Approve") }),
+          el("button", { class: "btn danger", type: "button", text: "Deny", onclick: () => decide("/ax/command/network/approvals/" + encodeURIComponent(String(item.id)) + "/deny", "Deny") })));
+        approvalCard.appendChild(line);
+      }
+      approvalCard.appendChild(reasonInput);
+    }
+    cards.push(approvalCard);
+
+    // ------------------------------------------------------------------ missions
+    const missionCard = el("div", { class: "card" }, el("h2", { text: "Missions and workstreams" }));
+    const objectives = Array.isArray(objectivesState) ? objectivesState : Array.isArray(objectivesState?.objectives) ? objectivesState.objectives : null;
+    if (!objectives) {
+      missionCard.appendChild(el("p", { class: "small muted", text: "Missions unavailable. The durable objectives store did not answer, so no mission state is shown." }));
+    } else if (!objectives.length) {
+      missionCard.appendChild(el("p", { class: "small muted", text: "No durable objective." }));
+    } else {
+      for (const mission of objectives.slice(0, 10)) {
+        missionCard.appendChild(row(String(mission.objective || mission.id || "objective").slice(0, 100), String(mission.status || "unknown"), mission.status === "failed" ? "bad" : ""));
+      }
+    }
+    cards.push(missionCard);
+
+    // ------------------------------------------------------------------ workloads
+    const workloadCard = el("div", { class: "card" }, el("h2", { text: "Business workloads" }));
+    if (!workloadsState || !Array.isArray(workloadsState.workloads)) {
+      workloadCard.appendChild(el("p", { class: "small muted", text: "Workload catalogue unavailable; readiness is not assumed." }));
+    } else {
+      for (const workload of workloadsState.workloads.slice(0, 10)) {
+        const readiness = workload.executionReady === true ? "executable" : workload.executionReady === false ? "planning only" : "execution readiness unknown";
+        workloadCard.appendChild(row(String(workload.kind), readiness + (workload.requiresApproval ? " · approval required" : ""), workload.executionReady === true ? "good" : "warn"));
+      }
+      const adapters = [...new Set(workloadsState.workloads.map(item => item.adapter).filter(Boolean))];
+      workloadCard.appendChild(el("p", { class: "small muted", text: "Adapters named by the catalogue: " + (adapters.length ? adapters.join(", ") : "none") + ". Economics are estimates, never revenue. External actions stay approval-gated." }));
+    }
+    cards.push(workloadCard);
 
     const exceptionCard = el("div", { class: "card" }, el("h2", { text: "Exceptions" }));
     const exceptions = payload.exceptions || [];

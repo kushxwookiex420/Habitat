@@ -185,6 +185,14 @@ owner-approved integration and is not implemented here.
 3. `maxTasksPerTick` and `maxTickDurationMs` are enforced by the caller of the tick, and the tick
    refuses to start a second unit once either is reached.
 4. Retry backoff delays requeue by `retryBackoffMs`; `maxAttempts` remains the existing ceiling.
-5. Every refusal returns a machine code (`paused`, `stopped`, `approval_required`, `risk_blocked`,
-   `concurrency_limit`, `queue_saturated`, `duration_exceeded`) and is audited when it is an owner
-   decision.
+5. Every refusal returns a machine code (`paused`, `stopped`, `approval_required`, `approval_consumed`,
+   `risk_blocked`, `concurrency_limit`, `queue_saturated`, `queue_state_unavailable`,
+   `duration_exceeded`) and is audited when it is an owner decision.
+6. The queue cap is enforced at **admission** (`gateAdmission`, called before `engine.submit`), never
+   at the claim: refusing the claim that drains a full queue would deadlock it.
+7. A stop that lands after a claim but before the adapter run blocks that run too: the task keeps its
+   lease, recovery stays frozen, and `reset` resumes it. Pause still lets an already-claimed task
+   finish.
+8. Only an **unconsumed** `approved` grant authorizes consequential work. A `consumed` approval is
+   refused with `approval_consumed`, so a retried or replayed task cannot perform the action twice;
+   replay needs a fresh owner decision.

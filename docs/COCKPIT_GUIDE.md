@@ -66,9 +66,33 @@ truth. Execution itself is still off unless the owner separately enables it.
 - The token is entered once per tab and kept in `sessionStorage`; it is never in the URL, a cookie or
   the HTML.
 - Pull-to-refresh is not required: the app re-fetches the cockpit payload on tab focus and on demand.
-- Destructive controls are visually separated and require an explicit confirmation step before the
-  request is sent.
+- Destructive controls are visually separated and require the owner's paired device; the server's
+  refusal or confirmation is what the page reports.
 - The 3D brain canvas is decorative context only; every operational value is text.
+
+## Full environment views (Mission 056)
+
+The Control tab now shows the whole environment from real endpoints, each read separately:
+
+| View | Source | Notes |
+|---|---|---|
+| AX / Nexus / worker | `GET /ax/command/cockpit` (`core`, `workers`) | `unknown` when the collector did not report it |
+| Task counts, queue, blocked | `GET /ax/command/cockpit` (`tasks`, `queue`) | blocked is `needs_approval` |
+| Adapters | `GET /ax/command/tools` | registered count only, never a claim they can execute |
+| Recovery | `GET /ax/command/recovery` | unsettled runs and worker heartbeat |
+| Scheduler | `GET /ax/command/cockpit` (`scheduler`) | enabled, stale, missed ticks, next expected run |
+| Task inspector | `GET /ax/command/tasks/:id` | status, attempts, lease, fence, result, evidence, blockers; cancellable only when unfenced and non-terminal |
+| Pending approvals | `GET /ax/command/tasks?status=needs_approval`, `GET /ax/command/network/approvals?status=pending` | approve/reject via the existing owner-authenticated task/network approval routes |
+| Missions | `GET /ax/command/objectives` | `unavailable` when the objectives store does not answer |
+| Workloads | `GET /ax/command/control/workloads` | projected from `ax-workloads.mjs`; `executionReady` is null unless declared, economics are labelled estimates |
+| Exceptions | `GET /ax/command/control/exceptions` | deduplicated, in-cockpit only |
+| Audit | `GET /ax/command/control/events` | append-only owner decisions and execution events |
+
+A failed sub-read renders `unavailable`; it never clears the section or implies health. The footer of
+this card group shows the payload's `generatedAt` so stale data is visible as stale.
+
+Cancel from the inspector goes through `POST /ax/command/control/cancel/:id` (owner device). A fenced
+task owned by a live worker answers `409 task_owned_by_worker`, which the page renders as a refusal.
 
 ## What the owner should do with it
 

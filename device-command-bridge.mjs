@@ -969,6 +969,12 @@ export function registerDeviceCommandBridge(app, {
       scheduler: boundedScheduler,
       cockpitProvider,
       exceptionProvider,
+      // Queue depth for the admission gate, read from the same database and table as the queue.
+      admissionQueueCount: async () => {
+        if (!controlRowQuery) return null;
+        const rows = await controlRowQuery("SELECT COUNT(*) AS queued FROM habitat_command_tasks WHERE status = 'queued'");
+        return Number(rows?.[0]?.queued ?? NaN);
+      },
       // Ax asks whether NEXUS can execute. The answer comes from the mounted runtime; without one
       // it is "not mounted" plus the mount reason, never a guess.
       presenceProvider: async () => {
