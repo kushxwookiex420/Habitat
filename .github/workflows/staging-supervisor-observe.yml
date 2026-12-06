@@ -41,7 +41,9 @@ jobs:
           TOKEN: ${{ secrets.HABITAT_AX_COMMAND_TOKEN }}
         run: |
           set -euo pipefail
-          mode="$(tr -d '[:space:]' < "$REQUEST_FILE")"
+          # Only the first line selects the phase; further lines may carry a nonce so the same
+          # authorization can be re-requested without changing what it authorizes.
+          mode="$(head -n 1 "$REQUEST_FILE" | tr -d '[:space:]')"
           case "$mode" in
             observe|verify) ;;
             *) echo "execute=false" >> "$GITHUB_OUTPUT"; echo "No supervisor request; nothing ran." >> "$GITHUB_STEP_SUMMARY"; exit 0 ;;
