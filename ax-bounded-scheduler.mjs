@@ -482,6 +482,31 @@ export function createBoundedScheduler({
         return { ok: false, ran: false, code: begun?.duplicate ? "overlap" : "tick_run_conflict", trigger, runId: id };
       }
 
+      // Stale-run maintenance belongs to the tick lifecycle, before any work is claimed: a row left
+      // `running` by a dead process is not live work, and leaving it open would make the ledger lie
+      // about what happened. A maintenance failure is recorded and fails the tick honestly rather
+      // than being swallowed; nothing here can turn an unsuccessful tick into a successful one.
+      let maintenance = { ok: true, reapedRunIds: [] };
+      if (typeof tickRuns.reapStale === "function") {
+        try {
+          const reaped = await tickRuns.reapStale({
+            lane: "nexus_tick",
+            maxAgeMs: facts.limits.maxTickDurationMs,
+            finishedAt: startedAt
+          });
+          maintenance = {
+            ok: true,
+            reapedRunIds: (Array.isArray(reaped) ? reaped : []).map(row =>
+              typeof row === "string" ? row : row?.run_id || row?.runId).filter(Boolean).slice(0, 20)
+          };
+        } catch (error) {
+          maintenance = { ok: false, reapedRunIds: [], code: "reap_failed", error: clean(error?.message, 160) };
+          outcome = "failed";
+          failureCode = "reap_failed";
+          log.error?.("SCHEDULER_REAP_FAILED " + clean(error?.message, 160));
+        }
+      }
+
       const deadline = new Promise((_, reject) => {
         timer = setTimeout(() => {
           controller.abort();
@@ -519,12 +544,19 @@ export function createBoundedScheduler({
         if (timer) clearTimeout(timer);
       }
 
+      // The reaped ids and the maintenance verdict are durable on this run, so "what maintenance
+      // changed" is answerable from the ledger instead of from logs.
+      // An untouched tick records exactly the code it always did. Maintenance detail is appended only
+      // when it actually reaped or failed, so existing ledger expectations stay stable.
+      const maintenanceDetail = maintenance.ok
+        ? (maintenance.reapedRunIds.length ? "reaped:" + maintenance.reapedRunIds.length + "(" + maintenance.reapedRunIds.join(",") + ")" : null)
+        : "reap_failed";
       await tickRuns.finish({
         runId: id,
         outcome,
         stage: outcome === "ok" ? "complete" : "run",
         code: failureCode,
-        detail: failureCode,
+        detail: [failureCode, maintenanceDetail].filter(Boolean).join(";") || null,
         counters,
         checkpointStore: result?.checkpointStore || null
       });
