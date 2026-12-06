@@ -6,8 +6,14 @@
  * NEXUS command queue never sees it. This module turns one accepted delivery into one typed
  * command task, without merging the two ledgers:
  *
- *   habitat_ax_task_deliveries : the intake receipt (queued -> acknowledged)
+ *   habitat_ax_task_deliveries : the intake receipt (queued -> dispatched)
  *   habitat_command_tasks      : the execution record owned by the universal engine
+ *
+ * Handoff is an atomic reservation, not a read-then-write. One conditional UPDATE moves the
+ * delivery to `dispatched` and stamps the command lane as its owner; both legacy claim paths
+ * (`claimTask`, `claimNextTask`) exclude that state, so exactly one execution lane can own a
+ * delivery. A crashed handoff keeps the reservation and is recovered by replay or by
+ * `reconcileCommandHandoffs`; the command write is idempotent, so recovery cannot duplicate it.
  *
  * The only directive shape bridged is explicit and bounded:
  *
@@ -84,25 +90,81 @@ export function parseCommandDirective(directive) {
   return { ok: true, adapter, input: Object.keys(input).length ? input : null, objective };
 }
 
+export const DELIVERY_STATE_DISPATCHED = "dispatched";
+export const DELIVERY_LANE = "lane:command";
+export const HANDOFF_LEASE_MS = 60_000;
+
+function leaseWindow(now, leaseMs) {
+  const at = now();
+  const base = Date.parse(at);
+  const ttl = Math.max(1000, Number(leaseMs) || HANDOFF_LEASE_MS);
+  return { at, until: new Date((Number.isFinite(base) ? base : Date.now()) + ttl).toISOString() };
+}
+
+/**
+ * Atomically reserve one delivery for the command lane.
+ *
+ * The UPDATE is the ownership decision: a `queued`/`acknowledged` row with no live lease (or this
+ * lane's own expired reservation) becomes `dispatched` with the command lane stamped as owner. The
+ * affected-row result is authoritative. `dispatched` is excluded by both legacy claim paths, so a
+ * concurrent legacy claim loses this race instead of executing the delivery twice.
+ */
+export async function reserveDeliveryForCommand({ query, deliveryId, now = () => new Date().toISOString(), leaseMs = HANDOFF_LEASE_MS } = {}) {
+  if (!deliveryId) return { ok: false, code: "delivery_id_required" };
+  const { at, until } = leaseWindow(now, leaseMs);
+  const reserved = await query(
+    "UPDATE habitat_ax_task_deliveries SET state = ?, lease_owner = ?, lease_expires_at = ?, " +
+    "attempts = attempts + 1, updated_at = ? WHERE delivery_id = ? AND (" +
+    "(state IN ('queued', 'acknowledged') AND (lease_expires_at IS NULL OR lease_expires_at <= ?)) " +
+    "OR (state = ? AND lease_owner = ? AND lease_expires_at IS NOT NULL AND lease_expires_at <= ?)" +
+    ") RETURNING delivery_id, state, attempts",
+    [DELIVERY_STATE_DISPATCHED, DELIVERY_LANE, until, at, String(deliveryId),
+      at, DELIVERY_STATE_DISPATCHED, DELIVERY_LANE, at]
+  );
+  if (Array.isArray(reserved) && reserved.length === 1) {
+    return { ok: true, reserved: true, state: DELIVERY_STATE_DISPATCHED, attempts: Number(reserved[0].attempts || 0) };
+  }
+
+  const current = await readTask({ query, taskId: deliveryId });
+  if (!current.ok) return { ok: false, code: current.code || "task_not_found" };
+  if (current.task.state === DELIVERY_STATE_DISPATCHED && current.task.lease_owner === DELIVERY_LANE) {
+    // Another handoff attempt (or a completed one) owns this delivery. The command write is
+    // idempotent, so continuing cannot create a second task.
+    return { ok: true, reserved: false, alreadyOwned: true, state: DELIVERY_STATE_DISPATCHED, attempts: Number(current.task.attempts || 0) };
+  }
+  return { ok: false, code: "delivery_not_bridgeable", state: current.task.state };
+}
+
+/** Release the handoff lease while keeping the delivery owned by the command lane. */
+export async function finalizeCommandHandoff({ query, deliveryId, now = () => new Date().toISOString() } = {}) {
+  const finished = await query(
+    "UPDATE habitat_ax_task_deliveries SET lease_expires_at = NULL, updated_at = ? " +
+    "WHERE delivery_id = ? AND state = ? AND lease_owner = ? RETURNING delivery_id",
+    [now(), String(deliveryId), DELIVERY_STATE_DISPATCHED, DELIVERY_LANE]
+  );
+  return Array.isArray(finished) && finished.length === 1;
+}
+
 /**
  * Queue exactly one command task for one accepted delivery.
  *
- * The delivery state is advanced to `acknowledged` only after the engine wrote (or replayed) the
- * task. A delivery that another worker already claimed is refused: the delivery worker owns that
- * row, and this bridge must not start a second execution lane behind it.
+ * Order matters: parse, reserve, submit, finalize. A crash before the reservation writes nothing; a
+ * crash after it leaves a recoverable reservation (replay or reconciliation re-runs the same
+ * idempotent submit); a crash after the submit replays the original task instead of creating a
+ * second one. A legacy worker that already claimed the delivery is refused, never pre-empted.
  */
-export async function bridgeDeliveryToCommand({ query, engine, taskId, deliveryId, now = () => new Date().toISOString() } = {}) {
+export async function bridgeDeliveryToCommand({ query, engine, taskId, deliveryId, now = () => new Date().toISOString(), leaseMs = HANDOFF_LEASE_MS } = {}) {
   if (!engine || typeof engine.submit !== "function") return { ok: false, code: "command_engine_unavailable" };
   if (!deliveryId) return { ok: false, code: "delivery_id_required" };
 
   const delivered = await readTask({ query, taskId });
   if (!delivered.ok) return { ok: false, code: delivered.code || "task_not_found" };
-  if (!["queued", "acknowledged"].includes(String(delivered.task.state))) {
-    return { ok: false, code: "delivery_not_bridgeable", state: delivered.task.state };
-  }
 
   const parsed = parseCommandDirective(delivered.task.directive);
   if (!parsed.ok) return parsed;
+
+  const reservation = await reserveDeliveryForCommand({ query, deliveryId: taskId, now, leaseMs });
+  if (!reservation.ok) return reservation;
 
   let submitted;
   try {
@@ -115,25 +177,19 @@ export async function bridgeDeliveryToCommand({ query, engine, taskId, deliveryI
       input: parsed.input
     });
   } catch (error) {
-    // A missing command table during a partial deployment is reported, not hidden. The delivery
-    // stays queued so a later replay can bridge it once storage exists.
-    return { ok: false, code: "command_store_unavailable", error: String(error?.message || error).slice(0, 200) };
+    // The reservation is durable and recoverable; a missing command table during a partial
+    // deployment is reported, not hidden, and never releases the delivery to the legacy worker.
+    return { ok: false, code: "command_store_unavailable", reserved: true, error: String(error?.message || error).slice(0, 200) };
   }
   if (!submitted?.ok) {
-    return { ok: false, code: submitted?.code || "command_submit_failed", detail: submitted?.error || null };
+    return { ok: false, code: submitted?.code || "command_submit_failed", reserved: true, detail: submitted?.error || null };
   }
 
   const commandTaskId = submitted.task?.id || commandTaskIdForDelivery(deliveryId);
-  try {
-    await query(
-      "UPDATE habitat_ax_task_deliveries SET state = 'acknowledged', updated_at = ? " +
-      "WHERE delivery_id = ? AND state = 'queued'",
-      [now(), String(taskId)]
-    );
-  } catch (error) {
-    // The command task exists and is idempotent; a failed acknowledgement is retryable and must not
-    // turn a queued task into an error for the caller.
-    return { ok: true, commandTaskId, state: submitted.task?.status || "queued", replayed: submitted.replayed === true, acknowledged: false, error: String(error?.message || error).slice(0, 200) };
+  const finalized = await finalizeCommandHandoff({ query, deliveryId: taskId, now });
+  if (!finalized) {
+    // The task exists and is idempotent; the next replay repairs the handoff row.
+    return { ok: false, code: "handoff_finalize_failed", commandTaskId, reserved: true };
   }
 
   return {
@@ -141,6 +197,32 @@ export async function bridgeDeliveryToCommand({ query, engine, taskId, deliveryI
     commandTaskId,
     state: submitted.task?.status || "queued",
     replayed: submitted.replayed === true,
-    acknowledged: true
+    dispatched: true,
+    attempts: reservation.attempts
   };
+}
+
+/**
+ * Recover handoffs whose reservation lease expired (a crashed worker). Each row is re-run through
+ * the same idempotent bridge, so a handoff that already wrote its task replays it and one that did
+ * not writes it now. Nothing is scheduled by this function; a caller decides when to reconcile.
+ */
+export async function reconcileCommandHandoffs({ query, engine, limit = 20, now = () => new Date().toISOString(), leaseMs = HANDOFF_LEASE_MS } = {}) {
+  if (!engine || typeof engine.submit !== "function") return { ok: false, code: "command_engine_unavailable" };
+  const at = now();
+  const size = Math.max(1, Math.min(100, Math.floor(Number(limit)) || 20));
+  const rows = await query(
+    "SELECT delivery_id, github_delivery_id FROM habitat_ax_task_deliveries " +
+    "WHERE state = ? AND lease_owner = ? AND lease_expires_at IS NOT NULL AND lease_expires_at <= ? " +
+    "ORDER BY updated_at ASC LIMIT ?",
+    [DELIVERY_STATE_DISPATCHED, DELIVERY_LANE, at, size]
+  );
+  const results = [];
+  for (const row of Array.isArray(rows) ? rows : []) {
+    const outcome = await bridgeDeliveryToCommand({
+      query, engine, taskId: row.delivery_id, deliveryId: row.github_delivery_id, now, leaseMs
+    });
+    results.push({ deliveryId: row.delivery_id, ...outcome });
+  }
+  return { ok: true, attempted: results.length, recovered: results.filter(entry => entry.ok).length, results };
 }

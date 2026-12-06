@@ -212,6 +212,29 @@ function validateAdapterInput(adapter, input) {
   return { ok: true, input: structuredClone(input) };
 }
 
+function canonicalAdapterInput(input) {
+  if (!input || typeof input !== "object" || Array.isArray(input)) return null;
+  const keys = Object.keys(input).sort();
+  if (!keys.length) return null;
+  return JSON.stringify(Object.fromEntries(keys.map(key => [key, input[key]])));
+}
+
+function normalizeObjectiveText(value) {
+  return String(value || "").replace(/\s+/g, " ").trim();
+}
+
+/**
+ * A reused idempotency key means the same request. The objective (whitespace-normalized), the
+ * role, the adapter and the typed input must all agree; anything else is a client error, not a
+ * replay. Role is compared by its normalized registry id, never by raw request text.
+ */
+function sameSubmitIntent(task, { objective, role, adapter, input }) {
+  return normalizeObjectiveText(task.objective) === normalizeObjectiveText(objective)
+    && (task.role ?? null) === (role ?? null)
+    && (task.adapter ?? null) === (adapter ?? null)
+    && canonicalAdapterInput(task.input) === canonicalAdapterInput(input);
+}
+
 function validateObjective(objective) {
     const text = String(objective || "").trim();
     if (text.length < 3) return { ok: false, error: "An objective of at least 3 characters is required." };
@@ -253,7 +276,12 @@ function validateObjective(objective) {
 
     if (key) {
       const existing = await load(id);
-      if (existing) return { ok: true, replayed: true, task: existing };
+      if (existing) {
+        if (!sameSubmitIntent(existing, { objective: checked.text, role: chosen.id, adapter: adapterCheck.adapter, input: inputCheck.input })) {
+          return failure("idempotency_conflict", "This idempotency key is already bound to a different objective, role, adapter or input. Use a new key for a new request.", { taskId: id });
+        }
+        return { ok: true, replayed: true, task: existing };
+      }
     }
 
     const at = now();
@@ -290,7 +318,12 @@ function validateObjective(objective) {
       // write as a 502. A different failure is re-thrown unchanged.
       if (key) {
         const raced = await load(id);
-        if (raced) return { ok: true, replayed: true, task: raced };
+        if (raced) {
+          if (!sameSubmitIntent(raced, { objective: checked.text, role: chosen.id, adapter: adapterCheck.adapter, input: inputCheck.input })) {
+            return failure("idempotency_conflict", "This idempotency key is already bound to a different objective, role, adapter or input. Use a new key for a new request.", { taskId: id });
+          }
+          return { ok: true, replayed: true, task: raced };
+        }
       }
       throw error;
     }

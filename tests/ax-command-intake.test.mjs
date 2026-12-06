@@ -6,14 +6,18 @@ import { readFileSync } from "node:fs";
 import { DatabaseSync } from "node:sqlite";
 import { createD1CommandTaskRepository } from "../d1-command-task-repository.mjs";
 import { createUniversalCommandEngine } from "../universal-command-engine.mjs";
-import { intakeGithubEvent, readTask } from "../ax-task-deliveries.mjs";
+import { claimNextTask, claimTask, intakeGithubEvent, readTask, sweepExpiredLeases } from "../ax-task-deliveries.mjs";
 import { registerAxGateway } from "../ax-gateway.mjs";
 import { runTick } from "../scripts/nexus-tick.mjs";
 import {
+  DELIVERY_LANE,
   bridgeDeliveryToCommand,
   commandTaskIdForDelivery,
+  finalizeCommandHandoff,
   idempotencyKeyForDelivery,
-  parseCommandDirective
+  parseCommandDirective,
+  reconcileCommandHandoffs,
+  reserveDeliveryForCommand
 } from "../ax-command-intake.mjs";
 
 /**
@@ -114,9 +118,9 @@ test("only the explicit command form is parsed, and each field is bounded", () =
   }
 });
 
-// --- bridge ------------------------------------------------------------------------------------
+// --- exclusive handoff -------------------------------------------------------------------------
 
-test("an accepted directive becomes one typed command task and acknowledges the delivery", async () => {
+test("an accepted directive is reserved atomically, then becomes one typed command task", async () => {
   const { query, repository } = ledger();
   await repository.initialize();
   const engine = commandEngine(repository);
@@ -129,7 +133,7 @@ test("an accepted directive becomes one typed command task and acknowledges the 
   assert.equal(bridged.ok, true, JSON.stringify(bridged));
   assert.equal(bridged.commandTaskId, commandTaskIdForDelivery("delivery-bridge-1"));
   assert.equal(bridged.state, "queued");
-  assert.equal(bridged.acknowledged, true);
+  assert.equal(bridged.dispatched, true);
 
   const stored = await repository.get(bridged.commandTaskId);
   assert.equal(stored.adapter, "repo.inspect");
@@ -139,9 +143,199 @@ test("an accepted directive becomes one typed command task and acknowledges the 
   assert.equal(stored.status, "queued");
 
   const delivery = await readTask({ query, taskId: intake.taskId });
-  assert.equal(delivery.task.state, "acknowledged");
+  assert.equal(delivery.task.state, "dispatched");
+  assert.equal(delivery.task.lease_owner, DELIVERY_LANE);
+  assert.equal(delivery.task.lease_expires_at, null, "a completed handoff releases its reservation lease");
   // The two ledgers stay separate: no command-task fields were written into the delivery row.
   assert.equal(JSON.stringify(delivery.task).includes("cmd_"), false);
+});
+
+test("a dispatched delivery cannot be claimed by either legacy path", async () => {
+  const { query, repository } = ledger();
+  await repository.initialize();
+  const engine = commandEngine(repository);
+  const intake = await accept(query, "delivery-bridge-exclusive", DIRECTIVE);
+  await bridgeDeliveryToCommand({ query, engine, taskId: intake.taskId, deliveryId: "delivery-bridge-exclusive" });
+
+  const byId = await claimTask({ query, taskId: intake.taskId, owner: "legacy-worker" });
+  assert.equal(byId.ok, false);
+  assert.equal(byId.code, "task_not_claimable");
+  assert.equal(byId.state, "dispatched");
+
+  const next = await claimNextTask({ query, owner: "legacy-worker" });
+  assert.equal(next.ok, false);
+  assert.equal(next.code, "no_claimable_task");
+  assert.equal((await readTask({ query, taskId: intake.taskId })).task.state, "dispatched");
+});
+
+test("concurrent bridge and legacy claims never produce two execution lanes", async () => {
+  const { query, repository } = ledger();
+  await repository.initialize();
+  const engine = commandEngine(repository);
+
+  for (let index = 0; index < 20; index += 1) {
+    const deliveryId = "delivery-race-" + index;
+    const intake = await accept(query, deliveryId, DIRECTIVE);
+    const [bridge, claim] = await Promise.all([
+      bridgeDeliveryToCommand({ query, engine, taskId: intake.taskId, deliveryId }),
+      claimTask({ query, taskId: intake.taskId, owner: "legacy-worker-" + index })
+    ]);
+    const delivery = (await readTask({ query, taskId: intake.taskId })).task;
+    const tasks = (await repository.list({ limit: 100 }))
+      .filter(task => task.id === commandTaskIdForDelivery(deliveryId));
+
+    if (claim.ok) {
+      assert.equal(delivery.state, "running", "the legacy claim won the row");
+      assert.equal(bridge.ok, false, "the bridge must not also hand off a claimed delivery");
+      assert.equal(bridge.code, "delivery_not_bridgeable");
+      assert.equal(tasks.length, 0, "no command task may exist for a legacy-owned delivery");
+    } else {
+      assert.equal(bridge.ok, true, JSON.stringify(bridge));
+      assert.equal(delivery.state, "dispatched");
+      assert.equal(tasks.length, 1, "exactly one command task owns the delivery");
+    }
+  }
+});
+
+test("a legacy claim that lands between the bridge's read and its reservation wins the delivery", async () => {
+  const { query, repository } = ledger();
+  await repository.initialize();
+  const engine = commandEngine(repository);
+  const intake = await accept(query, "delivery-interleave", DIRECTIVE);
+
+  let claimed = false;
+  const interleaved = async (sql, params = []) => {
+    const rows = await query(sql, params);
+    if (!claimed && /^\s*select/i.test(sql) && /FROM habitat_ax_task_deliveries/i.test(sql)) {
+      claimed = true;
+      // A legacy worker claims the row in the window after the bridge read it.
+      await claimTask({ query, taskId: intake.taskId, owner: "legacy-interleaved" });
+    }
+    return rows;
+  };
+
+  const bridged = await bridgeDeliveryToCommand({
+    query: interleaved, engine, taskId: intake.taskId, deliveryId: "delivery-interleave"
+  });
+  assert.equal(bridged.ok, false);
+  assert.equal(bridged.code, "delivery_not_bridgeable");
+  assert.equal((await repository.list({ limit: 50 })).length, 0, "no command task may be created after the legacy claim");
+  assert.equal((await readTask({ query, taskId: intake.taskId })).task.state, "running");
+});
+
+test("a crash after the reservation is recoverable and never duplicates the task", async () => {
+  const { query, repository } = ledger();
+  await repository.initialize();
+  const intake = await accept(query, "delivery-bridge-crash-reserve", DIRECTIVE);
+  const crashing = {
+    async submit() { throw new Error("command store unavailable"); }
+  };
+
+  const crashed = await bridgeDeliveryToCommand({
+    query, engine: crashing, taskId: intake.taskId, deliveryId: "delivery-bridge-crash-reserve"
+  });
+  assert.equal(crashed.ok, false);
+  assert.equal(crashed.code, "command_store_unavailable");
+  const reserved = (await readTask({ query, taskId: intake.taskId })).task;
+  assert.equal(reserved.state, "dispatched");
+  assert.equal(reserved.lease_owner, DELIVERY_LANE);
+  assert.ok(reserved.lease_expires_at, "the interrupted handoff keeps its reservation lease");
+  assert.equal((await repository.list({ limit: 50 })).length, 0);
+
+  const recovered = await bridgeDeliveryToCommand({
+    query, engine: commandEngine(repository), taskId: intake.taskId, deliveryId: "delivery-bridge-crash-reserve"
+  });
+  assert.equal(recovered.ok, true, JSON.stringify(recovered));
+  assert.equal(recovered.dispatched, true);
+  assert.equal((await repository.list({ limit: 50 })).length, 1);
+  assert.equal((await readTask({ query, taskId: intake.taskId })).task.lease_expires_at, null);
+});
+
+test("a crash after submission but before finalize replays the original task", async () => {
+  const { query, repository } = ledger();
+  await repository.initialize();
+  const engine = commandEngine(repository);
+  const intake = await accept(query, "delivery-bridge-crash-finalize", DIRECTIVE);
+
+  const reserved = await reserveDeliveryForCommand({ query, deliveryId: intake.taskId });
+  assert.equal(reserved.ok, true);
+  const submitted = await engine.submit({
+    objective: "Inspect the NEXUS runtime",
+    requestedBy: "github:" + ACTOR,
+    role: "ax",
+    idempotencyKey: idempotencyKeyForDelivery("delivery-bridge-crash-finalize"),
+    adapter: "repo.inspect",
+    input: { path: "nexus-runtime.mjs" }
+  });
+  assert.equal(submitted.ok, true);
+
+  const repaired = await bridgeDeliveryToCommand({
+    query, engine, taskId: intake.taskId, deliveryId: "delivery-bridge-crash-finalize"
+  });
+  assert.equal(repaired.ok, true);
+  assert.equal(repaired.replayed, true);
+  assert.equal(repaired.commandTaskId, submitted.task.id);
+  assert.equal((await repository.list({ limit: 50 })).length, 1);
+  assert.equal((await readTask({ query, taskId: intake.taskId })).task.lease_expires_at, null);
+});
+
+test("the lease sweeper never requeues a dispatched handoff into the legacy queue", async () => {
+  const { query, repository } = ledger();
+  await repository.initialize();
+  const engine = commandEngine(repository);
+  const intake = await accept(query, "delivery-bridge-sweep", DIRECTIVE);
+  const startedAt = "2026-12-06T00:00:00.000Z";
+  await reserveDeliveryForCommand({ query, deliveryId: intake.taskId, now: () => startedAt, leaseMs: 1000 });
+
+  const swept = await sweepExpiredLeases({
+    query,
+    now: () => new Date(Date.parse(startedAt) + 5000).toISOString()
+  });
+  assert.deepEqual(swept.requeued, [], "a dispatched delivery is never handed back to the legacy queue");
+  assert.deepEqual(swept.timedOut, []);
+  const delivery = (await readTask({ query, taskId: intake.taskId })).task;
+  assert.equal(delivery.state, "dispatched");
+  assert.equal((await claimNextTask({ query, owner: "legacy-worker" })).code, "no_claimable_task");
+  assert.equal((await repository.list({ limit: 50 })).length, 0, "no command task was created by the sweeper");
+});
+
+test("an expired reservation is recovered by reconciliation through the same idempotent submit", async () => {
+  const { query, repository } = ledger();
+  await repository.initialize();
+  const engine = commandEngine(repository);
+  const intake = await accept(query, "delivery-bridge-reconcile", DIRECTIVE);
+  const startedAt = "2026-12-06T00:00:00.000Z";
+
+  const reserved = await reserveDeliveryForCommand({
+    query, deliveryId: intake.taskId, now: () => startedAt, leaseMs: 1000
+  });
+  assert.equal(reserved.ok, true);
+  assert.equal((await repository.list({ limit: 50 })).length, 0);
+
+  const reconciled = await reconcileCommandHandoffs({
+    query,
+    engine,
+    now: () => new Date(Date.parse(startedAt) + 5000).toISOString()
+  });
+  assert.equal(reconciled.ok, true);
+  assert.equal(reconciled.attempted, 1);
+  assert.equal(reconciled.recovered, 1);
+  assert.equal((await repository.list({ limit: 50 })).length, 1);
+  const delivery = (await readTask({ query, taskId: intake.taskId })).task;
+  assert.equal(delivery.state, "dispatched");
+  assert.equal(delivery.lease_expires_at, null);
+});
+
+test("a finalized handoff is not re-reconciled and stays owned by the command lane", async () => {
+  const { query, repository } = ledger();
+  await repository.initialize();
+  const engine = commandEngine(repository);
+  const intake = await accept(query, "delivery-bridge-idempotent-reconcile", DIRECTIVE);
+  await bridgeDeliveryToCommand({ query, engine, taskId: intake.taskId, deliveryId: "delivery-bridge-idempotent-reconcile" });
+
+  const reconciled = await reconcileCommandHandoffs({ query, engine });
+  assert.equal(reconciled.attempted, 0);
+  assert.equal((await repository.list({ limit: 50 })).length, 1);
 });
 
 test("a redelivered webhook replays the same command task and never creates a second one", async () => {
@@ -158,7 +352,7 @@ test("a redelivered webhook replays the same command task and never creates a se
   assert.equal((await repository.list({ limit: 50 })).length, 1);
 });
 
-test("a malformed or side-effecting directive is refused before storage and the delivery stays queued", async () => {
+test("a malformed or side-effecting directive is refused before reservation and the delivery stays queued", async () => {
   const { query, repository } = ledger();
   await repository.initialize();
   const engine = commandEngine(repository);
@@ -168,7 +362,9 @@ test("a malformed or side-effecting directive is refused before storage and the 
   assert.equal(refused.ok, false);
   assert.equal(refused.code, "adapter_not_allowed");
   assert.equal((await repository.list({ limit: 50 })).length, 0);
-  assert.equal((await readTask({ query, taskId: intake.taskId })).task.state, "queued");
+  const delivery = (await readTask({ query, taskId: intake.taskId })).task;
+  assert.equal(delivery.state, "queued");
+  assert.equal(delivery.lease_owner, null, "a refused directive never reserves the delivery");
 });
 
 test("a delivery already claimed by the delivery worker is not bridged into a second lane", async () => {
@@ -201,14 +397,13 @@ test("the existing real NEXUS tick executes the bridged task and persists indepe
   assert.equal(stored.adapter, "repo.inspect");
 
   const content = readFileSync(new URL("../nexus-runtime.mjs", import.meta.url));
-  const bytes = content.subarray(0, 64 * 1024);
-  const digest = createHash("sha256").update(bytes).digest("hex");
+  const digest = createHash("sha256").update(content).digest("hex");
   assert.deepEqual(stored.result.evidence, [
-    "repo.file:nexus-runtime.mjs#bytes=0-" + bytes.length + "@sha256:" + digest
+    "repo.file:nexus-runtime.mjs#bytes=0-" + content.length + "@sha256:" + digest
   ]);
 
   // Execution belongs to the command ledger. The delivery receipt records intake only.
-  assert.equal((await readTask({ query, taskId: intake.taskId })).task.state, "acknowledged");
+  assert.equal((await readTask({ query, taskId: intake.taskId })).task.state, "dispatched");
 });
 
 // --- gateway wiring ----------------------------------------------------------------------------
@@ -320,4 +515,12 @@ test("without an attached engine the webhook keeps its delivery-only response", 
       else process.env[key] = value;
     }
   }
+});
+
+test("finalize refuses a row this lane does not own", async () => {
+  const { query, repository } = ledger();
+  await repository.initialize();
+  const intake = await accept(query, "delivery-bridge-finalize-guard", DIRECTIVE);
+  await query("UPDATE habitat_ax_task_deliveries SET state = 'running', lease_owner = 'legacy-worker' WHERE delivery_id = ?", [intake.taskId]);
+  assert.equal(await finalizeCommandHandoff({ query, deliveryId: intake.taskId }), false);
 });
