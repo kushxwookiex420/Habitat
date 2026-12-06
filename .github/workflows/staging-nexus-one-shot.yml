@@ -35,7 +35,7 @@ jobs:
           set -euo pipefail
           [[ "${GITHUB_REF}" == "refs/heads/staging/integration" ]] || { echo "::error::wrong branch"; exit 1; }
           request="$(tr -d '[:space:]' < "$REQUEST")"
-          [[ "$request" == "run-one-nexus-tick-nonprod" ]] || { echo "::error::no exact one-shot request"; exit 1; }
+          [[ "$request" == "run-one-nexus-tick-nonprod-retry" ]] || { echo "::error::no exact one-shot request"; exit 1; }
           [[ "$COMMIT_MESSAGE" == *"[run-one-nexus-tick-nonprod]"* ]] || { echo "::error::commit marker missing"; exit 1; }
           uuid_re='^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$'
           account_re='^[0-9a-fA-F]{32}$'
