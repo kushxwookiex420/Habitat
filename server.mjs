@@ -24,7 +24,8 @@ import { createChatCommandAuthorizer } from "./command-auth.mjs";
 import { createWorkforceRuntime } from "./ax-workforce-runtime.mjs";
 import { createMissionRuntime } from "./ax-mission-runtime.mjs";
 import { registerAxGateway, gatewayEnabled, GATEWAY_FLAG, resolveClientToken } from "./ax-gateway.mjs";
-import { createTaskSweeper, resolveSweepInterval, sweeperEnabled, SWEEPER_INTERVAL_ENV } from "./ax-task-sweeper.mjs";
+import { createTaskSweeper, resolveSweeperConfig } from "./ax-task-sweeper.mjs";
+import { createShutdownHandler } from "./ax-shutdown.mjs";
 import { createMcpEventsServer, registerMcpEvents, mcpEnabled, MCP_FLAG, MCP_SCOPE } from "./ax-mcp-events.mjs";
 import { createD1McpRepository, MCP_MIGRATION } from "./d1-mcp-repository.mjs";
 import { secretBoxFromEnv } from "./ax-secret-box.mjs";
@@ -188,18 +189,22 @@ if (mcpEvents) {
 }
 // Recovery supervisor: disabled unless explicitly enabled, and refused outright on an invalid
 // interval. A missing table or a transient D1 error is logged as a code and swallowed.
-const sweepInterval = resolveSweepInterval(process.env[SWEEPER_INTERVAL_ENV]);
+const sweeperConfig = resolveSweeperConfig(process.env);
+if (!sweeperConfig.ok) console.warn("AX_TASK_SWEEPER_CONFIG_INVALID", sweeperConfig.code);
 const taskSweeper = createTaskSweeper({
   query: gatewayRepository && typeof gatewayRepository.query === "function" ? gatewayRepository.query : null,
-  enabled: sweeperEnabled(process.env),
-  intervalMs: sweepInterval.ok ? sweepInterval.intervalMs : 30_000,
+  enabled: sweeperConfig.enabled,
+  intervalMs: sweeperConfig.intervalMs,
   log: console
 });
-if (sweeperEnabled(process.env) && !sweepInterval.ok) console.warn("AX_TASK_SWEEPER_CONFIG_INVALID", sweepInterval.code);
 taskSweeper.start();
-for (const signal of ["SIGTERM", "SIGINT"]) {
-  process.on(signal, () => { try { taskSweeper.stop(); } catch {} });
-}
+let httpServer = null;
+const shutdown = createShutdownHandler({
+  stopSweeper: () => taskSweeper.stop(),
+  closeServer: () => httpServer?.close?.(),
+  log: console
+});
+for (const signal of ["SIGTERM", "SIGINT"]) process.on(signal, shutdown.handler);
 
 registerMcpEvents(app, {
   enabled: mcpEnabled(),
@@ -2661,7 +2666,7 @@ const deviceCommandBridgeInit = await deviceCommandBridge.initialize();
 console.log("DEVICE_COMMAND_BRIDGE_STATUS", JSON.stringify({ ...deviceCommandBridge.status(), initialized: deviceCommandBridgeInit.ok }));
 contentStorageReady = contentStorageInit?.durable === true;
 
-app.listen(
+httpServer = app.listen(
   port,
   "0.0.0.0",
   () => {

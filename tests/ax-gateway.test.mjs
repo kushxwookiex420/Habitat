@@ -786,3 +786,10 @@ test("the OpenAPI contract documents every registered task route", async () => {
   }
   assert.equal(OPENAPI.paths["/ax/v1/github/events"].post.parameters.length, 3);
 });
+
+test("the GitHub webhook documents signature auth instead of the global bearer", async () => {
+  const { OPENAPI } = await import("../ax-gateway.mjs");
+  assert.deepEqual(OPENAPI.paths["/ax/v1/github/events"].post.security, [], "the intake route has no bearer requirement");
+  assert.deepEqual(OPENAPI.security, [{ bearerAuth: [] }], "other routes keep the global bearer requirement");
+  assert.ok(OPENAPI.components.securitySchemes.bearerAuth, "the bearer scheme still exists for the rest of the API");
+});

@@ -62,3 +62,15 @@ export function createTaskSweeper({
     }
   };
 }
+
+/**
+ * Fail-closed configuration: when the flag is on but the interval is invalid or below the safe
+ * minimum, the sweeper stays off. Nothing is substituted and nothing is scheduled.
+ */
+export function resolveSweeperConfig(env = process.env) {
+  const requested = sweeperEnabled(env);
+  if (!requested) return { ok: true, enabled: false, intervalMs: DEFAULT_SWEEP_INTERVAL_MS };
+  const interval = resolveSweepInterval(env[SWEEPER_INTERVAL_ENV]);
+  if (!interval.ok) return { ok: false, enabled: false, code: interval.code, detail: interval };
+  return { ok: true, enabled: true, intervalMs: interval.intervalMs };
+}
