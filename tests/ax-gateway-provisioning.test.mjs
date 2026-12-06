@@ -192,7 +192,13 @@ test("each token is independently random, not derived from the client id", async
   assert.notEqual(first.clientId, second.clientId);
   assert.notEqual(first.token, second.token);
   assert.equal(first.token.includes(first.clientId), true);
-  assert.equal(first.token.endsWith(second.token.split("_").pop()), false);
+  // Deterministic: a token the client id does not explain. Base64url secrets contain "_", so
+  // splitting on it measured a fragment, not the secret; compare the part after the client id.
+  const secretPart = (token) => String(token).slice(String(token).indexOf(first.clientId) + first.clientId.length);
+  assert.equal(first.token.includes(first.clientId), true);
+  assert.ok(secretPart(first.token).length >= 16, "the secret part keeps its entropy");
+  assert.ok(secretPart(second.token).length >= 16, "the second secret part keeps its entropy");
+  assert.notEqual(secretPart(first.token), secretPart(second.token), "each token has its own secret part");
 });
 
 test("revocation needs only the client id and is idempotent-safe", async () => {
