@@ -130,6 +130,29 @@ test("every panel reads a real authenticated endpoint", () => {
   assert.match(source, /authorization: "Bearer " \+ token\(\)/);
 });
 
+test("gateway panels use the gateway credential, never the command token", () => {
+  const source = clientSource();
+  assert.match(source, /const GATEWAY_TOKEN_KEY = "habitat\.ax\.gateway\.token"/);
+  assert.match(source, /function gatewayToken\(\)/);
+  assert.match(source, /async function gatewayApi\(/);
+  // No bare api() call may target the gateway surface: presenting the command token there is exactly
+  // what produced gateway_token_invalid against the live staging gateway.
+  for (const match of source.matchAll(/(?<![A-Za-z])api\("(\/ax\/v1\/)/g)) {
+    assert.fail("command token sent to " + match[1]);
+  }
+  assert.match(source, /gatewayApi\("\/ax\/v1\/cockpit"\)/);
+  assert.match(source, /gatewayApi\("\/ax\/v1\/browser"\)/);
+  // The cockpit overview is read from the command surface, whose credential the page already holds.
+  assert.match(source, /api\("\/ax\/command\/cockpit"\)/);
+  // Without a gateway token the page asks for one instead of firing a request that must 401.
+  assert.match(source, /if \(!gatewayToken\(\)\)/);
+  assert.match(source, /code = "gateway_credential_missing"/);
+  assert.match(source, /id: "gateway-token"/);
+  // The two credentials live in separate session slots.
+  assert.match(source, /sessionStorage\.setItem\(GATEWAY_TOKEN_KEY, value\)/);
+  assert.doesNotMatch(source, /sessionStorage\.setItem\(TOKEN_KEY, gatewayToken/);
+});
+
 test("no credential or placeholder status is baked into the page", () => {
   const html = renderControlCenter({ version: "0.5.0" });
   const source = clientSource();

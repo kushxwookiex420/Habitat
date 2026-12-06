@@ -31,6 +31,20 @@ No second command engine, mission engine or gateway exists.
 Every POST still needs `x-ax-nonce` and `x-ax-timestamp`; every call is audited and rate-limited by the
 existing gateway. Nothing here approves, purchases, publishes or sends.
 
+## Two credentials, two surfaces
+
+The cockpit page holds two credentials and never sends one to the other's surface.
+
+| Surface | Credential | What it reads |
+|---|---|---|
+| `/ax/command/*` | Ax command token (`HABITAT_AX_COMMAND_TOKEN`) | readiness, avatar, acceptance, execution control, and the composed cockpit at `GET /ax/command/cockpit` |
+| `/ax/v1/*` | Ax gateway client token `axg_<client>_<secret>`, with a scope per route | consultations, supervision, durable sessions and Ax Browser |
+
+The gateway resolves its tokens against `habitat_ax_gateway_clients`; it has never accepted the command
+token, so presenting one there can only produce `gateway_token_invalid` (401). The Cockpit tab therefore
+reads its overview through `/ax/command/cockpit` and asks for a gateway token, in a separate session
+slot, only for the gateway cards. Mint read-scoped tokens with `scripts/ax-gateway-client.mjs`.
+
 ## Consultation guarantees
 
 - **Asynchronous.** `POST /ax/v1/consult` returns 202 with an id; the provider is called in the
