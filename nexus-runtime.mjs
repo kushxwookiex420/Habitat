@@ -159,7 +159,9 @@ export const NEXUS_CLAIM_SQL =
   "OR (status = 'working' AND json_extract(record_json, '$.fence') IS NULL)) " +
   "AND json_extract(record_json, '$.adapter') IS NOT NULL " +
   "AND json_extract(record_json, '$.adapter') <> '' " +
-  "ORDER BY updated_at ASC LIMIT 1) " +
+  // Owner-assigned priority decides order first; equal priorities keep FIFO by updated_at. A task
+  // without a priority field sorts as 0, so old rows are unaffected.
+  "ORDER BY COALESCE(json_extract(record_json, '$.priority'), 0) DESC, updated_at ASC LIMIT 1) " +
   "AND (status = 'queued' OR (status = 'working' AND json_extract(record_json, '$.fence') IS NULL)) " +
   "AND json_extract(record_json, '$.adapter') IS NOT NULL " +
   "AND json_extract(record_json, '$.adapter') <> '' " +
@@ -213,6 +215,23 @@ export function createD1Query({ accountId, databaseId, apiToken, fetchImpl = fet
       throw new Error("D1 runtime query failed with HTTP " + response.status + "; verify D1 configuration.");
     }
     return payload.result || [];
+  };
+}
+
+/**
+ * Row-shaped D1 query for repositories written against plain rows.
+ *
+ * `createD1Query` returns the raw HTTP `result` array (`[{ results: [...] }]`). Task and scheduler
+ * repositories intentionally consume that shape, but gateway/MCP/heartbeat/mission repositories expect
+ * `rows[0]` to be a row. Flattening here keeps both contracts correct; a failed statement still throws in
+ * `createD1Query` before this wrapper sees it.
+ */
+export function createD1RowQuery({ accountId, databaseId, apiToken, fetchImpl = fetch } = {}) {
+  const query = createD1Query({ accountId, databaseId, apiToken, fetchImpl });
+  return async function rowQuery(sql, params = []) {
+    const result = await query(sql, params);
+    if (!Array.isArray(result)) return [];
+    return result.flatMap(item => Array.isArray(item?.results) ? item.results : []);
   };
 }
 
@@ -294,6 +313,14 @@ export function createNexusWorker({
   retentionDays = 7,
   pruneIntervalMs = 60 * 60 * 1000,
   renewLease = true,
+  // Called once when a task reaches a terminal failure. Best effort by contract: the task outcome is
+  // already recorded, so a broken sink is logged and never re-thrown into execution.
+  escalate = null,
+  // Optional durable checkpoint store ({load, save, transfer}). When absent, the worker behaves
+  // exactly as before: no checkpoint read, no checkpoint write, no resume. When present, a verified
+  // result is persisted before completion, so a process that dies between the two is resumed from the
+  // stored evidence on the next claim instead of running the adapter a second time.
+  checkpoints = null,
   now = () => new Date().toISOString(),
   log = console
 } = {}) {
@@ -315,6 +342,14 @@ export function createNexusWorker({
   let timer = null;
   let running = false;
   const counters = { claimed: 0, completed: 0, failed: 0, recovered: 0, exhausted: 0, stale: 0, renewals: 0 };
+  const checkpointStore = checkpoints && typeof checkpoints.load === "function" && typeof checkpoints.save === "function"
+    ? checkpoints
+    : null;
+  const checkpointCounters = { saved: 0, resumed: 0, failed: 0 };
+  // Command-lane checkpoints belong to the lane, not to a process. `workerId` is random per boot, so
+  // keying the store on it would make every restart look like foreign ownership and defeat resume.
+  // Stale-writer protection for this path is the task's lease fence, which the engine enforces.
+  const CHECKPOINT_OWNER = "nexus:command-lane";
   const renewals = new Map();
   // Adapter deadlines that are currently the only thing bounding a running task. Referenced while
   // the adapter runs, released when shutdown gives up on it (see stop()).
@@ -488,6 +523,25 @@ export function createNexusWorker({
       return { ok: false, reason: "stale_claim", outcome };
     }
     if (outcome?.ok === false) counters.failed -= 1;
+    if (outcome?.ok !== false && typeof escalate === "function") {
+      try {
+        const delivered = await escalate({
+          taskId: task.id,
+          objective: typeof current.objective === "string" ? current.objective : null,
+          error: String(error).slice(0, 1000),
+          attempts: Number(current.attempts || 0),
+          at: now(),
+          status: "failed"
+        });
+        if (delivered?.ok === false) {
+          log.warn?.("NEXUS_WORKER: failure escalation not delivered (" + String(delivered?.code || "unknown") + ")");
+        }
+      } catch (escalationError) {
+        // Escalation is reporting, not execution. It can never turn a recorded failure into an
+        // unrecorded one.
+        log.warn?.("NEXUS_WORKER: failure escalation threw: " + String(escalationError?.message || escalationError));
+      }
+    }
     return { ok: false, reason: "failed", outcome };
   }
 
@@ -529,6 +583,47 @@ export function createNexusWorker({
     if (!run) {
       // Fail closed: an unknown or unavailable adapter must never look like success.
       return failTask(task, name ? 'No adapter registered for "' + name + '".' : "Task has no adapter and cannot be executed.");
+    }
+
+    // Resume before doing the work again. Only a checkpoint this adapter wrote at the `verified`
+    // boundary is accepted, and completion still goes through the same fenced engine call, so a
+    // takeover that happens in between wins. Any checkpoint problem is reported and ignored: the
+    // adapter run is the safe fallback, never a refusal to execute.
+    if (checkpointStore) {
+      try {
+        const prior = await checkpointStore.load(String(task.id));
+        const stored = prior && prior.payload ? prior.payload.result : null;
+        // Only a complete, usable result is resumable. A damaged or partial payload falls through to
+        // the adapter run rather than completing a task with evidence nobody verified.
+        const resumable = Boolean(prior)
+          && prior.step === "verified"
+          && prior.payload
+          && prior.payload.adapter === name
+          && stored
+          && typeof stored.summary === "string"
+          && stored.summary.trim().length >= 3
+          && Array.isArray(stored.evidence)
+          && stored.evidence.length > 0;
+        if (resumable) {
+          const resumed = await engine.complete({
+            taskId: task.id,
+            verifiedBy: workerId,
+            claim: { fence: task.fence ?? null, workerId },
+            result: prior.payload.result
+          });
+          if (resumed?.code === "stale_claim") {
+            counters.stale += 1;
+            return { ok: false, reason: "stale_claim", outcome: resumed };
+          }
+          if (resumed?.ok === false) return failTask(task, resumed.error || "completion rejected");
+          counters.completed += 1;
+          checkpointCounters.resumed += 1;
+          return { ok: true, outcome: resumed, resumed: true };
+        }
+      } catch (error) {
+        checkpointCounters.failed += 1;
+        log.warn?.("NEXUS_WORKER: checkpoint resume skipped: " + String(error?.message || error).slice(0, 160));
+      }
     }
 
     startRenewal(task);
@@ -591,16 +686,41 @@ export function createNexusWorker({
       return { ok: false, reason: "shutdown_timeout" };
     }
 
+    const completionResult = {
+      summary: summary.slice(0, 2000),
+      decisions: Array.isArray(result?.decisions) ? result.decisions : [],
+      blockers: [],
+      evidence: evidence.slice(0, 20)
+    };
+    // Durable boundary: write the verified result before completing. The lease still bounds this
+    // write, and completion remains fenced, so the checkpoint can only shorten a replay.
+    if (checkpointStore) {
+      try {
+        const saved = await checkpointStore.save({
+          threadId: String(task.id),
+          checkpointId: String(task.id) + ":verified",
+          owner: CHECKPOINT_OWNER,
+          parentId: null,
+          state: { adapter: name },
+          step: "verified",
+          payload: { adapter: name, result: completionResult }
+        });
+        if (saved?.ok === false) throw new Error(saved.code || "checkpoint_store_rejected");
+        checkpointCounters.saved += 1;
+      } catch (error) {
+        checkpointCounters.failed += 1;
+        const reason = String(error?.message || error).slice(0, 160);
+        log.warn?.("NEXUS_WORKER: checkpoint not saved: " + reason);
+        // Do not mark a task complete when its verified result was not durably recorded.
+        // The fenced failure path preserves an honest outcome and allows the normal retry policy.
+        return failTask(task, "checkpoint persistence failed: " + reason);
+      }
+    }
     const outcome = await engine.complete({
       taskId: task.id,
       verifiedBy: workerId,
       claim: { fence: task.fence ?? null, workerId },
-      result: {
-        summary: summary.slice(0, 2000),
-        decisions: Array.isArray(result?.decisions) ? result.decisions : [],
-        blockers: [],
-        evidence: evidence.slice(0, 20)
-      }
+      result: completionResult
     });
     if (outcome?.code === "stale_claim") {
       counters.stale += 1;
@@ -702,6 +822,9 @@ export function createNexusWorker({
     lastTick: () => lastTick,
     heartbeat: () => ({ ...lastHeartbeat }),
     counters: () => ({ ...counters }),
+    // Checkpoint activity for this worker: whether a verified boundary was persisted, reused, or
+    // refused by the store. Reported, never inferred from the table's mere existence.
+    checkpoints: () => ({ mounted: checkpointStore !== null, ...checkpointCounters }),
     isRunning: () => running,
     isStarted: () => timer !== null,
     isStopped: () => stopped,
@@ -735,6 +858,8 @@ export function registerNexusRuntime(app, {
   ownerDeviceId = null,
   ownerDeviceIds = null,
   audit = null,
+  // Supplied by the server so a terminal failure reaches Ax's durable message channel.
+  escalate = null,
   // Refuse to mount an adapter that is not in the read-only set. Side-effecting adapters stay off
   // until idempotency protection exists; an embedder may only lower this after that work lands.
   enforceReadOnlyAdapters = true,
@@ -769,7 +894,8 @@ export function registerNexusRuntime(app, {
   const runtime = worker || (store && d1Query ? createNexusWorker({
     repository: store, engine, query: d1Query, log,
     ...config,
-    ...(adapters ? { adapters } : {})
+    ...(adapters ? { adapters } : {}),
+    ...(typeof escalate === "function" ? { escalate } : {})
   }) : null);
 
   const verify = resolveDeviceVerifier({ verifyDevice, deviceRepository });

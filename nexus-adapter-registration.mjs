@@ -31,7 +31,9 @@ export const READ_ONLY_ADAPTER_PREFIXES = Object.freeze([
   "src",
   "tests",
   "docs",
+  "scripts",
   "app/src",
+  "*.mjs",
   "README.md",
   "package.json"
 ]);
@@ -86,7 +88,8 @@ function assertOptions(options) {
  * @param {string[]} options.allowedPrefixes  allowlisted path prefixes, e.g. ["src", "tests", "package.json"]
  * @param {{get: Function}} options.taskRepository  the existing habitat_command_tasks repository
  * @param {Function} options.d1Query          query(sql, params) -> D1 HTTP result rows
- * @param {number} [options.maxFileBytes]     refused above this size (default 262144)
+ * @param {number} [options.maxFileBytes]     hard read limit; files above it are refused, never truncated
+ *                                            (default and ceiling: 65536 bytes)
  */
 export function buildReadOnlyNexusAdapters(options = {}) {
   assertOptions(options);

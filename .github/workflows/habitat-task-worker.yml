@@ -1,0 +1,55 @@
+name: Habitat task worker
+
+# Deterministic, bounded task execution. This is a cron-driven job, not an AI agent: it can claim
+# allowlisted tasks and report evidence, and it blocks anything that needs reasoning.
+on:
+  workflow_dispatch:
+    inputs:
+      worker:
+        description: Worker identity suffix
+        required: false
+        default: manual
+  schedule:
+    - cron: "*/15 * * * *"
+
+concurrency:
+  group: habitat-task-worker
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  worker:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Validate configuration before any API access
+        env:
+          HABITAT_BASE_URL: ${{ secrets.HABITAT_STAGING_BASE_URL }}
+          HABITAT_WORKER_TOKEN: ${{ secrets.HABITAT_STAGING_TASKS_TOKEN }}
+        run: |
+          missing=""
+          [ -n "$HABITAT_BASE_URL" ] || missing="$missing HABITAT_STAGING_BASE_URL"
+          [ -n "$HABITAT_WORKER_TOKEN" ] || missing="$missing HABITAT_STAGING_TASKS_TOKEN"
+          if [ -n "$missing" ]; then
+            echo "::error::worker configuration is incomplete:$missing"
+            echo "This workflow is inert until the owner sets those repository secrets."
+            exit 1
+          fi
+          case "$HABITAT_BASE_URL" in https://*) ;; *) echo "::error::base url must be https"; exit 1;; esac
+      - name: Run one bounded worker tick
+        env:
+          HABITAT_BASE_URL: ${{ secrets.HABITAT_STAGING_BASE_URL }}
+          HABITAT_WORKER_TOKEN: ${{ secrets.HABITAT_STAGING_TASKS_TOKEN }}
+          HABITAT_GITHUB_REPO: kushxwookiex420/Habitat
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          WORKER_ID: worker-${{ github.run_id }}-${{ inputs.worker || 'scheduled' }}
+        run: |
+          set -euo pipefail
+          node scripts/habitat-worker.mjs 2>&1 | sed -E 's/(token|secret|authorization)[^ ]*/\1=[redacted]/Ig'

@@ -1,17 +1,14 @@
 name: Artifact 002 execution
 
 on:
-  push:
-    branches: [main]
-    paths:
-      - '.github/workflows/artifact_002.yml'
-      - 'scripts/render-artifact-002.sh'
-      - 'artifacts/**'
+  # A push to main no longer starts production content work. Manual dispatch only.
   workflow_dispatch:
 
 jobs:
   execute-artifact-002:
     runs-on: ubuntu-latest
+    env:
+      HABITAT_CONTENT_BASE_URL: ${{ vars.HABITAT_CONTENT_BASE_URL }}
     steps:
       - name: Check out Habitat source
         uses: actions/checkout@v4
@@ -22,11 +19,27 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y ffmpeg fonts-dejavu espeak-ng
 
+      - name: Require a staging content target
+        env:
+          HABITAT_CONTENT_BASE_URL: ${{ vars.HABITAT_CONTENT_BASE_URL }}
+        run: |
+          test -n "$HABITAT_CONTENT_BASE_URL" || { echo "HABITAT_CONTENT_BASE_URL is not configured"; exit 1; }
+          case "$HABITAT_CONTENT_BASE_URL" in
+            *habitat-1-szzd*|*production*) echo "refusing to run against the production host"; exit 1 ;;
+          esac
+          echo "content target is staging-only"
+
+      - name: Require the content API credential
+        env:
+          HABITAT_CONTENT_API_TOKEN: ${{ secrets.HABITAT_CONTENT_API_TOKEN }}
+        run: |
+          test -n "$HABITAT_CONTENT_API_TOKEN" || { echo "HABITAT_CONTENT_API_TOKEN is not configured for this repository"; exit 1; }
+
       - name: Create content mission (tracking only)
         continue-on-error: true
         run: |
           set -e
-          curl -sS -f -X POST https://habitat-1-szzd.onrender.com/content/jobs             -H 'content-type: application/json'             --data '{"project":"ViceCityFiles","objective":"Create Artifact 002: cinematic Vice City 6 news short","platform":"tiktok","format":"9:16"}' > /tmp/job.json
+          curl -sS -f -X POST "${HABITAT_CONTENT_BASE_URL}/content/jobs"             -H "authorization: Bearer ${{ secrets.HABITAT_CONTENT_API_TOKEN }}" -H 'content-type: application/json'             --data '{"project":"ViceCityFiles","objective":"Create Artifact 002: cinematic Vice City 6 news short","platform":"tiktok","format":"9:16"}' > /tmp/job.json
           python - <<'PY'
           import json
           d=json.load(open('/tmp/job.json'))
@@ -39,7 +52,7 @@ jobs:
         run: |
           id=$(cat /tmp/job_id 2>/dev/null || true)
           test -n "$id" || exit 0
-          curl -sS -f -X POST "https://habitat-1-szzd.onrender.com/content/jobs/$id/research" -H 'content-type: application/json' -d '{}' > /tmp/research.json
+          curl -sS -f -X POST "${HABITAT_CONTENT_BASE_URL}/content/jobs/$id/research" -H "authorization: Bearer ${{ secrets.HABITAT_CONTENT_API_TOKEN }}" -H 'content-type: application/json' -d '{}' > /tmp/research.json
           cat /tmp/research.json
 
       - name: Script (tracking only)
@@ -47,7 +60,7 @@ jobs:
         run: |
           id=$(cat /tmp/job_id 2>/dev/null || true)
           test -n "$id" || exit 0
-          curl -sS -f -X POST "https://habitat-1-szzd.onrender.com/content/jobs/$id/script" -H 'content-type: application/json' -d '{}' > /tmp/script.json
+          curl -sS -f -X POST "${HABITAT_CONTENT_BASE_URL}/content/jobs/$id/script" -H "authorization: Bearer ${{ secrets.HABITAT_CONTENT_API_TOKEN }}" -H 'content-type: application/json' -d '{}' > /tmp/script.json
           cat /tmp/script.json
 
       - name: Render plan (tracking only)
@@ -55,7 +68,7 @@ jobs:
         run: |
           id=$(cat /tmp/job_id 2>/dev/null || true)
           test -n "$id" || exit 0
-          curl -sS -f -X POST "https://habitat-1-szzd.onrender.com/content/jobs/$id/render-plan" -H 'content-type: application/json' -d '{}' > /tmp/plan.json
+          curl -sS -f -X POST "${HABITAT_CONTENT_BASE_URL}/content/jobs/$id/render-plan" -H "authorization: Bearer ${{ secrets.HABITAT_CONTENT_API_TOKEN }}" -H 'content-type: application/json' -d '{}' > /tmp/plan.json
           cat /tmp/plan.json
 
       - name: Render Artifact 002 locally

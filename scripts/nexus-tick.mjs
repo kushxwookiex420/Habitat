@@ -3,6 +3,7 @@ import { pathToFileURL } from "node:url";
 import { createD1CommandTaskRepository } from "../d1-command-task-repository.mjs";
 import {
   createD1Query,
+  createD1RowQuery,
   createNexusWorker,
   readQueueHealth,
   resolveNexusConfig,
@@ -10,6 +11,9 @@ import {
 } from "../nexus-runtime.mjs";
 import { createUniversalCommandEngine } from "../universal-command-engine.mjs";
 import { createToolRegistry } from "../tool-registry.mjs";
+import { reconcileCommandHandoffs } from "../ax-command-intake.mjs";
+import { createQueryCheckpoints } from "../ax-checkpoint-d1.mjs";
+import { sweepAdmissions } from "../ax-admission.mjs";
 import { buildReadOnlyNexusAdapters, READ_ONLY_ADAPTER_PREFIXES } from "../nexus-adapter-registration.mjs";
 
 /**
@@ -65,7 +69,7 @@ function configSummary(config) {
  * Run exactly one tick. Exported for tests: they drive it with a SQLite-backed fetch shim, which is
  * the same code path a deployment takes apart from the network transport.
  */
-export async function runTick({ env = process.env, fetchImpl = fetch, rootDir = process.cwd(), log = console } = {}) {
+export async function runTick({ env = process.env, fetchImpl = fetch, rootDir = process.cwd(), log = console, checkpoints: checkpointsOverride = null, adapters: adaptersOverride = null } = {}) {
   const startedAt = new Date().toISOString();
   const missing = missingConfiguration(env);
   if (missing.length) {
@@ -117,18 +121,58 @@ export async function runTick({ env = process.env, fetchImpl = fetch, rootDir = 
     const d1 = commandD1(env);
     const repository = createD1CommandTaskRepository({ ...d1, fetchImpl });
     const query = createD1Query({ ...d1, fetchImpl });
+    // Row-shaped view for the delivery ledger; the task repository consumes the raw D1 shape.
+    const rowQuery = createD1RowQuery({ ...d1, fetchImpl });
     // Idempotent DDL: a first run against an empty database is a supported case.
     await repository.initialize();
     await query(NEXUS_HEARTBEAT_TABLE_SQL);
 
     const engine = createUniversalCommandEngine({ repository, registry: createToolRegistry({ env }) });
-    const adapters = buildReadOnlyNexusAdapters({
+    // Recover crashed command handoffs before claiming work, so a reservation whose worker died is
+    // re-driven through the same idempotent submit and can be executed in this tick. Best effort:
+    // a missing delivery ledger (older schema) is reported, never allowed to fail the whole tick.
+    let handoffs = { ok: false, code: "handoff_reconcile_not_attempted" };
+    try {
+      handoffs = await reconcileCommandHandoffs({ query: rowQuery, engine });
+    } catch (error) {
+      handoffs = { ok: false, code: "handoff_reconcile_failed", error: String(error?.message || error).slice(0, 200) };
+    }
+    // Wake admissions are written once at intake. Sweeping them against the task ledger here is what
+    // keeps the one-claim index and the per-agent capacity count from being permanently blocked by a
+    // task that finished. Bounded, guarded and idempotent; a missing ledger is reported, not fatal.
+    let admissions = { ok: false, code: "admission_sweep_not_attempted" };
+    try {
+      admissions = await sweepAdmissions({ query: rowQuery });
+    } catch (error) {
+      admissions = { ok: false, code: "admission_sweep_failed", error: String(error?.message || error).slice(0, 200) };
+    }
+    // Durable checkpoints are mounted only when the 0026 table exists. A missing schema is reported
+    // and the tick runs exactly as before, so an older database never blocks execution.
+    let checkpoints = checkpointsOverride;
+    let checkpointState;
+    if (checkpoints) {
+      checkpointState = { store: "injected", reason: null };
+    } else {
+      const candidate = createQueryCheckpoints({ query: rowQuery });
+      try {
+        await candidate.verify();
+        checkpoints = candidate;
+        checkpointState = { store: "d1", reason: null };
+      } catch (error) {
+        checkpoints = null;
+        checkpointState = {
+          store: null,
+          reason: /no such table/i.test(String(error?.message || error)) ? "checkpoint_schema_missing" : "checkpoint_store_unavailable"
+        };
+      }
+    }
+    const adapters = adaptersOverride || buildReadOnlyNexusAdapters({
       rootDir,
       allowedPrefixes: READ_ONLY_ADAPTER_PREFIXES,
       taskRepository: repository,
       d1Query: query
     });
-    const worker = createNexusWorker({ repository, engine, query, adapters, ...config, log });
+    const worker = createNexusWorker({ repository, engine, query, adapters, ...config, checkpoints, log });
 
     const tick = await worker.tick();
     const tickFailed = tick?.ok === false;
@@ -150,6 +194,9 @@ export async function runTick({ env = process.env, fetchImpl = fetch, rootDir = 
         tickStartedAt: startedAt,
         finishedAt: new Date().toISOString(),
         tick,
+        handoffs,
+        admissions,
+        checkpoints: { ...checkpointState, ...worker.checkpoints() },
         counters: worker.counters(),
         queue,
         staleQueue,

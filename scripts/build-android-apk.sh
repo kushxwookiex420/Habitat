@@ -38,13 +38,25 @@ if [ "$MODE" = "release" ]; then
   [ -f "$HABITAT_KEYSTORE_FILE" ] || fail "keystore file not found: $HABITAT_KEYSTORE_FILE"
 fi
 
+# The origin the APK talks to. A staging APK must name it, so it can never fall back to the production
+# default by accident:
+#   HABITAT_BASE_URL=https://habitat-staging-e3ie.onrender.com ./scripts/build-android-apk.sh debug
+BASE_ARGS=()
+if [ -n "${HABITAT_BASE_URL:-}" ]; then
+  case "$HABITAT_BASE_URL" in
+    https://?*) BASE_ARGS=("-PhabitatBaseUrl=$HABITAT_BASE_URL") ;;
+    *) fail "HABITAT_BASE_URL must start with https://" ;;
+  esac
+fi
+
 echo "== Habitat Android build =="
 echo "mode:    $MODE"
+echo "base:    ${HABITAT_BASE_URL:-<gradle default>}"
 echo "java:    $(java -version 2>&1 | head -1)"
 echo "gradle:  $(gradle --version 2>/dev/null | awk '/^Gradle/{print $2}')"
 echo "sdk:     $SDK"
 
-gradle "$TASK" --no-daemon --console=plain
+gradle "$TASK" ${BASE_ARGS[@]+"${BASE_ARGS[@]}"} --no-daemon --console=plain
 
 APK_DIR="app/build/outputs/apk/$MODE"
 APK="$(find "$APK_DIR" -maxdepth 1 -name '*.apk' -print -quit 2>/dev/null || true)"

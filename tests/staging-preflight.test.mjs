@@ -122,3 +122,50 @@ test("a token verification network failure is reported, not thrown", async () =>
   assert.ok(report.blockingCodes.includes("token_invalid"));
   assert.match(report.tokenVerification.reason, /network down/);
 });
+
+test("an account-owned token verifies at the account endpoint when the user endpoint rejects it", async () => {
+  const accountToken = "cfat_" + "a".repeat(48);
+  const seen = [];
+  const report = await runStagingPreflight({
+    env: withEnv({
+      CLOUDFLARE_ACCOUNT_ID: ACCOUNT,
+      HABITAT_D1_API_TOKEN: accountToken,
+      STAGING_D1_DATABASE_ID: STAGING,
+      PRODUCTION_D1_DATABASE_ID: PRODUCTION,
+      STAGING_D1_CONFIRM: "provision"
+    }),
+    fetchImpl: async (url) => {
+      seen.push(url);
+      if (url === "https://api.cloudflare.com/client/v4/accounts/" + ACCOUNT + "/tokens/verify") {
+        return { ok: true, status: 200, json: async () => ({ success: true, result: { status: "active" } }) };
+      }
+      return { ok: false, status: 401, json: async () => ({ success: false, errors: [{ code: 1000, message: "Invalid API Token" }] }) };
+    }
+  });
+  assert.equal(report.ok, true, JSON.stringify(report.blockingCodes));
+  assert.equal(report.tokenVerification.endpoint, "account");
+  assert.equal(report.tokenVerification.shape.family, "account-owned");
+  assert.deepEqual(seen, [
+    "https://api.cloudflare.com/client/v4/user/tokens/verify",
+    "https://api.cloudflare.com/client/v4/accounts/" + ACCOUNT + "/tokens/verify"
+  ]);
+  assert.equal(JSON.stringify(report).includes(accountToken), false, "the token must not be serialised into the report");
+});
+
+test("a rejected token reports each endpoint with its HTTP status and Cloudflare error code", async () => {
+  const report = await runStagingPreflight({
+    env: withEnv({
+      CLOUDFLARE_ACCOUNT_ID: ACCOUNT,
+      HABITAT_D1_API_TOKEN: "token-value",
+      STAGING_D1_DATABASE_ID: STAGING,
+      PRODUCTION_D1_DATABASE_ID: PRODUCTION,
+      STAGING_D1_CONFIRM: "provision"
+    }),
+    fetchImpl: async () => ({ ok: false, status: 401, json: async () => ({ success: false, errors: [{ code: 1000, message: "Invalid API Token" }] }) })
+  });
+  const check = report.checks.find((item) => item.name === "token_verifies");
+  assert.equal(check.ok, false);
+  assert.match(check.detail, /user: HTTP 401 code 1000/);
+  assert.match(check.detail, /account: HTTP 401 code 1000/);
+  assert.equal(report.tokenVerification.attempts.length, 2);
+});

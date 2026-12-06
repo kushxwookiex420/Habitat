@@ -1,5 +1,6 @@
 import { createHash, randomUUID } from "node:crypto";
 import { getRole } from "./agent-roles.mjs";
+import { derivePriority } from "./ax-priority-policy.mjs";
 
 /**
  * The universal command engine.
@@ -58,7 +59,11 @@ export function createUniversalCommandEngine({
   registry,
   now = () => new Date().toISOString(),
   newId = () => "cmd_" + randomUUID(),
-  maxAttempts = 3
+  maxAttempts = 3,
+  // An owner decision is a decision about a specific moment. A parked task whose approval was never
+  // decided must not become executable days later, so an approval older than this fails the task
+  // instead of staying live forever. 0 disables expiry deliberately, for tests and dry runs only.
+  approvalTtlMs = 24 * 60 * 60 * 1000
 } = {}) {
   if (!repository || typeof repository.get !== "function") throw new Error("The command engine needs a task repository.");
   if (!registry || typeof registry.get !== "function") throw new Error("The command engine needs a tool registry.");
@@ -124,6 +129,23 @@ export function createUniversalCommandEngine({
     return null;
   }
 
+  /**
+   * Binds an approval to the task it was requested for, the action it authorizes and the objective the
+   * owner was shown. A record edited after the request no longer matches and cannot be decided.
+   */
+  function approvalBinding(task, action) {
+    const material = [String(task?.id ?? ""), String(action ?? ""), String(task?.objective ?? "")].join("\n");
+    return "sha256:" + createHash("sha256").update(material, "utf8").digest("hex");
+  }
+
+  function approvalExpiry(at) {
+    const ttl = Number(approvalTtlMs);
+    if (!Number.isFinite(ttl) || ttl <= 0) return null;
+    const atMs = Date.parse(at);
+    if (!Number.isFinite(atMs)) return null;
+    return new Date(atMs + ttl).toISOString();
+  }
+
   async function load(id) {
     if (!id) return null;
     const task = await repository.get(String(id));
@@ -155,6 +177,64 @@ function validateAdapter(adapter) {
   return { ok: true, adapter: name };
 }
 
+/** Adapter input is data, not authority. Each read-only adapter gets a tiny strict schema. */
+function validateAdapterInput(adapter, input) {
+  if (input === undefined || input === null) return { ok: true, input: null };
+  if (!adapter) return { ok: false, error: "input requires an explicit read-only adapter." };
+  if (!input || typeof input !== "object" || Array.isArray(input) || Object.getPrototypeOf(input) !== Object.prototype) {
+    return { ok: false, error: "input must be a plain object." };
+  }
+  const schemas = {
+    "repo.inspect": ["path", "dir"],
+    "task.inspect": ["taskId"],
+    "runtime.health": []
+  };
+  const allowed = schemas[adapter] || [];
+  const keys = Object.keys(input);
+  if (keys.some(key => !allowed.includes(key))) {
+    return { ok: false, error: "input contains a field not allowed for " + adapter + "." };
+  }
+  if (adapter === "repo.inspect") {
+    if (keys.length !== 1 || !["path", "dir"].includes(keys[0])) {
+      return { ok: false, error: "repo.inspect input requires exactly one of path or dir." };
+    }
+    const value = input[keys[0]];
+    if (typeof value !== "string" || !value.trim() || value.length > 240) {
+      return { ok: false, error: "repo.inspect path/dir must be a non-empty string of at most 240 characters." };
+    }
+  }
+  if (adapter === "task.inspect" && keys.length && (typeof input.taskId !== "string" || !input.taskId.trim() || input.taskId.length > 128)) {
+    return { ok: false, error: "task.inspect taskId must be a non-empty string of at most 128 characters." };
+  }
+  if (Buffer.byteLength(JSON.stringify(input), "utf8") > 1024) {
+    return { ok: false, error: "input exceeds the 1024-byte limit." };
+  }
+  return { ok: true, input: structuredClone(input) };
+}
+
+function canonicalAdapterInput(input) {
+  if (!input || typeof input !== "object" || Array.isArray(input)) return null;
+  const keys = Object.keys(input).sort();
+  if (!keys.length) return null;
+  return JSON.stringify(Object.fromEntries(keys.map(key => [key, input[key]])));
+}
+
+function normalizeObjectiveText(value) {
+  return String(value || "").replace(/\s+/g, " ").trim();
+}
+
+/**
+ * A reused idempotency key means the same request. The objective (whitespace-normalized), the
+ * role, the adapter and the typed input must all agree; anything else is a client error, not a
+ * replay. Role is compared by its normalized registry id, never by raw request text.
+ */
+function sameSubmitIntent(task, { objective, role, adapter, input }) {
+  return normalizeObjectiveText(task.objective) === normalizeObjectiveText(objective)
+    && (task.role ?? null) === (role ?? null)
+    && (task.adapter ?? null) === (adapter ?? null)
+    && canonicalAdapterInput(task.input) === canonicalAdapterInput(input);
+}
+
 function validateObjective(objective) {
     const text = String(objective || "").trim();
     if (text.length < 3) return { ok: false, error: "An objective of at least 3 characters is required." };
@@ -162,12 +242,32 @@ function validateObjective(objective) {
     return { ok: true, text };
   }
 
-  async function submit({ objective, requestedBy = "owner", role = "ax", idempotencyKey = null, adapter = null } = {}) {
+  // Priority is an ordering hint for the execution queue, never an authorization: a high-priority
+  // task still goes through the same approval gates. Bounded so a caller cannot sort itself above
+  // everything forever with an absurd value.
+  function validatePriority(value) {
+    if (value === undefined || value === null || value === "") return { ok: true, priority: 0 };
+    const numeric = Number(value);
+    if (!Number.isInteger(numeric) || numeric < 0 || numeric > 100) {
+      return { ok: false, error: "priority must be an integer from 0 to 100." };
+    }
+    return { ok: true, priority: numeric };
+  }
+
+  async function submit({ objective, requestedBy = "owner", role = "ax", idempotencyKey = null, adapter = null, input = null, priority, signals = null } = {}) {
     const checked = validateObjective(objective);
     if (!checked.ok) return failure("invalid_objective", checked.error);
+    // An explicit owner priority always wins. Without one, the planner's signals produce a suggested
+    // priority; with neither, the suggestion is 0 and the task simply queues last.
+    const explicitPriority = priority === undefined || priority === null || priority === "" ? null : priority;
+    const derived = explicitPriority === null ? derivePriority(signals || {}) : null;
+    const priorityCheck = validatePriority(derived ? derived.priority : explicitPriority);
+    if (!priorityCheck.ok) return failure("invalid_priority", priorityCheck.error);
     // Only an explicit, exact, allowlisted read-only adapter may be bound at submission time.
     const adapterCheck = validateAdapter(adapter);
     if (!adapterCheck.ok) return failure("adapter_not_allowed", adapterCheck.error);
+    const inputCheck = validateAdapterInput(adapterCheck.adapter, input);
+    if (!inputCheck.ok) return failure("invalid_input", inputCheck.error);
     const chosen = getRole(role);
     if (!chosen) return failure("unknown_role", `Unknown role "${role}". Use one of the registered roles.`);
 
@@ -176,7 +276,12 @@ function validateObjective(objective) {
 
     if (key) {
       const existing = await load(id);
-      if (existing) return { ok: true, replayed: true, task: existing };
+      if (existing) {
+        if (!sameSubmitIntent(existing, { objective: checked.text, role: chosen.id, adapter: adapterCheck.adapter, input: inputCheck.input })) {
+          return failure("idempotency_conflict", "This idempotency key is already bound to a different objective, role, adapter or input. Use a new key for a new request.", { taskId: id });
+        }
+        return { ok: true, replayed: true, task: existing };
+      }
     }
 
     const at = now();
@@ -195,9 +300,15 @@ function validateObjective(objective) {
       statusHistory: [{ from: null, to: "queued", at, by: String(requestedBy || "owner").slice(0, 120), reason: null }],
       result: null,
       error: null,
+      // 0 is the default, so every queued task has an explicit sort key and the executor's
+      // ORDER BY never depends on an absent field.
+      priority: priorityCheck.priority,
+      prioritySource: derived ? "derived" : "owner",
+      ...(derived ? { priorityReasons: derived.reasons.slice(0, 6) } : {}),
       idempotencyKey: key || null
     };
     if (adapterCheck.adapter) task.adapter = adapterCheck.adapter;
+    if (inputCheck.input) task.input = inputCheck.input;
     try {
       await repository.create(task);
     } catch (error) {
@@ -207,7 +318,12 @@ function validateObjective(objective) {
       // write as a 502. A different failure is re-thrown unchanged.
       if (key) {
         const raced = await load(id);
-        if (raced) return { ok: true, replayed: true, task: raced };
+        if (raced) {
+          if (!sameSubmitIntent(raced, { objective: checked.text, role: chosen.id, adapter: adapterCheck.adapter, input: inputCheck.input })) {
+            return failure("idempotency_conflict", "This idempotency key is already bound to a different objective, role, adapter or input. Use a new key for a new request.", { taskId: id });
+          }
+          return { ok: true, replayed: true, task: raced };
+        }
       }
       throw error;
     }
@@ -305,12 +421,15 @@ function validateObjective(objective) {
     const text = String(reason || "").trim();
     if (!text) return failure("invalid_approval", "An approval request needs a reason.");
     const at = now();
+    const requestedAction = action ? String(action).slice(0, 120) : null;
     task.approvals = [...(task.approvals || []), {
       state: "requested",
       reason: text.slice(0, 500),
-      action: action ? String(action).slice(0, 120) : null,
+      action: requestedAction,
       requestedAt: at,
-      requestedBy: by
+      requestedBy: by,
+      expiresAt: approvalExpiry(at),
+      binding: approvalBinding(task, requestedAction)
     }];
     const stored = await save(task, "needs_approval", { by, reason: text.slice(0, 200) });
     return { ok: true, task: stored };
@@ -326,6 +445,22 @@ function validateObjective(objective) {
     const approvals = [...(task.approvals || [])];
     const pending = [...approvals].reverse().find(entry => entry.state === "requested");
     if (pending) {
+      // Expiry is enforced at the decision, not at claim time: an undecided parked task must not be
+      // revivable by approving it later. Records written before expiry existed carry no expiresAt and
+      // are left decidable.
+      const expiresAtMs = Date.parse(pending.expiresAt || "");
+      if (Number.isFinite(expiresAtMs) && Date.parse(at) > expiresAtMs) {
+        pending.state = "expired";
+        pending.decidedBy = "system:expiry";
+        pending.decidedAt = at;
+        task.approvals = approvals;
+        task.error = `Approval expired at ${pending.expiresAt} without an owner decision.`;
+        await save(task, "failed", { by: "system", reason: "approval expired" });
+        return failure("approval_expired", "This approval has expired; the task was failed and must be submitted again.", { status: "failed" });
+      }
+      if (pending.binding && pending.binding !== approvalBinding(task, pending.action)) {
+        return failure("approval_binding_mismatch", "This approval no longer matches the task it was requested for; it cannot be decided.", { status: task.status });
+      }
       pending.state = approved ? "approved" : "denied";
       pending.decidedBy = String(by).slice(0, 120);
       pending.decidedAt = at;

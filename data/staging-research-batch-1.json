@@ -1,0 +1,73 @@
+{
+  "batch": "staging-research-batch-1",
+  "collectedAt": "2026-12-05T02:40:00.000Z",
+  "rules": [
+    "Every record below cites a public source URL that was actually read.",
+    "Supplier cost is a third-party estimate (max product + shipping), never a supplier quote.",
+    "Where a required cost input is unknown it is omitted, so the computed margin is null rather than optimistic.",
+    "No customer has been contacted and nothing was purchased or published."
+  ],
+  "opportunities": [
+    {
+      "kind": "product",
+      "title": "Seamless thong bodysuit — TikTok Shop US bestseller, 331 units/day",
+      "source": "Nolyn trending dropshipping products, November 2026 dataset",
+      "sourceUrl": "https://www.nolyn.ai/case-studies/trending-dropshipping-products/2026-11",
+      "evidence": [
+        { "claim": "165,607 lifetime units, +3,923 units since 20 Oct (331/day), rating 4.5 from 16,763 reviews, listed price $75.98", "verified": true, "source": "https://www.nolyn.ai/case-studies/trending-dropshipping-products/2026-11", "checkedAt": "2026-12-05T02:40:00.000Z" },
+        { "claim": "Dataset reports max product + shipping cost of $48.63 direct / $37.23 via creator for this product type", "verified": true, "source": "https://www.nolyn.ai/case-studies/trending-dropshipping-products/2026-11", "checkedAt": "2026-12-05T02:40:00.000Z" },
+        { "claim": "Womenswear median creator commission is 10% of price", "verified": true, "source": "https://www.darkroomagency.com/observatory/the-best-tiktok-products-to-sell-in-2026-what-actually-works-on-tiktok-shop", "checkedAt": "2026-12-05T02:40:00.000Z" },
+        { "claim": "Category context: womenswear & underwear $336.0M GMV, 13.9% of US TikTok Shop GMV, +19.2% month over month", "verified": true, "source": "https://www.fastmoss.com/blog/us-tiktok-shop-statistics-september-2026", "checkedAt": "2026-12-05T02:40:00.000Z" }
+      ],
+      "economics": { "supplierCost": 48.63, "shipping": 0, "fees": 7.6, "price": 75.98, "currency": "USD" },
+      "confidence": 55,
+      "nextAction": "Get a real supplier quote for the same garment and confirm TikTok Shop referral + fulfilment fees before any listing; do not treat the dataset cost as a quote.",
+      "dedupeKey": "product|tiktok-us|seamless-thong-bodysuit"
+    },
+    {
+      "kind": "product",
+      "title": "Fleece-lined sheer tights — 1,113 units/day, seasonal winter demand",
+      "source": "Nolyn trending dropshipping products, November 2026 dataset",
+      "sourceUrl": "https://www.nolyn.ai/case-studies/trending-dropshipping-products/2026-11",
+      "evidence": [
+        { "claim": "38,908 lifetime units, +13,190 since 20 Oct (1,113/day), rating 4.6 from 2,289 reviews, listed price $38.55", "verified": true, "source": "https://www.nolyn.ai/case-studies/trending-dropshipping-products/2026-11", "checkedAt": "2026-12-05T02:40:00.000Z" },
+        { "claim": "Dataset reports max product + shipping cost of $24.67 direct / $18.89 via creator", "verified": true, "source": "https://www.nolyn.ai/case-studies/trending-dropshipping-products/2026-11", "checkedAt": "2026-12-05T02:40:00.000Z" },
+        { "claim": "Bras and fleece-lined tights were among the top five products in the week of 19-25 Oct 2026", "verified": true, "source": "https://www.darkroomagency.com/observatory/the-best-tiktok-products-to-sell-in-2026-what-actually-works-on-tiktok-shop", "checkedAt": "2026-12-05T02:40:00.000Z" }
+      ],
+      "economics": { "supplierCost": 24.67, "shipping": 0, "fees": 3.86, "price": 38.55, "currency": "USD" },
+      "confidence": 50,
+      "nextAction": "Confirm a supplier quote and size range before preparing a listing; the demand is seasonal and decays after winter.",
+      "dedupeKey": "product|tiktok-us|fleece-lined-tights"
+    },
+    {
+      "kind": "product",
+      "title": "Over-the-sink 2-tier dish drying rack — 78 units/day, kitchen problem-solver",
+      "source": "Nolyn trending dropshipping products, November 2026 dataset",
+      "sourceUrl": "https://www.nolyn.ai/case-studies/trending-dropshipping-products/2026-11",
+      "evidence": [
+        { "claim": "52,572 lifetime units, +923 since 20 Oct (78/day), rating 4.5 from 4,330 reviews, listed price $38.99", "verified": true, "source": "https://www.nolyn.ai/case-studies/trending-dropshipping-products/2026-11", "checkedAt": "2026-12-05T02:40:00.000Z" },
+        { "claim": "Dataset reports max product + shipping cost of $24.95 direct / $19.11 via creator", "verified": true, "source": "https://www.nolyn.ai/case-studies/trending-dropshipping-products/2026-11", "checkedAt": "2026-12-05T02:40:00.000Z" },
+        { "claim": "Home Supplies GMV $104.6M at 4.3% of US GMV but a $18.77 average selling price", "verified": true, "source": "https://www.fastmoss.com/blog/us-tiktok-shop-statistics-september-2026", "checkedAt": "2026-12-05T02:40:00.000Z" }
+      ],
+      "economics": { "supplierCost": 24.95, "shipping": 0, "price": 38.99, "currency": "USD" },
+      "confidence": 40,
+      "nextAction": "Commission rate for Home Supplies is not in the sources I read, so margin is deliberately unset. Obtain the TikTok Shop fee schedule and a supplier quote next.",
+      "dedupeKey": "product|tiktok-us|over-sink-dish-rack"
+    },
+    {
+      "kind": "website_demo",
+      "title": "Scott's Handyman Plumbing (Tucson AZ) — 1.25 MB homepage, mobile payload problem",
+      "source": "Direct HTTP fetch of the business homepage",
+      "sourceUrl": "https://scottshandymanplumbing.com/",
+      "evidence": [
+        { "claim": "Homepage returned 200 after 0.15s and weighs 1,251,648 bytes with 13 lines containing http:// subresource references", "verified": true, "source": "HTTPS GET https://scottshandymanplumbing.com/ with a research user agent, 2026-12-05T02:35Z", "checkedAt": "2026-12-05T02:35:00.000Z" },
+        { "claim": "A viewport meta tag IS present, so 'no mobile support' would be false and is not claimed", "verified": true, "source": "Same fetch: meta name=\"viewport\" content=\"width=device-width, initial-scale=1.0\"", "checkedAt": "2026-12-05T02:35:00.000Z" },
+        { "claim": "Sample of 6 Tucson/Portland service-business sites: all six redirected to HTTPS and all six had viewport meta, so 5 of 6 produced no defect", "verified": true, "source": "Same fetch batch, urls listed in scripts/staging-research-batch notes", "checkedAt": "2026-12-05T02:35:00.000Z" }
+      ],
+      "economics": { "supplierCost": 0, "shipping": 0, "fees": 0, "price": 750, "currency": "USD" },
+      "confidence": 25,
+      "nextAction": "Measure Core Web Vitals on mobile before offering anything. Page weight alone does not prove lost customers, and this owner has not been contacted.",
+      "dedupeKey": "website_demo|tucson-az|scotts-handyman-plumbing"
+    }
+  ]
+}

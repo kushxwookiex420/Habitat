@@ -117,7 +117,7 @@ export function renderControlCenter({ version = "unknown" } = {}) {
     '<nav role="tablist" aria-label="Control center sections">' +
     navButton("chat", "Chat") + navButton("workers", "Workers") + navButton("tasks", "Tasks") + navButton("memory", "Memory") +
     navButton("approvals", "Approvals") + navButton("missions", "Missions") + navButton("agents", "Agents") +
-    navButton("device", "Device") + navButton("recovery", "Recovery") + navButton("security", "Security") + navButton("health", "Health") +
+    navButton("device", "Device") + navButton("browser", "Browser") + navButton("cockpit", "Cockpit") + navButton("recovery", "Recovery") + navButton("security", "Security") + navButton("health", "Health") +
     "</nav>" +
     '<div id="gate"><div class="sheet" role="dialog" aria-modal="true" aria-labelledby="gate-title">' +
     '<h2 id="gate-title" style="margin:0 0 6px;font-size:18px">Connect to Ax</h2>' +
@@ -142,7 +142,7 @@ function clientApp() {
   const TOKEN_KEY = "habitat.ax.token";
   const OWNER_ID_KEY = "habitat.owner.id";
   const OWNER_TOKEN_KEY = "habitat.owner.token";
-  const TABS = ["chat", "workers", "tasks", "memory", "approvals", "missions", "agents", "device", "recovery", "security", "health"];
+  const TABS = ["chat", "workers", "tasks", "memory", "approvals", "missions", "agents", "device", "browser", "cockpit", "recovery", "security", "health"];
   const state = { tab: "chat", timer: null, busy: false };
 
   const $ = id => document.getElementById(id);
@@ -287,6 +287,7 @@ function clientApp() {
       missions: "Reconstructed from durable run records and notifications.",
       agents: "Capability manifests: implemented and available are different claims.",
       device: "Topology and pairing state of the paired phone, with each state derived separately.",
+      cockpit: "Ax, the AI provider, the durable working session and supervision — each state read separately.",
       recovery: "Durable incidents, the scheduler lease and the reversible repairs the owner can authorize.",
       security: "Append-only security audit with hash-chain integrity.",
       health: "Probe results, provider configuration and subsystem status."
@@ -893,8 +894,196 @@ function clientApp() {
     panel.replaceChildren(...cards);
   }
 
+  /**
+   * AX Browser: the current session, the last screenshot, navigation history and a single stop button.
+   * It never invents a session; with the flag off it says so. Screenshots are fetched with the same
+   * token rather than a public URL, and the page never receives a cookie or a credential.
+   */
+  function axNonce() {
+    const body = Math.random().toString(36).slice(2) + Date.now().toString(36);
+    return { "x-ax-nonce": ("ui" + body).padEnd(20, "0"), "x-ax-timestamp": String(Date.now()) };
+  }
+
+  async function browserImage(captureId) {
+    try {
+      const response = await fetch("/ax/v1/browser/captures/" + encodeURIComponent(captureId) + "/screenshot", {
+        headers: { authorization: "Bearer " + token() }, cache: "no-store"
+      });
+      if (!response.ok) return null;
+      return URL.createObjectURL(await response.blob());
+    } catch { return null; }
+  }
+
+  async function renderBrowser() {
+    const cards = [];
+    let status = null;
+    let history = { actions: [] };
+    try {
+      status = await api("/ax/v1/browser");
+      history = await api("/ax/v1/browser/history?limit=20");
+    } catch (error) {
+      cards.push(el("div", { class: "card" }, el("h2", { text: "AX Browser" }),
+        el("p", { class: "muted", text: error.code === "gateway_scope_required" ? "This token needs the browser:read scope." : "Browser status unavailable: " + (error.code || error.message) }),
+        el("p", { class: "small muted", text: "The browser stays off unless HABITAT_AX_BROWSER_ENABLED=true; a disabled capability reports 503 rather than an empty session." })));
+      panel.replaceChildren(...cards);
+      return;
+    }
+    const card = el("div", { class: "card" }, el("h2", { text: "AX Browser" }));
+    card.appendChild(row("Enabled", status.enabled ? "yes" : "no", status.enabled ? "good" : "warn"));
+    card.appendChild(row("Engine", status.engine || "absent", status.engine === "attached" ? "good" : "warn"));
+    card.appendChild(row("Read-only by default", status.readOnlyByDefault ? "yes" : "no", "good"));
+    card.appendChild(row("Sessions", (status.sessions || []).length + " open · " + (status.recentSessions || 0) + " recent"));
+    card.appendChild(row("Captures", String(status.captures || 0)));
+    if ((status.allowlist || []).length) card.appendChild(el("p", { class: "small muted", text: "Allowed hosts: " + status.allowlist.join(", ") }));
+    card.appendChild(el("p", { class: "small muted", text: "Consequential actions (submit, send, purchase, publish, login) are parked until an owner attestation approves that exact action." }));
+    cards.push(card);
+
+    const sessions = status.sessions || [];
+    if (!sessions.length) {
+      cards.push(el("div", { class: "card" }, el("h2", { text: "No open session" }),
+        el("p", { class: "small muted", text: "Open one from Ax: POST /ax/v1/browser/sessions with {\"viewport\":\"mobile\"} using a browser:operate token." })));
+    }
+    for (const session of sessions) {
+      const detail = await api("/ax/v1/browser/sessions/" + encodeURIComponent(session.id)).catch(error => ({ error }));
+      const sessionCard = el("div", { class: "card" }, el("h2", { text: "Session " + String(session.id).slice(-8) }));
+      if (detail.error) {
+        sessionCard.appendChild(errorCard(detail.error));
+      } else {
+        sessionCard.appendChild(row("Viewport", session.viewport));
+        sessionCard.appendChild(row("Last used", session.lastUsedAt));
+        const captures = detail.captures || [];
+        for (const capture of captures.slice(0, 2)) {
+          const image = await browserImage(capture.id);
+          if (image) sessionCard.appendChild(el("img", { src: image, alt: "Screenshot of the current browser page", style: "width:100%;border:1px solid rgba(255,255,255,.14);border-radius:8px;margin-top:8px" }));
+        }
+        if (!captures.length) sessionCard.appendChild(el("p", { class: "small muted", text: "No screenshot yet. Ask Ax to call /ax/v1/browser/sessions/:id/capture." }));
+        const actions = el("div", { class: "small muted" });
+        for (const item of (detail.history || []).slice(0, 8)) actions.appendChild(el("div", { text: item.createdAt + " · " + item.kind + " · " + item.decision + (item.target ? " · " + item.target : "") }));
+        sessionCard.appendChild(actions);
+      }
+      sessionCard.appendChild(el("div", { class: "actions" }, el("button", {
+        class: "btn ghost", type: "button", text: "Stop session",
+        onclick: async () => {
+          try {
+            await api("/ax/v1/browser/sessions/" + encodeURIComponent(session.id) + "/close", { method: "POST", headers: axNonce(), body: {} });
+            notify("Browser session closed.");
+            render();
+          } catch (error) { notify("Close refused: " + (error.code || error.message)); }
+        }
+      })));
+      cards.push(sessionCard);
+    }
+
+    const historyCard = el("div", { class: "card" }, el("h2", { text: "Navigation history" }));
+    if (!history.actions.length) historyCard.appendChild(el("p", { class: "small muted", text: "No browser actions recorded yet." }));
+    for (const item of history.actions.slice(0, 12)) {
+      historyCard.appendChild(el("div", { class: "small muted", text: item.createdAt + " · " + item.kind + " · " + item.decision + (item.target ? " · " + item.target : "") + (item.error ? " · " + item.error : "") }));
+    }
+    cards.push(historyCard);
+    panel.replaceChildren(...cards);
+  }
+
+  /**
+   * The cockpit reads three real endpoints. A missing provider is shown as unconfigured, never as
+   * "connected"; a stopped supervisor is shown as stopped; a session that was never checkpointed says so.
+   */
+  async function renderCockpit() {
+    const cards = [];
+    let cockpit = null;
+    let incidents = { incidents: [] };
+    let consults = { consults: [] };
+    try {
+      [cockpit, incidents, consults] = await Promise.all([
+        api("/ax/v1/cockpit"),
+        api("/ax/v1/supervisor/incidents?limit=10").catch(() => ({ incidents: [] })),
+        api("/ax/v1/consults?limit=5").catch(() => ({ consults: [] }))
+      ]);
+    } catch (error) {
+      cards.push(el("div", { class: "card" }, el("h2", { text: "Cockpit" }),
+        el("p", { class: "muted", text: error.code === "gateway_scope_required" ? "This token needs the cockpit:read scope." : "Cockpit status unavailable: " + (error.code || error.message) }),
+        el("p", { class: "small muted", text: "The cockpit is storage-backed: without migration 0021 it answers 503 instead of inventing state." })));
+      panel.replaceChildren(...cards);
+      return;
+    }
+
+    const data = cockpit.cockpit || {};
+    const ai = data.ai || {};
+    const supervision = data.supervision || {};
+    const sessions = data.sessions || [];
+    const overview = el("div", { class: "card" }, el("h2", { text: "Cockpit" }));
+    overview.appendChild(row("Ax gateway", "enabled", "good"));
+    overview.appendChild(row("Missions", data.missions ? "enabled" : "disabled", data.missions ? "good" : "warn"));
+    overview.appendChild(row("Workforce", data.workforce ? "enabled" : "disabled", data.workforce ? "good" : "warn"));
+    overview.appendChild(row("ChatGPT provider", ai.configured ? (ai.provider + " · " + (ai.model || "no model")) : "not configured", ai.configured ? "good" : "warn"));
+    overview.appendChild(row("Browser", data.browser?.enabled ? "enabled" : (data.browser?.attached ? "attached, disabled" : "not attached"), data.browser?.enabled ? "good" : "warn"));
+    overview.appendChild(row("Supervision", supervision.stopped ? "STOPPED" : "running on demand", supervision.stopped ? "bad" : "good"));
+    overview.appendChild(row("Open incidents", String(supervision.open || 0) + " · " + (supervision.bySeverity?.critical || 0) + " critical", (supervision.bySeverity?.critical || 0) > 0 ? "bad" : "good"));
+    overview.appendChild(row("Last scan", supervision.lastScanAt || "never"));
+    overview.appendChild(el("p", { class: "small muted", text: ai.configured ? "Consultations are billed to the configured provider account." : "No AI provider is configured, so consultations are refused with 503 and nothing is charged. Habitat still watches; ChatGPT itself does not run continuously." }));
+    cards.push(overview);
+
+    if (supervision.stopped) {
+      const stopCard = el("div", { class: "card" }, el("h2", { text: "Emergency stop active" }),
+        el("p", { class: "small muted", text: (supervision.stop?.reason || "Stopped by the owner") + " · " + (supervision.stop?.at || "") + " · by " + (supervision.stop?.by || "unknown") }));
+      stopCard.appendChild(el("div", { class: "actions" }, el("button", { class: "btn", type: "button", text: "Resume supervision", onclick: async () => {
+        try { await api("/ax/v1/supervisor/stop", { method: "POST", headers: axNonce(), body: { stopped: false, reason: "Owner resumed from the control center" } }); notify("Supervision resumed."); render(); }
+        catch (error) { notify("Resume refused: " + (error.code || error.message)); }
+      } })));
+      cards.push(stopCard);
+    } else {
+      const controls = el("div", { class: "card" }, el("h2", { text: "Controls" }),
+        el("p", { class: "small muted", text: "A scan collects the signals this process can observe once. It does not start a timer or call a paid provider." }));
+      controls.appendChild(el("div", { class: "actions" },
+        el("button", { class: "btn", type: "button", text: "Run scan", onclick: async () => {
+          try { const result = await api("/ax/v1/supervisor/scan", { method: "POST", headers: axNonce(), body: {} }); notify("Scan: " + result.created + " new, " + result.escalated + " escalated, " + result.resolved + " resolved."); render(); }
+          catch (error) { notify("Scan refused: " + (error.code || error.message)); }
+        } }),
+        el("button", { class: "btn ghost", type: "button", text: "Emergency stop", onclick: async () => {
+          try { await api("/ax/v1/supervisor/stop", { method: "POST", headers: axNonce(), body: { reason: "Owner activated the emergency stop from the control center" } }); notify("Supervision stopped."); render(); }
+          catch (error) { notify("Stop refused: " + (error.code || error.message)); }
+        } })));
+      cards.push(controls);
+    }
+
+    const sessionCard = el("div", { class: "card" }, el("h2", { text: "Persistent session" }));
+    if (!sessions.length) {
+      sessionCard.appendChild(el("p", { class: "small muted", text: "No durable session yet. Ax creates one at POST /ax/v1/session; checkpoints are append-only." }));
+    } else {
+      const current = await api("/ax/v1/session?sessionId=" + encodeURIComponent(sessions[0].id)).catch(error => ({ error }));
+      if (current.error) sessionCard.appendChild(errorCard(current.error));
+      else {
+        sessionCard.appendChild(row("Session", sessions[0].title));
+        sessionCard.appendChild(row("Last sync", current.context.lastSyncAt || sessions[0].updatedAt));
+        sessionCard.appendChild(row("Checkpoints", String(current.context.checkpoints || 0)));
+        sessionCard.appendChild(row("Decisions", String(current.decisions || 0)));
+        sessionCard.appendChild(row("Verified facts", String((current.context.verifiedFacts || []).length) + " · " + (current.context.assumptions || []).length + " assumptions"));
+        if (current.context.summary) sessionCard.appendChild(el("p", { class: "small muted", text: current.context.summary }));
+        if ((current.context.blockers || []).length) sessionCard.appendChild(el("p", { class: "small", text: "Blocked: " + current.context.blockers.join("; ") }));
+      }
+    }
+    cards.push(sessionCard);
+
+    const consultCard = el("div", { class: "card" }, el("h2", { text: "Recent consultations" }));
+    if (!consults.consults.length) consultCard.appendChild(el("p", { class: "small muted", text: "No consultation recorded yet." }));
+    for (const consult of consults.consults) {
+      consultCard.appendChild(el("div", { class: "small muted", text: consult.createdAt + " · " + consult.kind + " · " + consult.origin + " · " + consult.status + (consult.error ? " · " + consult.error : "") }));
+    }
+    cards.push(consultCard);
+
+    const incidentCard = el("div", { class: "card" }, el("h2", { text: "Incidents" }));
+    if (!incidents.incidents.length) incidentCard.appendChild(el("p", { class: "small muted", text: "No open incident." }));
+    for (const incident of incidents.incidents) {
+      incidentCard.appendChild(row(incident.severity.toUpperCase() + " · " + incident.title, incident.occurrences + "× · " + incident.lastSeenAt, incident.severity === "critical" ? "bad" : "warn"));
+    }
+    incidentCard.appendChild(el("p", { class: "small muted", text: "Phone heartbeat, API failures and business-pipeline signals are only reported once this process can actually read them; an unobserved signal is never invented." }));
+    cards.push(incidentCard);
+    panel.replaceChildren(...cards);
+  }
+
   const renderers = {
     chat: renderChat,
+    browser: renderBrowser,
+    cockpit: renderCockpit,
     workers: renderWorkers,
     tasks: renderTasks,
     memory: renderMemory,

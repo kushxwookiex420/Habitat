@@ -1,0 +1,313 @@
+import { createHmac, randomUUID, timingSafeEqual } from "node:crypto";
+
+export const TASK_MIGRATION = "0025_ax_task_deliveries";
+// `dispatched` is the durable handoff marker: the command lane reserved this delivery and owns it.
+// Neither claim path selects it (claimNextTask only takes `queued`; claimTask takes `blocked` or
+// `queued`/`acknowledged` with an expired lease), so the legacy worker cannot execute a delivery
+// that was handed to the command executor.
+export const TASK_STATES = Object.freeze([
+  "queued", "acknowledged", "dispatched", "running", "blocked", "completed", "failed", "timed_out"
+]);
+export const TERMINAL_STATES = Object.freeze(["completed", "failed", "timed_out"]);
+export const ALLOWED_EVENTS = Object.freeze(["issue_comment", "pull_request_review_comment"]);
+// A directive is an explicit marker, so ordinary discussion never becomes executable work.
+export const DIRECTIVE_MARKER = "/habitat-task";
+
+function safeEqual(left, right) {
+  const a = Buffer.from(String(left));
+  const b = Buffer.from(String(right));
+  if (a.length !== b.length) return false;
+  return timingSafeEqual(a, b);
+}
+
+/**
+ * GitHub signs `X-Hub-Signature-256: sha256=<hex>` over the raw request body with the webhook
+ * secret. The header carries no timestamp, so replay protection comes from the unique
+ * (source, github_delivery_id) column, not from a clock window.
+ */
+export function verifyGithubSignature({ secret, body, signature } = {}) {
+  const key = String(secret || "");
+  if (!key) return { ok: false, code: "webhook_secret_unavailable" };
+  const raw = typeof body === "string" ? body : String(body ?? "");
+  const provided = String(signature || "").trim();
+  if (!provided.startsWith("sha256=")) return { ok: false, code: "signature_missing" };
+  const expected = "sha256=" + createHmac("sha256", key).update(raw).digest("hex");
+  return safeEqual(provided, expected) ? { ok: true } : { ok: false, code: "signature_invalid" };
+}
+
+/** The directive body without the marker, trimmed; empty means malformed. */
+export function directiveText(commentBody) {
+  const text = String(commentBody || "");
+  const index = text.indexOf(DIRECTIVE_MARKER);
+  if (index === -1) return null;
+  return text.slice(index + DIRECTIVE_MARKER.length).trim() || null;
+}
+
+/**
+ * Authorization is decided from immutable identifiers only: the numeric sender id, the repository
+ * full name, the event name, and the issue/PR number. A login rename cannot widen access.
+ */
+export function authorizeGithubEvent({ event, payload, allowActorIds = [], allowRepo, allowIssues = [] } = {}) {
+  if (!ALLOWED_EVENTS.includes(String(event || ""))) return { ok: false, code: "event_not_allowed" };
+  const repo = payload?.repository?.full_name;
+  if (!allowRepo || String(repo) !== String(allowRepo)) return { ok: false, code: "repository_not_allowed" };
+  const actorId = payload?.sender?.id;
+  if (!Number.isInteger(actorId) || !allowActorIds.map(String).includes(String(actorId))) {
+    return { ok: false, code: "actor_not_allowed" };
+  }
+  const issueNumber = payload?.issue?.number ?? payload?.pull_request?.number ?? null;
+  if (!Number.isInteger(issueNumber) || !allowIssues.map(Number).includes(issueNumber)) {
+    return { ok: false, code: "issue_not_allowed" };
+  }
+  const kind = payload?.action === "created" ? "directive" : "comment";
+  const text = directiveText(payload?.comment?.body);
+  if (!text) return { ok: false, code: "directive_marker_missing" };
+  return { ok: true, actorId: String(actorId), issueNumber, kind, directive: text };
+}
+
+/**
+ * Insert-if-absent on the GitHub delivery id. The event creates only a queued task: intake has no
+ * authority to approve, deploy, migrate or spend, and never sets a terminal state itself.
+ */
+export async function intakeGithubEvent({
+  query, event, deliveryId, payload, allowActorIds, allowRepo, allowIssues,
+  now = () => new Date().toISOString(), id = () => randomUUID(), admit = null
+} = {}) {
+  if (!deliveryId) return { ok: false, code: "delivery_id_required" };
+  const authorized = authorizeGithubEvent({ event, payload, allowActorIds, allowRepo, allowIssues });
+  if (!authorized.ok) return authorized;
+  const at = now();
+  const taskId = "tsk_" + id();
+  const inserted = await query(
+    "INSERT INTO habitat_ax_task_deliveries " +
+    "(delivery_id, source, github_delivery_id, actor_id, issue_number, kind, directive, state, created_at, updated_at) " +
+    "VALUES (?, 'github', ?, ?, ?, ?, ?, 'queued', ?, ?) " +
+    "ON CONFLICT (source, github_delivery_id) DO NOTHING RETURNING delivery_id",
+    [taskId, String(deliveryId), authorized.actorId, authorized.issueNumber, authorized.kind, authorized.directive, at, at]
+  );
+  if (!Array.isArray(inserted) || inserted.length !== 1) {
+    const rows = await query(
+      "SELECT delivery_id, state FROM habitat_ax_task_deliveries WHERE source = 'github' AND github_delivery_id = ? LIMIT 1",
+      [String(deliveryId)]
+    );
+    const row = rows?.[0];
+    if (!row) return { ok: false, code: "delivery_unavailable" };
+    if (admit) await admit({ taskId: row.delivery_id, replay: true, directive: authorized.directive, issueNumber: authorized.issueNumber, deliveryId });
+    return { ok: true, replay: true, taskId: row.delivery_id, state: row.state };
+  }
+  if (admit) {
+    try {
+      const admission = await admit({ taskId, replay: false, directive: authorized.directive, issueNumber: authorized.issueNumber, deliveryId });
+      if (admission && admission.unavailable) {
+        // The admissions table does not exist yet. Say so instead of pretending admission happened.
+        return { ok: true, replay: false, taskId, state: "queued", admissionUnavailable: true };
+      }
+      if (admission && admission.ok === false) {
+        // The admission was refused, so the task it would have owned is removed rather than orphaned.
+        await query("DELETE FROM habitat_ax_task_deliveries WHERE delivery_id = ? AND state = 'queued'", [taskId]);
+        return { ok: false, code: admission.code || "admission_refused" };
+      }
+    } catch (error) {
+      await query("DELETE FROM habitat_ax_task_deliveries WHERE delivery_id = ? AND state = 'queued'", [taskId]);
+      throw error;
+    }
+  }
+  return { ok: true, replay: false, taskId, state: "queued" };
+}
+
+export async function readTask({ query, taskId } = {}) {
+  if (!taskId) return { ok: false, code: "task_id_required" };
+  const rows = await query(
+    "SELECT delivery_id, actor_id, issue_number, kind, directive, state, attempts, lease_owner, " +
+    "lease_expires_at, mission_id, last_error, created_at, updated_at " +
+    "FROM habitat_ax_task_deliveries WHERE delivery_id = ? LIMIT 1",
+    [String(taskId)]
+  );
+  const row = rows?.[0];
+  if (!row) return { ok: false, code: "task_not_found" };
+  return { ok: true, task: row };
+}
+
+/**
+ * Claiming is the execution acknowledgment: the only transition that turns a receipt into work.
+ * An already-running task with a live lease is refused, so two workers cannot run it at once.
+ */
+export async function claimTask({
+  query, taskId, owner, leaseMs = 120000, now = () => Date.now()
+} = {}) {
+  if (!taskId || !owner) return { ok: false, code: "claim_arguments_required" };
+  const at = Number(now());
+  const iso = new Date(at).toISOString();
+  const lease = new Date(at + leaseMs).toISOString();
+  const updated = await query(
+    "UPDATE habitat_ax_task_deliveries SET state = 'running', lease_owner = ?, lease_expires_at = ?, " +
+    "attempts = attempts + 1, updated_at = ? " +
+    "WHERE delivery_id = ? AND (state = 'blocked' OR (state IN ('queued', 'acknowledged') " +
+    "AND (lease_expires_at IS NULL OR lease_expires_at <= ?))) RETURNING delivery_id, attempts",
+    [String(owner), lease, iso, String(taskId), iso]
+  );
+  if (!Array.isArray(updated) || updated.length !== 1) {
+    const current = await readTask({ query, taskId });
+    if (!current.ok) return current;
+    return { ok: false, code: "task_not_claimable", state: current.task.state };
+  }
+  return { ok: true, taskId: String(taskId), state: "running", attempts: Number(updated[0].attempts || 1), leaseExpiresAt: lease };
+}
+
+/** Progress is a durable write while running; it can also park a task in `blocked`. */
+export async function recordProgress({ query, taskId, owner, state = "running", note, missionId, now = () => new Date().toISOString() } = {}) {
+  if (!taskId || !owner) return { ok: false, code: "progress_arguments_required" };
+  if (!["running", "blocked"].includes(state)) return { ok: false, code: "progress_state_invalid" };
+  const updated = await query(
+    "UPDATE habitat_ax_task_deliveries SET state = ?, last_error = ?, mission_id = COALESCE(?, mission_id), updated_at = ? " +
+    "WHERE delivery_id = ? AND lease_owner = ? AND state IN ('running', 'blocked') " +
+    "AND lease_expires_at > ? RETURNING delivery_id",
+    [state, note ? String(note).slice(0, 500) : null, missionId || null, now(), String(taskId), String(owner), now()]
+  );
+  if (!Array.isArray(updated) || updated.length !== 1) return { ok: false, code: "task_not_running" };
+  return { ok: true, taskId: String(taskId), state };
+}
+
+/**
+ * Completion is terminal and one-way: the WHERE clause requires a running task held by the same
+ * owner, so a late or duplicated completion after failure cannot rewrite history.
+ */
+export async function completeTask({
+  query, taskId, owner, state, evidence, missionId, now = () => new Date().toISOString()
+} = {}) {
+  if (!taskId || !owner) return { ok: false, code: "completion_arguments_required" };
+  if (!TERMINAL_STATES.includes(state)) return { ok: false, code: "completion_state_invalid" };
+  const updated = await query(
+    "UPDATE habitat_ax_task_deliveries SET state = ?, last_error = ?, mission_id = COALESCE(?, mission_id), " +
+    "lease_expires_at = NULL, updated_at = ? WHERE delivery_id = ? AND lease_owner = ? AND state = 'running' " +
+    "AND lease_expires_at > ? RETURNING delivery_id",
+    [state, evidence ? String(evidence).slice(0, 500) : null, missionId || null, now(), String(taskId), String(owner), now()]
+  );
+  if (!Array.isArray(updated) || updated.length !== 1) {
+    const current = await readTask({ query, taskId });
+    if (!current.ok) return current;
+    return { ok: false, code: "task_not_completable", state: current.task.state };
+  }
+  return { ok: true, taskId: String(taskId), state };
+}
+
+/**
+ * Expired leases are recovered, not duplicated: a task under the retry limit returns to `queued`
+ * and keeps its delivery id, and one at the limit becomes `timed_out` instead of retrying forever.
+ */
+export async function sweepExpiredLeases({ query, now = () => new Date().toISOString(), maxAttempts = 3 } = {}) {
+  const at = now();
+  const requeued = await query(
+    "UPDATE habitat_ax_task_deliveries SET state = 'queued', lease_owner = NULL, lease_expires_at = NULL, " +
+    "last_error = 'lease_expired', updated_at = ? WHERE state = 'running' AND lease_expires_at IS NOT NULL " +
+    "AND lease_expires_at <= ? AND attempts < ? RETURNING delivery_id",
+    [at, at, Number(maxAttempts)]
+  );
+  const timedOut = await query(
+    "UPDATE habitat_ax_task_deliveries SET state = 'timed_out', lease_owner = NULL, lease_expires_at = NULL, " +
+    "last_error = 'retry_limit_reached', updated_at = ? WHERE state = 'running' AND lease_expires_at IS NOT NULL " +
+    "AND lease_expires_at <= ? AND attempts >= ? RETURNING delivery_id",
+    [at, at, Number(maxAttempts)]
+  );
+  return {
+    ok: true,
+    requeued: (requeued || []).map((row) => row.delivery_id),
+    timedOut: (timedOut || []).map((row) => row.delivery_id)
+  };
+}
+
+/**
+ * Staging intake configuration, read only from the environment so no identifier or secret is
+ * committed. Every value is required: an unset or malformed value refuses intake (fail closed)
+ * rather than falling back to a permissive default.
+ *
+ *   HABITAT_GITHUB_WEBHOOK_SECRET   webhook signing secret (never logged)
+ *   HABITAT_GITHUB_ACTOR_IDS        comma-separated immutable numeric GitHub user ids
+ *   HABITAT_GITHUB_REPO             exact "owner/name" repository
+ *   HABITAT_GITHUB_ISSUES           comma-separated issue/PR numbers allowed to carry directives
+ */
+export const INTAKE_ENV = Object.freeze({
+  secret: "HABITAT_GITHUB_WEBHOOK_SECRET",
+  actorIds: "HABITAT_GITHUB_ACTOR_IDS",
+  repo: "HABITAT_GITHUB_REPO",
+  issues: "HABITAT_GITHUB_ISSUES"
+});
+
+export function githubIntakeConfig(env = {}) {
+  const secret = String(env[INTAKE_ENV.secret] || "").trim();
+  const repo = String(env[INTAKE_ENV.repo] || "").trim();
+  const actorIds = String(env[INTAKE_ENV.actorIds] || "").split(",").map((value) => value.trim()).filter(Boolean);
+  const issues = String(env[INTAKE_ENV.issues] || "").split(",").map((value) => value.trim()).filter(Boolean);
+  if (!secret) return { ok: false, code: "intake_secret_unavailable" };
+  if (!repo || !/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(repo)) return { ok: false, code: "intake_repository_invalid" };
+  if (!actorIds.length || actorIds.some((value) => !/^\d+$/.test(value))) return { ok: false, code: "intake_actor_ids_invalid" };
+  if (!issues.length || issues.some((value) => !/^\d+$/.test(value))) return { ok: false, code: "intake_issue_numbers_invalid" };
+  return {
+    ok: true,
+    secret,
+    repo,
+    actorIds: actorIds.map(String),
+    issues: issues.map(Number)
+  };
+}
+
+/**
+ * Renewal extends a live lease. An expired lease is refused, because by then another worker may
+ * already own the task: this is the guard that stops a stale worker writing after reclaim.
+ */
+export async function renewLease({ query, taskId, owner, leaseMs = 120000, now = () => Date.now() } = {}) {
+  if (!taskId || !owner) return { ok: false, code: "renew_arguments_required" };
+  const at = Number(now());
+  const iso = new Date(at).toISOString();
+  const lease = new Date(at + leaseMs).toISOString();
+  const updated = await query(
+    "UPDATE habitat_ax_task_deliveries SET lease_expires_at = ?, updated_at = ? " +
+    "WHERE delivery_id = ? AND lease_owner = ? AND state = 'running' " +
+    "AND lease_expires_at > ? RETURNING delivery_id",
+    [lease, iso, String(taskId), String(owner), iso]
+  );
+  if (!Array.isArray(updated) || updated.length !== 1) return { ok: false, code: "lease_not_held" };
+  return { ok: true, taskId: String(taskId), leaseExpiresAt: lease };
+}
+
+/**
+ * Claim the oldest queued task for this worker. The selection and the transition happen in one
+ * statement, so two workers racing here cannot both receive the same task. Blocked tasks are not
+ * eligible: an owner-blocked task resumes only through an explicit claim by its id.
+ */
+export async function claimNextTask({ query, owner, leaseMs = 120000, now = () => Date.now() } = {}) {
+  if (!owner) return { ok: false, code: "claim_arguments_required" };
+  const at = Number(now());
+  const iso = new Date(at).toISOString();
+  const lease = new Date(at + leaseMs).toISOString();
+  const updated = await query(
+    "UPDATE habitat_ax_task_deliveries SET state = 'running', lease_owner = ?, lease_expires_at = ?, " +
+    "attempts = attempts + 1, updated_at = ? WHERE delivery_id = (" +
+    "SELECT delivery_id FROM habitat_ax_task_deliveries WHERE state = 'queued' " +
+    "ORDER BY rowid LIMIT 1) AND state = 'queued' RETURNING delivery_id, attempts",
+    [String(owner), lease, iso]
+  );
+  if (!Array.isArray(updated) || updated.length !== 1) return { ok: false, code: "no_claimable_task" };
+  return { ok: true, taskId: updated[0].delivery_id, state: "running", attempts: Number(updated[0].attempts || 1), leaseExpiresAt: lease };
+}
+
+/** Bounded, filtered listing for worker and cockpit discovery. */
+export async function listTasks({ query, state = null, limit = 20, offset = 0 } = {}) {
+  const size = Math.min(100, Math.max(1, Number(limit) || 20));
+  const skip = Math.max(0, Number(offset) || 0);
+  if (state !== null && state !== undefined && !TASK_STATES.includes(String(state))) {
+    return { ok: false, code: "task_state_invalid" };
+  }
+  const rows = state
+    ? await query(
+      "SELECT delivery_id, state, attempts, lease_owner, lease_expires_at, issue_number, kind, created_at, updated_at " +
+      "FROM habitat_ax_task_deliveries WHERE state = ? ORDER BY created_at DESC LIMIT ? OFFSET ?",
+      [String(state), size, skip]
+    )
+    : await query(
+      "SELECT delivery_id, state, attempts, lease_owner, lease_expires_at, issue_number, kind, created_at, updated_at " +
+      "FROM habitat_ax_task_deliveries ORDER BY created_at DESC LIMIT ? OFFSET ?",
+      [size, skip]
+    );
+  return { ok: true, tasks: rows || [], limit: size, offset: skip };
+}

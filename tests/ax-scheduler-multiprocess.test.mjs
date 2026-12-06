@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdir, mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -82,10 +82,16 @@ test("an expired lease is taken over by another process and the stale holder los
 
 test("four processes starting together produce exactly one tick, then state survives restart", async () => {
   const { directory, filename } = await workspace();
+  const barrier = path.join(directory, "barrier");
   try {
-    const startAt = Date.now() + 900;
-    const outcomes = await Promise.all(Array.from({ length: 4 }, () => runProcess(filename, "tick", [], {
-      FIXTURE_START_AT: String(startAt),
+    await mkdir(barrier, { recursive: true });
+    // A file barrier, not a start timestamp: every child must be at the line before any acquires. A
+    // wall-clock start let a CPU-starved child arrive after the winner had completed and legally acquire
+    // the released lease, which failed this test on loaded machines while the repository was correct.
+    const outcomes = await Promise.all(Array.from({ length: 4 }, (_unused, index) => runProcess(filename, "tick", [], {
+      FIXTURE_BARRIER_DIR: barrier,
+      FIXTURE_BARRIER_PARTIES: "4",
+      FIXTURE_PROCESS_ID: "participant-" + index,
       FIXTURE_TICK_DELAY_MS: "300"
     })));
     assert.equal(outcomes.filter(item => item.ok === true).length, 1, JSON.stringify(outcomes.map(item => item.code || "ok")));

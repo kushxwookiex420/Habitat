@@ -63,7 +63,18 @@ export function buildAxOpenApiSpec({ origin = "https://habitat-1-szzd.onrender.c
             },
             adapter: {
               type: ["string", "null"],
-              description: "Optional tool name such as runtime.health. Omit to let NEXUS choose; a task with no adapter waits for a human."
+              description: "Optional read-only adapter: repo.inspect, task.inspect, or runtime.health. Omit to leave the task queued for a human."
+            },
+            input: {
+              type: "object",
+              maxProperties: 1,
+              additionalProperties: false,
+              properties: {
+                path: { type: "string", maxLength: 240, description: "Repository-relative path for repo.inspect; resolved against the deployment allowlist." },
+                dir: { type: "string", maxLength: 240, description: "Repository-relative directory for repo.inspect; resolved against the deployment allowlist." },
+                taskId: { type: "string", maxLength: 128, description: "Task identifier for task.inspect; it must be the executing task." }
+              },
+              description: "Optional bounded adapter arguments. repo.inspect accepts exactly one of path or dir; task.inspect accepts taskId; runtime.health accepts no fields."
             },
             idempotencyKey: {
               type: "string",
