@@ -102,7 +102,7 @@ function harness({ adapters = null, owner = OWNER, withOwnerToken = true, nexusE
   };
   const baseAdapters = buildReadOnlyNexusAdapters({
     rootDir: process.cwd(),
-    allowedPrefixes: ["src", "tests", "docs", "scripts", "app/src", "*.mjs", "README.md", "package.json"],
+    allowedPrefixes: ["src", "tests", "docs", "scripts", "app/src", "*.mjs", "nexus-runtime.mjs", "package.json"],
     taskRepository: taskRepo,
     d1Query: query
   });
@@ -326,7 +326,7 @@ test("Mission 036: submitted repo.inspect task reads an allowlisted file and dur
       objective: "Inspect the project README and record verifiable evidence",
       role: "ax",
       adapter: "repo.inspect",
-      input: { path: "README.md" },
+      input: { path: "nexus-runtime.mjs" },
       idempotencyKey: "mission-036-repo-read-" + Date.now()
     }
   });
@@ -338,17 +338,17 @@ test("Mission 036: submitted repo.inspect task reads an allowlisted file and dur
   assert.equal(tick.completed, 1);
 
   // Verify using the repository bytes, not the worker's own summary.
-  const content = await import("node:fs/promises").then(fs => fs.readFile("README.md"));
+  const content = await import("node:fs/promises").then(fs => fs.readFile("nexus-runtime.mjs"));
   const bytes = content.subarray(0, 64 * 1024);
   const digest = createHash("sha256").update(bytes).digest("hex");
   const stored = await h.taskRepo.get(taskId);
   assert.equal(stored.status, "done");
   assert.equal(stored.adapter, "repo.inspect");
-  assert.deepEqual(stored.input, { path: "README.md" });
+  assert.deepEqual(stored.input, { path: "nexus-runtime.mjs" });
   assert.equal(stored.result.evidence.length, 1);
   assert.equal(
     stored.result.evidence[0],
-    "repo.file:README.md#bytes=0-" + bytes.length + "@sha256:" + digest
+    "repo.file:nexus-runtime.mjs#bytes=0-" + bytes.length + "@sha256:" + digest
   );
   assert.match(stored.result.summary, /Read README\.md/);
 
@@ -371,7 +371,7 @@ test("Mission 036: an interrupted repo.inspect claim is recovered and completed 
       objective: "Inspect the project README and record verifiable evidence",
       role: "ax",
       adapter: "repo.inspect",
-      input: { path: "README.md" },
+      input: { path: "nexus-runtime.mjs" },
       idempotencyKey: "mission-036-recovery-" + Date.now()
     }
   });
@@ -403,15 +403,15 @@ test("Mission 036: an interrupted repo.inspect claim is recovered and completed 
   assert.equal(stored.status, "done");
   assert.equal(stored.attempts, 1);
   assert.equal(stored.adapter, "repo.inspect");
-  assert.deepEqual(stored.input, { path: "README.md" });
+  assert.deepEqual(stored.input, { path: "nexus-runtime.mjs" });
   assert.equal(stored.result.evidence.length, 1);
 
-  const content = await import("node:fs/promises").then(fs => fs.readFile("README.md"));
+  const content = await import("node:fs/promises").then(fs => fs.readFile("nexus-runtime.mjs"));
   const bytes = content.subarray(0, 64 * 1024);
   const digest = createHash("sha256").update(bytes).digest("hex");
   assert.equal(
     stored.result.evidence[0],
-    "repo.file:README.md#bytes=0-" + bytes.length + "@sha256:" + digest
+    "repo.file:nexus-runtime.mjs#bytes=0-" + bytes.length + "@sha256:" + digest
   );
 
   // A further tick must not execute or complete the same task again.
