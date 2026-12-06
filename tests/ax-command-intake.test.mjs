@@ -406,6 +406,39 @@ test("the existing real NEXUS tick executes the bridged task and persists indepe
   assert.equal((await readTask({ query, taskId: intake.taskId })).task.state, "dispatched");
 });
 
+test("a tick reconciles an expired handoff reservation and executes it exactly once", async () => {
+  const { query, fetchImpl, repository } = ledger();
+  await repository.initialize();
+  const intake = await accept(query, "delivery-tick-reconcile-1", DIRECTIVE);
+  assert.equal(intake.ok, true);
+
+  // Simulate a worker that reserved the delivery and crashed before submitting the task.
+  const reserved = await reserveDeliveryForCommand({
+    query, deliveryId: intake.taskId,
+    now: () => new Date(Date.now() - 10 * 60_000).toISOString()
+  });
+  assert.equal(reserved.ok, true);
+  assert.equal((await repository.list({ limit: 10 })).length, 0, "no task exists before recovery");
+
+  const tick = await runTick({ env: { ...CREDS }, fetchImpl, log: quiet });
+  assert.equal(tick.exitCode, 0, JSON.stringify(tick.report));
+  assert.equal(tick.report.handoffs.ok, true, JSON.stringify(tick.report.handoffs));
+  assert.equal(tick.report.handoffs.recovered, 1);
+  assert.equal(tick.report.tick.completed, 1);
+
+  const stored = await repository.get(commandTaskIdForDelivery("delivery-tick-reconcile-1"));
+  assert.equal(stored.status, "done");
+
+  // A second tick must find nothing stale and must not create a second task.
+  const again = await runTick({ env: { ...CREDS }, fetchImpl, log: quiet });
+  assert.equal(again.exitCode, 0, JSON.stringify(again.report));
+  assert.equal(again.report.handoffs.attempted, 0);
+  assert.equal((await repository.list({ limit: 50 })).length, 1);
+  const rows = await query("SELECT state, lease_expires_at FROM habitat_ax_task_deliveries WHERE delivery_id = ?", [intake.taskId]);
+  assert.equal(rows[0].state, "dispatched");
+  assert.equal(rows[0].lease_expires_at, null);
+});
+
 // --- gateway wiring ----------------------------------------------------------------------------
 
 function gatewayHarness({ query, engine }) {
