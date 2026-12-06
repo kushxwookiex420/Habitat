@@ -1,7 +1,7 @@
 import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
 import { capabilitiesFingerprint, workforceOwnerStatement } from "./ax-worker-auth.mjs";
 import { validateSubmission, reserveSubmission, attachMission, chatgptOpenApi, CHATGPT_SUBMIT_PATH, CHATGPT_SPEC_PATH } from "./ax-chatgpt-contract.mjs";
-import { claimTask, completeTask, githubIntakeConfig, intakeGithubEvent, readTask, recordProgress, renewLease, verifyGithubSignature } from "./ax-task-deliveries.mjs";
+import { claimNextTask, claimTask, completeTask, githubIntakeConfig, intakeGithubEvent, listTasks, readTask, recordProgress, renewLease, verifyGithubSignature } from "./ax-task-deliveries.mjs";
 
 /**
  * Authenticated Ax ↔ Habitat gateway.
@@ -462,6 +462,23 @@ export function registerAxGateway(app, {
   });
 
   const taskOwner = (req) => String(req.axClient?.id || "");
+
+  route("post", "/ax/v1/tasks/claim-next", "tasks:write", async (req, res) => {
+    const claimed = await claimNextTask({ query: repository.query, owner: taskOwner(req), now });
+    if (!claimed.ok) return fail(res, req, 404, claimed.code || "no_claimable_task");
+    return ok(res, req, claimed, 200, "claimed_next");
+  });
+
+  route("get", "/ax/v1/tasks", "tasks:write", async (req, res) => {
+    const listed = await listTasks({
+      query: repository.query,
+      state: req.query.state || null,
+      limit: req.query.limit,
+      offset: req.query.offset
+    });
+    if (!listed.ok) return fail(res, req, 400, listed.code || "task_list_invalid");
+    return ok(res, req, listed, 200, "task_list");
+  });
 
   route("post", "/ax/v1/tasks/:id/claim", "tasks:write", async (req, res) => {
     const claimed = await claimTask({ query: repository.query, taskId: req.params.id, owner: taskOwner(req), now });

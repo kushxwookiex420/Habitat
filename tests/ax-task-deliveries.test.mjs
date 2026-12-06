@@ -5,7 +5,7 @@ import { readFileSync } from "node:fs";
 import { createHmac } from "node:crypto";
 import {
   authorizeGithubEvent, claimTask, completeTask, intakeGithubEvent, recordProgress,
-  sweepExpiredLeases, verifyGithubSignature, readTask, githubIntakeConfig, TASK_MIGRATION, DIRECTIVE_MARKER
+  sweepExpiredLeases, verifyGithubSignature, readTask, githubIntakeConfig, claimNextTask, listTasks, renewLease, TASK_MIGRATION, DIRECTIVE_MARKER
 } from "../ax-task-deliveries.mjs";
 
 function db() {
@@ -179,4 +179,79 @@ test("staging intake configuration fails closed when any value is missing or mal
   assert.equal(githubIntakeConfig({ ...good, HABITAT_GITHUB_ACTOR_IDS: "kushxwookiex420" }).code, "intake_actor_ids_invalid");
   assert.equal(githubIntakeConfig({ ...good, HABITAT_GITHUB_ISSUES: "latest" }).code, "intake_issue_numbers_invalid");
   assert.equal(githubIntakeConfig({}).ok, false);
+});
+
+async function queuedTask(query, key = nextDelivery()) {
+  const task = await intakeGithubEvent({ query, event: "issue_comment", deliveryId: key, payload: payload(), ...ALLOW });
+  return task.taskId;
+}
+
+test("an expired lease cannot progress, renew or complete, and a null expiry fails closed", async () => {
+  const { query, database } = db();
+  const taskId = await queuedTask(query);
+  const at = Date.parse("2026-12-06T00:00:00Z");
+  await claimTask({ query, taskId, owner: "worker-a", leaseMs: 1000, now: () => at });
+  const later = at + 10_000;
+  assert.equal((await recordProgress({ query, taskId, owner: "worker-a", note: "late", now: () => new Date(later).toISOString() })).code, "task_not_running");
+  assert.equal((await renewLease({ query, taskId, owner: "worker-a", now: () => later })).code, "lease_not_held");
+  assert.equal((await completeTask({ query, taskId, owner: "worker-a", state: "completed", evidence: "late", now: () => new Date(later).toISOString() })).code, "task_not_completable");
+  database.prepare("UPDATE habitat_ax_task_deliveries SET lease_expires_at = NULL WHERE delivery_id = ?").run(taskId);
+  assert.equal((await recordProgress({ query, taskId, owner: "worker-a", note: "null" })).ok, false, "a null expiry is not a lease");
+  assert.equal((await renewLease({ query, taskId, owner: "worker-a" })).ok, false);
+  assert.equal((await completeTask({ query, taskId, owner: "worker-a", state: "completed" })).ok, false);
+});
+
+test("a live lease can be renewed and the original owner keeps writing", async () => {
+  const { query } = db();
+  const taskId = await queuedTask(query);
+  const at = Date.parse("2026-12-06T00:00:00Z");
+  await claimTask({ query, taskId, owner: "worker-a", leaseMs: 1000, now: () => at });
+  const renewed = await renewLease({ query, taskId, owner: "worker-a", leaseMs: 60_000, now: () => at + 500 });
+  assert.equal(renewed.ok, true);
+  const written = await recordProgress({ query, taskId, owner: "worker-a", note: "still mine", now: () => new Date(at + 2000).toISOString() });
+  assert.equal(written.ok, true, "the renewed lease is still valid past the original expiry");
+  assert.equal((await completeTask({ query, taskId, owner: "worker-b", state: "completed", now: () => new Date(at + 2000).toISOString() })).ok, false, "another owner cannot complete it");
+});
+
+test("claim-next takes the oldest queued task and never hands it to two workers", async () => {
+  const { query } = db();
+  const first = await queuedTask(query, "delivery-a");
+  const second = await queuedTask(query, "delivery-b");
+  const claimed = await claimNextTask({ query, owner: "worker-a" });
+  assert.equal(claimed.ok, true);
+  assert.equal(claimed.taskId, first, "oldest queued task wins");
+  const next = await claimNextTask({ query, owner: "worker-b" });
+  assert.equal(next.taskId, second);
+  const none = await claimNextTask({ query, owner: "worker-c" });
+  assert.equal(none.code, "no_claimable_task");
+});
+
+test("a blocked task is not silently handed out by claim-next", async () => {
+  const { query } = db();
+  const taskId = await queuedTask(query);
+  await claimTask({ query, taskId, owner: "worker-a" });
+  await recordProgress({ query, taskId, owner: "worker-a", state: "blocked", note: "needs approval" });
+  assert.equal((await claimNextTask({ query, owner: "worker-b" })).code, "no_claimable_task");
+  const explicit = await claimTask({ query, taskId, owner: "worker-b" });
+  assert.equal(explicit.ok, true, "an explicit claim by id resumes blocked work");
+});
+
+test("task listing filters by state and paginates within bounds", async () => {
+  const { query } = db();
+  await queuedTask(query, "delivery-l1");
+  const running = await queuedTask(query, "delivery-l2");
+  await claimTask({ query, taskId: running, owner: "worker-a" });
+  const queuedList = await listTasks({ query, state: "queued" });
+  assert.equal(queuedList.ok, true);
+  assert.equal(queuedList.tasks.length, 1);
+  assert.equal(queuedList.tasks[0].state, "queued");
+  const runningList = await listTasks({ query, state: "running" });
+  assert.equal(runningList.tasks.length, 1);
+  assert.equal((await listTasks({ query, state: "nonsense" })).code, "task_state_invalid");
+  const page = await listTasks({ query, limit: 1, offset: 1 });
+  assert.equal(page.limit, 1);
+  assert.equal(page.tasks.length, 1);
+  assert.equal((await listTasks({ query, limit: 9999 })).limit, 100, "the limit is bounded");
+  const all = await listTasks({ query });
+  assert.equal(all.tasks.length, 2);
 });

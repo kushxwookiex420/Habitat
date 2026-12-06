@@ -120,8 +120,8 @@ export async function claimTask({
   const updated = await query(
     "UPDATE habitat_ax_task_deliveries SET state = 'running', lease_owner = ?, lease_expires_at = ?, " +
     "attempts = attempts + 1, updated_at = ? " +
-    "WHERE delivery_id = ? AND state IN ('queued', 'acknowledged', 'blocked') " +
-    "AND (lease_expires_at IS NULL OR lease_expires_at <= ?) RETURNING delivery_id, attempts",
+    "WHERE delivery_id = ? AND (state = 'blocked' OR (state IN ('queued', 'acknowledged') " +
+    "AND (lease_expires_at IS NULL OR lease_expires_at <= ?))) RETURNING delivery_id, attempts",
     [String(owner), lease, iso, String(taskId), iso]
   );
   if (!Array.isArray(updated) || updated.length !== 1) {
@@ -139,7 +139,7 @@ export async function recordProgress({ query, taskId, owner, state = "running", 
   const updated = await query(
     "UPDATE habitat_ax_task_deliveries SET state = ?, last_error = ?, mission_id = COALESCE(?, mission_id), updated_at = ? " +
     "WHERE delivery_id = ? AND lease_owner = ? AND state IN ('running', 'blocked') " +
-    "AND (lease_expires_at IS NULL OR lease_expires_at > ?) RETURNING delivery_id",
+    "AND lease_expires_at > ? RETURNING delivery_id",
     [state, note ? String(note).slice(0, 500) : null, missionId || null, now(), String(taskId), String(owner), now()]
   );
   if (!Array.isArray(updated) || updated.length !== 1) return { ok: false, code: "task_not_running" };
@@ -158,7 +158,7 @@ export async function completeTask({
   const updated = await query(
     "UPDATE habitat_ax_task_deliveries SET state = ?, last_error = ?, mission_id = COALESCE(?, mission_id), " +
     "lease_expires_at = NULL, updated_at = ? WHERE delivery_id = ? AND lease_owner = ? AND state = 'running' " +
-    "AND (lease_expires_at IS NULL OR lease_expires_at > ?) RETURNING delivery_id",
+    "AND lease_expires_at > ? RETURNING delivery_id",
     [state, evidence ? String(evidence).slice(0, 500) : null, missionId || null, now(), String(taskId), String(owner), now()]
   );
   if (!Array.isArray(updated) || updated.length !== 1) {
@@ -241,9 +241,51 @@ export async function renewLease({ query, taskId, owner, leaseMs = 120000, now =
   const updated = await query(
     "UPDATE habitat_ax_task_deliveries SET lease_expires_at = ?, updated_at = ? " +
     "WHERE delivery_id = ? AND lease_owner = ? AND state = 'running' " +
-    "AND (lease_expires_at IS NULL OR lease_expires_at > ?) RETURNING delivery_id",
+    "AND lease_expires_at > ? RETURNING delivery_id",
     [lease, iso, String(taskId), String(owner), iso]
   );
   if (!Array.isArray(updated) || updated.length !== 1) return { ok: false, code: "lease_not_held" };
   return { ok: true, taskId: String(taskId), leaseExpiresAt: lease };
+}
+
+/**
+ * Claim the oldest queued task for this worker. The selection and the transition happen in one
+ * statement, so two workers racing here cannot both receive the same task. Blocked tasks are not
+ * eligible: an owner-blocked task resumes only through an explicit claim by its id.
+ */
+export async function claimNextTask({ query, owner, leaseMs = 120000, now = () => Date.now() } = {}) {
+  if (!owner) return { ok: false, code: "claim_arguments_required" };
+  const at = Number(now());
+  const iso = new Date(at).toISOString();
+  const lease = new Date(at + leaseMs).toISOString();
+  const updated = await query(
+    "UPDATE habitat_ax_task_deliveries SET state = 'running', lease_owner = ?, lease_expires_at = ?, " +
+    "attempts = attempts + 1, updated_at = ? WHERE delivery_id = (" +
+    "SELECT delivery_id FROM habitat_ax_task_deliveries WHERE state = 'queued' " +
+    "ORDER BY rowid LIMIT 1) AND state = 'queued' RETURNING delivery_id, attempts",
+    [String(owner), lease, iso]
+  );
+  if (!Array.isArray(updated) || updated.length !== 1) return { ok: false, code: "no_claimable_task" };
+  return { ok: true, taskId: updated[0].delivery_id, state: "running", attempts: Number(updated[0].attempts || 1), leaseExpiresAt: lease };
+}
+
+/** Bounded, filtered listing for worker and cockpit discovery. */
+export async function listTasks({ query, state = null, limit = 20, offset = 0 } = {}) {
+  const size = Math.min(100, Math.max(1, Number(limit) || 20));
+  const skip = Math.max(0, Number(offset) || 0);
+  if (state !== null && state !== undefined && !TASK_STATES.includes(String(state))) {
+    return { ok: false, code: "task_state_invalid" };
+  }
+  const rows = state
+    ? await query(
+      "SELECT delivery_id, state, attempts, lease_owner, lease_expires_at, issue_number, kind, created_at, updated_at " +
+      "FROM habitat_ax_task_deliveries WHERE state = ? ORDER BY created_at DESC LIMIT ? OFFSET ?",
+      [String(state), size, skip]
+    )
+    : await query(
+      "SELECT delivery_id, state, attempts, lease_owner, lease_expires_at, issue_number, kind, created_at, updated_at " +
+      "FROM habitat_ax_task_deliveries ORDER BY created_at DESC LIMIT ? OFFSET ?",
+      [size, skip]
+    );
+  return { ok: true, tasks: rows || [], limit: size, offset: skip };
 }
