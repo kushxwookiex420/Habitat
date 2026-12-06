@@ -17,10 +17,32 @@ const env = () => ({
   PRODUCTION_D1_DATABASE_ID: PRODUCTION
 });
 
-function d1Sim({ bookmarkStatus = 200, tables = P1_TABLES, indexes = [] } = {}) {
+// Objects created by migrations 0022 and 0023, mirrored from those files so the simulator
+// matches the applied staging schema that a scoped 0024 run depends on.
+const CHAIN_TABLES = [
+  "habitat_ax_opportunities", "habitat_ax_opportunity_events",
+  "habitat_ax_work_orders", "habitat_ax_work_order_events",
+  "habitat_ax_chatgpt_submissions", "habitat_ax_task_deliveries"
+];
+const CHAIN_INDEXES = [
+  "habitat_ax_opportunities_status", "habitat_ax_opportunities_kind",
+  "habitat_ax_opportunity_events_opportunity",
+  "habitat_ax_work_orders_status", "habitat_ax_work_orders_worker",
+  "habitat_ax_work_order_events_order",
+  "habitat_ax_chatgpt_submissions_mission", "habitat_ax_task_deliveries_due", "habitat_ax_task_deliveries_mission"
+];
+
+function d1Sim({
+  bookmarkStatus = 200,
+  omit = [],
+  tables = [...P1_TABLES, ...CHAIN_TABLES, ...EXPECTED_TABLES.filter((name) => name !== "habitat_ax_chatgpt_submissions")],
+  indexes = [...CHAIN_INDEXES, ...EXPECTED_INDEXES.filter((name) => name !== "habitat_ax_chatgpt_submissions_mission")]
+} = {}) {
   const objects = new Set([
-    ...tables.map((name) => "table:" + name),
-    ...indexes.map((name) => "index:" + name),
+    ...CHAIN_TABLES.filter((name) => !omit.includes(name)).map((name) => "table:" + name),
+    ...CHAIN_INDEXES.filter((name) => !omit.includes(name)).map((name) => "index:" + name),
+    ...tables.filter((name) => !omit.includes(name)).map((name) => "table:" + name),
+    ...indexes.filter((name) => !omit.includes(name)).map((name) => "index:" + name),
     "table:habitat_ax_capabilities"
   ]);
   const calls = [];
@@ -63,20 +85,54 @@ test("migration refuses before any request when the target is production", async
   assert.equal(sim.calls.length, 0);
 });
 
-test("no bookmark means no migration and no write", async () => {
+test("migration refuses a production id even when UUID casing differs", async () => {
+  const sim = d1Sim();
+  const report = await runStagingMigration({
+    env: { ...env(), STAGING_D1_DATABASE_ID: PRODUCTION.toUpperCase() },
+    fetchImpl: sim.fetchImpl
+  });
+  assert.equal(report.code, "staging_is_production");
+  assert.equal(sim.calls.length, 0);
+});
+
+test("missing 0024 prerequisites abort after read-only inspection and before bookmark or DDL", async () => {
+  const sim = d1Sim({
+    tables: [...P1_TABLES, ...CHAIN_TABLES, ...EXPECTED_TABLES.filter((name) => name !== "habitat_ax_chatgpt_submissions" && name !== "habitat_ax_missions")],
+    indexes: EXPECTED_INDEXES.filter((name) => name !== "habitat_ax_chatgpt_submissions_mission" && name !== "habitat_ax_gateway_clients_token")
+  });
+  const before = [...sim.objects].sort();
+  const report = await runStagingMigration({ env: env(), fetchImpl: sim.fetchImpl });
+  assert.equal(report.ok, false);
+  assert.equal(report.code, "preflight_schema_incomplete");
+  assert.deepEqual(report.missing.tables, ["habitat_ax_missions"]);
+  assert.deepEqual(report.missing.indexes, ["habitat_ax_gateway_clients_token"]);
+  assert.equal(report.writesAttempted, false);
+  assert.equal(sim.calls.length, 1, "only the read-only schema inspection runs");
+  assert.match(sim.calls[0].sql, /^SELECT/);
+  assert.deepEqual([...sim.objects].sort(), before, "the database object set remains unchanged");
+  assert.equal(sim.calls.some((call) => call.method === "GET"), false, "no bookmark request follows a failed preflight");
+  assert.equal(sim.calls.some((call) => /CREATE (TABLE|INDEX)/i.test(call.sql || "")), false, "no migration DDL is sent");
+});
+
+test("unavailable timestamp restore point means no migration and no write", async () => {
   const sim = d1Sim({ bookmarkStatus: 500 });
   const report = await runStagingMigration({ env: env(), fetchImpl: sim.fetchImpl });
   assert.equal(report.ok, false);
   assert.equal(report.code, "backup_unavailable");
-  assert.equal(sim.calls.length, 1, "only the failed bookmark read");
-  assert.equal(sim.calls.some((call) => call.method === "POST"), false);
+  assert.equal(sim.calls.length, 2, "one read-only schema query and the failed bookmark read");
+  assert.match(sim.calls[0].sql, /^SELECT/);
+  assert.equal(sim.calls.some((call) => call.method === "POST" && /CREATE (TABLE|INDEX)/i.test(call.sql || "")), false);
 });
 
-test("a stored bookmark is returned and only 0010-0016 are applied", async () => {
+test("a timestamp restore point is verified and all numbered migrations are applied", async () => {
   const sim = d1Sim();
   const report = await runStagingMigration({ env: env(), fetchImpl: sim.fetchImpl, rootDir: process.cwd() });
   assert.equal(report.ok, true, JSON.stringify(report));
-  assert.equal(report.backup.bookmark, BOOKMARK);
+  assert.match(report.recovery.timestamp, /^\d{4}-\d{2}-\d{2}T/);
+  assert.ok(report.recovery.restore.includes(encodeURIComponent(report.recovery.timestamp)));
+  const restorePointRead = sim.calls.find((call) => call.method === "GET");
+  assert.ok(restorePointRead.url.includes("timestamp=" + encodeURIComponent(report.recovery.timestamp)));
+  assert.equal(JSON.stringify(report).includes(BOOKMARK), false, "bookmark values are never persisted in workflow evidence");
   assert.deepEqual(report.applied, migrationFiles(process.cwd()).filter((name) => Number(name.slice(0, 4)) >= Number(FROM_MIGRATION)));
   assert.ok(report.applied.every((name) => Number(name.slice(0, 4)) >= 10));
   assert.deepEqual(report.missingTables, []);
@@ -90,21 +146,38 @@ test("a stored bookmark is returned and only 0010-0016 are applied", async () =>
 
 test("an explicit scope applies only the authorised files", async () => {
   // A real staging database already carries 0010-0019, so the readiness list can still be enforced.
-  const sim = d1Sim({ tables: [...P1_TABLES, ...EXPECTED_TABLES], indexes: EXPECTED_INDEXES });
+  const sim = d1Sim({ tables: [...P1_TABLES, ...CHAIN_TABLES, ...EXPECTED_TABLES], indexes: EXPECTED_INDEXES });
   const report = await runStagingMigration({
     env: {
       ...env(),
       STAGING_MIGRATE_FROM: "0020",
-      STAGING_MIGRATE_EXPECT: "0020_ax_browser.sql,0021_ax_cockpit.sql,0022_ax_opportunities.sql,0023_ax_work_orders.sql"
+      STAGING_MIGRATE_EXPECT: "0020_ax_browser.sql,0021_ax_cockpit.sql,0022_ax_opportunities.sql,0023_ax_work_orders.sql,0024_chatgpt_submissions.sql,0025_ax_task_deliveries.sql"
     },
     fetchImpl: sim.fetchImpl,
     rootDir: process.cwd()
   });
   assert.equal(report.ok, true, JSON.stringify(report));
   assert.equal(report.fromMigration, "0020");
-  assert.deepEqual(report.applied, ["0020_ax_browser.sql", "0021_ax_cockpit.sql", "0022_ax_opportunities.sql", "0023_ax_work_orders.sql"]);
+  assert.deepEqual(report.applied, ["0020_ax_browser.sql", "0021_ax_cockpit.sql", "0022_ax_opportunities.sql", "0023_ax_work_orders.sql", "0024_chatgpt_submissions.sql", "0025_ax_task_deliveries.sql"]);
   const ddl = sim.calls.filter((call) => call.method === "POST" && /CREATE (TABLE|INDEX)/i.test(call.sql || ""));
-  assert.equal(ddl.length, 4, "one statement batch per scoped migration file, nothing else");
+  assert.equal(ddl.length, 6, "one statement batch per scoped migration file, nothing else");
+  assert.deepEqual(report.missingTables, []);
+  assert.deepEqual(report.missingIndexes, []);
+});
+
+test("an exact 0024-only scope never includes earlier migrations", async () => {
+  const sim = d1Sim({ tables: [...P1_TABLES, ...CHAIN_TABLES, ...EXPECTED_TABLES], indexes: EXPECTED_INDEXES });
+  const report = await runStagingMigration({
+    env: {
+      ...env(),
+      STAGING_MIGRATE_FROM: "0024",
+      STAGING_MIGRATE_EXPECT: "0024_chatgpt_submissions.sql,0025_ax_task_deliveries.sql"
+    },
+    fetchImpl: sim.fetchImpl,
+    rootDir: process.cwd()
+  });
+  assert.equal(report.ok, true, JSON.stringify(report));
+  assert.deepEqual(report.applied, ["0024_chatgpt_submissions.sql", "0025_ax_task_deliveries.sql"]);
   assert.deepEqual(report.missingTables, []);
   assert.deepEqual(report.missingIndexes, []);
 });
@@ -131,11 +204,13 @@ test("a malformed scope prefix is refused", async () => {
 });
 
 test("an incomplete post-migration schema fails verification", async () => {
-  const sim = d1Sim();
+  const sim = d1Sim({ omit: ["habitat_ax_task_deliveries", "habitat_ax_task_deliveries_due", "habitat_ax_task_deliveries_mission"] });
   const original = sim.fetchImpl;
   let posts = 0;
   const fetchImpl = async (url, options = {}) => {
     if ((options.method || "GET") !== "GET") {
+      const sql = JSON.parse(options.body).sql;
+      if (/^SELECT\s/i.test(sql)) return original(url, options);
       posts += 1;
       // Apply nothing, but keep the response shape valid.
       return { ok: true, status: 200, json: async () => ({ success: true, result: [{ results: [] }] }) };
@@ -143,7 +218,73 @@ test("an incomplete post-migration schema fails verification", async () => {
     return original(url, options);
   };
   const report = await runStagingMigration({ env: env(), fetchImpl, rootDir: process.cwd() });
-  assert.ok(posts > 0);
+  assert.ok(posts > 0, "the scoped 0025 objects are allowed to be created by the run");
   assert.equal(report.ok, false);
-  assert.equal(report.code, "p1_tables_missing", "the underlying verifier fails before readiness is claimed");
+  assert.equal(report.code, "readiness_schema_incomplete", "the post-migration readiness check catches the missing schema");
+});
+
+test("a missing 0022/0023 prerequisite aborts before the bookmark and before any DDL", async () => {
+  const sim = d1Sim({ omit: ["habitat_ax_work_orders"] });
+  const inner = sim.fetchImpl;
+  let writes = 0;
+  let bookmarkGets = 0;
+  const fetchImpl = async (url, options = {}) => {
+    if ((options.method || "GET") === "GET") {
+      if (String(url).includes("time_travel/bookmark")) bookmarkGets += 1;
+      return inner(url, options);
+    }
+    const sql = String(JSON.parse(options.body).sql || "");
+    if (!/^\s*SELECT\s/i.test(sql)) writes += 1;
+    return inner(url, options);
+  };
+  const report = await runStagingMigration({
+    env: { ...env(), STAGING_MIGRATE_FROM: "0024", STAGING_MIGRATE_EXPECT: "0024_chatgpt_submissions.sql,0025_ax_task_deliveries.sql" },
+    fetchImpl,
+    rootDir: process.cwd()
+  });
+  assert.equal(report.ok, false);
+  assert.equal(report.code, "preflight_schema_incomplete");
+  assert.ok((report.missing?.tables || []).includes("habitat_ax_work_orders"), "the missing chain object is named");
+  assert.equal(writes, 0, "no DDL or write was sent");
+  assert.equal(bookmarkGets, 0, "no restore point was requested");
+});
+
+async function runScopedWithOmit(omit) {
+  const sim = d1Sim({ omit });
+  const inner = sim.fetchImpl;
+  let writes = 0;
+  let bookmarkGets = 0;
+  const fetchImpl = async (url, options = {}) => {
+    if ((options.method || "GET") === "GET") {
+      if (String(url).includes("time_travel/bookmark")) bookmarkGets += 1;
+      return inner(url, options);
+    }
+    const sql = String(JSON.parse(options.body).sql || "");
+    if (!/^\s*SELECT\s/i.test(sql)) writes += 1;
+    return inner(url, options);
+  };
+  const report = await runStagingMigration({
+    env: { ...env(), STAGING_MIGRATE_FROM: "0024", STAGING_MIGRATE_EXPECT: "0024_chatgpt_submissions.sql,0025_ax_task_deliveries.sql" },
+    fetchImpl,
+    rootDir: process.cwd()
+  });
+  return { report, writes, bookmarkGets };
+}
+
+test("a 0024-only scope is refused when a transitive 0023 opportunity table is missing", async () => {
+  const { report, writes, bookmarkGets } = await runScopedWithOmit(["habitat_ax_opportunities"]);
+  assert.equal(report.ok, false);
+  assert.equal(report.code, "preflight_schema_incomplete");
+  assert.ok((report.missing?.tables || []).includes("habitat_ax_opportunities"), "the transitive 0023 object is named");
+  assert.equal(writes, 0, "no DDL or write was sent");
+  assert.equal(bookmarkGets, 0, "no restore point was requested");
+});
+
+test("a 0024-only scope is refused when a transitive 0022 prerequisite object is missing", async () => {
+  const { report, writes, bookmarkGets } = await runScopedWithOmit(["habitat_ax_control_flags"]);
+  assert.equal(report.ok, false);
+  assert.equal(report.code, "preflight_schema_incomplete");
+  assert.ok((report.missing?.tables || []).includes("habitat_ax_control_flags"), "the 0022 object is named");
+  assert.equal(writes, 0, "no DDL or write was sent");
+  assert.equal(bookmarkGets, 0, "no restore point was requested");
 });

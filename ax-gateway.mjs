@@ -1,5 +1,8 @@
 import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
 import { capabilitiesFingerprint, workforceOwnerStatement } from "./ax-worker-auth.mjs";
+import { validateSubmission, reserveSubmission, attachMission, chatgptOpenApi, CHATGPT_SUBMIT_PATH, CHATGPT_SPEC_PATH } from "./ax-chatgpt-contract.mjs";
+import { admitOnce, admissionKeyFor } from "./ax-admission.mjs";
+import { claimNextTask, claimTask, completeTask, githubIntakeConfig, intakeGithubEvent, listTasks, readTask, recordProgress, renewLease, verifyGithubSignature } from "./ax-task-deliveries.mjs";
 
 /**
  * Authenticated Ax ↔ Habitat gateway.
@@ -44,7 +47,8 @@ export const GATEWAY_SCOPES = Object.freeze([
   "cockpit:operate",
   "pipeline:read",
   "pipeline:write",
-  "pipeline:approve"
+  "pipeline:approve",
+  "tasks:write"
 ]);
 
 export const SCOPE_DESCRIPTIONS = Object.freeze({
@@ -58,6 +62,7 @@ export const SCOPE_DESCRIPTIONS = Object.freeze({
   "recovery:write": "Run bounded mission recovery (never approves or deploys).",
   "events:write": "Acknowledge delivered heartbeat events; cannot submit or approve work.",
   "mcp:events": "Use the MCP Events endpoint: list events, subscribe and unsubscribe.",
+  "tasks:write": "Claim, progress, renew, complete and read durable GitHub task deliveries.",
   "vision:read": "Read the Shared Vision projections: demo screenshots and page snapshots, browser console and network failures, staging health, and (when the owner configures a private data directory) the lead registry and proposals. Read-only.",
   "browser:read": "Read Ax Browser status, sessions, navigation history and stored screenshots.",
   "browser:operate": "Open, navigate, inspect and close Ax Browser sessions. Read-only by default: consequential actions are parked, not executed.",
@@ -201,7 +206,7 @@ export function registerAxGateway(app, {
     return current.count > rateLimit.max;
   }
 
-  async function authenticate(req, res, scope) {
+  async function authenticate(req, res, scope, { nonceRequired = true } = {}) {
     if (!enabled) return { ok: false, response: fail(res, req, 503, "gateway_disabled") };
     if (!repository) return { ok: false, response: fail(res, req, 503, "gateway_not_configured") };
     const header = String(req.headers.authorization || "");
@@ -218,7 +223,7 @@ export function registerAxGateway(app, {
     if (scope && !client.scopes.includes(scope)) return { ok: false, response: fail(res, req, 403, "gateway_scope_required", { required: scope, granted: client.scopes }) };
 
     req.axClient = client;
-    if (String(req.method).toUpperCase() !== "GET") {
+    if (nonceRequired && String(req.method).toUpperCase() !== "GET") {
       const nonce = String(req.headers["x-ax-nonce"] || "").trim();
       const timestamp = Number(req.headers["x-ax-timestamp"]);
       if (!nonce || !/^[A-Za-z0-9_-]{16,128}$/.test(nonce)) return { ok: false, response: fail(res, req, 400, "gateway_nonce_required") };
@@ -230,11 +235,11 @@ export function registerAxGateway(app, {
     return { ok: true, client };
   }
 
-  function route(method, path, scope, handler) {
+  function route(method, path, scope, handler, authOptions = {}) {
     app[method](path, async (req, res) => {
       req.axRequestId = requestId();
       res.setHeader("X-Ax-Request-Id", req.axRequestId);
-      const auth = await authenticate(req, res, scope);
+      const auth = await authenticate(req, res, scope, authOptions);
       if (!auth.ok) return;
       try {
         await handler(req, res, auth.client);
@@ -426,6 +431,196 @@ export function registerAxGateway(app, {
       delivery: { received: true, executed: false, verified: false }
     }, 202, submitted.replay ? "duplicate" : "accepted");
   });
+
+  // GitHub webhook intake is authenticated by the delivery signature, not a bearer token, and it
+  // only ever creates a queued task. The signature is verified over req.rawBody, the exact bytes
+  // the parser received, so no re-serialised body can ever satisfy the check.
+  app.post("/ax/v1/github/events", async (req, res) => {
+    try {
+      const config = githubIntakeConfig(process.env);
+      if (!config.ok) return res.status(503).json({ ok: false, error: config.code });
+      if (typeof req.rawBody !== "string") return res.status(400).json({ ok: false, error: "raw_body_unavailable" });
+      const verified = verifyGithubSignature({ secret: config.secret, body: req.rawBody, signature: req.get("x-hub-signature-256") });
+      if (!verified.ok) return res.status(verified.code === "signature_missing" ? 400 : 401).json({ ok: false, error: verified.code });
+      const deliveryId = String(req.get("x-github-delivery") || "").trim();
+      if (!deliveryId) return res.status(400).json({ ok: false, error: "delivery_id_required" });
+      const accepted = await intakeGithubEvent({
+        query: repository.query,
+        event: req.get("x-github-event"),
+        deliveryId,
+        payload: req.body,
+        allowActorIds: config.actorIds,
+        allowRepo: config.repo,
+        allowIssues: config.issues,
+        now: () => new Date(now()).toISOString(),
+        // Every accepted delivery gets exactly one admission; a missing admissions table is a
+        // deployment state, not a reason to reject an otherwise valid delivery.
+        admit: async ({ taskId, directive, issueNumber }) => {
+          try {
+            return await admitOnce({
+              query: repository.query, agentId: "habitat-worker", taskId,
+              admissionKey: admissionKeyFor({ source: "github", issue: issueNumber, directive })
+            });
+          } catch (error) {
+            if (/no such table/i.test(String(error && error.message))) return { ok: true, admitted: false, unavailable: true };
+            throw error;
+          }
+        }
+      });
+      if (!accepted.ok) return res.status(403).json({ ok: false, error: accepted.code });
+      return res.status(202).json({ ok: true, taskId: accepted.taskId, state: accepted.state, duplicate: accepted.replay === true, ...(accepted.admissionUnavailable ? { admission: "unavailable" } : {}) });
+    } catch (error) {
+      log.error?.("AX_GITHUB_INTAKE_FAILED", String(error?.message || error).slice(0, 160));
+      return res.status(500).json({ ok: false, error: "intake_failed" });
+    }
+  });
+
+  const taskOwner = (req) => String(req.axClient?.id || "");
+
+  route("post", "/ax/v1/tasks/claim-next", "tasks:write", async (req, res) => {
+    const claimed = await claimNextTask({ query: repository.query, owner: taskOwner(req), now });
+    if (!claimed.ok) return fail(res, req, 404, claimed.code || "no_claimable_task");
+    return ok(res, req, claimed, 200, "claimed_next");
+  });
+
+  route("get", "/ax/v1/tasks", "tasks:write", async (req, res) => {
+    const listed = await listTasks({
+      query: repository.query,
+      state: req.query.state || null,
+      limit: req.query.limit,
+      offset: req.query.offset
+    });
+    if (!listed.ok) return fail(res, req, 400, listed.code || "task_list_invalid");
+    return ok(res, req, listed, 200, "task_list");
+  });
+
+  route("post", "/ax/v1/tasks/:id/claim", "tasks:write", async (req, res) => {
+    const claimed = await claimTask({ query: repository.query, taskId: req.params.id, owner: taskOwner(req), now });
+    if (!claimed.ok) return fail(res, req, claimed.code === "task_not_found" ? 404 : 409, claimed.code || "task_not_claimable");
+    return ok(res, req, claimed, 200, "claimed");
+  });
+
+  route("post", "/ax/v1/tasks/:id/progress", "tasks:write", async (req, res) => {
+    const body = req.body || {};
+    const recorded = await recordProgress({
+      query: repository.query,
+      taskId: req.params.id,
+      owner: taskOwner(req),
+      state: body.blocked === true ? "blocked" : "running",
+      note: body.note,
+      missionId: body.missionId,
+      now: () => new Date(now()).toISOString()
+    });
+    if (!recorded.ok) return fail(res, req, 409, recorded.code || "task_not_running");
+    return ok(res, req, recorded, 202, "progress_recorded");
+  });
+
+  route("post", "/ax/v1/tasks/:id/renew", "tasks:write", async (req, res) => {
+    const renewed = await renewLease({ query: repository.query, taskId: req.params.id, owner: taskOwner(req), now });
+    if (!renewed.ok) return fail(res, req, 409, renewed.code || "lease_not_held");
+    return ok(res, req, renewed, 200, "lease_renewed");
+  });
+
+  route("post", "/ax/v1/tasks/:id/complete", "tasks:write", async (req, res) => {
+    const body = req.body || {};
+    const evidence = typeof body.evidence === "string" ? body.evidence : JSON.stringify(body.evidence || {});
+    const completed = await completeTask({
+      query: repository.query,
+      taskId: req.params.id,
+      owner: taskOwner(req),
+      state: body.outcome === "failed" ? "failed" : "completed",
+      evidence,
+      missionId: body.missionId,
+      now: () => new Date(now()).toISOString()
+    });
+    if (!completed.ok) return fail(res, req, 409, completed.code || "task_not_completable");
+    return ok(res, req, completed, 200, "task_completed");
+  });
+
+  route("get", "/ax/v1/tasks/:id", "tasks:write", async (req, res) => {
+    const found = await readTask({ query: repository.query, taskId: req.params.id });
+    if (!found.ok) return fail(res, req, 404, found.code || "task_not_found");
+    return ok(res, req, found, 200, "task_read");
+  });
+
+  // ChatGPT Actions cannot generate the gateway's timestamp/nonce headers. This dedicated
+  // adapter uses the durable body idempotency claim instead; all other POST routes retain nonce checks.
+  route("post", CHATGPT_SUBMIT_PATH, "missions:write", async (req, res, authenticatedClient) => {
+    if (!missionRuntime) return fail(res, req, 503, "missions_not_attached");
+    if (!repository || typeof repository.query !== "function") return fail(res, req, 503, "chatgpt_submission_storage_unavailable");
+
+    const validated = validateSubmission(req.body);
+    if (!validated.ok) return fail(res, req, 400, validated.code);
+
+    const clientId = String(authenticatedClient.id);
+    const { idempotencyKey, payloadHash, spec } = validated;
+    let reservation;
+    try {
+      reservation = await reserveSubmission({
+        query: repository.query,
+        clientId,
+        idempotencyKey,
+        payloadHash,
+        now: () => new Date(now()).toISOString()
+      });
+    } catch {
+      return fail(res, req, 503, "chatgpt_submission_storage_unavailable");
+    }
+    if (!reservation.ok) {
+      const status = reservation.code === "idempotency_conflict" ? 409 : 503;
+      return fail(res, req, status, reservation.code || "chatgpt_submission_unavailable");
+    }
+
+    const missionKey = "chatgpt:" + clientId + ":" + idempotencyKey;
+    let submitted = null;
+    if (reservation.replay && reservation.missionId) {
+      const existing = await missionRuntime.mission(reservation.missionId);
+      if (existing.ok) {
+        submitted = {
+          ok: true,
+          replay: true,
+          missionId: reservation.missionId,
+          mission: existing.mission,
+          approvals: existing.mission?.approvals || []
+        };
+      }
+    }
+    // A null reservation mission id is a recoverable interruption. Intake is deterministic and
+    // insert-if-absent, so concurrent/retried requests converge on the same persisted mission.
+    if (!submitted) {
+      submitted = await missionRuntime.intake(spec, {
+        submittedBy: "gateway:" + clientId,
+        idempotencyKey: missionKey
+      });
+    }
+    if (!submitted?.ok || !submitted.missionId) {
+      return fail(res, req, 503, submitted?.code || "mission_not_accepted");
+    }
+
+    let attached;
+    try {
+      attached = await attachMission({
+        query: repository.query,
+        clientId,
+        idempotencyKey,
+        missionId: submitted.missionId
+      });
+    } catch {
+      return fail(res, req, 503, "chatgpt_submission_storage_unavailable");
+    }
+    if (!attached.ok) return fail(res, req, 503, attached.code || "mission_attachment_failed");
+
+    const canonical = await missionRuntime.mission(submitted.missionId);
+    const mission = canonical.ok ? canonical.mission : submitted.mission;
+    const duplicate = reservation.replay === true || submitted.replay === true;
+    return ok(res, req, {
+      missionId: submitted.missionId,
+      status: mission?.status || "planned",
+      duplicate,
+      approvals: mission?.approvals || submitted.approvals || [],
+      delivery: { received: true, executed: false, verified: false }
+    }, 202, duplicate ? "duplicate" : "accepted");
+  }, { nonceRequired: false });
 
   route("post", "/ax/v1/missions/:id/decision", "missions:approve", async (req, res) => {
     if (!missionRuntime) return fail(res, req, 503, "missions_not_attached");
@@ -1215,6 +1410,12 @@ export function registerAxGateway(app, {
     return ok(res, req, { entries, count: entries.length });
   });
 
+  app.get(CHATGPT_SPEC_PATH, (_req, res) => {
+    if (!enabled) return res.status(503).json({ ok: false, code: "gateway_disabled", requestId: requestId() });
+    res.setHeader("cache-control", "public, max-age=300");
+    return res.json(chatgptOpenApi(OPENAPI));
+  });
+
   app.get("/ax/v1/openapi.json", (_req, res) => {
     // The schema is not secret, but a disabled gateway does not advertise itself either.
     if (!enabled) return res.status(503).json({ ok: false, code: "gateway_disabled", requestId: requestId() });
@@ -1337,6 +1538,14 @@ export const OPENAPI = Object.freeze({
     "/ax/v1/workforce/recovery/queue": { get: { tags: ["workforce"], operationId: "getWorkforceRecoveryQueue", summary: "Expired and abandoned leases with the decision each one needs, plus uncertain attempts", parameters: [{ name: "limit", in: "query", required: false, schema: { type: "integer", minimum: 1, maximum: 200 } }], responses: { 200: jsonResponse("Recovery queue", { ...OK_ENVELOPE, additionalProperties: true }), ...errorResponses({ 401: 1, 429: 1, 503: 1 }) } } },
     "/ax/v1/workforce/reassignments": { get: { tags: ["workforce"], operationId: "listWorkforceReassignments", summary: "Reassignment and recovery decisions: from worker, to worker, reason and decision", parameters: [{ name: "missionId", in: "query", required: false, schema: { type: "string" } }, { name: "limit", in: "query", required: false, schema: { type: "integer", minimum: 1, maximum: 200 } }], responses: { 200: jsonResponse("Reassignments", { ...OK_ENVELOPE, additionalProperties: true }), ...errorResponses({ 401: 1, 429: 1, 503: 1 }) } } },
     "/ax/v1/cockpit": { get: { tags: ["cockpit"], operationId: "getCockpit", summary: "One read of AI provider readiness, supervision state and recent work sessions", responses: { 200: jsonResponse("Cockpit", { ...OK_ENVELOPE, additionalProperties: true }), ...errorResponses({ 401: 1, 403: 1, 429: 1, 503: 1 }) } } },
+    "/ax/v1/github/events": { post: { tags: ["tasks"], operationId: "ingestGithubEvent", security: [], summary: "Accept a signed GitHub directive as one queued task", description: "Authenticated by X-Hub-Signature-256 over the exact request bytes; authorization comes only from the configured numeric actor id, repository and issue allowlists. Creates at most one task per X-GitHub-Delivery.", parameters: [{ name: "x-hub-signature-256", in: "header", required: true, schema: { type: "string" } }, { name: "x-github-delivery", in: "header", required: true, schema: { type: "string" } }, { name: "x-github-event", in: "header", required: true, schema: { type: "string" } }], requestBody: { required: true, content: { "application/json": { schema: { type: "object", additionalProperties: true } } } }, responses: { 202: jsonResponse("Queued or replayed", { ...OK_ENVELOPE, additionalProperties: true }), 400: jsonResponse("Missing signature, delivery id or raw body"), 401: jsonResponse("Signature invalid"), 403: jsonResponse("Actor, repository, issue or directive marker not allowed"), 503: jsonResponse("Intake not configured") } } },
+    "/ax/v1/tasks": { get: { tags: ["tasks"], operationId: "listTasks", summary: "List task deliveries with state filtering and pagination", parameters: [{ $ref: "#/components/parameters/nonce" }, { name: "state", in: "query", schema: { type: "string", enum: ["queued", "acknowledged", "running", "blocked", "completed", "failed", "timed_out"] } }, { name: "limit", in: "query", schema: { type: "integer", minimum: 1, maximum: 100 } }, { name: "offset", in: "query", schema: { type: "integer", minimum: 0 } }], responses: { 200: jsonResponse("Tasks", { ...OK_ENVELOPE, additionalProperties: true }), 400: jsonResponse("Unknown state"), 401: jsonResponse("Unauthenticated"), 403: jsonResponse("Missing tasks:write") } } },
+    "/ax/v1/tasks/claim-next": { post: { tags: ["tasks"], operationId: "claimNextTask", summary: "Atomically claim the oldest queued task", parameters: [{ $ref: "#/components/parameters/nonce" }, { $ref: "#/components/parameters/timestamp" }], responses: { 200: jsonResponse("Claimed", { ...OK_ENVELOPE, additionalProperties: true }), 401: jsonResponse("Unauthenticated"), 403: jsonResponse("Missing tasks:write"), 404: jsonResponse("No claimable task") } } },
+    "/ax/v1/tasks/{id}": { get: { tags: ["tasks"], operationId: "readTask", summary: "Read one task delivery", parameters: [{ $ref: "#/components/parameters/nonce" }, { name: "id", in: "path", required: true, schema: { type: "string" } }], responses: { 200: jsonResponse("Task", { ...OK_ENVELOPE, additionalProperties: true }), 401: jsonResponse("Unauthenticated"), 403: jsonResponse("Missing tasks:write"), 404: jsonResponse("Unknown task") } } },
+    "/ax/v1/tasks/{id}/claim": { post: { tags: ["tasks"], operationId: "claimTask", summary: "Claim a specific task; blocked tasks resume here", parameters: [{ $ref: "#/components/parameters/nonce" }, { $ref: "#/components/parameters/timestamp" }, { name: "id", in: "path", required: true, schema: { type: "string" } }], responses: { 200: jsonResponse("Claimed", { ...OK_ENVELOPE, additionalProperties: true }), 401: jsonResponse("Unauthenticated"), 403: jsonResponse("Missing tasks:write"), 404: jsonResponse("Unknown task"), 409: jsonResponse("Held by a live lease") } } },
+    "/ax/v1/tasks/{id}/progress": { post: { tags: ["tasks"], operationId: "recordTaskProgress", summary: "Record progress or park the task as blocked", parameters: [{ $ref: "#/components/parameters/nonce" }, { $ref: "#/components/parameters/timestamp" }, { name: "id", in: "path", required: true, schema: { type: "string" } }], requestBody: { required: false, content: { "application/json": { schema: { type: "object", properties: { note: { type: "string" }, blocked: { type: "boolean" }, missionId: { type: "string" } } } } } }, responses: { 202: jsonResponse("Progress recorded"), 401: jsonResponse("Unauthenticated"), 403: jsonResponse("Missing tasks:write"), 409: jsonResponse("Lease not held or expired") } } },
+    "/ax/v1/tasks/{id}/renew": { post: { tags: ["tasks"], operationId: "renewTaskLease", summary: "Extend a live lease", parameters: [{ $ref: "#/components/parameters/nonce" }, { $ref: "#/components/parameters/timestamp" }, { name: "id", in: "path", required: true, schema: { type: "string" } }], responses: { 200: jsonResponse("Renewed", { ...OK_ENVELOPE, additionalProperties: true }), 401: jsonResponse("Unauthenticated"), 403: jsonResponse("Missing tasks:write"), 409: jsonResponse("Lease expired or held by another worker") } } },
+    "/ax/v1/tasks/{id}/complete": { post: { tags: ["tasks"], operationId: "completeTask", summary: "Complete or fail a task with structured evidence", description: "Terminal and one-way; requires a live lease held by the authenticated worker.", parameters: [{ $ref: "#/components/parameters/nonce" }, { $ref: "#/components/parameters/timestamp" }, { name: "id", in: "path", required: true, schema: { type: "string" } }], requestBody: { required: false, content: { "application/json": { schema: { type: "object", properties: { outcome: { type: "string", enum: ["completed", "failed"] }, evidence: { type: "object" }, missionId: { type: "string" } } } } } }, responses: { 200: jsonResponse("Terminal state recorded"), 401: jsonResponse("Unauthenticated"), 403: jsonResponse("Missing tasks:write"), 409: jsonResponse("Not running under this worker") } } },
     "/ax/v1/consult": { post: { tags: ["cockpit"], operationId: "submitConsultation", summary: "Ask the configured reasoning provider for a review; 202 means stored and queued, not answered", parameters: [{ $ref: "#/components/parameters/nonce" }, { $ref: "#/components/parameters/timestamp" }], requestBody: { required: true, content: { "application/json": { schema: { type: "object", required: ["kind", "prompt"], properties: { kind: { type: "string", enum: ["architecture_review", "code_review", "debugging", "research", "analysis", "task_request", "recommendation"] }, prompt: { type: "string", maxLength: 8000 }, origin: { type: "string", enum: ["ax", "nexus", "chatgpt", "supervisor", "owner"] }, depth: { type: "integer", minimum: 0, maximum: 2, description: "Recursion guard: a consultation at the maximum depth cannot ask for another one." }, lineage: { type: "array", items: { type: "string" } }, context: { type: "object" } } } } } }, responses: { 202: jsonResponse("Queued", { ...OK_ENVELOPE, additionalProperties: true }), ...errorResponses({ 400: 1, 401: 1, 403: 1, 409: 1, 423: 1, 429: 1, 503: 1 }) } } },
     "/ax/v1/consults": { get: { tags: ["cockpit"], operationId: "listConsultations", summary: "Stored consultations with status, provider and timestamps", parameters: [{ name: "status", in: "query", required: false, schema: { type: "string" } }, { name: "limit", in: "query", required: false, schema: { type: "integer", minimum: 1, maximum: 100 } }], responses: { 200: jsonResponse("Consultations", { ...OK_ENVELOPE, additionalProperties: true }), ...errorResponses({ 401: 1, 403: 1, 429: 1, 503: 1 }) } } },
     "/ax/v1/consults/{id}": { get: { tags: ["cockpit"], operationId: "getConsultation", summary: "One consultation and its stored answer", parameters: [{ name: "id", in: "path", required: true, schema: { type: "string" } }], responses: { 200: jsonResponse("Consultation", { ...OK_ENVELOPE, additionalProperties: true }), ...errorResponses({ 401: 1, 403: 1, 404: 1, 429: 1, 503: 1 }) } } },

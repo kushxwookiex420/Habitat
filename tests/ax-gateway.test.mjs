@@ -13,6 +13,7 @@ import { approvalSigningFields } from "../ax-mission-policy.mjs";
 import { issueClientToken, registerAxGateway } from "../ax-gateway.mjs";
 import { createHeartbeatRepository } from "../d1-heartbeat-repository.mjs";
 import { createHeartbeatMonitor } from "../ax-heartbeat.mjs";
+import { validateSubmission, reserveSubmission } from "../ax-chatgpt-contract.mjs";
 
 const quiet = { log() {}, warn() {}, error() {} };
 const NOW = Date.parse("2026-11-24T18:00:00.000Z");
@@ -22,7 +23,7 @@ const SECRET = "owner-attestation-test-secret-0123456789";
 function queryFrom(db) {
   return async (sql, params = []) => {
     const statement = db.prepare(sql);
-    if (/^\s*select/i.test(sql)) return statement.all(...params);
+    if (/^\s*select/i.test(sql) || /\breturning\b/i.test(sql)) return statement.all(...params);
     return [{ changes: Number(statement.run(...params).changes || 0) }];
   };
 }
@@ -53,6 +54,8 @@ async function harness({ gatewayEnabled = true, rateLimit = { windowMs: 60_000, 
 
   const gatewayRepo = createGatewayRepository({ query, now });
   await gatewayRepo.initialize();
+  await query("CREATE TABLE IF NOT EXISTS habitat_ax_chatgpt_submissions (client_id TEXT NOT NULL, idempotency_key TEXT NOT NULL, payload_hash TEXT NOT NULL, mission_id TEXT, created_at TEXT NOT NULL, PRIMARY KEY (client_id, idempotency_key))");
+  await query("CREATE INDEX IF NOT EXISTS habitat_ax_chatgpt_submissions_mission ON habitat_ax_chatgpt_submissions (mission_id)");
   const ownerVerifier = createOwnerAttestation({ secret: SECRET, now: () => NOW });
   const heartbeatRepository = createHeartbeatRepository({ query, now });
   await heartbeatRepository.initialize();
@@ -77,7 +80,7 @@ async function harness({ gatewayEnabled = true, rateLimit = { windowMs: 60_000, 
   await missionRuntime.initialize();
 
   const app = express();
-  app.use(express.json({ limit: "64kb" }));
+  app.use(express.json({ limit: "64kb", verify: (req, _res, buffer) => { req.rawBody = buffer.toString("utf8"); } }));
   registerAxGateway(app, {
     enabled: gatewayEnabled,
     repository: gatewayRepo,
@@ -522,5 +525,330 @@ test("gateway: an approval releases only the action it was signed for, and tampe
   } finally {
     h.server.close();
     h.db.close();
+  }
+});
+
+
+function chatgptSubmission(key = "mission020_key_0001", objective = "Complete a verified Habitat milestone") {
+  return {
+    idempotencyKey: key,
+    spec: { objective, acceptanceCriteria: ["The mission is persisted and can be read back."] }
+  };
+}
+
+async function postChatgpt(h, token, body) {
+  return fetch(h.base + "/ax/v1/chatgpt/missions", {
+    method: "POST",
+    headers: { authorization: "Bearer " + token, "content-type": "application/json" },
+    body: JSON.stringify(body)
+  });
+}
+
+test("ChatGPT route accepts without nonce, replays the original mission and rejects changed payloads", async () => {
+  const h = await harness();
+  try {
+    const issued = await client(h);
+    const body = chatgptSubmission();
+    const firstResponse = await postChatgpt(h, issued.token, body);
+    assert.equal(firstResponse.status, 202);
+    const first = await firstResponse.json();
+    assert.equal(first.duplicate, false);
+    const before = await h.missionRuntime.mission(first.missionId);
+    assert.equal(before.ok, true);
+
+    const replayResponse = await postChatgpt(h, issued.token, body);
+    assert.equal(replayResponse.status, 202);
+    const replay = await replayResponse.json();
+    assert.equal(replay.duplicate, true);
+    assert.equal(replay.missionId, first.missionId);
+    const after = await h.missionRuntime.mission(first.missionId);
+    assert.deepEqual(after.mission, before.mission);
+
+    const conflictResponse = await postChatgpt(h, issued.token, chatgptSubmission(body.idempotencyKey, "A materially different mission objective"));
+    assert.equal(conflictResponse.status, 409);
+    assert.equal((await conflictResponse.json()).code, "idempotency_conflict");
+
+    const audit = await h.gatewayRepo.listAudit({ limit: 20 });
+    assert.ok(audit.some(entry => entry.clientId === issued.clientId && entry.path === "/ax/v1/chatgpt/missions" && entry.status === 202));
+  } finally {
+    h.server.close();
+    h.db.close();
+  }
+});
+
+test("ChatGPT route still requires authentication and missions:write", async () => {
+  const h = await harness();
+  try {
+    assert.equal((await postChatgpt(h, "", chatgptSubmission())).status, 401);
+    const readOnly = await client(h, ["status:read"]);
+    const refused = await postChatgpt(h, readOnly.token, chatgptSubmission("mission020_readonly_01"));
+    assert.equal(refused.status, 403);
+    assert.equal((await refused.json()).code, "gateway_scope_required");
+  } finally {
+    h.server.close();
+    h.db.close();
+  }
+});
+
+test("concurrent ChatGPT submissions converge and client identities remain isolated", async () => {
+  const h = await harness();
+  try {
+    const firstClient = await client(h);
+    const secondClient = await client(h);
+    const body = chatgptSubmission("mission020_concurrent_01");
+    // A caller-supplied identity must never select the reservation owner.
+    body.clientId = secondClient.clientId;
+    const responses = await Promise.all(Array.from({ length: 8 }, () => postChatgpt(h, firstClient.token, body)));
+    assert.ok(responses.every(response => response.status === 202));
+    const results = await Promise.all(responses.map(response => response.json()));
+    assert.equal(new Set(results.map(result => result.missionId)).size, 1);
+    const ownerRows = await h.query(
+      "SELECT client_id FROM habitat_ax_chatgpt_submissions WHERE idempotency_key = ?",
+      [body.idempotencyKey]
+    );
+    assert.equal(ownerRows[0].client_id, firstClient.clientId, "authenticated identity owns the reservation, not the body field");
+
+    const isolatedResponse = await postChatgpt(h, secondClient.token, body);
+    assert.equal(isolatedResponse.status, 202);
+    const isolated = await isolatedResponse.json();
+    assert.notEqual(isolated.missionId, results[0].missionId);
+  } finally {
+    h.server.close();
+    h.db.close();
+  }
+});
+
+test("ChatGPT route resumes after mission creation but before reservation attachment", async () => {
+  const h = await harness();
+  try {
+    const issued = await client(h);
+    const body = chatgptSubmission("mission020_recovery_01");
+    const validated = validateSubmission(body);
+    assert.equal(validated.ok, true);
+    const reservation = await reserveSubmission({
+      query: h.query,
+      clientId: issued.clientId,
+      idempotencyKey: validated.idempotencyKey,
+      payloadHash: validated.payloadHash,
+      now: () => new Date(NOW).toISOString()
+    });
+    assert.equal(reservation.ok, true);
+    assert.equal(reservation.missionId, null);
+
+    const createdBeforeInterruption = await h.missionRuntime.intake(validated.spec, {
+      submittedBy: "gateway:" + issued.clientId,
+      idempotencyKey: "chatgpt:" + issued.clientId + ":" + validated.idempotencyKey
+    });
+    assert.equal(createdBeforeInterruption.ok, true);
+    const missionBefore = await h.missionRuntime.mission(createdBeforeInterruption.missionId);
+
+    // Simulate process interruption: the mission exists, but the reservation row still has mission_id=NULL.
+    const response = await postChatgpt(h, issued.token, body);
+    assert.equal(response.status, 202);
+    const resumed = await response.json();
+    assert.equal(resumed.missionId, createdBeforeInterruption.missionId);
+    assert.equal(resumed.duplicate, true);
+    const missionAfter = await h.missionRuntime.mission(resumed.missionId);
+    assert.deepEqual(missionAfter.mission, missionBefore.mission);
+
+    const rows = await h.query(
+      "SELECT mission_id FROM habitat_ax_chatgpt_submissions WHERE client_id = ? AND idempotency_key = ?",
+      [issued.clientId, validated.idempotencyKey]
+    );
+    assert.equal(rows[0].mission_id, createdBeforeInterruption.missionId);
+  } finally {
+    h.server.close();
+    h.db.close();
+  }
+});
+
+test("ChatGPT OpenAPI endpoint exposes only the four approved paths", async () => {
+  const h = await harness();
+  try {
+    const response = await fetch(h.base + "/ax/v1/chatgpt/openapi.json");
+    assert.equal(response.status, 200);
+    const schema = await response.json();
+    assert.equal(Object.keys(schema.paths).length, 4);
+    assert.ok(schema.paths["/ax/v1/chatgpt/missions"]);
+    assert.equal(schema.paths["/ax/v1/browser"], undefined);
+  } finally {
+    h.server.close();
+    h.db.close();
+  }
+});
+
+
+test("ChatGPT route fails closed with 503 when the reservation migration is absent", async () => {
+  const h = await harness();
+  try {
+    const issued = await client(h);
+    await h.query("DROP TABLE habitat_ax_chatgpt_submissions");
+    const response = await postChatgpt(h, issued.token, chatgptSubmission("mission020_schema_missing_01"));
+    assert.equal(response.status, 503);
+    assert.equal((await response.json()).code, "chatgpt_submission_storage_unavailable");
+    const listed = await h.missionRuntime.missions({ limit: 10 });
+    assert.equal(listed.missions.length, 0, "no mission intake occurs without the reservation store");
+  } finally {
+    h.server.close();
+    h.db.close();
+  }
+});
+
+test("github intake verifies the exact bytes and creates exactly one queued task", async () => {
+  const { createHmac } = await import("node:crypto");
+  const { readFileSync } = await import("node:fs");
+  const h = await harness();
+  h.db.exec(readFileSync(new URL("../migrations/0025_ax_task_deliveries.sql", import.meta.url), "utf8"));
+  const WEBHOOK_SECRET = "gateway-intake-test-secret";
+  const saved = {
+    HABITAT_GITHUB_WEBHOOK_SECRET: process.env.HABITAT_GITHUB_WEBHOOK_SECRET,
+    HABITAT_GITHUB_ACTOR_IDS: process.env.HABITAT_GITHUB_ACTOR_IDS,
+    HABITAT_GITHUB_REPO: process.env.HABITAT_GITHUB_REPO,
+    HABITAT_GITHUB_ISSUES: process.env.HABITAT_GITHUB_ISSUES
+  };
+  process.env.HABITAT_GITHUB_WEBHOOK_SECRET = WEBHOOK_SECRET;
+  process.env.HABITAT_GITHUB_ACTOR_IDS = "332042516";
+  process.env.HABITAT_GITHUB_REPO = "kushxwookiex420/Habitat";
+  process.env.HABITAT_GITHUB_ISSUES = "149";
+  try {
+    const payload = {
+      action: "created",
+      repository: { full_name: "kushxwookiex420/Habitat" },
+      sender: { id: 332042516, login: "kushxwookiex420" },
+      issue: { number: 149 },
+      comment: { body: "/habitat-task run the migration guard tests" }
+    };
+    const raw = JSON.stringify(payload);
+    const signature = "sha256=" + createHmac("sha256", WEBHOOK_SECRET).update(raw).digest("hex");
+    const call = (body, sig, delivery) => fetch(h.base + "/ax/v1/github/events", {
+      method: "POST",
+      headers: { "content-type": "application/json", "x-github-event": "issue_comment", "x-github-delivery": delivery, "x-hub-signature-256": sig },
+      body
+    });
+
+    const forged = await call(raw, "sha256=" + "0".repeat(64), "delivery-forged");
+    assert.equal(forged.status, 401, "a forged signature is rejected over the raw bytes");
+
+    const first = await call(raw, signature, "delivery-1");
+    assert.equal(first.status, 202);
+    const accepted = await first.json();
+    assert.equal(accepted.duplicate, false);
+    assert.match(accepted.taskId, /^tsk_/);
+
+    const replay = await call(raw, signature, "delivery-1");
+    assert.equal(replay.status, 202);
+    const replayed = await replay.json();
+    assert.equal(replayed.duplicate, true);
+    assert.equal(replayed.taskId, accepted.taskId, "the same delivery never creates a second task");
+
+    const unauthorized = await call(JSON.stringify({ ...payload, sender: { id: 1, login: "kushxwookiex420" } }),
+      "sha256=" + createHmac("sha256", WEBHOOK_SECRET).update(JSON.stringify({ ...payload, sender: { id: 1, login: "kushxwookiex420" } })).digest("hex"), "delivery-2");
+    assert.equal(unauthorized.status, 403, "authorization uses the numeric id, not the login");
+
+    const issued = await client(h, ["tasks:write"]);
+    const claim = await fetch(h.base + "/ax/v1/tasks/" + accepted.taskId + "/claim", {
+      method: "POST", headers: { authorization: "Bearer " + issued.token, "content-type": "application/json", ...nonce() }, body: "{}"
+    });
+    assert.equal(claim.status, 200);
+    const claimed = await claim.json();
+    assert.equal(claimed.state, "running");
+
+    const status = await fetch(h.base + "/ax/v1/tasks/" + accepted.taskId, {
+      headers: { authorization: "Bearer " + issued.token }
+    });
+    assert.equal(status.status, 200);
+    const read = await status.json();
+    assert.equal(read.task.state, "running");
+    assert.equal(read.task.lease_owner, issued.clientId);
+  } finally {
+    for (const [key, value] of Object.entries(saved)) {
+      if (value === undefined) delete process.env[key]; else process.env[key] = value;
+    }
+    h.server.close();
+  }
+});
+
+test("the OpenAPI contract documents every registered task route", async () => {
+  const { OPENAPI } = await import("../ax-gateway.mjs");
+  const expected = {
+    "/ax/v1/github/events": ["post"],
+    "/ax/v1/tasks": ["get"],
+    "/ax/v1/tasks/claim-next": ["post"],
+    "/ax/v1/tasks/{id}": ["get"],
+    "/ax/v1/tasks/{id}/claim": ["post"],
+    "/ax/v1/tasks/{id}/progress": ["post"],
+    "/ax/v1/tasks/{id}/renew": ["post"],
+    "/ax/v1/tasks/{id}/complete": ["post"]
+  };
+  for (const [path, methods] of Object.entries(expected)) {
+    assert.ok(OPENAPI.paths[path], path + " is documented");
+    for (const method of methods) assert.ok(OPENAPI.paths[path][method], path + " " + method + " is documented");
+  }
+  assert.equal(OPENAPI.paths["/ax/v1/github/events"].post.parameters.length, 3);
+});
+
+test("the GitHub webhook documents signature auth instead of the global bearer", async () => {
+  const { OPENAPI } = await import("../ax-gateway.mjs");
+  assert.deepEqual(OPENAPI.paths["/ax/v1/github/events"].post.security, [], "the intake route has no bearer requirement");
+  assert.deepEqual(OPENAPI.security, [{ bearerAuth: [] }], "other routes keep the global bearer requirement");
+  assert.ok(OPENAPI.components.securitySchemes.bearerAuth, "the bearer scheme still exists for the rest of the API");
+});
+
+test("the real webhook route admits a delivery exactly once and preserves its contract", async () => {
+  const { createHmac } = await import("node:crypto");
+  const { readFileSync } = await import("node:fs");
+  const h = await harness();
+  h.db.exec(readFileSync(new URL("../migrations/0025_ax_task_deliveries.sql", import.meta.url), "utf8"));
+  h.db.exec(readFileSync(new URL("../docs/proposals/0027_ax_wake_admissions.sql", import.meta.url), "utf8"));
+  const WEBHOOK_SECRET = "gateway-admission-test-secret";
+  const saved = {
+    HABITAT_GITHUB_WEBHOOK_SECRET: process.env.HABITAT_GITHUB_WEBHOOK_SECRET,
+    HABITAT_GITHUB_ACTOR_IDS: process.env.HABITAT_GITHUB_ACTOR_IDS,
+    HABITAT_GITHUB_REPO: process.env.HABITAT_GITHUB_REPO,
+    HABITAT_GITHUB_ISSUES: process.env.HABITAT_GITHUB_ISSUES
+  };
+  process.env.HABITAT_GITHUB_WEBHOOK_SECRET = WEBHOOK_SECRET;
+  process.env.HABITAT_GITHUB_ACTOR_IDS = "332042516";
+  process.env.HABITAT_GITHUB_REPO = "kushxwookiex420/Habitat";
+  process.env.HABITAT_GITHUB_ISSUES = "149";
+  try {
+    const payload = {
+      action: "created", repository: { full_name: "kushxwookiex420/Habitat" },
+      sender: { id: 332042516, login: "kushxwookiex420" }, issue: { number: 149 },
+      comment: { body: "/habitat-task admit me exactly once" }
+    };
+    const raw = JSON.stringify(payload);
+    const signature = "sha256=" + createHmac("sha256", WEBHOOK_SECRET).update(raw).digest("hex");
+    const call = (delivery) => fetch(h.base + "/ax/v1/github/events", {
+      method: "POST",
+      headers: { "content-type": "application/json", "x-github-event": "issue_comment", "x-github-delivery": delivery, "x-hub-signature-256": signature },
+      body: raw
+    });
+    const count = async (table) => Number((await h.query("SELECT COUNT(*) AS n FROM " + table))[0].n);
+
+    const first = await call("admission-delivery-1");
+    assert.equal(first.status, 202);
+    const accepted = await first.json();
+    assert.equal(accepted.duplicate, false);
+    assert.match(accepted.taskId, /^tsk_/);
+    assert.equal(accepted.admission, undefined, "an admitted delivery keeps the documented body");
+    assert.equal(await count("habitat_ax_task_deliveries"), 1);
+    assert.equal(await count("habitat_ax_wake_admissions"), 1);
+    const admitted = await h.query("SELECT task_id, state FROM habitat_ax_wake_admissions");
+    assert.equal(admitted[0].task_id, accepted.taskId, "the admission is linked to the task the route returned");
+    assert.equal(admitted[0].state, "admitted");
+
+    const replay = await call("admission-delivery-1");
+    assert.equal(replay.status, 202);
+    const replayed = await replay.json();
+    assert.equal(replayed.duplicate, true);
+    assert.equal(replayed.taskId, accepted.taskId);
+    assert.equal(await count("habitat_ax_task_deliveries"), 1);
+    assert.equal(await count("habitat_ax_wake_admissions"), 1, "a replay never creates a second admission");
+  } finally {
+    for (const [key, value] of Object.entries(saved)) {
+      if (value === undefined) delete process.env[key]; else process.env[key] = value;
+    }
+    h.server.close();
   }
 });

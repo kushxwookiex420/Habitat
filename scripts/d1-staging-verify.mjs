@@ -75,7 +75,7 @@ export async function runD1StagingVerification({
   if (!UUID.test(productionId)) {
     return fail("production_id_unavailable", "PRODUCTION_D1_DATABASE_ID must be a D1 UUID; refusing to run without a usable isolation guard.");
   }
-  if (databaseId === productionId) {
+  if (databaseId.toLowerCase() === productionId.toLowerCase()) {
     return fail("staging_is_production", "The target database id equals the production database id. Nothing was sent.");
   }
 

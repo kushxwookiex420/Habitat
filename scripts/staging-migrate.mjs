@@ -4,9 +4,9 @@
  *
  * Order of operations is deliberate:
  *  1. validate the target and refuse production before any network request;
- *  2. take a D1 Time Travel bookmark (the recoverable snapshot) and refuse to migrate without one;
- *  3. apply 0010..latest through the existing verifier (idempotent `IF NOT EXISTS` SQL);
- *  4. verify every expected table/index exists and report the bookmark for restore.
+ *  2. read-only preflight every existing schema prerequisite before requesting a restore point;
+ *  3. verify a timestamp-based D1 Time Travel restore point before any migration write;
+ *  4. apply only the explicitly scoped migrations and report the ISO timestamp for restore.
  *
  * The token is read from the environment and never printed. Output is JSON; progress goes to stderr.
  */
@@ -31,7 +31,11 @@ export const EXPECTED_TABLES = Object.freeze([
   // 0021 Ax cockpit
   "habitat_ax_consults", "habitat_ax_work_sessions", "habitat_ax_session_checkpoints",
   "habitat_ax_session_decisions", "habitat_ax_session_facts", "habitat_ax_supervisor_incidents",
-  "habitat_ax_control_flags"
+  "habitat_ax_control_flags",
+  // 0024 ChatGPT submission reservations
+  "habitat_ax_chatgpt_submissions",
+  // 0025 GitHub task delivery ledger
+  "habitat_ax_task_deliveries"
 ]);
 export const EXPECTED_INDEXES = Object.freeze([
   "habitat_ax_workers_specialty", "habitat_ax_worker_assignments_active_task",
@@ -48,8 +52,72 @@ export const EXPECTED_INDEXES = Object.freeze([
   "habitat_ax_consults_client", "habitat_ax_consults_status",
   "habitat_ax_session_checkpoints_session", "habitat_ax_session_decisions_session",
   "habitat_ax_session_facts_session", "habitat_ax_supervisor_incidents_status",
-  "habitat_ax_supervisor_incidents_severity"
+  "habitat_ax_supervisor_incidents_severity",
+  "habitat_ax_chatgpt_submissions_mission",
+  "habitat_ax_task_deliveries_due", "habitat_ax_task_deliveries_mission"
 ]);
+
+// The runner's postcondition requires the complete pre-existing AX schema plus the P1
+// finance tables. Verify every one before any write, excluding only the two objects
+// that migration 0024 itself creates.
+export const REQUIRED_PREMIGRATION_TABLES = Object.freeze(
+  EXPECTED_TABLES.filter((name) => name !== "habitat_ax_chatgpt_submissions" && name !== "habitat_ax_task_deliveries")
+);
+export const REQUIRED_PREMIGRATION_INDEXES = Object.freeze(
+  EXPECTED_INDEXES.filter((name) => name !== "habitat_ax_chatgpt_submissions_mission" && !name.startsWith("habitat_ax_task_deliveries_"))
+);
+
+// Migrations 0022, 0023 and 0024 form a dependency chain. A run scoped to 0024 skips the
+// earlier files, so every object those files create must be proven to exist first. Resolution is
+// transitive: the prerequisites of a migration are the union of what all earlier chain
+// migrations create, and never include what the selected migration itself creates.
+export const MIGRATION_CREATES = Object.freeze({
+  "0022_ax_opportunities.sql": Object.freeze({
+    tables: Object.freeze(["habitat_ax_opportunities","habitat_ax_opportunity_events"]),
+    indexes: Object.freeze(["habitat_ax_opportunities_status","habitat_ax_opportunities_kind","habitat_ax_opportunity_events_opportunity"])
+  }),
+  "0023_ax_work_orders.sql": Object.freeze({
+    tables: Object.freeze(["habitat_ax_work_orders","habitat_ax_work_order_events"]),
+    indexes: Object.freeze(["habitat_ax_work_orders_status","habitat_ax_work_orders_worker","habitat_ax_work_order_events_order"])
+  }),
+  "0024_chatgpt_submissions.sql": Object.freeze({
+    tables: Object.freeze(["habitat_ax_chatgpt_submissions"]),
+    indexes: Object.freeze(["habitat_ax_chatgpt_submissions_mission"])
+  }),
+  "0025_ax_task_deliveries.sql": Object.freeze({
+    tables: Object.freeze(["habitat_ax_task_deliveries"]),
+    indexes: Object.freeze(["habitat_ax_task_deliveries_due","habitat_ax_task_deliveries_mission"])
+  })
+});
+// 0022's own prerequisites (the 0021 cockpit objects) are part of the global pre-migration list,
+// so the chain only has to add what the migrations between the scope start and 0024 create.
+const CHAIN = Object.freeze(["0022_ax_opportunities.sql","0023_ax_work_orders.sql","0024_chatgpt_submissions.sql","0025_ax_task_deliveries.sql"]);
+
+/** Every object that must already exist for the selected migrations, transitively. */
+export function transitivePrerequisites(scoped) {
+  const tables = new Set();
+  const indexes = new Set();
+  for (const name of scoped) {
+    const position = CHAIN.indexOf(name);
+    if (position <= 0) continue;
+    for (let index = 0; index < position; index += 1) {
+      const created = MIGRATION_CREATES[CHAIN[index]];
+      if (!created) continue;
+      for (const table of created.tables) tables.add(table);
+      for (const key of created.indexes) indexes.add(key);
+    }
+  }
+  return { tables: [...tables].sort(), indexes: [...indexes].sort() };
+}
+
+/** Read-only prerequisite check for the scoped migration chain; never issues a write. */
+export function missingChainPrerequisites(scoped, existingTables, existingIndexes) {
+  const required = transitivePrerequisites(scoped);
+  return {
+    tables: required.tables.filter((name) => !existingTables.has(name)),
+    indexes: required.indexes.filter((name) => !existingIndexes.has(name))
+  };
+}
 
 function trimmed(value) {
   return String(value ?? "").trim();
@@ -64,13 +132,13 @@ function validate(env) {
   if (!ACCOUNT_ID.test(accountId)) return { ok: false, code: "malformed_account_id", error: "CLOUDFLARE_ACCOUNT_ID must be the 32-character account id." };
   if (!UUID.test(databaseId)) return { ok: false, code: "malformed_database_id", error: "The target database id must be a D1 UUID." };
   if (!UUID.test(productionId)) return { ok: false, code: "production_id_unavailable", error: "PRODUCTION_D1_DATABASE_ID must be a D1 UUID; refusing without an isolation guard." };
-  if (databaseId === productionId) return { ok: false, code: "staging_is_production", error: "The target equals production. Nothing was sent." };
+  if (databaseId.toLowerCase() === productionId.toLowerCase()) return { ok: false, code: "staging_is_production", error: "The target equals production. Nothing was sent." };
   return { ok: true, accountId, token, databaseId, productionId };
 }
 
-/** GET the current D1 Time Travel bookmark; this is the pre-migration restore point. */
-async function readBookmark({ accountId, databaseId, token, fetchImpl }) {
-  const endpoint = "https://api.cloudflare.com/client/v4/accounts/" + accountId + "/d1/database/" + databaseId + "/time_travel/bookmark";
+/** Resolve the nearest D1 Time Travel bookmark at/before the supplied ISO timestamp. */
+async function verifyTimestampRestorePoint({ accountId, databaseId, token, fetchImpl, timestamp }) {
+  const endpoint = "https://api.cloudflare.com/client/v4/accounts/" + accountId + "/d1/database/" + databaseId + "/time_travel/bookmark?timestamp=" + encodeURIComponent(timestamp);
   let response;
   try {
     response = await fetchImpl(endpoint, { method: "GET", headers: { authorization: "Bearer " + token } });
@@ -85,7 +153,7 @@ async function readBookmark({ accountId, databaseId, token, fetchImpl }) {
   }
   const bookmark = String(body?.result?.bookmark || "").trim();
   if (!bookmark) return { ok: false, code: "backup_unavailable", error: "Time Travel bookmark response had no bookmark." };
-  return { ok: true, bookmark };
+  return { ok: true };
 }
 
 export async function runStagingMigration({ env = process.env, fetchImpl = fetch, rootDir = process.cwd(), log = () => {} } = {}) {
@@ -93,7 +161,7 @@ export async function runStagingMigration({ env = process.env, fetchImpl = fetch
   if (!target.ok) return { ...target, mode: "migrate" };
 
   // An explicit scope keeps a targeted apply from ever reaching a migration the operator did not
-  // authorise: the file list is resolved and checked before the bookmark and before any SQL is sent.
+  // authorise: the file list is resolved and checked before the restore-point lookup and any SQL is sent.
   const from = trimmed(env.STAGING_MIGRATE_FROM) || FROM_MIGRATION;
   if (!/^\d{4}$/.test(from)) {
     return { ok: false, code: "invalid_migration_scope", error: "STAGING_MIGRATE_FROM must be a four-digit migration prefix.", mode: "migrate" };
@@ -112,14 +180,61 @@ export async function runStagingMigration({ env = process.env, fetchImpl = fetch
     };
   }
 
-  const backup = await readBookmark({ ...target, fetchImpl });
-  if (!backup.ok) {
-    return { ...backup, mode: "migrate", databaseId: target.databaseId, note: "Refused to migrate without a recoverable snapshot; nothing was written." };
+  // Read-only schema preflight must pass before taking a restore point or issuing any DDL.
+  // The D1 query API uses HTTP POST even for SELECT; this call is strictly read-only SQL.
+  const preflight = await runD1StagingVerification({ env, mode: "verify", fetchImpl, rootDir });
+  if (!preflight.after) {
+    return {
+      ok: false,
+      code: "preflight_unavailable",
+      error: preflight.error || "Could not inspect the staging schema.",
+      mode: "migrate",
+      databaseId: target.databaseId,
+      writesAttempted: false
+    };
   }
-  log("bookmark captured (restore point recorded; value redacted from logs)");
+  const existingTables = new Set(preflight.after.tables || []);
+  const existingIndexes = new Set(preflight.after.indexes || []);
+  const chainMissing = missingChainPrerequisites(scoped, existingTables, existingIndexes);
+  const scopedCreatedTables = new Set(scoped.flatMap((name) => (MIGRATION_CREATES[name]?.tables) || []));
+  const scopedCreatedIndexes = new Set(scoped.flatMap((name) => (MIGRATION_CREATES[name]?.indexes) || []));
+  const missingTablesBeforeWrite = [...new Set([
+    ...REQUIRED_PREMIGRATION_TABLES.filter((name) => !existingTables.has(name) && !scopedCreatedTables.has(name)),
+    ...(preflight.after.missingP1Tables || []).filter((name) => !scopedCreatedTables.has(name)),
+    ...chainMissing.tables
+  ])];
+  const missingIndexesBeforeWrite = [...new Set([
+    ...REQUIRED_PREMIGRATION_INDEXES.filter((name) => !existingIndexes.has(name) && !scopedCreatedIndexes.has(name)),
+    ...chainMissing.indexes
+  ])];
+  if (missingTablesBeforeWrite.length || missingIndexesBeforeWrite.length) {
+    return {
+      ok: false,
+      code: "preflight_schema_incomplete",
+      mode: "migrate",
+      databaseId: target.databaseId,
+      missing: { tables: missingTablesBeforeWrite, indexes: missingIndexesBeforeWrite },
+      writesAttempted: false,
+      note: "Read-only preflight failed. No bookmark request or migration DDL was sent."
+    };
+  }
+
+  // Persist only the timestamp in the workflow evidence. Cloudflare documents deterministic
+  // timestamp-to-bookmark conversion and accepts timestamp directly for restore.
+  const recoveryTimestamp = new Date().toISOString();
+  const restorePoint = await verifyTimestampRestorePoint({ ...target, fetchImpl, timestamp: recoveryTimestamp });
+  if (!restorePoint.ok) {
+    return { ...restorePoint, mode: "migrate", databaseId: target.databaseId, writesAttempted: false, note: "Refused to migrate without a resolvable Time Travel restore point; nothing was written." };
+  }
+  log("Time Travel restore point verified at " + recoveryTimestamp + " (timestamp only; bookmark withheld)");
+  const recovery = {
+    timestamp: recoveryTimestamp,
+    restore: "POST /accounts/{account_id}/d1/database/{database_id}/time_travel/restore?timestamp=" + encodeURIComponent(recoveryTimestamp),
+    retention: "Cloudflare D1 Time Travel retention applies; execute restore within the account's retention window."
+  };
 
   const report = await runD1StagingVerification({ env, mode: "migrate", fromMigration: from, fetchImpl, rootDir, log });
-  if (!report.ok) return { ...report, backup: { bookmark: backup.bookmark, takenAt: new Date().toISOString() } };
+  if (!report.ok) return { ...report, recovery };
 
   const tables = new Set(report.after?.tables || []);
   const indexes = new Set(report.after?.indexes || []);
@@ -138,7 +253,7 @@ export async function runStagingMigration({ env = process.env, fetchImpl = fetch
     after: report.after,
     missingTables,
     missingIndexes,
-    backup: { bookmark: backup.bookmark, takenAt: new Date().toISOString(), restore: "POST /accounts/{account_id}/d1/database/{database_id}/time_travel/restore?bookmark=<bookmark>" },
+    recovery,
     note: "No token, header, encryption key or credential value appears in this report. Production was never targeted."
   };
 }
