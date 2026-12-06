@@ -52,7 +52,12 @@ export function createD1Checkpoints({ d1, now = () => new Date().toISOString() }
   ))[0] || null;
 
   return {
-    async initialize() { await d1.prepare(SCHEMA.split(";\n").filter(Boolean).join(";\n")); return true; },
+    async initialize() {
+      // D1 prepare() takes exactly one statement, so table and index are prepared and run separately.
+      const statements = SCHEMA.split(";\n").map((part) => part.trim()).filter(Boolean);
+      for (const statement of statements) await d1.prepare(statement).run();
+      return { ok: true, statements: statements.length };
+    },
     async save({ threadId, checkpointId, parentId = null, owner = "runtime", state = {}, step, payload = {} }) {
       if (!threadId || !checkpointId || !step) throw new CheckpointConflict("checkpoint needs threadId, checkpointId and step");
       const existing = await latest(threadId);

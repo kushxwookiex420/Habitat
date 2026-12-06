@@ -69,6 +69,17 @@ export function createSqliteCheckpoints({ path, database = null, now = () => new
         at: row.created_at
       };
     },
+    async transfer({ threadId, fromOwner, toOwner }) {
+      const current = await latest(threadId);
+      if (!current) throw new CheckpointConflict("no checkpoint for thread " + threadId);
+      if (current.owner !== fromOwner) throw new CheckpointConflict("thread is owned by " + current.owner);
+      const at = now();
+      db.prepare(
+        "INSERT INTO habitat_ax_run_checkpoints (checkpoint_id, thread_id, parent_id, owner, thread_state, step, payload, created_at) " +
+        "VALUES (?, ?, ?, ?, ?, ?, ?, ?)"
+      ).run(String(threadId) + ":transfer:" + at, String(threadId), current.checkpoint_id, String(toOwner), current.thread_state, "transfer", "{}", at);
+      return { ok: true, owner: toOwner };
+    },
     async history(threadId) {
       return all(
         "SELECT checkpoint_id, parent_id, owner, step, created_at FROM habitat_ax_run_checkpoints WHERE thread_id = ? ORDER BY created_at ASC, rowid ASC",
