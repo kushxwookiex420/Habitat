@@ -468,6 +468,9 @@ export function createSchedulerService({
         ...state,
         leaseActive,
         missedTicks,
+        // Intervals beyond the reporting window. Surfaced so the clamp is visible instead of
+        // silently hiding an idle gap, and never treated as a catch-up backlog to execute.
+        missedBeyondWindow,
         healthy,
         status: statusValue,
         nextExpectedAt: lastSuccessMs !== null ? new Date(lastSuccessMs + tickIntervalMs).toISOString() : null,

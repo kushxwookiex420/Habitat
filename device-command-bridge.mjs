@@ -1210,6 +1210,10 @@ export function registerDeviceCommandBridge(app, {
       recoveryProvider: () => resolveRecovery(),
       incidentProvider: () => incidents,
       securityProvider: () => securityEvents,
+      // Unification is deliberately NOT done by swapping this provider: the bounded scheduler answers
+      // `disabled` until it is configured, and four scheduler-driven integration tests prove the
+      // difference. The switch belongs with its own acceptance test and an explicit configured state,
+      // not in a fragment that turns working behaviour into `disabled`.
       schedulerProvider: () => resolveScheduler(),
       supervisorProvider: () => resolveSupervisor(),
       projectProvider: () => projects,
