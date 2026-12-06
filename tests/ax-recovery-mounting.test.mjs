@@ -87,6 +87,20 @@ test("a sweep closes a finished task's admission and claims an executable one", 
   assert.equal((await activeAdmissions({ query: rowQuery, agentId: "agent-b" })), 1);
 });
 
+test("a re-queued task returns its admission from claimed to admitted", async () => {
+  const { db, rowQuery } = sqlite();
+  delivery(db, { id: "del_retry", state: "queued" });
+  await admitOnce({ query: rowQuery, agentId: "agent-retry", admissionKey: "k-retry", taskId: "del_retry" });
+  db.prepare("UPDATE habitat_ax_wake_admissions SET state = 'claimed' WHERE task_id = 'del_retry'").run();
+
+  const report = await sweepAdmissions({ query: rowQuery });
+  assert.equal(report.ok, true);
+  assert.equal(report.scanned, 1);
+  assert.equal(report.skipped, 0);
+  const row = db.prepare("SELECT state FROM habitat_ax_wake_admissions WHERE task_id = 'del_retry'").get();
+  assert.equal(row.state, "admitted", "the admission must reflect that the task is eligible to be claimed again");
+});
+
 test("terminal task states map onto terminal admission states", async () => {
   const { db, rowQuery } = sqlite();
   const cases = [["del_failed", "failed", "failed"], ["del_blocked", "blocked", "blocked"], ["del_cancel", "cancelled", "cancelled"]];
