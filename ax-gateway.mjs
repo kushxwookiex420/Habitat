@@ -1,6 +1,7 @@
 import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
 import { capabilitiesFingerprint, workforceOwnerStatement } from "./ax-worker-auth.mjs";
 import { validateSubmission, reserveSubmission, attachMission, chatgptOpenApi, CHATGPT_SUBMIT_PATH, CHATGPT_SPEC_PATH } from "./ax-chatgpt-contract.mjs";
+import { admitOnce, admissionKeyFor } from "./ax-admission.mjs";
 import { claimNextTask, claimTask, completeTask, githubIntakeConfig, intakeGithubEvent, listTasks, readTask, recordProgress, renewLease, verifyGithubSignature } from "./ax-task-deliveries.mjs";
 
 /**
@@ -451,7 +452,20 @@ export function registerAxGateway(app, {
         allowActorIds: config.actorIds,
         allowRepo: config.repo,
         allowIssues: config.issues,
-        now: () => new Date(now()).toISOString()
+        now: () => new Date(now()).toISOString(),
+        // Every accepted delivery gets exactly one admission; a missing admissions table is a
+        // deployment state, not a reason to reject an otherwise valid delivery.
+        admit: async ({ taskId, directive, issueNumber }) => {
+          try {
+            return await admitOnce({
+              query: repository.query, agentId: "habitat-worker", taskId,
+              admissionKey: admissionKeyFor({ source: "github", issue: issueNumber, directive })
+            });
+          } catch (error) {
+            if (/no such table/i.test(String(error && error.message))) return { ok: true, skipped: true };
+            throw error;
+          }
+        }
       });
       if (!accepted.ok) return res.status(403).json({ ok: false, error: accepted.code });
       return res.status(202).json({ ok: true, taskId: accepted.taskId, state: accepted.state, duplicate: accepted.replay === true });

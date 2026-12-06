@@ -67,7 +67,7 @@ export function authorizeGithubEvent({ event, payload, allowActorIds = [], allow
  */
 export async function intakeGithubEvent({
   query, event, deliveryId, payload, allowActorIds, allowRepo, allowIssues,
-  now = () => new Date().toISOString(), id = () => randomUUID()
+  now = () => new Date().toISOString(), id = () => randomUUID(), admit = null
 } = {}) {
   if (!deliveryId) return { ok: false, code: "delivery_id_required" };
   const authorized = authorizeGithubEvent({ event, payload, allowActorIds, allowRepo, allowIssues });
@@ -88,7 +88,21 @@ export async function intakeGithubEvent({
     );
     const row = rows?.[0];
     if (!row) return { ok: false, code: "delivery_unavailable" };
+    if (admit) await admit({ taskId: row.delivery_id, replay: true, directive: authorized.directive, issueNumber: authorized.issueNumber, deliveryId });
     return { ok: true, replay: true, taskId: row.delivery_id, state: row.state };
+  }
+  if (admit) {
+    try {
+      const admission = await admit({ taskId, replay: false, directive: authorized.directive, issueNumber: authorized.issueNumber, deliveryId });
+      if (admission && admission.ok === false) {
+        // The admission was refused, so the task it would have owned is removed rather than orphaned.
+        await query("DELETE FROM habitat_ax_task_deliveries WHERE delivery_id = ? AND state = 'queued'", [taskId]);
+        return { ok: false, code: admission.code || "admission_refused" };
+      }
+    } catch (error) {
+      await query("DELETE FROM habitat_ax_task_deliveries WHERE delivery_id = ? AND state = 'queued'", [taskId]);
+      throw error;
+    }
   }
   return { ok: true, replay: false, taskId, state: "queued" };
 }
