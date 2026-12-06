@@ -793,3 +793,62 @@ test("the GitHub webhook documents signature auth instead of the global bearer",
   assert.deepEqual(OPENAPI.security, [{ bearerAuth: [] }], "other routes keep the global bearer requirement");
   assert.ok(OPENAPI.components.securitySchemes.bearerAuth, "the bearer scheme still exists for the rest of the API");
 });
+
+test("the real webhook route admits a delivery exactly once and preserves its contract", async () => {
+  const { createHmac } = await import("node:crypto");
+  const { readFileSync } = await import("node:fs");
+  const h = await harness();
+  h.db.exec(readFileSync(new URL("../migrations/0025_ax_task_deliveries.sql", import.meta.url), "utf8"));
+  h.db.exec(readFileSync(new URL("../docs/proposals/0027_ax_wake_admissions.sql", import.meta.url), "utf8"));
+  const WEBHOOK_SECRET = "gateway-admission-test-secret";
+  const saved = {
+    HABITAT_GITHUB_WEBHOOK_SECRET: process.env.HABITAT_GITHUB_WEBHOOK_SECRET,
+    HABITAT_GITHUB_ACTOR_IDS: process.env.HABITAT_GITHUB_ACTOR_IDS,
+    HABITAT_GITHUB_REPO: process.env.HABITAT_GITHUB_REPO,
+    HABITAT_GITHUB_ISSUES: process.env.HABITAT_GITHUB_ISSUES
+  };
+  process.env.HABITAT_GITHUB_WEBHOOK_SECRET = WEBHOOK_SECRET;
+  process.env.HABITAT_GITHUB_ACTOR_IDS = "332042516";
+  process.env.HABITAT_GITHUB_REPO = "kushxwookiex420/Habitat";
+  process.env.HABITAT_GITHUB_ISSUES = "149";
+  try {
+    const payload = {
+      action: "created", repository: { full_name: "kushxwookiex420/Habitat" },
+      sender: { id: 332042516, login: "kushxwookiex420" }, issue: { number: 149 },
+      comment: { body: "/habitat-task admit me exactly once" }
+    };
+    const raw = JSON.stringify(payload);
+    const signature = "sha256=" + createHmac("sha256", WEBHOOK_SECRET).update(raw).digest("hex");
+    const call = (delivery) => fetch(h.base + "/ax/v1/github/events", {
+      method: "POST",
+      headers: { "content-type": "application/json", "x-github-event": "issue_comment", "x-github-delivery": delivery, "x-hub-signature-256": signature },
+      body: raw
+    });
+    const count = async (table) => Number((await h.query("SELECT COUNT(*) AS n FROM " + table))[0].n);
+
+    const first = await call("admission-delivery-1");
+    assert.equal(first.status, 202);
+    const accepted = await first.json();
+    assert.equal(accepted.duplicate, false);
+    assert.match(accepted.taskId, /^tsk_/);
+    assert.equal(accepted.admission, undefined, "an admitted delivery keeps the documented body");
+    assert.equal(await count("habitat_ax_task_deliveries"), 1);
+    assert.equal(await count("habitat_ax_wake_admissions"), 1);
+    const admitted = await h.query("SELECT task_id, state FROM habitat_ax_wake_admissions");
+    assert.equal(admitted[0].task_id, accepted.taskId, "the admission is linked to the task the route returned");
+    assert.equal(admitted[0].state, "admitted");
+
+    const replay = await call("admission-delivery-1");
+    assert.equal(replay.status, 202);
+    const replayed = await replay.json();
+    assert.equal(replayed.duplicate, true);
+    assert.equal(replayed.taskId, accepted.taskId);
+    assert.equal(await count("habitat_ax_task_deliveries"), 1);
+    assert.equal(await count("habitat_ax_wake_admissions"), 1, "a replay never creates a second admission");
+  } finally {
+    for (const [key, value] of Object.entries(saved)) {
+      if (value === undefined) delete process.env[key]; else process.env[key] = value;
+    }
+    h.server.close();
+  }
+});
