@@ -80,7 +80,7 @@ async function harness({ gatewayEnabled = true, rateLimit = { windowMs: 60_000, 
   await missionRuntime.initialize();
 
   const app = express();
-  app.use(express.json({ limit: "64kb" }));
+  app.use(express.json({ limit: "64kb", verify: (req, _res, buffer) => { req.rawBody = buffer.toString("utf8"); } }));
   registerAxGateway(app, {
     enabled: gatewayEnabled,
     repository: gatewayRepo,
@@ -691,5 +691,79 @@ test("ChatGPT route fails closed with 503 when the reservation migration is abse
   } finally {
     h.server.close();
     h.db.close();
+  }
+});
+
+test("github intake verifies the exact bytes and creates exactly one queued task", async () => {
+  const { createHmac } = await import("node:crypto");
+  const { readFileSync } = await import("node:fs");
+  const h = await harness();
+  h.db.exec(readFileSync(new URL("../migrations/0025_ax_task_deliveries.sql", import.meta.url), "utf8"));
+  const WEBHOOK_SECRET = "gateway-intake-test-secret";
+  const saved = {
+    HABITAT_GITHUB_WEBHOOK_SECRET: process.env.HABITAT_GITHUB_WEBHOOK_SECRET,
+    HABITAT_GITHUB_ACTOR_IDS: process.env.HABITAT_GITHUB_ACTOR_IDS,
+    HABITAT_GITHUB_REPO: process.env.HABITAT_GITHUB_REPO,
+    HABITAT_GITHUB_ISSUES: process.env.HABITAT_GITHUB_ISSUES
+  };
+  process.env.HABITAT_GITHUB_WEBHOOK_SECRET = WEBHOOK_SECRET;
+  process.env.HABITAT_GITHUB_ACTOR_IDS = "332042516";
+  process.env.HABITAT_GITHUB_REPO = "kushxwookiex420/Habitat";
+  process.env.HABITAT_GITHUB_ISSUES = "149";
+  try {
+    const payload = {
+      action: "created",
+      repository: { full_name: "kushxwookiex420/Habitat" },
+      sender: { id: 332042516, login: "kushxwookiex420" },
+      issue: { number: 149 },
+      comment: { body: "/habitat-task run the migration guard tests" }
+    };
+    const raw = JSON.stringify(payload);
+    const signature = "sha256=" + createHmac("sha256", WEBHOOK_SECRET).update(raw).digest("hex");
+    const call = (body, sig, delivery) => fetch(h.base + "/ax/v1/github/events", {
+      method: "POST",
+      headers: { "content-type": "application/json", "x-github-event": "issue_comment", "x-github-delivery": delivery, "x-hub-signature-256": sig },
+      body
+    });
+
+    const forged = await call(raw, "sha256=" + "0".repeat(64), "delivery-forged");
+    assert.equal(forged.status, 401, "a forged signature is rejected over the raw bytes");
+
+    const first = await call(raw, signature, "delivery-1");
+    assert.equal(first.status, 202);
+    const accepted = await first.json();
+    assert.equal(accepted.duplicate, false);
+    assert.match(accepted.taskId, /^tsk_/);
+
+    const replay = await call(raw, signature, "delivery-1");
+    assert.equal(replay.status, 202);
+    const replayed = await replay.json();
+    assert.equal(replayed.duplicate, true);
+    assert.equal(replayed.taskId, accepted.taskId, "the same delivery never creates a second task");
+
+    const unauthorized = await call(JSON.stringify({ ...payload, sender: { id: 1, login: "kushxwookiex420" } }),
+      "sha256=" + createHmac("sha256", WEBHOOK_SECRET).update(JSON.stringify({ ...payload, sender: { id: 1, login: "kushxwookiex420" } })).digest("hex"), "delivery-2");
+    assert.equal(unauthorized.status, 403, "authorization uses the numeric id, not the login");
+
+    const issued = await client(h, ["tasks:write"]);
+    const claim = await fetch(h.base + "/ax/v1/tasks/" + accepted.taskId + "/claim", {
+      method: "POST", headers: { authorization: "Bearer " + issued.token, "content-type": "application/json", ...nonce() }, body: "{}"
+    });
+    assert.equal(claim.status, 200);
+    const claimed = await claim.json();
+    assert.equal(claimed.state, "running");
+
+    const status = await fetch(h.base + "/ax/v1/tasks/" + accepted.taskId, {
+      headers: { authorization: "Bearer " + issued.token }
+    });
+    assert.equal(status.status, 200);
+    const read = await status.json();
+    assert.equal(read.task.state, "running");
+    assert.equal(read.task.lease_owner, issued.clientId);
+  } finally {
+    for (const [key, value] of Object.entries(saved)) {
+      if (value === undefined) delete process.env[key]; else process.env[key] = value;
+    }
+    h.server.close();
   }
 });

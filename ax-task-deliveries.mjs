@@ -138,8 +138,9 @@ export async function recordProgress({ query, taskId, owner, state = "running", 
   if (!["running", "blocked"].includes(state)) return { ok: false, code: "progress_state_invalid" };
   const updated = await query(
     "UPDATE habitat_ax_task_deliveries SET state = ?, last_error = ?, mission_id = COALESCE(?, mission_id), updated_at = ? " +
-    "WHERE delivery_id = ? AND lease_owner = ? AND state IN ('running', 'blocked') RETURNING delivery_id",
-    [state, note ? String(note).slice(0, 500) : null, missionId || null, now(), String(taskId), String(owner)]
+    "WHERE delivery_id = ? AND lease_owner = ? AND state IN ('running', 'blocked') " +
+    "AND (lease_expires_at IS NULL OR lease_expires_at > ?) RETURNING delivery_id",
+    [state, note ? String(note).slice(0, 500) : null, missionId || null, now(), String(taskId), String(owner), now()]
   );
   if (!Array.isArray(updated) || updated.length !== 1) return { ok: false, code: "task_not_running" };
   return { ok: true, taskId: String(taskId), state };
@@ -157,8 +158,8 @@ export async function completeTask({
   const updated = await query(
     "UPDATE habitat_ax_task_deliveries SET state = ?, last_error = ?, mission_id = COALESCE(?, mission_id), " +
     "lease_expires_at = NULL, updated_at = ? WHERE delivery_id = ? AND lease_owner = ? AND state = 'running' " +
-    "RETURNING delivery_id",
-    [state, evidence ? String(evidence).slice(0, 500) : null, missionId || null, now(), String(taskId), String(owner)]
+    "AND (lease_expires_at IS NULL OR lease_expires_at > ?) RETURNING delivery_id",
+    [state, evidence ? String(evidence).slice(0, 500) : null, missionId || null, now(), String(taskId), String(owner), now()]
   );
   if (!Array.isArray(updated) || updated.length !== 1) {
     const current = await readTask({ query, taskId });
@@ -226,4 +227,23 @@ export function githubIntakeConfig(env = {}) {
     actorIds: actorIds.map(String),
     issues: issues.map(Number)
   };
+}
+
+/**
+ * Renewal extends a live lease. An expired lease is refused, because by then another worker may
+ * already own the task: this is the guard that stops a stale worker writing after reclaim.
+ */
+export async function renewLease({ query, taskId, owner, leaseMs = 120000, now = () => Date.now() } = {}) {
+  if (!taskId || !owner) return { ok: false, code: "renew_arguments_required" };
+  const at = Number(now());
+  const iso = new Date(at).toISOString();
+  const lease = new Date(at + leaseMs).toISOString();
+  const updated = await query(
+    "UPDATE habitat_ax_task_deliveries SET lease_expires_at = ?, updated_at = ? " +
+    "WHERE delivery_id = ? AND lease_owner = ? AND state = 'running' " +
+    "AND (lease_expires_at IS NULL OR lease_expires_at > ?) RETURNING delivery_id",
+    [lease, iso, String(taskId), String(owner), iso]
+  );
+  if (!Array.isArray(updated) || updated.length !== 1) return { ok: false, code: "lease_not_held" };
+  return { ok: true, taskId: String(taskId), leaseExpiresAt: lease };
 }

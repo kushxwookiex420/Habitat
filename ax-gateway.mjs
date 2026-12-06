@@ -1,6 +1,7 @@
 import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
 import { capabilitiesFingerprint, workforceOwnerStatement } from "./ax-worker-auth.mjs";
 import { validateSubmission, reserveSubmission, attachMission, chatgptOpenApi, CHATGPT_SUBMIT_PATH, CHATGPT_SPEC_PATH } from "./ax-chatgpt-contract.mjs";
+import { claimTask, completeTask, githubIntakeConfig, intakeGithubEvent, readTask, recordProgress, renewLease, verifyGithubSignature } from "./ax-task-deliveries.mjs";
 
 /**
  * Authenticated Ax ↔ Habitat gateway.
@@ -45,7 +46,8 @@ export const GATEWAY_SCOPES = Object.freeze([
   "cockpit:operate",
   "pipeline:read",
   "pipeline:write",
-  "pipeline:approve"
+  "pipeline:approve",
+  "tasks:write"
 ]);
 
 export const SCOPE_DESCRIPTIONS = Object.freeze({
@@ -59,6 +61,7 @@ export const SCOPE_DESCRIPTIONS = Object.freeze({
   "recovery:write": "Run bounded mission recovery (never approves or deploys).",
   "events:write": "Acknowledge delivered heartbeat events; cannot submit or approve work.",
   "mcp:events": "Use the MCP Events endpoint: list events, subscribe and unsubscribe.",
+  "tasks:write": "Claim, progress, renew, complete and read durable GitHub task deliveries.",
   "vision:read": "Read the Shared Vision projections: demo screenshots and page snapshots, browser console and network failures, staging health, and (when the owner configures a private data directory) the lead registry and proposals. Read-only.",
   "browser:read": "Read Ax Browser status, sessions, navigation history and stored screenshots.",
   "browser:operate": "Open, navigate, inspect and close Ax Browser sessions. Read-only by default: consequential actions are parked, not executed.",
@@ -426,6 +429,87 @@ export function registerAxGateway(app, {
       approvals: submitted.approvals || [],
       delivery: { received: true, executed: false, verified: false }
     }, 202, submitted.replay ? "duplicate" : "accepted");
+  });
+
+  // GitHub webhook intake is authenticated by the delivery signature, not a bearer token, and it
+  // only ever creates a queued task. The signature is verified over req.rawBody, the exact bytes
+  // the parser received, so no re-serialised body can ever satisfy the check.
+  app.post("/ax/v1/github/events", async (req, res) => {
+    try {
+      const config = githubIntakeConfig(process.env);
+      if (!config.ok) return res.status(503).json({ ok: false, error: config.code });
+      if (typeof req.rawBody !== "string") return res.status(400).json({ ok: false, error: "raw_body_unavailable" });
+      const verified = verifyGithubSignature({ secret: config.secret, body: req.rawBody, signature: req.get("x-hub-signature-256") });
+      if (!verified.ok) return res.status(verified.code === "signature_missing" ? 400 : 401).json({ ok: false, error: verified.code });
+      const deliveryId = String(req.get("x-github-delivery") || "").trim();
+      if (!deliveryId) return res.status(400).json({ ok: false, error: "delivery_id_required" });
+      const accepted = await intakeGithubEvent({
+        query: repository.query,
+        event: req.get("x-github-event"),
+        deliveryId,
+        payload: req.body,
+        allowActorIds: config.actorIds,
+        allowRepo: config.repo,
+        allowIssues: config.issues,
+        now: () => new Date(now()).toISOString()
+      });
+      if (!accepted.ok) return res.status(403).json({ ok: false, error: accepted.code });
+      return res.status(202).json({ ok: true, taskId: accepted.taskId, state: accepted.state, duplicate: accepted.replay === true });
+    } catch (error) {
+      log.error?.("AX_GITHUB_INTAKE_FAILED", String(error?.message || error).slice(0, 160));
+      return res.status(500).json({ ok: false, error: "intake_failed" });
+    }
+  });
+
+  const taskOwner = (req) => String(req.axClient?.id || "");
+
+  route("post", "/ax/v1/tasks/:id/claim", "tasks:write", async (req, res) => {
+    const claimed = await claimTask({ query: repository.query, taskId: req.params.id, owner: taskOwner(req), now });
+    if (!claimed.ok) return fail(res, req, claimed.code === "task_not_found" ? 404 : 409, claimed.code || "task_not_claimable");
+    return ok(res, req, claimed, 200, "claimed");
+  });
+
+  route("post", "/ax/v1/tasks/:id/progress", "tasks:write", async (req, res) => {
+    const body = req.body || {};
+    const recorded = await recordProgress({
+      query: repository.query,
+      taskId: req.params.id,
+      owner: taskOwner(req),
+      state: body.blocked === true ? "blocked" : "running",
+      note: body.note,
+      missionId: body.missionId,
+      now: () => new Date(now()).toISOString()
+    });
+    if (!recorded.ok) return fail(res, req, 409, recorded.code || "task_not_running");
+    return ok(res, req, recorded, 202, "progress_recorded");
+  });
+
+  route("post", "/ax/v1/tasks/:id/renew", "tasks:write", async (req, res) => {
+    const renewed = await renewLease({ query: repository.query, taskId: req.params.id, owner: taskOwner(req), now });
+    if (!renewed.ok) return fail(res, req, 409, renewed.code || "lease_not_held");
+    return ok(res, req, renewed, 200, "lease_renewed");
+  });
+
+  route("post", "/ax/v1/tasks/:id/complete", "tasks:write", async (req, res) => {
+    const body = req.body || {};
+    const evidence = typeof body.evidence === "string" ? body.evidence : JSON.stringify(body.evidence || {});
+    const completed = await completeTask({
+      query: repository.query,
+      taskId: req.params.id,
+      owner: taskOwner(req),
+      state: body.outcome === "failed" ? "failed" : "completed",
+      evidence,
+      missionId: body.missionId,
+      now: () => new Date(now()).toISOString()
+    });
+    if (!completed.ok) return fail(res, req, 409, completed.code || "task_not_completable");
+    return ok(res, req, completed, 200, "task_completed");
+  });
+
+  route("get", "/ax/v1/tasks/:id", "tasks:write", async (req, res) => {
+    const found = await readTask({ query: repository.query, taskId: req.params.id });
+    if (!found.ok) return fail(res, req, 404, found.code || "task_not_found");
+    return ok(res, req, found, 200, "task_read");
   });
 
   // ChatGPT Actions cannot generate the gateway's timestamp/nonce headers. This dedicated
