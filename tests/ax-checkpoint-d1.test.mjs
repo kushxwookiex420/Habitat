@@ -19,7 +19,7 @@ function fakeD1() {
       const runner = (params) => {
         const statement = db.prepare(sql);
         const normalized = sql.trim().toLowerCase();
-        if (normalized.startsWith("select")) return { results: statement.all(...params) };
+        if (normalized.startsWith("select") || normalized.startsWith("pragma")) return { results: statement.all(...params) };
         statement.run(...params);
         return { results: [], success: true };
       };
@@ -96,4 +96,41 @@ test("the D1 adapter module does not depend on node:sqlite", async () => {
   const source = await import("node:fs").then((fs) => fs.readFileSync(new URL("../ax-checkpoint-d1.mjs", import.meta.url), "utf8"));
   assert.doesNotMatch(source, /from "node:sqlite"|require\("node:sqlite"\)/);
   assert.match(source, /d1\.prepare\(/);
+});
+
+
+test("initialize creates the proposal schema with two separate D1 prepare calls", async () => {
+  const d1 = fakeD1();
+  try {
+    const prepared = [];
+    const originalPrepare = d1.prepare.bind(d1);
+    d1.prepare = (sql) => {
+      prepared.push(String(sql).trim());
+      return originalPrepare(sql);
+    };
+    const store = createD1Checkpoints({ d1 });
+    const initialized = await store.initialize();
+    assert.deepEqual(initialized, { ok: true, statements: 2 });
+    assert.equal(prepared.length, 2, "D1 table and index must be separate prepared statements");
+    assert.match(prepared[0], /^CREATE TABLE IF NOT EXISTS habitat_ax_run_checkpoints/i);
+    assert.match(prepared[1], /^CREATE INDEX IF NOT EXISTS habitat_ax_run_checkpoints_thread/i);
+
+    const columns = await d1.prepare("PRAGMA table_info(habitat_ax_run_checkpoints)").all();
+    assert.deepEqual(columns.results.map((column) => [column.name, column.type, Number(column.notnull), Number(column.pk)]), [
+      ["checkpoint_id", "TEXT", 0, 1],
+      ["thread_id", "TEXT", 1, 0],
+      ["parent_id", "TEXT", 0, 0],
+      ["owner", "TEXT", 1, 0],
+      ["thread_state", "TEXT", 1, 0],
+      ["step", "TEXT", 1, 0],
+      ["payload", "TEXT", 0, 0],
+      ["created_at", "TEXT", 1, 0]
+    ]);
+    const indexes = await d1.prepare("PRAGMA index_list(habitat_ax_run_checkpoints)").all();
+    assert.ok(indexes.results.some((index) => index.name === "habitat_ax_run_checkpoints_thread"));
+    const repeated = await store.initialize();
+    assert.deepEqual(repeated, { ok: true, statements: 2 });
+  } finally {
+    d1.close();
+  }
 });
