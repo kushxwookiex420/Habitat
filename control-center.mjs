@@ -12,11 +12,14 @@
  * network failure are all shown as themselves, so an unconfigured deployment can never look healthy.
  */
 
+import { avatarClientSource } from "./ax-avatar.mjs";
+
 export const CONTROL_CENTER_PATH = "/control";
 
 const STYLES = `
 :root{color-scheme:dark;--bg:#04070e;--panel:rgba(10,20,32,.82);--panel2:rgba(13,26,41,.92);--line:rgba(67,227,208,.22);--teal:#43e3d0;--teal2:#8ff6ea;--violet:#9d7bff;--text:#e9f7f8;--muted:#9fb6c4;--warn:#ffc861;--bad:#ff7a85;--good:#57e39b}
 *{box-sizing:border-box}
+.sr-only{position:absolute;width:1px;height:1px;padding:0;margin:-1px;overflow:hidden;clip:rect(0 0 0 0);white-space:nowrap;border:0}
 html,body{margin:0;min-height:100%}
 body{background:var(--bg);color:var(--text);font:16px/1.55 -apple-system,BlinkMacSystemFont,"Segoe UI",system-ui,sans-serif;-webkit-font-smoothing:antialiased;padding-bottom:calc(196px + env(safe-area-inset-bottom))}
 #brain{position:fixed;inset:0;width:100%;height:100%;z-index:0;opacity:.92;pointer-events:none}
@@ -75,10 +78,15 @@ nav svg{width:20px;height:20px;stroke:currentColor;fill:none;stroke-width:1.7;st
 #toast{position:fixed;left:16px;right:16px;bottom:calc(158px + env(safe-area-inset-bottom));z-index:30;background:rgba(10,25,36,.96);border:1px solid var(--line);border-radius:13px;padding:12px 14px;font-size:13.5px;color:var(--text);transform:translateY(140%);transition:transform .22s ease}
 #toast.show{transform:none}
 @media(min-width:720px){nav{grid-template-columns:repeat(auto-fit,minmax(68px,1fr));max-width:1040px;margin:0 auto;border-radius:18px 18px 0 0;border:1px solid var(--line)}body{padding-bottom:96px}}
+#avatar-wrap{position:relative;z-index:1;max-width:760px;margin:0 auto;padding:0 16px 8px;text-align:center}
+#avatar-wrap[hidden]{display:none}
+#avatar-wrap canvas{display:block;width:100%;max-width:420px;height:260px;margin:0 auto}
+#avatar-wrap p{margin:2px 0 0;font-size:13px;color:var(--muted);overflow-wrap:anywhere}
 @media(prefers-reduced-motion:reduce){#brain{opacity:.35}}
 `;
 
 const ICONS = {
+  home: '<path d="M4 11l8-7 8 7v9h-6v-6h-4v6H4z"/>',
   chat: '<path d="M4 5h16v11H9l-5 4z"/>',
   workers: '<circle cx="12" cy="8" r="3.2"/><path d="M5 20c0-3.4 3.1-5.4 7-5.4s7 2 7 5.4"/>',
   tasks: '<path d="M4 6h16M4 12h16M4 18h10"/>',
@@ -90,7 +98,12 @@ const ICONS = {
   recovery: '<path d="M20 12a8 8 0 1 1-2.4-5.7"/><path d="M20 4v5h-5"/>',
   security: '<path d="M12 3l7 3v6c0 4.5-3 7.5-7 9-4-1.5-7-4.5-7-9V6z"/><path d="M9 12l2 2 4-4"/>',
   health: '<path d="M3 12h4l2-5 3 10 2-5h7"/>',
-  control: '<path d="M6 5v14M18 5v14"/><rect x="3" y="8" width="6" height="5" rx="1.5"/><rect x="15" y="11" width="6" height="5" rx="1.5"/>'
+  control: '<path d="M6 5v14M18 5v14"/><rect x="3" y="8" width="6" height="5" rx="1.5"/><rect x="15" y="11" width="6" height="5" rx="1.5"/>',
+  test: '<path d="M9 3h6M10 3v5l-5 9a2 2 0 0 0 1.8 3h10.4A2 2 0 0 0 19 17l-5-9V3"/><path d="M7.5 14h9"/>',
+  browser: '<rect x="3" y="4" width="18" height="16" rx="2"/><path d="M3 9h18M7 6.5h.01M10 6.5h.01"/>',
+  cockpit: '<circle cx="12" cy="12" r="8"/><path d="M12 12l4-3M12 4v2M20 12h-2M12 20v-2M4 12h2"/>',
+  home: '<path d="M4 11l8-7 8 7"/><path d="M6 10v10h12V10"/>',
+  test: '<path d="M9 3h6M10 3v5l-5 9a3 3 0 0 0 2.7 4h8.6A3 3 0 0 0 19 17l-5-9V3"/><path d="M7 14h10"/>'
 };
 
 function navButton(key, label) {
@@ -114,11 +127,12 @@ export function renderControlCenter({ version = "unknown" } = {}) {
     "<header><div class=\"brand\"><span class=\"mark\">H</span><span>HABITAT · NEXUS</span></div>" +
     '<span class="chip" id="activity" title="Active verified-state work. Idle means no unsettled mission was observed."><span class="dot" id="activity-dot"></span><span id="activity-text">idle</span></span>' +
     '<span class="chip" id="conn"><span class="dot" id="conn-dot"></span><span id="conn-text">Not connected</span></span></header>' +
+    '<section id="avatar-wrap" hidden aria-label="AX presence"><canvas id="ax-avatar" aria-hidden="true" aria-describedby="ax-avatar-desc"></canvas><p id="avatar-caption">AX state not loaded</p><p id="ax-avatar-desc" class="sr-only">AX presence graphic. The verified connection state and its reason are written beside it; offline means no verified heartbeat, not an idle animation.</p></section>' +
     '<main><h1>Control center</h1><p class="sub" id="panel-sub">Live operational state. Nothing here is simulated.</p><div id="panel" role="tabpanel"></div></main>' +
     '<nav role="tablist" aria-label="Control center sections">' +
-    navButton("chat", "Chat") + navButton("workers", "Workers") + navButton("tasks", "Tasks") + navButton("memory", "Memory") +
+    navButton("home", "Home") + navButton("chat", "Chat") + navButton("workers", "Workers") + navButton("tasks", "Tasks") + navButton("memory", "Memory") +
     navButton("approvals", "Approvals") + navButton("missions", "Missions") + navButton("agents", "Agents") +
-    navButton("device", "Device") + navButton("browser", "Browser") + navButton("cockpit", "Cockpit") + navButton("control", "Control") + navButton("recovery", "Recovery") + navButton("security", "Security") + navButton("health", "Health") +
+    navButton("device", "Device") + navButton("browser", "Browser") + navButton("cockpit", "Cockpit") + navButton("control", "Control") + navButton("test", "Test") + navButton("recovery", "Recovery") + navButton("security", "Security") + navButton("health", "Health") +
     "</nav>" +
     '<div id="gate"><div class="sheet" role="dialog" aria-modal="true" aria-labelledby="gate-title">' +
     '<h2 id="gate-title" style="margin:0 0 6px;font-size:18px">Connect to Ax</h2>' +
@@ -143,8 +157,8 @@ function clientApp() {
   const TOKEN_KEY = "habitat.ax.token";
   const OWNER_ID_KEY = "habitat.owner.id";
   const OWNER_TOKEN_KEY = "habitat.owner.token";
-  const TABS = ["chat", "workers", "tasks", "memory", "approvals", "missions", "agents", "device", "browser", "cockpit", "control", "recovery", "security", "health"];
-  const state = { tab: "chat", timer: null, busy: false };
+  const TABS = ["home", "chat", "workers", "tasks", "memory", "approvals", "missions", "agents", "device", "browser", "cockpit", "control", "test", "recovery", "security", "health"];
+  const state = { tab: "home", timer: null, busy: false };
 
   const $ = id => document.getElementById(id);
   const panel = $("panel");
@@ -276,10 +290,14 @@ function clientApp() {
   async function render() {
     if (state.timer) { clearInterval(state.timer); state.timer = null; }
     panel.replaceChildren(loading());
+    const avatarWrap = $("avatar-wrap");
+    if (avatarWrap) avatarWrap.hidden = state.tab !== "home";
     state.readCount = 0;
     state.readFailure = false;
     const sub = $("panel-sub");
     const labels = {
+      home: "AX presence, readiness and the state that matters right now.",
+      test: "Safe, sandbox-tagged acceptance scenarios. Nothing here touches production.",
       chat: "Command Ax, then follow the run it creates.",
       workers: "The NEXUS executor, its heartbeat and its queue.",
       tasks: "Every command task, read from durable storage.",
@@ -1135,6 +1153,8 @@ function clientApp() {
       limits.maxAttempts !== undefined ? limits.maxAttempts + " attempts" : null,
       limits.maxQueueSize !== undefined ? limits.maxQueueSize + " queue" : null
     ].filter(Boolean).join(" · ") }));
+    const avatar = await loadAvatar();
+    summary.appendChild(row("AX presence", avatar ? [avatar.label || avatar.mode, avatar.reason].filter(Boolean).join(" · ") : "unavailable", avatar ? (avatar.connected === false ? "warn" : "good") : "warn"));
     const actions = el("div", { class: "actions" });
     const act = async (label, path, body, owner) => {
       try {
@@ -1311,7 +1331,162 @@ function clientApp() {
     panel.replaceChildren(...cards);
   }
 
+  /** Map the server's avatar vocabulary onto the renderer's, without inventing a state. */
+  function avatarRenderState(avatar) {
+    if (!avatar || typeof avatar !== "object") return { mode: "offline", reason: "no avatar report", amplitude: 0 };
+    const mode = String(avatar.mode || "");
+    const mapped = mode === "online" ? "idle"
+      : mode === "executing" || mode === "recovering" ? "thinking"
+      : mode === "awaiting_approval" || mode === "attention" ? "degraded"
+      : ["offline", "degraded", "idle", "listening", "thinking", "speaking"].includes(mode) ? mode
+      : "offline";
+    const reason = [avatar.label, avatar.reason].filter(Boolean).join(" · ").slice(0, 200);
+    return { mode: mapped, reason: reason || "state not reported", amplitude: 0 };
+  }
+
+  async function loadAvatar() {
+    let avatar = null;
+    try {
+      avatar = (await api("/ax/command/control/avatar")).avatar || null;
+    } catch {
+      avatar = null;
+    }
+    window.__habitatAvatarState = avatarRenderState(avatar);
+    const caption = $("avatar-caption");
+    if (caption) caption.textContent = avatar
+      ? [avatar.label || avatar.mode || "unknown", avatar.reason].filter(Boolean).join(" · ")
+      : "AX state unavailable";
+    return avatar;
+  }
+
+  function stateKind(status) {
+    return status === "ok" ? "good" : status === "degraded" ? "warn" : status === "unavailable" ? "bad" : "warn";
+  }
+
+  async function renderHome() {
+    const cards = [];
+    cards.push(el("div", { class: "card" }, el("h2", { text: "AX presence" }),
+      el("p", { class: "small muted", text: "The face reflects the authenticated state fetched below. It is a projection of real state, not a claim of intelligence." })));
+
+    const [readiness, cockpit, exceptions] = await Promise.all([
+      api("/ax/command/readiness").catch(error => ({ error })),
+      api("/ax/command/cockpit").catch(error => ({ error })),
+      api("/ax/command/control/exceptions").catch(error => ({ error }))
+    ]);
+    const avatar = await loadAvatar();
+
+    const readyCard = el("div", { class: "card" }, el("h2", { text: "Readiness" }));
+    if (readiness.error || !readiness.checks) {
+      readyCard.appendChild(el("p", { class: "muted", text: "Readiness unavailable: " + ((readiness.error && (readiness.error.code || readiness.error.message)) || "no report") }));
+    } else {
+      readyCard.appendChild(row("Overall", readiness.ready === true ? "ready" : readiness.ready === false ? "not ready" : "unknown", readiness.ready === true ? "good" : readiness.ready === false ? "bad" : "warn"));
+      for (const check of readiness.checks) {
+        readyCard.appendChild(row(check.label || check.id, (check.status || "unknown") + (check.detail ? " · " + check.detail : ""), stateKind(check.status)));
+      }
+      for (const blocker of readiness.blockers || []) readyCard.appendChild(el("p", { class: "small", text: "Blocker: " + blocker }));
+      readyCard.appendChild(el("p", { class: "small muted", text: "Generated at " + (readiness.generatedAt || "unknown") }));
+    }
+    cards.push(readyCard);
+
+    const execution = el("div", { class: "card" }, el("h2", { text: "Execution" }));
+    if (cockpit.error) {
+      execution.appendChild(el("p", { class: "muted", text: "Cockpit unavailable: " + (cockpit.error.code || cockpit.error.message) }));
+    } else {
+      const tasks = cockpit.tasks || {};
+      const controls = cockpit.controls || {};
+      const state = controls.state || "unknown";
+      execution.appendChild(row("Control", state, state === "running" ? "good" : state === "paused" ? "warn" : state === "stopped" ? "bad" : "warn"));
+      execution.appendChild(row("Queue", tasks.queued != null ? String(tasks.queued) + " queued · " + String(tasks.running != null ? tasks.running : 0) + " running" : "unknown"));
+      execution.appendChild(row("Failed", tasks.failed != null ? String(tasks.failed) : "unknown"));
+      execution.appendChild(row("Blocked", tasks.blocked != null ? String(tasks.blocked) : "unknown"));
+      execution.appendChild(row("Approvals", cockpit.approvals && cockpit.approvals.count != null ? String(cockpit.approvals.count) : "unknown"));
+      execution.appendChild(row("Scheduler", controls.schedulerEnabled === true ? "enabled" : controls.schedulerEnabled === false ? "disabled" : "unknown", controls.schedulerEnabled === true ? "warn" : ""));
+      execution.appendChild(row("AX", avatar ? [avatar.label || avatar.mode, avatar.connected === false ? "disconnected" : null].filter(Boolean).join(" · ") : "unavailable", avatar && avatar.connected !== false ? "good" : "warn"));
+    }
+    cards.push(execution);
+
+    const alertCard = el("div", { class: "card" }, el("h2", { text: "Needs attention" }));
+    const items = exceptions.error ? [] : (exceptions.exceptions || []);
+    if (!items.length) alertCard.appendChild(el("p", { class: "small muted", text: exceptions.error ? "Exception feed unavailable: " + (exceptions.error.code || exceptions.error.message) : "No exception in the reported state. An unobserved signal is not reported as healthy." }));
+    for (const item of items.slice(0, 3)) {
+      alertCard.appendChild(row(item.title || item.kind, item.detail || "", item.severity === "critical" ? "bad" : "warn"));
+    }
+    cards.push(alertCard);
+    panel.replaceChildren(...cards);
+  }
+
+  async function renderTest() {
+    const cards = [];
+    cards.push(el("div", { class: "card" }, el("h2", { text: "Acceptance mode" }),
+      el("p", { class: "small muted", text: "Scenarios create sandbox-tagged tasks only. Nothing here publishes, contacts anyone, spends money or touches production. Reset cancels only cancellable sandbox work; audit history is never deleted." }),
+      el("p", { class: "small muted", text: ownerCreds().id && ownerCreds().token ? "Owner device credentials are loaded for this session." : "Owner device id and token are required to run a scenario. Set them in Control \u2192 Owner device first." })));
+
+    let list = null;
+    try {
+      list = await api("/ax/command/acceptance");
+    } catch (error) {
+      cards.push(errorCard(error));
+    }
+
+    if (list && Array.isArray(list.scenarios)) {
+      const card = el("div", { class: "card" }, el("h2", { text: "Scenarios" }));
+      if (!list.scenarios.length) card.appendChild(el("p", { class: "empty", text: "No scenario is mounted on this service." }));
+      for (const scenario of list.scenarios) {
+        const item = el("div", { class: "item" },
+          el("div", { class: "top" }, el("strong", { text: scenario.title || scenario.id }), el("span", { class: "pill warn", text: scenario.risk || "safe" })),
+          el("p", { text: scenario.description || "" }));
+        item.appendChild(el("div", { class: "actions" }, el("button", { class: "btn", type: "button", text: "Run", onclick: async () => {
+          const buttons = item.querySelectorAll("button");
+          buttons.forEach(button => { button.disabled = true; });
+          try {
+            const result = await ownerApi("/ax/command/acceptance/run", { method: "POST", body: { scenario: scenario.id } });
+            const checks = el("ul");
+            for (const check of result.checks || []) {
+              checks.appendChild(el("li", { text: (check.ok ? "pass" : "fail") + " · " + (check.detail || check.id) }));
+            }
+            item.appendChild(checks);
+            item.appendChild(el("p", { class: "small muted", text: "Server state: " + JSON.stringify(result.observed || {}).slice(0, 400) }));
+            notify((result.passed ? "Passed: " : "Checked: ") + scenario.id);
+            render();
+          } catch (error) {
+            notify(error.code === "owner_required"
+              ? "Run refused: set the owner device id and token in Control first."
+              : "Run refused: " + (error.code || error.message));
+            buttons.forEach(button => { button.disabled = false; });
+          }
+        } })));
+        card.appendChild(item);
+      }
+      cards.push(card);
+    }
+
+    const resetCard = el("div", { class: "card" }, el("h2", { text: "Reset sandbox" }));
+    resetCard.appendChild(el("div", { class: "actions" }, el("button", { class: "btn danger", type: "button", text: "Reset sandbox", onclick: async () => {
+      try {
+        const result = await ownerApi("/ax/command/acceptance/reset", { method: "POST", body: {} });
+        const removed = result.removed || {};
+        notify("Reset: " + (removed.cancelled || 0) + " cancelled, " + (removed.keptWorking || 0) + " kept working");
+        render();
+      } catch (error) {
+        notify("Reset refused: " + (error.code || error.message));
+      }
+    } })));
+    resetCard.appendChild(el("p", { class: "small muted", text: "A working task is never cancelled by reset; the server reports what it kept." }));
+    cards.push(resetCard);
+
+    if (list && Array.isArray(list.lastRuns) && list.lastRuns.length) {
+      const runs = el("div", { class: "card" }, el("h2", { text: "Recent acceptance runs" }));
+      for (const run of list.lastRuns.slice(0, 8)) {
+        runs.appendChild(row(run.scenario, (run.passed === true ? "passed" : run.passed === false ? "failed" : "unknown") + " · " + (run.at || "") + (run.taskId ? " · " + run.taskId : ""), run.passed === true ? "good" : run.passed === false ? "bad" : "warn"));
+      }
+      cards.push(runs);
+    }
+    panel.replaceChildren(...cards);
+  }
+
   const renderers = {
+    home: renderHome,
+    test: renderTest,
     chat: renderChat,
     browser: renderBrowser,
     cockpit: renderCockpit,
@@ -1375,7 +1550,7 @@ function clientApp() {
     else if (!document.hidden && token()) render();
   });
 
-  selectTab("chat");
+  selectTab("home");
   if (!token()) showGate();
   startBrain();
 }
@@ -1673,5 +1848,5 @@ export function registerControlCenter(app, { version = "unknown" } = {}) {
  * page dependency-free and still lets `node --check` validate the real code we serve.
  */
 export function clientSource() {
-  return "var startBrain = " + startBrain.toString() + ";\n(" + clientApp.toString() + ")();";
+  return "var startBrain = " + startBrain.toString() + ";\n" + avatarClientSource() + "\n(" + clientApp.toString() + ")();";
 }

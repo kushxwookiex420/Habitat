@@ -131,6 +131,11 @@ export function registerUniversalCommandRoutes(app, {
   scheduler = null,
   cockpitProvider = null,
   exceptionProvider = null,
+  // Mission 057: the owner readiness report, the AX presence state and the sandboxed acceptance
+  // scenarios. Each is a provider, so an unmounted surface answers 503 instead of inventing state.
+  readiness = null,
+  avatar = null,
+  acceptance = null,
   // Queue depth for the admission gate. Supplied by the mount so the cap is enforced where work
   // enters the system, not at the claim that drains it.
   admissionQueueCount = null,
@@ -2120,6 +2125,9 @@ export function registerUniversalCommandRoutes(app, {
       scheduler,
       cockpit: cockpitProvider ? { load: cockpitProvider } : null,
       exceptions: exceptionProvider || null,
+      readiness: readiness || null,
+      avatar: avatar || null,
+      acceptance: acceptance || null,
       audit: event => controls.audit(event),
       engine,
       taskRepository: store,

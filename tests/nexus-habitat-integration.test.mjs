@@ -163,7 +163,7 @@ async function submit(app, adapter = "runtime.health", key = "integration-" + Da
 
 test("1. Habitat imports the packaged runtime and adapter registration", () => {
   assert.equal(typeof registerDeviceCommandBridge, "function");
-  assert.deepEqual([...READ_ONLY_ADAPTER_NAMES].sort(), ["repo.inspect", "runtime.health", "task.inspect", "workload.repo_health"]);
+  assert.deepEqual([...READ_ONLY_ADAPTER_NAMES].sort(), ["repo.inspect", "runtime.health", "task.inspect", "workload.repo_health", "workload.ui_audit"]);
   assert.equal(READ_ONLY_ADAPTER_NAMES.includes("repo.test"), false);
 });
 

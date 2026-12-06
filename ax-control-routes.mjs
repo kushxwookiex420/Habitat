@@ -41,7 +41,12 @@ const CONTROL_STATUS_BY_CODE = Object.freeze({
   audit_unavailable: 503,
   task_store_unavailable: 503,
   exceptions_unavailable: 503,
-  workload_unavailable: 503
+  workload_unavailable: 503,
+  readiness_unavailable: 503,
+  avatar_unavailable: 503,
+  acceptance_unavailable: 503,
+  invalid_scenario: 400,
+  live_work_present: 409
 });
 
 function statusFor(code) {
@@ -103,7 +108,7 @@ export function registerControlRoutes(app, deps = {}) {
   if (!app || typeof app.get !== "function" || typeof app.post !== "function") {
     throw new Error("registerControlRoutes needs an app with get() and post().");
   }
-  const { controls = null, scheduler = null, cockpit = null, audit = null, engine = null, taskRepository = null, exceptions = null, log = console } = deps;
+  const { controls = null, scheduler = null, cockpit = null, audit = null, engine = null, taskRepository = null, exceptions = null, readiness = null, avatar = null, acceptance = null, log = console } = deps;
 
   const auth = typeof deps.requireAx === "function"
     ? deps.requireAx
@@ -304,6 +309,76 @@ export function registerControlRoutes(app, deps = {}) {
       };
     });
     return res.json({ ok: true, count: workloads.length, kinds: summary?.kinds || [], workloads });
+  });
+
+  // ------------------------------------------------------- owner readiness, avatar and acceptance
+  // Readiness is a projection of facts other modules already reported; it is never computed from a
+  // default. An unwired dependency answers 503 rather than rendering a healthy-looking page.
+  route("get", "/ax/command/readiness", [auth], async (_req, res) => {
+    if (!readiness || typeof readiness.load !== "function") {
+      return unavailable(res, "readiness_unavailable", "Readiness is not mounted on this service.");
+    }
+    let payload;
+    try {
+      payload = await readiness.load();
+    } catch (error) {
+      log?.warn?.("CONTROL_ROUTE: readiness failed: " + String(error?.message || error).slice(0, 160));
+      return unavailable(res, "readiness_unavailable", "Readiness could not be read.");
+    }
+    if (!payload || payload.ok === false) return unavailable(res, "readiness_unavailable", "Readiness is unavailable.");
+    res.set?.("cache-control", "no-store");
+    return res.json(payload);
+  });
+
+  route("get", "/ax/command/control/avatar", [auth], async (_req, res) => {
+    if (!avatar || typeof avatar.load !== "function") {
+      return unavailable(res, "avatar_unavailable", "The AX avatar state is not mounted on this service.");
+    }
+    let payload;
+    try {
+      payload = await avatar.load();
+    } catch (error) {
+      log?.warn?.("CONTROL_ROUTE: avatar state failed: " + String(error?.message || error).slice(0, 160));
+      return unavailable(res, "avatar_unavailable", "The AX avatar state could not be read.");
+    }
+    const avatarState = payload && typeof payload === "object" && payload.avatar ? payload.avatar : payload;
+    if (!avatarState || avatarState.ok === false) return unavailable(res, "avatar_unavailable", "The AX avatar state is unavailable.");
+    res.set?.("cache-control", "no-store");
+    return res.json({ ok: true, avatar: avatarState });
+  });
+
+  route("get", "/ax/command/acceptance", [auth], (_req, res) => {
+    if (!acceptance || typeof acceptance.scenarios !== "function") {
+      return unavailable(res, "acceptance_unavailable", "Acceptance mode is not mounted on this service.");
+    }
+    let scenarios;
+    try {
+      scenarios = acceptance.scenarios();
+    } catch (error) {
+      log?.warn?.("CONTROL_ROUTE: acceptance scenarios failed: " + String(error?.message || error).slice(0, 160));
+      return unavailable(res, "acceptance_unavailable", "Acceptance scenarios could not be read.");
+    }
+    if (!Array.isArray(scenarios)) return unavailable(res, "acceptance_unavailable", "Acceptance scenarios returned no list.");
+    const lastRuns = typeof acceptance.lastRuns === "function" ? acceptance.lastRuns({ limit: 10 }) : [];
+    return res.json({ ok: true, count: scenarios.length, scenarios, lastRuns });
+  });
+
+  route("post", "/ax/command/acceptance/run", [auth, owner], async (req, res) => {
+    if (!acceptance || typeof acceptance.run !== "function") {
+      return unavailable(res, "acceptance_unavailable", "Acceptance mode is not mounted on this service.");
+    }
+    const scenario = String(req?.body?.scenario || "").trim();
+    if (!scenario) return res.status(400).json({ ok: false, code: "invalid_scenario", error: "A scenario is required." });
+    const outcome = await acceptance.run({ scenario, actor: "owner" });
+    return replyOutcome(res, outcome);
+  });
+
+  route("post", "/ax/command/acceptance/reset", [auth, owner], async (req, res) => {
+    if (!acceptance || typeof acceptance.reset !== "function") {
+      return unavailable(res, "acceptance_unavailable", "Acceptance mode is not mounted on this service.");
+    }
+    const outcome = await acceptance.reset({ actor: "owner" });
+    return replyOutcome(res, outcome);
   });
 
   route("get", "/ax/command/cockpit", [auth], async (_req, res) => {

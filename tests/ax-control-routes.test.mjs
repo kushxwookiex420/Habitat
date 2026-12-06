@@ -105,10 +105,15 @@ test("every route is mounted behind the Ax credential", () => {
   const app = fakeApp();
   registerControlRoutes(app, deps());
   assert.deepEqual(app.routes.map(r => r.method + " " + r.path).sort(), [
+    "GET /ax/command/acceptance",
     "GET /ax/command/cockpit",
+    "GET /ax/command/control/avatar",
     "GET /ax/command/control/events",
     "GET /ax/command/control/exceptions",
     "GET /ax/command/control/workloads",
+    "GET /ax/command/readiness",
+    "POST /ax/command/acceptance/reset",
+    "POST /ax/command/acceptance/run",
     "POST /ax/command/control/cancel/:id",
     "POST /ax/command/control/limits",
     "POST /ax/command/control/pause",
@@ -406,4 +411,133 @@ test("no response body echoes a credential", async () => {
   const text = bodies.join("\n");
   assert.equal(text.includes("Bearer"), false);
   assert.equal(text.includes("owner-device"), false);
+});
+
+// ------------------------------------------------------- readiness, avatar and acceptance mode
+
+function fakeReadiness(payload) {
+  return { async load() { return payload; } };
+}
+
+function fakeAvatar(state) {
+  return { async load() { return { ok: true, avatar: state }; } };
+}
+
+function fakeAcceptance(overrides = {}) {
+  const calls = [];
+  return {
+    calls,
+    scenarios() { return [{ id: "read_only_task", title: "Submit", description: "d", risk: "safe" }]; },
+    async run({ scenario, actor }) {
+      calls.push(["run", scenario, actor]);
+      if (scenario === "nope") return { ok: false, code: "invalid_scenario", error: "Unknown acceptance scenario." };
+      return { ok: true, scenario, passed: true, checks: [{ id: "submitted", ok: true, detail: null }], observed: { status: "queued" } };
+    },
+    async reset({ actor }) { calls.push(["reset", actor]); return { ok: true, removed: { cancelled: 2, keptWorking: 0, keptTerminal: 1 }, audit: "untouched" }; },
+    lastRuns() { return [{ scenario: "read_only_task", at: "2026-12-06T20:00:00.000Z" }]; },
+    ...overrides
+  };
+}
+
+test("readiness is authenticated first and answers 503 when unwired", async () => {
+  const app = fakeApp();
+  registerControlRoutes(app, deps());
+  const unauthenticated = await dispatch(app, "GET", "/ax/command/readiness");
+  assert.equal(unauthenticated.statusCode, 401);
+
+  const wired = fakeApp();
+  registerControlRoutes(wired, deps({ readiness: null }));
+  const res = await dispatch(wired, "GET", "/ax/command/readiness", { req: { headers: { authorization: "Bearer good" } } });
+  assert.equal(res.statusCode, 503);
+  assert.equal(res.body.code, "readiness_unavailable");
+});
+
+test("readiness returns the composed payload, never a fabricated one", async () => {
+  const payload = { ok: true, ready: false, generatedAt: "2026-12-06T20:00:00.000Z", checks: [], blockers: ["control: unknown (not reported)"] };
+  const app = fakeApp();
+  registerControlRoutes(app, deps({ readiness: fakeReadiness(payload) }));
+  const res = await dispatch(app, "GET", "/ax/command/readiness", { req: { headers: { authorization: "Bearer good" } } });
+  assert.equal(res.statusCode, 200);
+  assert.deepEqual(res.body, payload);
+  assert.equal(res.headers["cache-control"], "no-store");
+});
+
+test("the avatar route returns the derived state and 503s when unmounted", async () => {
+  const app = fakeApp();
+  registerControlRoutes(app, deps({ avatar: fakeAvatar({ mode: "idle", label: "Online", connected: true }) }));
+  const res = await dispatch(app, "GET", "/ax/command/control/avatar", { req: { headers: { authorization: "Bearer good" } } });
+  assert.equal(res.statusCode, 200);
+  assert.equal(res.body.avatar.mode, "idle");
+  assert.equal(res.body.ok, true);
+
+  const empty = fakeApp();
+  registerControlRoutes(empty, deps());
+  const refused = await dispatch(empty, "GET", "/ax/command/control/avatar", { req: { headers: { authorization: "Bearer good" } } });
+  assert.equal(refused.statusCode, 503);
+  assert.equal(refused.body.code, "avatar_unavailable");
+});
+
+test("acceptance scenarios are readable with the Ax credential only", async () => {
+  const acceptance = fakeAcceptance();
+  const app = fakeApp();
+  registerControlRoutes(app, deps({ acceptance }));
+  const res = await dispatch(app, "GET", "/ax/command/acceptance", { req: { headers: { authorization: "Bearer good" } } });
+  assert.equal(res.statusCode, 200);
+  assert.equal(res.body.count, 1);
+  assert.equal(res.body.scenarios[0].id, "read_only_task");
+  assert.equal(Array.isArray(res.body.lastRuns), true);
+});
+
+test("acceptance run requires the owner device and returns the scenario's own result", async () => {
+  const acceptance = fakeAcceptance();
+  const app = fakeApp();
+  registerControlRoutes(app, deps({ acceptance }));
+
+  const refused = await dispatch(app, "POST", "/ax/command/acceptance/run", {
+    req: { headers: { authorization: "Bearer good" }, body: { scenario: "read_only_task" } }
+  });
+  assert.equal(refused.statusCode, 403);
+  assert.equal(acceptance.calls.length, 0, "nothing ran without the owner device");
+
+  const res = await dispatch(app, "POST", "/ax/command/acceptance/run", {
+    req: { headers: { authorization: "Bearer good", "x-owner-device-token": "owner-device" }, body: { scenario: "read_only_task" } }
+  });
+  assert.equal(res.statusCode, 200);
+  assert.equal(res.body.passed, true);
+  assert.equal(res.body.observed.status, "queued");
+  assert.equal(acceptance.calls[0][0], "run");
+  assert.equal(acceptance.calls[0][1], "read_only_task");
+});
+
+test("acceptance run refuses an unknown or missing scenario", async () => {
+  const acceptance = fakeAcceptance();
+  const app = fakeApp();
+  registerControlRoutes(app, deps({ acceptance }));
+  const headers = { authorization: "Bearer good", "x-owner-device-token": "owner-device" };
+
+  const missing = await dispatch(app, "POST", "/ax/command/acceptance/run", { req: { headers, body: {} } });
+  assert.equal(missing.statusCode, 400);
+  assert.equal(missing.body.code, "invalid_scenario");
+
+  const unknown = await dispatch(app, "POST", "/ax/command/acceptance/run", { req: { headers, body: { scenario: "nope" } } });
+  assert.equal(unknown.statusCode, 400);
+  assert.equal(unknown.body.code, "invalid_scenario");
+});
+
+test("acceptance reset requires the owner and reports what it removed", async () => {
+  const acceptance = fakeAcceptance();
+  const app = fakeApp();
+  registerControlRoutes(app, deps({ acceptance }));
+
+  const refused = await dispatch(app, "POST", "/ax/command/acceptance/reset", {
+    req: { headers: { authorization: "Bearer good" }, body: {} }
+  });
+  assert.equal(refused.statusCode, 403);
+
+  const res = await dispatch(app, "POST", "/ax/command/acceptance/reset", {
+    req: { headers: { authorization: "Bearer good", "x-owner-device-token": "owner-device" }, body: {} }
+  });
+  assert.equal(res.statusCode, 200);
+  assert.deepEqual(res.body.removed, { cancelled: 2, keptWorking: 0, keptTerminal: 1 });
+  assert.equal(acceptance.calls[0][0], "reset");
 });

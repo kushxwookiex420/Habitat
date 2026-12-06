@@ -37,6 +37,10 @@ import { createQueryControlRepository } from "./ax-control-repository.mjs";
 import { createBoundedScheduler, createQuerySchedulerStore } from "./ax-bounded-scheduler.mjs";
 import { buildCockpitPayload } from "./ax-cockpit.mjs";
 import { detectExceptions } from "./ax-exceptions.mjs";
+import { buildReadiness } from "./ax-readiness.mjs";
+import { createAcceptanceMode } from "./ax-acceptance-mode.mjs";
+import { deriveAvatarState } from "./ax-avatar.mjs";
+import { describeWorkloads } from "./ax-workloads.mjs";
 import { createProjectRegistry } from "./ax-projects.mjs";
 import { resolveAgentTransports } from "./ax-agent-transports.mjs";
 import { resolveMissionPlanner } from "./ax-mission-planner.mjs";
@@ -358,16 +362,150 @@ export function registerDeviceCommandBridge(app, {
     };
     const queue = presence?.queue || null;
     const events = controls ? await controls.events({ limit: 25 }).catch(() => []) : [];
+    // Approvals come from the durable task rows the engine parks; nothing is inferred from a count.
+    const pending = Array.isArray(tasks) ? tasks.filter(task => task && task.status === "needs_approval") : null;
+    // Recovery comes from the tick ledger, the same record /system/status reads.
+    const run = await latestTickRun();
+    status.components.recovery = tickRunStore ? { ok: Boolean(run), latestRun: run || null } : null;
     return buildCockpitPayload({
       status,
       controls: snapshot,
       scheduler: boundedScheduler ? await boundedScheduler.status().catch(() => null) : null,
       queue,
-      approvals: null,
+      approvals: pending
+        ? {
+            count: pending.length,
+            pending: pending.slice(0, 20).map(task => ({
+              id: task.id || null,
+              title: task.title || null,
+              adapter: task.adapter || null,
+              riskClass: task.riskClass || null,
+              createdAt: task.createdAt || null
+            }))
+          }
+        : null,
+      workloads: describeWorkloads().ready,
       events: Array.isArray(events) ? events : events?.events || [],
       exceptions: detectExceptions({ status, queue, controls: snapshot })
     });
   }
+
+  /** Latest durable tick, or null. A missing table is unknown, never an empty healthy history. */
+  async function latestTickRun() {
+    if (!tickRunStore) return null;
+    try {
+      return await tickRunStore.latest({ lane: "nexus_tick" });
+    } catch {
+      return null;
+    }
+  }
+
+  /**
+   * The owner readiness report. Every fact is copied from a module that already reported it:
+   * control plane, task store health, queue, worker heartbeat, scheduler, notifications, D1.
+   * A missing fact stays "unknown" and can never render the system ready.
+   */
+  async function readinessProvider() {
+    const snapshot = controls ? await controls.snapshot().catch(() => null) : null;
+    const presence = nexusRuntime && typeof nexusRuntime.presence === "function"
+      ? await nexusRuntime.presence().catch(() => null)
+      : null;
+    const storeHealth = taskRepository && typeof taskRepository.healthCheck === "function"
+      ? await taskRepository.healthCheck().catch(() => ({ ok: false, code: "task_store_unavailable" }))
+      : null;
+    const bounded = boundedScheduler ? await boundedScheduler.status().catch(() => null) : null;
+    return buildReadiness({
+      controls: snapshot,
+      presence,
+      queue: presence?.queue || null,
+      scheduler: bounded || (boundedScheduler ? { ok: false, code: "scheduler_status_unavailable" } : { ok: true, enabled: false }),
+      taskStore: storeHealth,
+      checkpoints: null,
+      notifications: notifications ? { ok: true } : null,
+      database: controlRowQuery ? { ok: true, detail: "D1" } : { ok: false, code: "d1_not_configured" }
+    });
+  }
+
+  /**
+   * The AX presence state the phone renders. Derived from the verified heartbeat, the durable control
+   * row, pending approvals, the tick ledger and live task rows. Offline is factual, never decorative.
+   */
+  async function avatarProvider() {
+    const snapshot = controls ? await controls.snapshot().catch(() => null) : null;
+    const presence = nexusRuntime && typeof nexusRuntime.presence === "function"
+      ? await nexusRuntime.presence().catch(() => null)
+      : null;
+    const listed = taskRepository && typeof taskRepository.list === "function"
+      ? await taskRepository.list({ limit: 200 }).catch(() => null)
+      : null;
+    const tasks = Array.isArray(listed) ? listed : Array.isArray(listed?.tasks) ? listed.tasks : [];
+    const pending = tasks.filter(task => task && task.status === "needs_approval").length;
+    const active = tasks.filter(task => task && (task.status === "claimed" || task.status === "working")).length;
+    const run = await latestTickRun();
+    const state = deriveAvatarState({ presence, controls: snapshot, activeRuns: active });
+    const stopped = snapshot?.state === "stopped";
+    const paused = snapshot?.state === "paused";
+    const recovering = Boolean(run && ["interrupted", "incomplete", "failed"].includes(run.outcome));
+    let mode = state.mode;
+    let label = state.label;
+    let reason = state.reason;
+    if (!state.connected) {
+      mode = "offline";
+    } else if (stopped) {
+      mode = "attention";
+      label = "Attention required";
+      reason = "emergency_stop";
+    } else if (paused) {
+      mode = "attention";
+      label = "Attention required";
+      reason = "paused_by_owner";
+    } else if (pending > 0) {
+      mode = "awaiting_approval";
+      label = "Waiting for approval";
+      reason = pending + " approval(s) pending";
+    } else if (recovering) {
+      mode = "recovering";
+      label = "Recovering";
+      reason = "last tick " + run.outcome;
+    } else if (active > 0) {
+      mode = "executing";
+      label = "Executing";
+      reason = active + " task(s) live";
+    } else if (state.connected) {
+      mode = "online";
+      label = "Online";
+    }
+    return {
+      ok: true,
+      avatar: {
+        ...state,
+        mode,
+        label,
+        reason,
+        paused,
+        emergencyStop: stopped,
+        pendingApprovals: pending,
+        activeRuns: active,
+        operational: state.connected && !stopped && !paused
+      }
+    };
+  }
+
+  // Sandboxed acceptance scenarios. The instance is lazy because it needs the engine the command
+  // surface builds; history is kept once created so repeated phone tests stay comparable.
+  let acceptanceInstance = null;
+  function acceptanceMode() {
+    if (!acceptanceInstance && commandApi?.engine) {
+      acceptanceInstance = createAcceptanceMode({ controls, engine: commandApi.engine, taskRepository, checkpoints: null });
+    }
+    return acceptanceInstance || createAcceptanceMode({ controls, engine: commandApi?.engine || null, taskRepository, checkpoints: null });
+  }
+  const acceptanceSurface = {
+    scenarios: () => acceptanceMode().scenarios(),
+    run: args => acceptanceMode().run(args),
+    reset: args => acceptanceMode().reset(args),
+    lastRuns: args => acceptanceMode().lastRuns(args)
+  };
 
   /** The exception feed reads the same projection the cockpit renders; it owns no state. */
   async function exceptionProvider() {
@@ -969,6 +1107,9 @@ export function registerDeviceCommandBridge(app, {
       scheduler: boundedScheduler,
       cockpitProvider,
       exceptionProvider,
+      readiness: { load: readinessProvider },
+      avatar: { load: avatarProvider },
+      acceptance: acceptanceSurface,
       // Queue depth for the admission gate, read from the same database and table as the queue.
       admissionQueueCount: async () => {
         if (!controlRowQuery) return null;
