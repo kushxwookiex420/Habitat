@@ -96,7 +96,20 @@ export function createReadOnlyAdapters({
   }
 
   async function repoInspect(task) {
-    const requested = task?.input?.path ?? task?.input?.dir ?? task?.objective ?? "";
+    // A repository path is authority. It must be typed explicitly; the objective is prose and is
+    // never reinterpreted as a path, not even when it happens to look like one.
+    const pathInput = task?.input?.path;
+    const dirInput = task?.input?.dir;
+    if (pathInput == null && dirInput == null) {
+      return failure("input.path_required: repo.inspect needs an explicit input.path or input.dir; the objective is never used as a path.", { code: "input.path_required" });
+    }
+    if (pathInput != null && dirInput != null) {
+      return failure("input.path_ambiguous: repo.inspect accepts exactly one of input.path or input.dir.", { code: "input.path_ambiguous" });
+    }
+    const requested = pathInput != null ? pathInput : dirInput;
+    if (typeof requested !== "string" || !requested.trim()) {
+      return failure("input.path_required: input.path/input.dir must be a non-empty string.", { code: "input.path_required" });
+    }
     const resolved = await resolveInside(requested);
     if (resolved.ok === false) return resolved;
     const { rel, real } = resolved;
@@ -120,20 +133,28 @@ export function createReadOnlyAdapters({
           evidence: ["repo.dir:" + rel + "/@entries=" + entries.length + "@sha256:" + digest]
         };
       }
+      // Partial-file evidence is worse than no evidence: a digest over the first N bytes cannot be
+      // verified against the file a reader sees. Refuse explicitly above the declared ceiling.
+      const size = Number(stat.size) || 0;
+      if (size > readLimit) {
+        return failure(
+          "file_too_large: " + rel + " is " + size + " bytes, above the " + readLimit + "-byte read limit; no content was read.",
+          { code: "file_too_large" }
+        );
+      }
       const handle = await fs.open(real, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW);
       try {
-        const buffer = Buffer.alloc(Math.min(readLimit, Number(stat.size) || 0));
+        const buffer = Buffer.alloc(size);
         const { bytesRead } = await handle.read(buffer, 0, buffer.length, 0);
         const content = buffer.subarray(0, bytesRead).toString("utf8");
         const lines = content.split("\n").length;
-        const truncated = stat.size > bytesRead;
         return {
           ok: true,
-          summary: "Read " + rel + " (" + lines + " line" + (lines === 1 ? "" : "s") + ", " + bytesRead + " of " + stat.size + " bytes" + (truncated ? ", truncated" : "") + ").",
+          summary: "Read " + rel + " (" + lines + " line" + (lines === 1 ? "" : "s") + ", " + bytesRead + " of " + size + " bytes).",
           decisions: [],
           blockers: [],
           evidence: [
-            "repo.file:" + rel + "#bytes=0-" + bytesRead + (truncated ? ":truncated" : "") + "@sha256:" + sha256(buffer.subarray(0, bytesRead))
+            "repo.file:" + rel + "#bytes=0-" + bytesRead + "@sha256:" + sha256(buffer.subarray(0, bytesRead))
           ]
         };
       } finally {

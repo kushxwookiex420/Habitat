@@ -138,6 +138,11 @@ perform its side effect twice after a crash. Side-effecting adapters stay off un
 idempotency (or an `atMostOnce` class) is implemented **and tested**. `repo.test`, the only adapter
 that executes anything, is not part of the mounted set at all.
 
+`repo.inspect` requires an explicit `input.path` or `input.dir`. The objective is prose and is never
+used as a path, even when it looks like one: a task without typed input fails with
+`input.path_required`. A file above the 64 KiB read ceiling is refused with `file_too_large` rather
+than hashed from a prefix, so every `repo.file:` evidence line covers the whole file it names.
+
 ---
 
 ## 7. Configuration

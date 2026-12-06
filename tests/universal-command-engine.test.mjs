@@ -366,3 +366,41 @@ test("adapter input rejects oversized and non-object payloads before task creati
   }
   assert.equal(repository.rows.size, 0);
 });
+
+
+test("a reused idempotency key replays only the same intent", async () => {
+  const { engine, repository } = setup();
+  const base = {
+    objective: "Inspect the project README",
+    adapter: "repo.inspect",
+    input: { path: "README.md" },
+    idempotencyKey: "intent-aware-1"
+  };
+
+  const first = await engine.submit(base);
+  assert.equal(first.replayed, false);
+
+  const sameIntent = await engine.submit({ ...base, objective: "  Inspect   the project README " });
+  assert.equal(sameIntent.ok, true);
+  assert.equal(sameIntent.replayed, true);
+  assert.equal(sameIntent.task.id, first.task.id);
+
+  const conflicts = [
+    { ...base, objective: "Inspect the package manifest" },
+    { ...base, adapter: "runtime.health", input: undefined },
+    { ...base, input: { path: "package.json" } },
+    { ...base, adapter: null, input: null }
+  ];
+  for (const changed of conflicts) {
+    const conflict = await engine.submit(changed);
+    assert.equal(conflict.ok, false, JSON.stringify(changed));
+    assert.equal(conflict.code, "idempotency_conflict", JSON.stringify(changed));
+    assert.equal(conflict.taskId, first.task.id);
+  }
+
+  assert.equal(repository.rows.size, 1, "a conflicting intent never creates a second task");
+  const stored = await repository.get(first.task.id);
+  assert.equal(stored.objective, "Inspect the project README");
+  assert.equal(stored.adapter, "repo.inspect");
+  assert.deepEqual(stored.input, { path: "README.md" });
+});

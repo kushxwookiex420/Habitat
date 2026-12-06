@@ -1,8 +1,12 @@
 import { createHmac, randomUUID, timingSafeEqual } from "node:crypto";
 
 export const TASK_MIGRATION = "0025_ax_task_deliveries";
+// `dispatched` is the durable handoff marker: the command lane reserved this delivery and owns it.
+// Neither claim path selects it (claimNextTask only takes `queued`; claimTask takes `blocked` or
+// `queued`/`acknowledged` with an expired lease), so the legacy worker cannot execute a delivery
+// that was handed to the command executor.
 export const TASK_STATES = Object.freeze([
-  "queued", "acknowledged", "running", "blocked", "completed", "failed", "timed_out"
+  "queued", "acknowledged", "dispatched", "running", "blocked", "completed", "failed", "timed_out"
 ]);
 export const TERMINAL_STATES = Object.freeze(["completed", "failed", "timed_out"]);
 export const ALLOWED_EVENTS = Object.freeze(["issue_comment", "pull_request_review_comment"]);

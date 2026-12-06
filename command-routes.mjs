@@ -29,6 +29,7 @@ const STATUS_BY_CODE = Object.freeze({
   approval_required: 409,
   verification_required: 409,
   objective_conflict: 409,
+  idempotency_conflict: 409,
   budget_exhausted: 409,
   objective_terminal: 409,
   key_reused: 409

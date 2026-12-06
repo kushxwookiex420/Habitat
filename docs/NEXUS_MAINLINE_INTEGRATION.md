@@ -69,9 +69,9 @@ behind `main`. Compared with `main` it adds, in the command/NEXUS area:
 | --- | --- |
 | Worker: atomic claim, fence, lease renewal, bounded retries, heartbeat table, drain on shutdown | `nexus-runtime.mjs` |
 | `/nexus/runtime` heartbeat inspection, `/device/command/approvals`, phone approval/denial, phone cancel | `nexus-runtime.mjs` |
-| Read-only adapters: `repo.inspect`, `task.inspect`, `runtime.health` (path-confined, hashed evidence) | `nexus-adapters.mjs`, `nexus-adapter-registration.mjs` |
+| Read-only adapters: `repo.inspect`, `task.inspect`, `runtime.health` (explicit typed path only, path-confined, hashed evidence; files above 64 KiB are refused, never truncated) | `nexus-adapters.mjs`, `nexus-adapter-registration.mjs` |
 | Namespace sandbox for the excluded `repo.test` adapter | `nexus-sandbox.mjs`, `sandbox/sandbox-setup.sh` |
-| Adapter allowlist at submission, fenced completion/failure, `cancelled`, ownership refusal, idempotency race replay | `universal-command-engine.mjs` |
+| Adapter allowlist at submission, fenced completion/failure, `cancelled`, ownership refusal, idempotency race replay, intent-conflict on a reused key | `universal-command-engine.mjs` |
 | `transition()` fenced compare-and-set and optimistic `update()` | `d1-command-task-repository.mjs` |
 | Owner-device proof on approve/deny/complete/fail/cancel/retry, fenced-task rejection, audit hook, `cancel` route | `command-routes.mjs` |
 | Environment identity, production-D1 sealing, `/diagnostics` | `environment-identity.mjs`, `server.mjs`, `device-command-bridge.mjs` |

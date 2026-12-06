@@ -1116,7 +1116,10 @@ app.post("/chat", async (req, res) => {
           commandRouter: "rate_limited"
         });
       }
-      const adapter = inferReadOnlyAdapter(axObjective);
+      const inferredAdapter = inferReadOnlyAdapter(axObjective);
+      // repo.inspect needs an explicit typed path. A chat sentence is never turned into one, so the
+      // phone lane never queues a repository read it cannot supply input for.
+      const adapter = inferredAdapter === "repo.inspect" ? null : inferredAdapter;
       const submitted = await deviceCommandBridge.submitCommandObjective({
         objective: axObjective,
         requestedBy: "bridge-chat",
@@ -1141,10 +1144,15 @@ app.post("/chat", async (req, res) => {
       const executionNote = executor?.configured === true
         ? "Executor is mounted; execution is not confirmed until a worker claims the task."
         : "No executor is mounted (" + (executor?.reason || "disabled") + "); the task is queued and will not run yet.";
+      const adapterNote = adapter
+        ? adapter
+        : inferredAdapter === "repo.inspect"
+          ? "none — repository inspection needs an explicit path or dir in a typed command task; prose is never used as one"
+          : "none — this objective names no read-only subject, so no worker will claim it";
       return res.status(202).json({
         response: "AX COMMAND QUEUED\nTask: " + (task.id || "unknown") +
           "\nStatus: " + (task.status || "queued") +
-          "\nAdapter: " + (adapter || "none — this objective names no read-only subject, so no worker will claim it") +
+          "\nAdapter: " + adapterNote +
           "\nObjective: " + axObjective + "\n" + executionNote,
         taskId: task.id || null,
         status: task.status || "queued",
