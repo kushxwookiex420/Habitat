@@ -38,14 +38,11 @@ if (phase === "a") {
 } else if (phase === "b") {
   const taskId = await taskIdOf();
   await new Promise((resolve) => setTimeout(resolve, 1200));
-  const swept = await sweepExpiredLeases({ query });
-  const claim = await claimTask({ query, taskId, owner: workerId, leaseMs: 60000 });
-  const before = await checkpoints.load(taskId);
-  const transfer = await checkpoints.transfer({ threadId: taskId, fromOwner: before.owner, toOwner: workerId });
-  const resumed = await runWorker({ query, workerId, env, fetchImpl, checkpoints, claimTaskId: taskId, resumeOwned: true, stopAfterObserve: true });
+  // No manual sweep, claim or transfer: the normal worker path must find and reclaim the task.
+  const resumed = await runWorker({ query, workerId, env, fetchImpl, checkpoints, stopAfterObserve: true });
   const after = await checkpoints.load(taskId);
   const task = await readTask({ query, taskId });
-  out({ phase: "b", swept: swept.requeued.length > 0, reclaimed: claim.ok, transfer: transfer.ok, skipped: resumed.evidence, status: resumed.status, owner: after.owner, leaseOwner: task.task.lease_owner, taskState: task.task.state, history: (await checkpoints.history(taskId)).map((r) => r.step) });
+  out({ phase: "b", taskId: resumed.taskId, skipped: resumed.evidence, status: resumed.status, owner: after.owner, leaseOwner: task.task.lease_owner, taskState: task.task.state, history: (await checkpoints.history(taskId)).map((row) => row.step) });
 } else if (phase === "c") {
   const taskId = await taskIdOf();
   let checkpointWrite = "ok";

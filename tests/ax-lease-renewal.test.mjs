@@ -68,3 +68,37 @@ test("the handler timeout is cleared so a finished run does not wait for it", as
   assert.equal(outcome.status, "completed");
   assert.ok(Date.now() - started < 2000, "the run does not block on the timeout timer");
 });
+
+test("the renewal timer stops on the blocked path too", async () => {
+  const { query } = ledger();
+  await seed(query, "d-blocked");
+  let renewals = 0;
+  const quiet = createAdapter({ name: "quiet", configured: true, invoke: async () => { await new Promise((r) => setTimeout(r, 300)); return { evidence: "nothing to do" }; } });
+  const outcome = await executeOnce(base(query, { adapter: quiet, renewEveryMs: 10, renewLeaseFn: async () => { renewals += 1; return { ok: true }; } }));
+  assert.equal(outcome.status, "blocked");
+  const settled = renewals;
+  await new Promise((resolve) => setTimeout(resolve, 80));
+  assert.equal(renewals, settled, "no renewal after a blocked return");
+});
+
+test("an unavailable adapter fails closed before any renewal", async () => {
+  const { query } = ledger();
+  await seed(query, "d-unavailable");
+  let renewals = 0;
+  const outcome = await executeOnce(base(query, {
+    adapter: createAdapter({ name: "off", configured: false, invoke: async () => ({}) }),
+    renewEveryMs: 10, renewLeaseFn: async () => { renewals += 1; return { ok: true }; }
+  }));
+  assert.equal(outcome.status, "blocked");
+  assert.equal(renewals, 0);
+});
+
+test("a handler error after lease loss is recorded as recovery, not failure", async () => {
+  const { query } = ledger();
+  await seed(query, "d-error");
+  const failing = createAdapter({ name: "bad", configured: true, invoke: async () => { await new Promise((r) => setTimeout(r, 200)); throw new Error("provider exploded"); } });
+  const outcome = await executeOnce(base(query, { adapter: failing, renewEveryMs: 10, renewLeaseFn: async () => ({ ok: false }) }));
+  assert.equal(outcome.code, "lease_lost");
+  const row = (await readTask({ query, taskId: outcome.taskId })).task;
+  assert.equal(row.state, "running", "a stale owner must not write a terminal state");
+});

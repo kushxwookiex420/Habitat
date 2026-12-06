@@ -11,7 +11,7 @@
  * - tools: allowlisted scopes, owner approval for consequential actions.
  * - watchdog: verifies the ledger lease, never the adapter’s claim.
  */
-import { claimNextTask, claimTask, completeTask, readTask, recordProgress, renewLease } from "./ax-task-deliveries.mjs";
+import { claimNextTask, claimTask, completeTask, readTask, recordProgress, renewLease, sweepExpiredLeases } from "./ax-task-deliveries.mjs";
 
 export const RUN_STATES = ["queued", "admitted", "running", "waiting", "approval_required", "blocked", "recovering", "completed", "failed", "timed_out", "cancelled"];
 
@@ -104,7 +104,14 @@ export function createMemoryCheckpoints() {
       const list = threads.get(threadId) || [];
       return list.length ? { ...list[list.length - 1], steps: list.length } : null;
     },
-    async history(threadId) { return [...(threads.get(threadId) || [])]; }
+    async history(threadId) { return [...(threads.get(threadId) || [])]; },
+    async transfer({ threadId, fromOwner, toOwner }) {
+      const current = await this.load(threadId);
+      if (!current) return { ok: false, code: "checkpoint_missing" };
+      if (current.owner !== fromOwner) return { ok: false, code: "checkpoint_conflict" };
+      await this.save({ threadId, checkpointId: threadId + ":transfer:" + Date.now(), parentId: current.checkpointId, owner: toOwner, state: current.state, step: "transfer" });
+      return { ok: true, owner: toOwner };
+    }
   };
 }
 
@@ -163,6 +170,10 @@ export async function executeOnce({
   } else {
     claim = await claimNextTask({ query, owner: workerId, now: () => Date.parse(now()), ...leaseArgs });
   }
+  if (!claim.ok && !claimTaskId && claim.code === "no_claimable_task") {
+    await sweepExpiredLeases({ query, now: () => now() });
+    claim = await claimNextTask({ query, owner: workerId, now: () => Date.parse(now()), ...(leaseMs ? { leaseMs } : {}) });
+  }
   if (!claim.ok && !claimTaskId) return { ok: true, status: "idle", code: claim.code || "no_claimable_task" };
   if (!claim.ok && claimTaskId) return { ok: false, status: "not_owner", code: claim.code || "task_not_claimable", taskId: claimTaskId };
   const threadId = claim.taskId;
@@ -181,6 +192,8 @@ export async function executeOnce({
   const stopRenewal = () => clearInterval(renewTimer);
 
   const freeze = async (state, note) => {
+    stopRenewal();
+    if (leaseLost) return { ok: false, status: "recovering", code: "lease_lost", taskId };
     if (state === "blocked" || state === "approval_required") await recordProgress({ query, taskId, owner: workerId, state: "blocked", note, now: () => now() });
     else await completeTask({ query, taskId, owner: workerId, state: state === "cancelled" ? "failed" : state, evidence: note, now });
     return { ok: false, status: state, code: note.split(":")[0], taskId };
@@ -192,7 +205,12 @@ export async function executeOnce({
     return freeze("blocked", error.code + ": " + error.message);
   }
 
-  const checkpoint = await checkpoints.load(threadId);
+  let checkpoint = await checkpoints.load(threadId);
+  if (checkpoint && checkpoint.owner !== workerId && typeof checkpoints.transfer === "function") {
+    // A reclaimed lease carries its thread with it; ownership follows the ledger, never the caller.
+    await checkpoints.transfer({ threadId, fromOwner: checkpoint.owner, toOwner: workerId });
+    checkpoint = await checkpoints.load(threadId);
+  }
   const completed = new Set((checkpoint && checkpoint.state && checkpoint.state.completed) || []);
   await checkpoints.save({ threadId, owner: workerId, checkpointId: threadId + ":start", parentId: checkpoint ? checkpoint.checkpointId : null, state: { completed: [...completed] }, step: "load" });
 
