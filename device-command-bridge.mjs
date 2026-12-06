@@ -1360,7 +1360,7 @@ export function registerDeviceCommandBridge(app, {
      * engine the /ax/command routes use, so approvals, evidence gates and lifecycle rules are
      * identical. A queued task is returned as queued — submission is not execution.
      */
-    async submitCommandObjective({ objective, requestedBy = "bridge-chat", role = "ax", idempotencyKey = null, adapter = null } = {}) {
+    async submitCommandObjective({ objective, requestedBy = "bridge-chat", role = "ax", idempotencyKey = null, adapter = null, input = null } = {}) {
       if (!commandApi) {
         return { ok: false, error: "The AX command router is not available on this process." };
       }
@@ -1378,7 +1378,7 @@ export function registerDeviceCommandBridge(app, {
         return { ok: false, error: "AX command storage is not ready; the objective was not queued." };
       }
       try {
-        return await commandApi.engine.submit({ objective, requestedBy, role, idempotencyKey, adapter });
+        return await commandApi.engine.submit({ objective, requestedBy, role, idempotencyKey, adapter, input });
       } catch (error) {
         console.error("COMMAND_SUBMIT_FAILED", String(error?.message || error));
         return { ok: false, error: "The AX command engine could not store the objective." };
@@ -1389,6 +1389,10 @@ export function registerDeviceCommandBridge(app, {
         return { ok: false, error: "The AX command router is not available on this process." };
       }
       return commandApi.engine.get(String(taskId || ""));
+    },
+    /** The universal-command engine, so an approved objective can be bridged into the same queue. */
+    commandEngine() {
+      return commandApi?.engine || null;
     },
     commandDiagnostics() {
       return diagnosticsRef();

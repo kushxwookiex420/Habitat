@@ -350,6 +350,11 @@ registerAxGateway(app, {
   // Resolved per request: the workforce runtime attaches the lease layer during its own initialisation,
   // which happens after this registration.
   workforceV1: () => workforceRuntime.workforceV1(),
+  // Off unless the owner turns it on. When enabled, an accepted `/habitat-task command …` directive
+  // is queued as a typed command task through the same engine the command routes use.
+  commandEngine: String(process.env.HABITAT_GITHUB_COMMAND_BRIDGE || "").toLowerCase() === "true"
+    ? () => deviceCommandBridge.commandEngine()
+    : null,
   ownerVerifier,
   statusProvider: collectSystemStatus,
   // Shared Vision is a read-only projection: repository captures plus one public health check.
