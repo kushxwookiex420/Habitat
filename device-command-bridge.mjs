@@ -3,7 +3,7 @@ import { createD1DeviceCommandRepository } from "./d1-device-command-repository.
 import { registerHomeBridgeConsole } from "./home-bridge-console.mjs";
 import { registerDeviceHabitat } from "./device-habitat.mjs";
 import { registerUniversalCommandRoutes } from "./command-routes.mjs";
-import { createD1Query, registerNexusRuntime } from "./nexus-runtime.mjs";
+import { createD1Query, createD1RowQuery, registerNexusRuntime } from "./nexus-runtime.mjs";
 import { createFailureEscalator } from "./ax-failure-escalation.mjs";
 import { buildReadOnlyNexusAdapters, READ_ONLY_ADAPTER_NAMES, READ_ONLY_ADAPTER_PREFIXES } from "./nexus-adapter-registration.mjs";
 import { createAxOrchestrator, resolveAxOrchestratorConfig } from "./ax-orchestrator.mjs";
@@ -31,6 +31,7 @@ import { createSecurityEventService } from "./ax-security-events.mjs";
 import { createD1AxSecurityEventRepository } from "./ax-security-event-repository.mjs";
 import { createSchedulerService } from "./ax-scheduler.mjs";
 import { createD1SchedulerRepository } from "./ax-scheduler-repository.mjs";
+import { createQueryTickRuns } from "./ax-tick-run-repository.mjs";
 import { createProjectRegistry } from "./ax-projects.mjs";
 import { resolveAgentTransports } from "./ax-agent-transports.mjs";
 import { resolveMissionPlanner } from "./ax-mission-planner.mjs";
@@ -135,6 +136,9 @@ export function registerDeviceCommandBridge(app, {
   incidentRepository = null,
   securityRepository = null,
   schedulerRepository = null,
+  // The durable tick-run ledger (migration 0028). Read-only here: the web process inspects the last
+  // recorded tick, it never writes one. Absence makes recovery report `unavailable`, not silence.
+  tickRunRepository = null,
   // Screenshots are private owner data with a 24-hour retention; the store is additive and its
   // absence only makes the screenshot routes report 503.
   screenshotRepository = null,
@@ -210,6 +214,14 @@ export function registerDeviceCommandBridge(app, {
     fetchImpl
   }) : null);
   const securityEvents = securityStore ? createSecurityEventService({ repository: securityStore, log }) : null;
+  const tickRunStore = tickRunRepository || (hasD1 ? createQueryTickRuns({
+    query: createD1RowQuery({
+      accountId: env.CLOUDFLARE_ACCOUNT_ID,
+      databaseId: env.HABITAT_D1_DATABASE_ID,
+      apiToken: env.HABITAT_D1_API_TOKEN,
+      fetchImpl
+    })
+  }) : null);
   const schedulerStore = schedulerRepository || (hasD1 ? createD1SchedulerRepository({
     accountId: env.CLOUDFLARE_ACCOUNT_ID,
     databaseId: env.HABITAT_D1_DATABASE_ID,
@@ -1236,6 +1248,20 @@ export function registerDeviceCommandBridge(app, {
     // Read-only scheduler health for /system/status. The scheduler owns its own freshness verdict;
     // this exposes it and says "unavailable" when the durable record cannot be read, so an operator
     // never sees an unreadable store presented as a healthy scheduler.
+    async recoveryStatus() {
+      if (!tickRunStore) return { ok: false, code: "recovery_store_not_configured" };
+      try {
+        // A table that was never migrated is named, not reported as an empty healthy history.
+        await tickRunStore.verify();
+        const run = await tickRunStore.latest({ lane: "nexus_tick" });
+        return { ok: true, run };
+      } catch (error) {
+        return {
+          ok: false,
+          code: /no such table/i.test(String(error?.message || error)) ? "tick_run_schema_missing" : "tick_run_store_unavailable"
+        };
+      }
+    },
     async schedulerStatus() {
       let scheduler = null;
       try {

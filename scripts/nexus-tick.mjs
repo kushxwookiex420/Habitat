@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 import { pathToFileURL } from "node:url";
+import { randomUUID } from "node:crypto";
 import { createD1CommandTaskRepository } from "../d1-command-task-repository.mjs";
 import {
   createD1Query,
@@ -15,6 +16,7 @@ import { reconcileCommandHandoffs } from "../ax-command-intake.mjs";
 import { createQueryCheckpoints } from "../ax-checkpoint-d1.mjs";
 import { sweepAdmissions } from "../ax-admission.mjs";
 import { buildReadOnlyNexusAdapters, READ_ONLY_ADAPTER_PREFIXES } from "../nexus-adapter-registration.mjs";
+import { createQueryTickRuns } from "../ax-tick-run-repository.mjs";
 
 /**
  * One-shot Nexus tick.
@@ -54,6 +56,36 @@ function reportOf(extra) {
   return { schemaVersion: SCHEMA_VERSION, ...extra };
 }
 
+/**
+ * Close the durable run row if one is open. Never throws and never changes the tick's exit code: the
+ * ledger is diagnostics, while the task outcome is owned by the fenced task repository. A failure to
+ * record is reported so an operator sees an incomplete history instead of a missing one.
+ */
+async function closeTickRun({ tickRuns, runRecord, outcome, stage = null, code = null, detail = null, counters = {}, checkpointStore = null }) {
+  if (!tickRuns || !runRecord || !runRecord.id) return { recorded: false, reason: "tick_run_unavailable" };
+  try {
+    const closed = await tickRuns.finish({
+      runId: runRecord.id, outcome, stage, code, detail, counters, checkpointStore
+    });
+    return closed.ok ? { recorded: true, runId: runRecord.id, outcome } : { recorded: false, reason: closed.code || "tick_run_not_open" };
+  } catch {
+    return { recorded: false, reason: "tick_run_finish_failed" };
+  }
+}
+
+function tickRunCounters({ tick, worker, handoffs, admissions }) {
+  const checkpoints = typeof worker?.checkpoints === "function" ? worker.checkpoints() : {};
+  return {
+    tasksClaimed: Number(tick?.claimed || 0),
+    tasksCompleted: Number(tick?.completed || 0),
+    tasksFailed: Number(tick?.failed || 0) + Number(tick?.exhausted || 0),
+    checkpointsSaved: Number(checkpoints.saved || 0),
+    checkpointsFailed: Number(checkpoints.failed || 0),
+    handoffsReconciled: Number(handoffs?.reconciled || 0),
+    admissionsSwept: Number(admissions?.scanned || 0)
+  };
+}
+
 function configSummary(config) {
   return {
     pollMs: config.pollMs,
@@ -69,8 +101,13 @@ function configSummary(config) {
  * Run exactly one tick. Exported for tests: they drive it with a SQLite-backed fetch shim, which is
  * the same code path a deployment takes apart from the network transport.
  */
-export async function runTick({ env = process.env, fetchImpl = fetch, rootDir = process.cwd(), log = console, checkpoints: checkpointsOverride = null, adapters: adaptersOverride = null } = {}) {
+export async function runTick({ env = process.env, fetchImpl = fetch, rootDir = process.cwd(), log = console, checkpoints: checkpointsOverride = null, adapters: adaptersOverride = null, tickRuns: tickRunsOverride = null } = {}) {
   const startedAt = new Date().toISOString();
+  // Declared outside the main try so both the success path and the catch-all can close the run.
+  let tickRuns = null;
+  let runRecord = null;
+  let runState = { available: false, code: null };
+  let reapedRuns = 0;
   const missing = missingConfiguration(env);
   if (missing.length) {
     return {
@@ -127,6 +164,33 @@ export async function runTick({ env = process.env, fetchImpl = fetch, rootDir = 
     await repository.initialize();
     await query(NEXUS_HEARTBEAT_TABLE_SQL);
 
+    // Durable tick ledger. A database without 0028 is reported and the tick proceeds exactly as
+    // before, so an un-migrated staging database never blocks real work.
+    tickRuns = tickRunsOverride || createQueryTickRuns({ query: rowQuery });
+    try {
+      await tickRuns.verify();
+      runState = { available: true, code: null };
+    } catch (error) {
+      runState = {
+        available: false,
+        code: /no such table/i.test(String(error?.message || error)) ? "tick_run_schema_missing" : "tick_run_store_unavailable"
+      };
+      tickRuns = null;
+    }
+    if (tickRuns) {
+      try {
+        const begun = await tickRuns.begin({ runId: "tick_" + randomUUID(), lane: "nexus_tick", owner: "nexus-tick", startedAt });
+        runRecord = { id: begun.runId, duplicate: begun.duplicate === true };
+        // A row still 'running' past twice the lease window means the previous process vanished.
+        // Close it as interrupted before this tick adds its own row.
+        const stale = await tickRuns.reapStale({ lane: "nexus_tick", maxAgeMs: Math.max(config.leaseMs * 2, 60_000) });
+        reapedRuns = stale.reaped;
+      } catch {
+        runRecord = null;
+        runState = { available: false, code: "tick_run_begin_failed" };
+      }
+    }
+
     const engine = createUniversalCommandEngine({ repository, registry: createToolRegistry({ env }) });
     // Recover crashed command handoffs before claiming work, so a reservation whose worker died is
     // re-driven through the same idempotent submit and can be executed in this tick. Best effort:
@@ -176,6 +240,7 @@ export async function runTick({ env = process.env, fetchImpl = fetch, rootDir = 
 
     const tick = await worker.tick();
     const tickFailed = tick?.ok === false;
+    const counters = worker.counters();
 
     let queue = { ok: false, error: "unavailable" };
     try {
@@ -184,6 +249,22 @@ export async function runTick({ env = process.env, fetchImpl = fetch, rootDir = 
       log.warn?.("NEXUS_TICK: queue read failed: " + String(error?.message || error));
     }
     const staleQueue = queue.ok === true && queue.stale === true;
+    const tickRun = {
+      ...runState,
+      runId: runRecord?.id ?? null,
+      duplicate: runRecord?.duplicate === true,
+      reaped: reapedRuns,
+      ...(await closeTickRun({
+        tickRuns,
+        runRecord,
+        outcome: tickFailed ? "failed" : "ok",
+        stage: tickFailed ? (tick?.stage || "tick") : "complete",
+        code: tickFailed ? "tick_failed" : null,
+        detail: tickFailed ? String(tick?.error || "tick reported failure").slice(0, 200) : null,
+        counters: tickRunCounters({ tick, worker, handoffs, admissions }),
+        checkpointStore: checkpointState.store
+      }))
+    };
 
     return {
       exitCode: tickFailed ? 1 : staleQueue ? 2 : 0,
@@ -197,7 +278,8 @@ export async function runTick({ env = process.env, fetchImpl = fetch, rootDir = 
         handoffs,
         admissions,
         checkpoints: { ...checkpointState, ...worker.checkpoints() },
-        counters: worker.counters(),
+        counters,
+        tickRun,
         queue,
         staleQueue,
         heartbeat: worker.heartbeat(),
@@ -205,13 +287,29 @@ export async function runTick({ env = process.env, fetchImpl = fetch, rootDir = 
       })
     };
   } catch (error) {
+    const message = String(error?.message || error).slice(0, 500);
+    const tickRun = {
+      ...runState,
+      runId: runRecord?.id ?? null,
+      duplicate: runRecord?.duplicate === true,
+      reaped: reapedRuns,
+      ...(await closeTickRun({
+        tickRuns,
+        runRecord,
+        outcome: "failed",
+        stage: "tick",
+        code: "tick_error",
+        detail: message.slice(0, 200)
+      }))
+    };
     return {
       exitCode: 1,
       report: reportOf({
         ok: false,
         state: "failed",
         reason: "tick_error",
-        error: String(error?.message || error).slice(0, 500),
+        error: message,
+        tickRun,
         tickStartedAt: startedAt,
         finishedAt: new Date().toISOString(),
         config: configSummary(config)
