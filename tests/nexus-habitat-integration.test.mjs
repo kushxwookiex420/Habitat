@@ -102,7 +102,7 @@ function harness({ adapters = null, owner = OWNER, withOwnerToken = true, nexusE
   };
   const baseAdapters = buildReadOnlyNexusAdapters({
     rootDir: process.cwd(),
-    allowedPrefixes: ["src", "tests", "docs", "app/src", "README.md", "package.json"],
+    allowedPrefixes: ["src", "tests", "docs", "scripts", "app/src", "*.mjs", "README.md", "package.json"],
     taskRepository: taskRepo,
     d1Query: query
   });
@@ -311,4 +311,114 @@ test("12. pairing and heartbeat still work through the mounted bridge", async ()
   assert.equal(beat.statusCode, 200);
   assert.equal(beat.body.ok, true);
   assert.equal(JSON.stringify(beat.body).includes(token), false);
+});
+
+
+test("Mission 036: submitted repo.inspect task reads an allowlisted source module and durably stores independently checkable evidence", async () => {
+  const h = harness();
+  await h.bridge.initialize();
+
+  // The typed input selects an allowlisted source module independently of the human objective.
+  // This is deliberately a read-only operation: no shell, provider, or external service.
+  const submitted = await invoke(h.app, "POST /ax/command/tasks", {
+    headers: { authorization: "Bearer " + AX },
+    body: {
+      objective: "Inspect the NEXUS runtime implementation and record verifiable evidence",
+      role: "ax",
+      adapter: "repo.inspect",
+      input: { path: "nexus-runtime.mjs" },
+      idempotencyKey: "mission-036-repo-read-" + Date.now()
+    }
+  });
+  assert.equal(submitted.statusCode, 201);
+  const taskId = submitted.body.task.id;
+
+  const tick = await h.bridge.nexus().worker.tick();
+  assert.equal(tick.ok, true);
+  assert.equal(tick.completed, 1);
+
+  // Verify using the repository bytes, not the worker's own summary.
+  const content = await import("node:fs/promises").then(fs => fs.readFile("nexus-runtime.mjs"));
+  const bytes = content.subarray(0, 64 * 1024);
+  const digest = createHash("sha256").update(bytes).digest("hex");
+  const stored = await h.taskRepo.get(taskId);
+  assert.equal(stored.status, "done");
+  assert.equal(stored.adapter, "repo.inspect");
+  assert.deepEqual(stored.input, { path: "nexus-runtime.mjs" });
+  assert.equal(stored.result.evidence.length, 1);
+  assert.equal(
+    stored.result.evidence[0],
+    "repo.file:nexus-runtime.mjs#bytes=0-" + bytes.length + "@sha256:" + digest
+  );
+  assert.match(stored.result.summary, /Read nexus-runtime\.mjs/);
+
+  // A separate API read confirms the completed result survived the worker tick.
+  const read = await invoke(h.app, "GET /ax/command/tasks/" + taskId, {
+    headers: { authorization: "Bearer " + AX }
+  });
+  assert.equal(read.statusCode, 200);
+  assert.equal(read.body.task.status, "done");
+  assert.deepEqual(read.body.task.result.evidence, stored.result.evidence);
+});
+
+
+test("Mission 036: an interrupted repo.inspect claim is recovered and completed once", async () => {
+  const h = harness();
+  await h.bridge.initialize();
+  const submitted = await invoke(h.app, "POST /ax/command/tasks", {
+    headers: { authorization: "Bearer " + AX },
+    body: {
+      objective: "Inspect the NEXUS runtime implementation and record verifiable evidence",
+      role: "ax",
+      adapter: "repo.inspect",
+      input: { path: "nexus-runtime.mjs" },
+      idempotencyKey: "mission-036-recovery-" + Date.now()
+    }
+  });
+  assert.equal(submitted.statusCode, 201);
+  const taskId = submitted.body.task.id;
+
+  // Simulate the durable row left behind when a worker process disappears after claiming.
+  // This is persisted state, not an in-memory mock of the recovery algorithm.
+  const interrupted = {
+    ...await h.taskRepo.get(taskId),
+    status: "working",
+    claimedBy: "worker-that-crashed",
+    fence: "fence-from-crashed-worker",
+    leaseUntil: "2000-01-01T00:00:00.000Z",
+    updatedAt: "2000-01-01T00:00:00.000Z"
+  };
+  h.db.prepare(
+    "UPDATE habitat_command_tasks SET record_json = ?, status = ?, updated_at = ? WHERE id = ?"
+  ).run(JSON.stringify(interrupted), "working", interrupted.updatedAt, taskId);
+
+  // The next worker tick must expire the old lease, requeue, reclaim and execute.
+  const tick = await h.bridge.nexus().worker.tick();
+  assert.equal(tick.ok, true);
+  assert.equal(tick.recovered, 1);
+  assert.equal(tick.claimed, 1);
+  assert.equal(tick.completed, 1);
+
+  const stored = await h.taskRepo.get(taskId);
+  assert.equal(stored.status, "done");
+  assert.equal(stored.attempts, 1);
+  assert.equal(stored.adapter, "repo.inspect");
+  assert.deepEqual(stored.input, { path: "nexus-runtime.mjs" });
+  assert.equal(stored.result.evidence.length, 1);
+
+  const content = await import("node:fs/promises").then(fs => fs.readFile("nexus-runtime.mjs"));
+  const bytes = content.subarray(0, 64 * 1024);
+  const digest = createHash("sha256").update(bytes).digest("hex");
+  assert.equal(
+    stored.result.evidence[0],
+    "repo.file:nexus-runtime.mjs#bytes=0-" + bytes.length + "@sha256:" + digest
+  );
+
+  // A further tick must not execute or complete the same task again.
+  const second = await h.bridge.nexus().worker.tick();
+  assert.equal(second.claimed, 0);
+  assert.equal(second.completed, 0);
+  const final = await h.taskRepo.get(taskId);
+  assert.equal(final.status, "done");
+  assert.deepEqual(final.result.evidence, stored.result.evidence);
 });

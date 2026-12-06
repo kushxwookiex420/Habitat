@@ -253,3 +253,24 @@ test("repo.test never echoes command output that could contain a secret", needsS
   assert.equal(result.error.includes("super-secret-value"), false);
   assert.match(result.evidence[0], /stderr_sha256=[0-9a-f]{64}/);
 });
+
+
+test("repo.inspect can read allowlisted top-level source modules and scripts without widening nested paths", async () => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), "nexus-source-allowlist-"));
+  await fs.mkdir(path.join(root, "scripts"), { recursive: true });
+  await fs.mkdir(path.join(root, "src"), { recursive: true });
+  await fs.writeFile(path.join(root, "nexus-runtime.mjs"), "export const runtime = true;\n");
+  await fs.writeFile(path.join(root, "scripts", "nexus-tick.mjs"), "export const tick = true;\n");
+  await fs.writeFile(path.join(root, "src", "nested.mjs"), "export const nested = true;\n");
+  const adapters = createReadOnlyAdapters({ rootDir: root, allowedPrefixes: ["*.mjs", "scripts"] });
+
+  const rootRead = await adapters["repo.inspect"]({ input: { path: "nexus-runtime.mjs" } });
+  assert.equal(rootRead.ok, true);
+  assert.match(rootRead.evidence[0], /^repo\.file:nexus-runtime\.mjs#/);
+
+  const scriptRead = await adapters["repo.inspect"]({ input: { path: "scripts/nexus-tick.mjs" } });
+  assert.equal(scriptRead.ok, true);
+
+  const nestedRootPattern = await adapters["repo.inspect"]({ input: { path: "src/nested.mjs" } });
+  assert.equal(nestedRootPattern.ok, false, "the root-module wildcard must not match nested files");
+});

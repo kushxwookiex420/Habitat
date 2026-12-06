@@ -694,6 +694,7 @@ export function registerUniversalCommandRoutes(app, {
       role: req.body?.role || "ax",
       idempotencyKey: req.body?.idempotencyKey || null,
       adapter: req.body?.adapter ?? null,
+      input: req.body?.input ?? null,
       // Left undefined when absent so the engine can derive a suggestion from the signals.
       priority: req.body?.priority,
       signals: req.body?.signals ?? null

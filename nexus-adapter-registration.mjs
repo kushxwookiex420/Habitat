@@ -31,7 +31,9 @@ export const READ_ONLY_ADAPTER_PREFIXES = Object.freeze([
   "src",
   "tests",
   "docs",
+  "scripts",
   "app/src",
+  "*.mjs",
   "README.md",
   "package.json"
 ]);

@@ -20,7 +20,7 @@ import { runSandboxed } from "./nexus-sandbox.mjs";
  *  - Every operation is bounded by a timeout; a hung command is killed and reported as timed out.
  */
 
-const DEFAULT_ALLOWED_PREFIXES = Object.freeze(["src", "tests", "docs", "app/src", "README.md", "package.json"]);
+const DEFAULT_ALLOWED_PREFIXES = Object.freeze(["src", "tests", "docs", "scripts", "app/src", "*.mjs", "README.md", "package.json"]);
 const DEFAULT_TIMEOUT_MS = 120_000;
 const MAX_READ_BYTES = 64 * 1024;
 const MAX_DIR_ENTRIES = 200;
@@ -38,7 +38,9 @@ function normalizeRel(value) {
 }
 
 function within(prefixes, rel) {
-  return prefixes.some(prefix => rel === prefix || rel.startsWith(prefix + "/"));
+  return prefixes.some(prefix => prefix === "*.mjs"
+    ? /^[A-Za-z0-9][A-Za-z0-9._-]*\.mjs$/.test(rel)
+    : rel === prefix || rel.startsWith(prefix + "/"));
 }
 
 export function createReadOnlyAdapters({
