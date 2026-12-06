@@ -344,6 +344,7 @@ test("Mission 036: submitted repo.inspect task reads an allowlisted file and dur
   const stored = await h.taskRepo.get(taskId);
   assert.equal(stored.status, "done");
   assert.equal(stored.adapter, "repo.inspect");
+  assert.deepEqual(stored.input, { path: "README.md" });
   assert.equal(stored.result.evidence.length, 1);
   assert.equal(
     stored.result.evidence[0],
@@ -402,6 +403,7 @@ test("Mission 036: an interrupted repo.inspect claim is recovered and completed 
   assert.equal(stored.status, "done");
   assert.equal(stored.attempts, 1);
   assert.equal(stored.adapter, "repo.inspect");
+  assert.deepEqual(stored.input, { path: "README.md" });
   assert.equal(stored.result.evidence.length, 1);
 
   const content = await import("node:fs/promises").then(fs => fs.readFile("README.md"));
