@@ -296,6 +296,30 @@ export function workOrderRollbackStatements() {
  * 0024 is the ChatGPT submission reservation layer. Rolling it back removes only its
  * idempotency records; gateway identities and mission records remain intact.
  */
+
+/** 0026 durable run checkpoints: additive, dropped last in the 0025+ group. */
+export const CHECKPOINT_TABLES = Object.freeze(["habitat_ax_run_checkpoints"]);
+export const CHECKPOINT_INDEXES = Object.freeze(["habitat_ax_run_checkpoints_thread"]);
+export function checkpointRollbackStatements() {
+  return [
+    ...CHECKPOINT_INDEXES.map(name => "DROP INDEX IF EXISTS " + name),
+    ...CHECKPOINT_TABLES.map(name => "DROP TABLE IF EXISTS " + name)
+  ];
+}
+
+/** 0027 durable wake admissions: additive, and the partial unique claim index drops with it. */
+export const ADMISSION_TABLES = Object.freeze(["habitat_ax_wake_admissions"]);
+export const ADMISSION_INDEXES = Object.freeze([
+  "habitat_ax_wake_admissions_agent", "habitat_ax_wake_admissions_task",
+  "habitat_ax_wake_admissions_one_claim"
+]);
+export function admissionRollbackStatements() {
+  return [
+    ...ADMISSION_INDEXES.map(name => "DROP INDEX IF EXISTS " + name),
+    ...ADMISSION_TABLES.map(name => "DROP TABLE IF EXISTS " + name)
+  ];
+}
+
 export const CHATGPT_TABLES = Object.freeze(["habitat_ax_chatgpt_submissions"]);
 export const CHATGPT_INDEXES = Object.freeze(["habitat_ax_chatgpt_submissions_mission"]);
 export const TASK_DELIVERY_TABLES = Object.freeze(["habitat_ax_task_deliveries"]);
@@ -412,6 +436,18 @@ export async function runRollbackChecks() {
     check("0010 rollback removes every workforce table and index",
       WORKFORCE_TABLES.every(name => !tables(db).includes(name)) &&
       WORKFORCE_INDEXES.every(name => objects(db).every(item => item !== "index:" + name)));
+    for (const statement of admissionRollbackStatements()) db.exec(statement);
+    check("0027 rollback removes every wake admission table and index",
+      ADMISSION_TABLES.every(name => !tables(db).includes(name)) &&
+      ADMISSION_INDEXES.every(name => objects(db).every(item => item !== "index:" + name)));
+    check("0027 rollback leaves the run checkpoints intact", CHECKPOINT_TABLES.every(name => tables(db).includes(name)));
+    for (const statement of checkpointRollbackStatements()) db.exec(statement);
+    check("0026 rollback removes the run checkpoint table and its index",
+      CHECKPOINT_TABLES.every(name => !tables(db).includes(name)) &&
+      CHECKPOINT_INDEXES.every(name => objects(db).every(item => item !== "index:" + name)));
+    check("0026 rollback leaves the task delivery ledger intact", TASK_DELIVERY_TABLES.every(name => tables(db).includes(name)));
+    check("0026 and 0027 are additive: the ChatGPT and work-order tables are untouched",
+      CHATGPT_TABLES.every(name => tables(db).includes(name)) && WORK_ORDER_TABLES.every(name => tables(db).includes(name)));
     for (const statement of taskDeliveryRollbackStatements()) db.exec(statement);
     check("0025 rollback removes the task delivery ledger and its indexes",
       TASK_DELIVERY_TABLES.every(name => !tables(db).includes(name)) &&

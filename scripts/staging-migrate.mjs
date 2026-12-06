@@ -35,7 +35,11 @@ export const EXPECTED_TABLES = Object.freeze([
   // 0024 ChatGPT submission reservations
   "habitat_ax_chatgpt_submissions",
   // 0025 GitHub task delivery ledger
-  "habitat_ax_task_deliveries"
+  "habitat_ax_task_deliveries",
+  // 0026 durable run checkpoints
+  "habitat_ax_run_checkpoints",
+  // 0027 durable wake admissions
+  "habitat_ax_wake_admissions"
 ]);
 export const EXPECTED_INDEXES = Object.freeze([
   "habitat_ax_workers_specialty", "habitat_ax_worker_assignments_active_task",
@@ -54,7 +58,10 @@ export const EXPECTED_INDEXES = Object.freeze([
   "habitat_ax_session_facts_session", "habitat_ax_supervisor_incidents_status",
   "habitat_ax_supervisor_incidents_severity",
   "habitat_ax_chatgpt_submissions_mission",
-  "habitat_ax_task_deliveries_due", "habitat_ax_task_deliveries_mission"
+  "habitat_ax_task_deliveries_due", "habitat_ax_task_deliveries_mission",
+  "habitat_ax_run_checkpoints_thread",
+  "habitat_ax_wake_admissions_agent", "habitat_ax_wake_admissions_task",
+  "habitat_ax_wake_admissions_one_claim"
 ]);
 
 // The runner's postcondition requires the complete pre-existing AX schema plus the P1
@@ -87,11 +94,26 @@ export const MIGRATION_CREATES = Object.freeze({
   "0025_ax_task_deliveries.sql": Object.freeze({
     tables: Object.freeze(["habitat_ax_task_deliveries"]),
     indexes: Object.freeze(["habitat_ax_task_deliveries_due","habitat_ax_task_deliveries_mission"])
+  }),
+  "0026_ax_run_checkpoints.sql": Object.freeze({
+    tables: Object.freeze(["habitat_ax_run_checkpoints"]),
+    indexes: Object.freeze(["habitat_ax_run_checkpoints_thread"])
+  }),
+  "0027_ax_wake_admissions.sql": Object.freeze({
+    tables: Object.freeze(["habitat_ax_wake_admissions"]),
+    indexes: Object.freeze([
+      "habitat_ax_wake_admissions_agent",
+      "habitat_ax_wake_admissions_task",
+      "habitat_ax_wake_admissions_one_claim"
+    ])
   })
 });
 // 0022's own prerequisites (the 0021 cockpit objects) are part of the global pre-migration list,
 // so the chain only has to add what the migrations between the scope start and 0024 create.
-const CHAIN = Object.freeze(["0022_ax_opportunities.sql","0023_ax_work_orders.sql","0024_chatgpt_submissions.sql","0025_ax_task_deliveries.sql"]);
+const CHAIN = Object.freeze([
+  "0022_ax_opportunities.sql", "0023_ax_work_orders.sql", "0024_chatgpt_submissions.sql",
+  "0025_ax_task_deliveries.sql", "0026_ax_run_checkpoints.sql", "0027_ax_wake_admissions.sql"
+]);
 
 /** Every object that must already exist for the selected migrations, transitively. */
 export function transitivePrerequisites(scoped) {
@@ -195,9 +217,13 @@ export async function runStagingMigration({ env = process.env, fetchImpl = fetch
   }
   const existingTables = new Set(preflight.after.tables || []);
   const existingIndexes = new Set(preflight.after.indexes || []);
-  const chainMissing = missingChainPrerequisites(scoped, existingTables, existingIndexes);
+  // Objects this run is authorised to create also satisfy the chain: 0026 and 0027 are applied in
+  // order, so 0027's dependency on 0026 is met by the same run rather than by a prior deployment.
   const scopedCreatedTables = new Set(scoped.flatMap((name) => (MIGRATION_CREATES[name]?.tables) || []));
   const scopedCreatedIndexes = new Set(scoped.flatMap((name) => (MIGRATION_CREATES[name]?.indexes) || []));
+  const chainMissing = missingChainPrerequisites(scoped, existingTables, existingIndexes);
+  chainMissing.tables = chainMissing.tables.filter((name) => !scopedCreatedTables.has(name));
+  chainMissing.indexes = chainMissing.indexes.filter((name) => !scopedCreatedIndexes.has(name));
   const missingTablesBeforeWrite = [...new Set([
     ...REQUIRED_PREMIGRATION_TABLES.filter((name) => !existingTables.has(name) && !scopedCreatedTables.has(name)),
     ...(preflight.after.missingP1Tables || []).filter((name) => !scopedCreatedTables.has(name)),
@@ -238,8 +264,21 @@ export async function runStagingMigration({ env = process.env, fetchImpl = fetch
 
   const tables = new Set(report.after?.tables || []);
   const indexes = new Set(report.after?.indexes || []);
-  const missingTables = EXPECTED_TABLES.filter((name) => !tables.has(name));
-  const missingIndexes = EXPECTED_INDEXES.filter((name) => !indexes.has(name));
+  // Readiness is required for everything the authorised scope could have produced. Objects that only
+  // a later, unauthorised migration creates are not demanded, so a deliberately scoped run is never
+  // failed for not having applied work the operator did not authorise.
+  const ceiling = scoped.reduce((max, name) => Math.max(max, Number(name.slice(0, 4))), 0);
+  const laterTables = new Set();
+  const laterIndexes = new Set();
+  for (const [name, created] of Object.entries(MIGRATION_CREATES)) {
+    if (Number(name.slice(0, 4)) <= ceiling) continue;
+    for (const table of created.tables) laterTables.add(table);
+    for (const index of created.indexes) laterIndexes.add(index);
+  }
+  const requiredTables = new Set([...EXPECTED_TABLES.filter((name) => !laterTables.has(name)), ...scopedCreatedTables]);
+  const requiredIndexes = new Set([...EXPECTED_INDEXES.filter((name) => !laterIndexes.has(name)), ...scopedCreatedIndexes]);
+  const missingTables = [...requiredTables].filter((name) => !tables.has(name));
+  const missingIndexes = [...requiredIndexes].filter((name) => !indexes.has(name));
   const ok = missingTables.length === 0 && missingIndexes.length === 0;
   return {
     ok,
