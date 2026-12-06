@@ -44,3 +44,15 @@ unapproved and untouched.
 
 Worker disabled, recovery disabled, autonomy Level 0, no R2 bucket, no deployment, no env change,
 production and `main` untouched.
+
+## Checkpoint 2 — Mission 047 scorecard
+
+- Branch `mission/046-operational-core`; code unchanged from `952be205`.
+- Added `docs/HABITAT-OPERATIONAL-SCORECARD.md`: **38/100**, scored only from evidence, with
+  per-capability limitations and the dependency-ordered path to 90.
+- Scheduler unification remains NOT STARTED; no unprovable change was made.
+- Next action unchanged: `ax-scheduler-compat.mjs`, explicit configure, route wiring, `reapStale`
+  in the bounded tick, `scripts/scheduler-unification-acceptance.mjs` (A–J, two OS processes),
+  tests 730–733 green, then full suite + three acceptance scripts against the final SHA.
+- Worker disabled, recovery disabled, autonomy Level 0, no deploy, no env change, no R2, no spend,
+  production and `main` untouched.
