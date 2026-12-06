@@ -3,6 +3,8 @@ import { createD1DeviceCommandRepository } from "./d1-device-command-repository.
 import { registerHomeBridgeConsole } from "./home-bridge-console.mjs";
 import { registerDeviceHabitat } from "./device-habitat.mjs";
 import { registerUniversalCommandRoutes } from "./command-routes.mjs";
+import { createSupervisorService, signalsFromSystemStatus } from "./ax-supervisor-service.mjs";
+import { createQuerySupervisorRepository } from "./ax-supervisor-repository.mjs";
 import { createD1Query, createD1RowQuery, registerNexusRuntime } from "./nexus-runtime.mjs";
 import { createFailureEscalator } from "./ax-failure-escalation.mjs";
 import { buildReadOnlyNexusAdapters, READ_ONLY_ADAPTER_NAMES, READ_ONLY_ADAPTER_PREFIXES } from "./nexus-adapter-registration.mjs";
@@ -323,6 +325,61 @@ export function registerDeviceCommandBridge(app, {
       log
     });
     return schedulerRef;
+  }
+
+  // Autonomous supervisor (mission 040). One pass per request, no timer, no second task store: it
+  // observes the same command tasks, controls and status collector every other surface uses. The
+  // autonomy level is durable and starts at OBSERVE, so mounting this cannot perform recovery on its
+  // own. A recovery executor is only attached when HABITAT_SUPERVISOR_APPLY_RECOVERY is exactly
+  // "true" AND the action is allowlisted; otherwise the service records what it would have done.
+  let supervisorRef = null;
+  let supervisorUnavailable = null;
+  function resolveSupervisor() {
+    if (supervisorRef) return supervisorRef;
+    if (supervisorUnavailable) return null;
+    if (!query) { supervisorUnavailable = "d1_query_unavailable"; return null; }
+    const applyEnabled = String(env.HABITAT_SUPERVISOR_APPLY_RECOVERY || "").trim().toLowerCase() === "true";
+    const allowedActions = String(env.HABITAT_SUPERVISOR_RECOVERY_ACTIONS || "")
+      .split(",").map(item => item.trim()).filter(Boolean);
+    supervisorRef = createSupervisorService({
+      repository: createQuerySupervisorRepository({ query }),
+      collectSignals: async () => {
+        const signals = typeof improvementSignals === "function" ? await improvementSignals() : null;
+        const status = signals?.systemStatus || null;
+        if (!status) return {};
+        const snapshot = controls && typeof controls.snapshot === "function" ? await controls.snapshot() : null;
+        return signalsFromSystemStatus(status, {
+          controls: { state: snapshot?.state || null },
+          approvals: { pending: 0, oldestAt: null }
+        });
+      },
+      listTasks: async ({ limit } = {}) => {
+        if (!commandApi || typeof commandApi.engine?.list !== "function") return { ok: true, tasks: [] };
+        return commandApi.engine.list({ limit: Math.min(Number(limit) || 50, 100) });
+      },
+      controls,
+      allowedActions,
+      notify: notifications
+        ? async alert => notifications.record({
+          type: "system.recovery",
+          dedupeKey: "supervisor:" + String(alert.fingerprint || "alert"),
+          title: String(alert.title || "Supervisor alert").slice(0, 120),
+          body: String((alert.subsystem || "supervisor") + ": " + (alert.reason || "needs attention")).slice(0, 600)
+        })
+        : null,
+      applyRecovery: applyEnabled
+        ? async ({ action, task }) => {
+          // The engine owns the transition; the supervisor never writes task state itself.
+          if (action === "requeue_expired_lease" && typeof commandApi?.engine?.requeue === "function") {
+            const outcome = await commandApi.engine.requeue({ taskId: task.id, by: "supervisor", reason: "expired_lease" });
+            return { ok: outcome?.ok === true, code: outcome?.code || null };
+          }
+          return { ok: false, code: "recovery_action_unavailable" };
+        }
+        : null,
+      log
+    });
+    return supervisorRef;
   }
 
   // The bounded scheduler is the only recurring entry point, and it is disabled by default with no
@@ -1147,6 +1204,7 @@ export function registerDeviceCommandBridge(app, {
       incidentProvider: () => incidents,
       securityProvider: () => securityEvents,
       schedulerProvider: () => resolveScheduler(),
+      supervisorProvider: () => resolveSupervisor(),
       projectProvider: () => projects,
       deviceStateProvider: () => deviceSnapshot(),
       circuitProvider: () => circuitBreaker,

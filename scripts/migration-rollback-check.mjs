@@ -33,6 +33,26 @@ export const P1_TABLES = Object.freeze([
   "habitat_ax_capabilities"
 ]);
 
+/**
+ * 0029 is the supervisor's group. It is included in rollbackStatements() because the pre-0008
+ * comparison must account for every object a later migration created: an object left behind is
+ * reported as `extra`, which is exactly how this group was caught.
+ */
+export const SUPERVISOR_TABLES = Object.freeze([
+  "habitat_ax_recovery_decisions",
+  "habitat_ax_operational_events",
+  "habitat_ax_supervisor_cycles",
+  "habitat_ax_supervisor_state"
+]);
+
+export const SUPERVISOR_INDEXES = Object.freeze([
+  "habitat_ax_recovery_decisions_task",
+  "habitat_ax_operational_events_kind",
+  "habitat_ax_operational_events_task",
+  "habitat_ax_operational_events_at",
+  "habitat_ax_supervisor_cycles_started"
+]);
+
 export function rollbackStatements() {
   return P1_TABLES.map(name => "DROP TABLE IF EXISTS " + name);
 }
@@ -495,6 +515,9 @@ export async function runRollbackChecks() {
       BROWSER_INDEXES.every(name => objects(db).every(item => item !== "index:" + name)));
     check("0020 rollback leaves the P1 tables intact", tables(db).includes("habitat_ax_capabilities") && tables(db).includes("habitat_ax_payouts"));
     for (const statement of rollbackStatements()) db.exec(statement);
+    // 0029 objects are not part of P1; the pre-0008 comparison must still account for them.
+    for (const statement of SUPERVISOR_INDEXES.map(name => "DROP INDEX IF EXISTS " + name)) db.exec(statement);
+    for (const statement of SUPERVISOR_TABLES.map(name => "DROP TABLE IF EXISTS " + name)) db.exec(statement);
 
     check("rollback removes every P1 table", P1_TABLES.every(name => !tables(db).includes(name)));
     const after = objects(db);

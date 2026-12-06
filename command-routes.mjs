@@ -164,7 +164,10 @@ export function registerUniversalCommandRoutes(app, {
   missionProvider = null,
   // P1 capability network: capabilities, supplier catalog, channel eligibility, approvals and
   // treasury reporting. Absent, its routes answer 503 rather than pretending the surface exists.
-  networkProvider = null
+  networkProvider = null,
+  // Mission 040: the autonomous supervisor. Absent, its routes answer 503 rather than inventing a
+  // health verdict. It owns no timer and no task store of its own.
+  supervisorProvider = null
 } = {}) {
   // Two credentials, two permission sets. The bridge token is device-capable and predates this
   // work. The command token may only reach /ax/command, and it can never satisfy an owner action.
@@ -1856,6 +1859,35 @@ export function registerUniversalCommandRoutes(app, {
     if (!scheduler) return capabilityUnavailable(res, "scheduler_not_configured", "The scheduler contract is not mounted on this service.");
     const outcome = await scheduler.tick({ trigger: req.body?.trigger || (req.headers?.["x-scheduler-token"] ? "external" : "manual") });
     res.status(outcome.ok === true ? 200 : outcome.code === "tick_overlap" ? 409 : 500).json(outcome);
+  }));
+
+  // ------------------------------------------------------------ autonomous supervisor (mission 040)
+  //
+  // Reading is a plain Ax capability. Running a pass is bounded and idempotent per cycle id. Raising
+  // the autonomy level is NOT: only the device-capable bridge credential may raise it, because a
+  // supervisor that can grant itself permission has no permission boundary at all. Lowering it is
+  // always allowed, so anyone who notices a problem can reduce the blast radius immediately.
+  route.get("/ax/command/supervisor", requireAx, serviceGuard(async (_req, res) => {
+    const supervisor = resolveService(supervisorProvider);
+    if (!supervisor) return capabilityUnavailable(res, "supervisor_not_configured", "The autonomous supervisor is not mounted on this service.");
+    res.set("cache-control", "no-store");
+    res.json(await supervisor.describe({ eventLimit: 25 }));
+  }));
+
+  route.post("/ax/command/supervisor/cycle", requireAx, serviceGuard(async (req, res) => {
+    const supervisor = resolveService(supervisorProvider);
+    if (!supervisor) return capabilityUnavailable(res, "supervisor_not_configured", "The autonomous supervisor is not mounted on this service.");
+    const outcome = await supervisor.cycle({ trigger: String(req.body?.trigger || "ax").slice(0, 60) });
+    res.status(outcome.ok === true ? 200 : 503).json(outcome);
+  }));
+
+  route.post("/ax/command/supervisor/autonomy", requireAx, serviceGuard(async (req, res) => {
+    const supervisor = resolveService(supervisorProvider);
+    if (!supervisor) return capabilityUnavailable(res, "supervisor_not_configured", "The autonomous supervisor is not mounted on this service.");
+    const presented = String(req.headers?.authorization || "").replace(/^Bearer\s+/i, "").trim();
+    const owner = Boolean(bridgeToken) && safeEqual(presented, bridgeToken);
+    const outcome = await supervisor.setAutonomyLevel({ level: req.body?.level, by: owner ? "owner" : "ax" });
+    res.status(outcome.ok === true ? 200 : 403).json(outcome);
   }));
 
   // ------------------------------------------------------------------ project intelligence

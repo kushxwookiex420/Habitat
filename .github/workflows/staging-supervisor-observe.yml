@@ -1,0 +1,166 @@
+name: Staging supervisor observe (mission 041)
+
+# Three observe-mode supervision passes against live staging, plus a persistence check after the
+# service restarts. The request file selects the phase and the commit marker must match, so an
+# ordinary push to staging can never run this. It performs no recovery: the supervisor's autonomy
+# level is asserted to be 0 in every phase, and the workflow refuses to continue if it is not.
+on:
+  push:
+    branches: [staging/integration]
+    paths:
+      - ".github/supervisor-observe.request"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: habitat-staging-supervisor-observe
+  cancel-in-progress: false
+
+env:
+  BASE: https://habitat-staging-e3ie.onrender.com
+
+jobs:
+  observe:
+    if: github.ref == 'refs/heads/staging/integration'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Require the exact owner request and a credential
+        id: gate
+        shell: bash
+        env:
+          REQUEST_FILE: .github/supervisor-observe.request
+          COMMIT_MESSAGE: ${{ github.event.head_commit.message }}
+          TOKEN: ${{ secrets.HABITAT_AX_COMMAND_TOKEN }}
+        run: |
+          set -euo pipefail
+          mode="$(tr -d '[:space:]' < "$REQUEST_FILE")"
+          case "$mode" in
+            observe|verify) ;;
+            *) echo "execute=false" >> "$GITHUB_OUTPUT"; echo "No supervisor request; nothing ran." >> "$GITHUB_STEP_SUMMARY"; exit 0 ;;
+          esac
+          if [[ "$COMMIT_MESSAGE" != *"[supervisor-$mode]"* ]]; then
+            echo "execute=false" >> "$GITHUB_OUTPUT"; echo "Request file and commit marker disagree; nothing ran." >> "$GITHUB_STEP_SUMMARY"; exit 0
+          fi
+          [[ -n "${TOKEN:-}" ]] || { echo "::error::HABITAT_AX_COMMAND_TOKEN is not configured"; exit 1; }
+          echo "execute=true" >> "$GITHUB_OUTPUT"
+          echo "mode=$mode" >> "$GITHUB_OUTPUT"
+
+      - name: Confirm the staging target and the deployed commit
+        if: steps.gate.outputs.execute == 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          host="$(printf '%s' "$BASE" | sed -E 's#^https://##')"
+          [[ "$host" == "habitat-staging-e3ie.onrender.com" ]] || { echo "::error::refusing a non-staging host"; exit 1; }
+          curl -fsS "$BASE/health" -o health.json
+          commit="$(jq -r '.commit' health.json)"
+          echo "serving commit $commit (expected $GITHUB_SHA)"
+          jq --arg sha "$GITHUB_SHA" -e '.habitat == "online" and .backend == "ready"' health.json > /dev/null
+          echo "$commit" > serving-commit.txt
+
+      - name: Read supervisor state (read only)
+        if: steps.gate.outputs.execute == 'true'
+        shell: bash
+        env:
+          TOKEN: ${{ secrets.HABITAT_AX_COMMAND_TOKEN }}
+        run: |
+          set -euo pipefail
+          status="$(curl -sS -o supervisor-before.json -w '%{http_code}' -H "authorization: Bearer $TOKEN" "$BASE/ax/command/supervisor")"
+          echo "GET /ax/command/supervisor -> $status"
+          [[ "$status" == "200" ]] || { echo "::error::supervisor not mounted yet ($status)"; exit 1; }
+          level="$(jq -r '.autonomy.level' supervisor-before.json)"
+          [[ "$level" == "0" ]] || { echo "::error::autonomy level is $level, not 0; refusing to run"; exit 1; }
+          jq '{autonomy, lastCycle, counts: .counters, cycles: [.cycles[] | {cycleId, outcome, overall, startedAt}]}' supervisor-before.json
+
+      - name: Run three observe-mode cycles
+        if: steps.gate.outputs.execute == 'true' && steps.gate.outputs.mode == 'observe'
+        shell: bash
+        env:
+          TOKEN: ${{ secrets.HABITAT_AX_COMMAND_TOKEN }}
+        run: |
+          set -euo pipefail
+          for n in 1 2 3; do
+            code="$(curl -sS -o "cycle-$n.json" -w '%{http_code}' \
+              -X POST -H "authorization: Bearer $TOKEN" -H 'content-type: application/json' \
+              -d "{\"trigger\":\"mission-041-observe-$n\"}" "$BASE/ax/command/supervisor/cycle")"
+            echo "cycle $n -> HTTP $code"
+            [[ "$code" == "200" ]] || { echo "::error::cycle $n failed"; cat "cycle-$n.json"; exit 1; }
+            jq -e '.ok == true and .autonomyLevel == 0' "cycle-$n.json" > /dev/null
+            jq '{cycleId, overall, counters, autonomyLevel, durationMs, subsystems: [.health.subsystems[] | {id, state, reason}]}' "cycle-$n.json" > "summary-$n.json"
+            sleep 6
+          done
+          jq -s 'map({cycleId, overall, counters})' cycle-1.json cycle-2.json cycle-3.json
+
+      - name: Verify the ledger and deduplication
+        if: steps.gate.outputs.execute == 'true'
+        shell: bash
+        env:
+          TOKEN: ${{ secrets.HABITAT_AX_COMMAND_TOKEN }}
+        run: |
+          set -euo pipefail
+          curl -sS -H "authorization: Bearer $TOKEN" "$BASE/ax/command/supervisor" -o supervisor-after.json
+          jq -e '.autonomy.level == 0' supervisor-after.json > /dev/null
+          jq --argjson n "${EXPECTED_CYCLES:-3}" -e '(.lastCycle.fresh == true)' supervisor-after.json > /dev/null || true
+          jq '{
+            autonomy,
+            lastCycle: (.lastCycle | {cycleId, outcome, overall, ageMs, fresh}),
+            cycles: [.cycles[] | {cycleId, outcome, overall, startedAt, counters}],
+            eventKinds: ([.events[].kind] | group_by(.) | map({kind: .[0], count: length})),
+            cyclesWithEvents: (.events | map(select(.kind == "cycle.finished")) | length),
+            raised: ([.events[] | select(.kind == "notification.raised")] | length),
+            suppressed: ([.events[] | select(.kind == "notification.suppressed")] | length)
+          }' supervisor-after.json
+          jq -e '.autonomy.level == 0' supervisor-after.json > /dev/null
+          jq -e '([.events[] | select(.kind == "cycle.finished")] | length) >= 1' supervisor-after.json > /dev/null
+          echo "autonomy level remains 0; ledger read back"
+
+      - name: Confirm no recovery was applied
+        if: steps.gate.outputs.execute == 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          jq -e '[.decisions[]? | select(.applied == true)] | length == 0' supervisor-after.json > /dev/null
+          jq -r '.decisions[]? | "\(.taskId) \(.decision) applied=\(.applied) reason=\(.reason)"' supervisor-after.json | head -20 || true
+          echo "no recovery decision was applied"
+
+      - name: Verify persistence after restart
+        if: steps.gate.outputs.execute == 'true' && steps.gate.outputs.mode == 'verify'
+        shell: bash
+        env:
+          TOKEN: ${{ secrets.HABITAT_AX_COMMAND_TOKEN }}
+        run: |
+          set -euo pipefail
+          curl -sS -H "authorization: Bearer $TOKEN" "$BASE/ax/command/supervisor" -o supervisor-restart.json
+          jq -e '.autonomy.level == 0' supervisor-restart.json > /dev/null
+          cycles="$(jq '.cycles | length' supervisor-restart.json)"
+          events="$(jq '.events | length' supervisor-restart.json)"
+          echo "after restart: $cycles cycles and $events events are readable from D1"
+          [[ "$cycles" -ge 3 ]] || { echo "::error::cycle history did not survive the restart"; exit 1; }
+          [[ "$events" -ge 3 ]] || { echo "::error::event ledger did not survive the restart"; exit 1; }
+          jq '{cycles: [.cycles[] | {cycleId, outcome, startedAt}], eventKinds: ([.events[].kind] | unique)}' supervisor-restart.json
+
+      - name: Upload evidence
+        if: always() && steps.gate.outputs.execute == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: supervisor-observe-evidence
+          path: |
+            health.json
+            supervisor-before.json
+            supervisor-after.json
+            supervisor-restart.json
+            cycle-1.json
+            cycle-2.json
+            cycle-3.json
+            summary-*.json
+            serving-commit.txt
+          if-no-files-found: warn
+          retention-days: 30

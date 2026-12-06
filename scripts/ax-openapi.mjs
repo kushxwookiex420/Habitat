@@ -229,6 +229,53 @@ export function buildAxOpenApiSpec({ origin = "https://habitat-1-szzd.onrender.c
           }
         }
       },
+      "/ax/command/supervisor": {
+        get: {
+          operationId: "getSupervisor",
+          summary: "Read supervisor state",
+          description:
+            "Returns the supervisor's autonomy level, last pass, recent operational events and recovery decisions. Read-only.",
+          responses: { "200": { description: "Supervisor state" } }
+        }
+      },
+      "/ax/command/supervisor/cycle": {
+        post: {
+          operationId: "runSupervisorCycle",
+          summary: "Run one supervision pass",
+          description:
+            "Runs one bounded pass: health, task supervision, recovery decisions, events and owner alerts. Performs recovery only when the autonomy level and allowlist permit it.",
+          "x-openai-isConsequential": true,
+          responses: {
+            "200": { description: "Pass report" },
+            "503": errorResponse("Supervisor not mounted or the pass failed")
+          }
+        }
+      },
+      "/ax/command/supervisor/autonomy": {
+        post: {
+          operationId: "setSupervisorAutonomy",
+          summary: "Set the autonomy level",
+          description:
+            "Sets the level from 0 (observe) to 4. Raising it requires the device-capable owner credential; lowering it is always allowed.",
+          "x-openai-isConsequential": true,
+          requestBody: {
+            required: true,
+            content: {
+              "application/json": {
+                schema: {
+                  type: "object",
+                  required: ["level"],
+                  properties: { level: { type: "integer", minimum: 0, maximum: 4 } }
+                }
+              }
+            }
+          },
+          responses: {
+            "200": { description: "Level changed" },
+            "403": errorResponse("Refused: the owner credential is required to raise the level")
+          }
+        }
+      },
       "/ax/command/tasks": {
         post: {
           operationId: "submitTask",
