@@ -192,3 +192,38 @@ export async function sweepExpiredLeases({ query, now = () => new Date().toISOSt
     timedOut: (timedOut || []).map((row) => row.delivery_id)
   };
 }
+
+/**
+ * Staging intake configuration, read only from the environment so no identifier or secret is
+ * committed. Every value is required: an unset or malformed value refuses intake (fail closed)
+ * rather than falling back to a permissive default.
+ *
+ *   HABITAT_GITHUB_WEBHOOK_SECRET   webhook signing secret (never logged)
+ *   HABITAT_GITHUB_ACTOR_IDS        comma-separated immutable numeric GitHub user ids
+ *   HABITAT_GITHUB_REPO             exact "owner/name" repository
+ *   HABITAT_GITHUB_ISSUES           comma-separated issue/PR numbers allowed to carry directives
+ */
+export const INTAKE_ENV = Object.freeze({
+  secret: "HABITAT_GITHUB_WEBHOOK_SECRET",
+  actorIds: "HABITAT_GITHUB_ACTOR_IDS",
+  repo: "HABITAT_GITHUB_REPO",
+  issues: "HABITAT_GITHUB_ISSUES"
+});
+
+export function githubIntakeConfig(env = {}) {
+  const secret = String(env[INTAKE_ENV.secret] || "").trim();
+  const repo = String(env[INTAKE_ENV.repo] || "").trim();
+  const actorIds = String(env[INTAKE_ENV.actorIds] || "").split(",").map((value) => value.trim()).filter(Boolean);
+  const issues = String(env[INTAKE_ENV.issues] || "").split(",").map((value) => value.trim()).filter(Boolean);
+  if (!secret) return { ok: false, code: "intake_secret_unavailable" };
+  if (!repo || !/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(repo)) return { ok: false, code: "intake_repository_invalid" };
+  if (!actorIds.length || actorIds.some((value) => !/^\d+$/.test(value))) return { ok: false, code: "intake_actor_ids_invalid" };
+  if (!issues.length || issues.some((value) => !/^\d+$/.test(value))) return { ok: false, code: "intake_issue_numbers_invalid" };
+  return {
+    ok: true,
+    secret,
+    repo,
+    actorIds: actorIds.map(String),
+    issues: issues.map(Number)
+  };
+}

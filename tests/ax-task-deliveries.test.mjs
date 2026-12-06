@@ -5,7 +5,7 @@ import { readFileSync } from "node:fs";
 import { createHmac } from "node:crypto";
 import {
   authorizeGithubEvent, claimTask, completeTask, intakeGithubEvent, recordProgress,
-  sweepExpiredLeases, verifyGithubSignature, readTask, TASK_MIGRATION, DIRECTIVE_MARKER
+  sweepExpiredLeases, verifyGithubSignature, readTask, githubIntakeConfig, TASK_MIGRATION, DIRECTIVE_MARKER
 } from "../ax-task-deliveries.mjs";
 
 function db() {
@@ -160,4 +160,23 @@ test("authorization uses the numeric actor id, not the login", () => {
   assert.equal(renamed.ok, true, "a login rename does not change authorization");
   const impersonation = authorizeGithubEvent({ event: "issue_comment", payload: { ...payload(), sender: { id: 42, login: "kushxwookiex420" } }, ...ALLOW });
   assert.equal(impersonation.code, "actor_not_allowed");
+});
+
+test("staging intake configuration fails closed when any value is missing or malformed", () => {
+  const good = {
+    HABITAT_GITHUB_WEBHOOK_SECRET: "s3cret",
+    HABITAT_GITHUB_ACTOR_IDS: "332042516",
+    HABITAT_GITHUB_REPO: "kushxwookiex420/Habitat",
+    HABITAT_GITHUB_ISSUES: "149"
+  };
+  const parsed = githubIntakeConfig(good);
+  assert.equal(parsed.ok, true);
+  assert.deepEqual(parsed.actorIds, ["332042516"]);
+  assert.deepEqual(parsed.issues, [149]);
+  assert.equal(parsed.repo, "kushxwookiex420/Habitat");
+  assert.equal(githubIntakeConfig({ ...good, HABITAT_GITHUB_WEBHOOK_SECRET: "" }).code, "intake_secret_unavailable");
+  assert.equal(githubIntakeConfig({ ...good, HABITAT_GITHUB_REPO: "Habitat" }).code, "intake_repository_invalid");
+  assert.equal(githubIntakeConfig({ ...good, HABITAT_GITHUB_ACTOR_IDS: "kushxwookiex420" }).code, "intake_actor_ids_invalid");
+  assert.equal(githubIntakeConfig({ ...good, HABITAT_GITHUB_ISSUES: "latest" }).code, "intake_issue_numbers_invalid");
+  assert.equal(githubIntakeConfig({}).ok, false);
 });

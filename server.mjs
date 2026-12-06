@@ -55,7 +55,12 @@ if (!databaseCheck.ok) {
 
 const app = express();
 
-app.use(express.json({ limit: "1mb" }));
+// The GitHub webhook route must verify X-Hub-Signature-256 against the exact bytes GitHub sent.
+// The parser receives that buffer before decoding, so keep it without reading the stream twice.
+app.use(express.json({
+  limit: "1mb",
+  verify: (req, _res, buffer) => { req.rawBody = buffer.toString("utf8"); }
+}));
 
 // Workforce coordination is attached, not activated: the runtime does nothing unless
 // HABITAT_WORKFORCE_ENABLED is "true" and migration 0010 exists, and its flag is independent of
