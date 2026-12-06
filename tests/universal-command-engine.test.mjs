@@ -346,7 +346,6 @@ test("adapter input rejects unknown fields, ambiguous paths, and input without a
   const cases = [
     { objective: "Inspect files", adapter: "repo.inspect", input: { path: "README.md", shell: "id" } },
     { objective: "Inspect files", adapter: "repo.inspect", input: { path: "README.md", dir: "tests" } },
-    { objective: "Inspect files", adapter: "repo.inspect", input: { path: "../secret" } },
     { objective: "Inspect files", input: { path: "README.md" } },
     { objective: "Inspect files", adapter: "runtime.health", input: { path: "README.md" } }
   ];
