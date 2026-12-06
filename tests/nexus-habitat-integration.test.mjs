@@ -312,3 +312,49 @@ test("12. pairing and heartbeat still work through the mounted bridge", async ()
   assert.equal(beat.body.ok, true);
   assert.equal(JSON.stringify(beat.body).includes(token), false);
 });
+
+
+test("Mission 036: submitted repo.inspect task reads an allowlisted file and durably stores independently checkable evidence", async () => {
+  const h = harness();
+  await h.bridge.initialize();
+
+  // The objective is interpreted as a repository-relative path by repo.inspect.
+  // This is deliberately a read-only operation: no shell, provider, or external service.
+  const submitted = await invoke(h.app, "POST /ax/command/tasks", {
+    headers: { authorization: "Bearer " + AX },
+    body: {
+      objective: "README.md",
+      role: "ax",
+      adapter: "repo.inspect",
+      idempotencyKey: "mission-036-repo-read-" + Date.now()
+    }
+  });
+  assert.equal(submitted.statusCode, 201);
+  const taskId = submitted.body.task.id;
+
+  const tick = await h.bridge.nexus().worker.tick();
+  assert.equal(tick.ok, true);
+  assert.equal(tick.completed, 1);
+
+  // Verify using the repository bytes, not the worker's own summary.
+  const content = await import("node:fs/promises").then(fs => fs.readFile("README.md"));
+  const bytes = content.subarray(0, 64 * 1024);
+  const digest = createHash("sha256").update(bytes).digest("hex");
+  const stored = await h.taskRepo.get(taskId);
+  assert.equal(stored.status, "done");
+  assert.equal(stored.adapter, "repo.inspect");
+  assert.equal(stored.result.evidence.length, 1);
+  assert.equal(
+    stored.result.evidence[0],
+    "repo.file:README.md#bytes=0-" + bytes.length + "@sha256:" + digest
+  );
+  assert.match(stored.result.summary, /Read README\.md/);
+
+  // A separate API read confirms the completed result survived the worker tick.
+  const read = await invoke(h.app, "GET /ax/command/tasks/" + taskId, {
+    headers: { authorization: "Bearer " + AX }
+  });
+  assert.equal(read.statusCode, 200);
+  assert.equal(read.body.task.status, "done");
+  assert.deepEqual(read.body.task.result.evidence, stored.result.evidence);
+});
