@@ -17,6 +17,8 @@ import { createQueryCheckpoints } from "../ax-checkpoint-d1.mjs";
 import { sweepAdmissions } from "../ax-admission.mjs";
 import { buildReadOnlyNexusAdapters, READ_ONLY_ADAPTER_PREFIXES } from "../nexus-adapter-registration.mjs";
 import { createQueryTickRuns } from "../ax-tick-run-repository.mjs";
+import { createExecutionControls } from "../ax-execution-controls.mjs";
+import { createQueryControlRepository } from "../ax-control-repository.mjs";
 
 /**
  * One-shot Nexus tick.
@@ -33,6 +35,8 @@ import { createQueryTickRuns } from "../ax-tick-run-repository.mjs";
  *      NEXUS_STALE_QUEUE_SECONDS. Throughput or scheduling is the problem, not correctness.
  *   3  not runnable — required D1 configuration missing or invalid, or NEXUS_RUNTIME_ENABLED is not
  *      exactly "true". Nothing was attempted.
+ *   4  execution controls refused this tick: the owner paused or stopped execution, a safety
+ *      invariant failed, or a configured bound (queue, concurrency) was reached. No adapter ran.
  *
  * stdout is exactly one JSON line and contains no credential, so it can be captured as evidence.
  */
@@ -164,6 +168,43 @@ export async function runTick({ env = process.env, fetchImpl = fetch, rootDir = 
     await repository.initialize();
     await query(NEXUS_HEARTBEAT_TABLE_SQL);
 
+    // Durable execution control plane. A control state that cannot be read refuses the tick rather
+    // than silently executing as if the owner had never paused anything.
+    const controlRepository = createQueryControlRepository({ query: rowQuery });
+    const controls = createExecutionControls({ repository: controlRepository });
+    const controlInit = await controls.initialize();
+    if (controlInit && controlInit.ok === false) {
+      return {
+        exitCode: 1,
+        report: reportOf({
+          ok: false,
+          state: "control_unavailable",
+          reason: "execution_control_store_unavailable",
+          tickStartedAt: startedAt,
+          finishedAt: new Date().toISOString()
+        })
+      };
+    }
+    // Identity isolation is an invariant, not a convention: pointing this tick at the production
+    // database while a production id is declared stops execution before any claim happens.
+    const declaredProductionId = String(env.HABITAT_PRODUCTION_D1_DATABASE_ID || "").trim();
+    const invariants = await controls.evaluateInvariants({
+      databaseIdentityOk: !declaredProductionId || declaredProductionId !== String(env.HABITAT_D1_DATABASE_ID || "").trim()
+    });
+    if (invariants && invariants.ok === false) {
+      return {
+        exitCode: 4,
+        report: reportOf({
+          ok: false,
+          state: "invariant_failed",
+          reason: "execution_controls_stopped",
+          failures: invariants.failures || [],
+          tickStartedAt: startedAt,
+          finishedAt: new Date().toISOString()
+        })
+      };
+    }
+
     // Durable tick ledger. A database without 0028 is reported and the tick proceeds exactly as
     // before, so an un-migrated staging database never blocks real work.
     tickRuns = tickRunsOverride || createQueryTickRuns({ query: rowQuery });
@@ -236,11 +277,31 @@ export async function runTick({ env = process.env, fetchImpl = fetch, rootDir = 
       taskRepository: repository,
       d1Query: query
     });
-    const worker = createNexusWorker({ repository, engine, query, adapters, ...config, checkpoints, log });
+    const worker = createNexusWorker({ repository, engine, query, adapters, ...config, checkpoints, controls, log });
 
+    const tickStartedMs = Date.now();
     const tick = await worker.tick();
+    const tickElapsedMs = Date.now() - tickStartedMs;
     const tickFailed = tick?.ok === false;
     const counters = worker.counters();
+    let controlSnapshot = null;
+    try { controlSnapshot = await controls.snapshot(); } catch { controlSnapshot = null; }
+    const tickLimitMs = Number(controlSnapshot?.ok === false ? null : controlSnapshot?.limits?.maxTickDurationMs);
+    const durationExceeded = Number.isFinite(tickLimitMs) && tickLimitMs > 0 && tickElapsedMs > tickLimitMs;
+    // One durable audit row per tick: owner decisions are audited by the control routes; execution
+    // events are audited here so the cockpit's event history is not a UI-only log.
+    try {
+      await controls.audit({
+        event: tick?.skipped ? "tick.blocked" : "tick.completed",
+        actor: worker.workerId,
+        subject: runRecord?.id ?? null,
+        detail: tick?.skipped ? String(tick.reason || "blocked").slice(0, 120) : "claimed " + Number(tick?.claimed || 0) + ", completed " + Number(tick?.completed || 0),
+        outcome: durationExceeded ? "duration_exceeded" : tickFailed ? "failed" : "ok",
+        dedupeKey: "tick:" + (runRecord?.id || startedAt)
+      });
+    } catch (error) {
+      log.warn?.("NEXUS_TICK: control audit not recorded: " + String(error?.message || error).slice(0, 160));
+    }
 
     let queue = { ok: false, error: "unavailable" };
     try {
@@ -266,11 +327,17 @@ export async function runTick({ env = process.env, fetchImpl = fetch, rootDir = 
       }))
     };
 
+    const controlBlocked = tick?.skipped === true && ["paused", "stopped", "concurrency_limit", "queue_saturated", "control_unavailable"].includes(tick?.reason);
     return {
-      exitCode: tickFailed ? 1 : staleQueue ? 2 : 0,
+      exitCode: controlBlocked ? 4 : tickFailed ? 1 : staleQueue ? 2 : 0,
       report: reportOf({
         ok: !tickFailed,
-        state: tickFailed ? "tick_failed" : staleQueue ? "queue_stale" : "ticked",
+        state: controlBlocked ? "control_blocked" : tickFailed ? "tick_failed" : staleQueue ? "queue_stale" : "ticked",
+        control: controlSnapshot && controlSnapshot.ok !== false
+          ? { state: controlSnapshot.state || null, limits: controlSnapshot.limits || null, scheduler: controlSnapshot.scheduler || null }
+          : { state: "unavailable", limits: null, scheduler: null },
+        tickElapsedMs,
+        durationExceeded,
         workerId: worker.workerId,
         tickStartedAt: startedAt,
         finishedAt: new Date().toISOString(),

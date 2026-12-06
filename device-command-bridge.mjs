@@ -32,6 +32,11 @@ import { createD1AxSecurityEventRepository } from "./ax-security-event-repositor
 import { createSchedulerService } from "./ax-scheduler.mjs";
 import { createD1SchedulerRepository } from "./ax-scheduler-repository.mjs";
 import { createQueryTickRuns } from "./ax-tick-run-repository.mjs";
+import { createExecutionControls } from "./ax-execution-controls.mjs";
+import { createQueryControlRepository } from "./ax-control-repository.mjs";
+import { createBoundedScheduler, createQuerySchedulerStore } from "./ax-bounded-scheduler.mjs";
+import { buildCockpitPayload } from "./ax-cockpit.mjs";
+import { detectExceptions } from "./ax-exceptions.mjs";
 import { createProjectRegistry } from "./ax-projects.mjs";
 import { resolveAgentTransports } from "./ax-agent-transports.mjs";
 import { resolveMissionPlanner } from "./ax-mission-planner.mjs";
@@ -97,6 +102,22 @@ function sanitizeDeviceDetails(value) {
     if (typeof value[key] === "boolean") details[key] = value[key];
   }
   return details;
+}
+
+/** Task counts for the cockpit, computed from the same task rows every other surface reads. */
+function countTaskStates(tasks) {
+  const counts = { total: tasks.length, queued: 0, claimed: 0, running: 0, completed: 0, failed: 0, blocked: 0, other: 0 };
+  for (const task of tasks) {
+    const status = String(task?.status || "").trim();
+    if (status === "queued") counts.queued += 1;
+    else if (status === "claimed") counts.claimed += 1;
+    else if (status === "working") counts.running += 1;
+    else if (status === "done") counts.completed += 1;
+    else if (status === "failed") counts.failed += 1;
+    else if (status === "needs_approval" || status === "blocked") counts.blocked += 1;
+    else counts.other += 1;
+  }
+  return counts;
 }
 
 export function registerDeviceCommandBridge(app, {
@@ -222,6 +243,23 @@ export function registerDeviceCommandBridge(app, {
       fetchImpl
     })
   }) : null);
+  // Durable execution control plane (Missions 052-055). Additive idempotent DDL on the same D1
+  // database: the tables are created, not migrated. Without D1 the control plane is absent and every
+  // control surface answers 503 rather than pretending to gate execution.
+  const controlRowQuery = hasD1 ? createD1RowQuery({
+    accountId: env.CLOUDFLARE_ACCOUNT_ID,
+    databaseId: env.HABITAT_D1_DATABASE_ID,
+    apiToken: env.HABITAT_D1_API_TOKEN,
+    fetchImpl
+  }) : null;
+  const controlStore = controlRowQuery ? createQueryControlRepository({ query: controlRowQuery }) : null;
+  const controls = controlStore ? createExecutionControls({ repository: controlStore }) : null;
+  const controlsReady = controls
+    ? controls.initialize().catch(error => {
+        console.error("EXECUTION_CONTROL_INIT_FAILED", String(error?.message || error));
+        return { ok: false, code: "control_store_unavailable" };
+      })
+    : Promise.resolve({ ok: true, skipped: true });
   const schedulerStore = schedulerRepository || (hasD1 ? createD1SchedulerRepository({
     accountId: env.CLOUDFLARE_ACCOUNT_ID,
     databaseId: env.HABITAT_D1_DATABASE_ID,
@@ -281,6 +319,73 @@ export function registerDeviceCommandBridge(app, {
       log
     });
     return schedulerRef;
+  }
+
+  // The bounded scheduler is the only recurring entry point, and it is disabled by default with no
+  // timer installed. Its run callback is the existing scheduler tick, so maintenance still happens in
+  // exactly one place and is recorded in the one durable tick ledger.
+  const boundedScheduler = controls && tickRunStore
+    ? createBoundedScheduler({
+        controls,
+        tickRuns: tickRunStore,
+        store: controlRowQuery ? createQuerySchedulerStore({ query: controlRowQuery }) : undefined,
+        runOnce: async () => {
+          const scheduler = resolveScheduler();
+          if (!scheduler) return { ok: false, code: "scheduler_not_configured" };
+          return scheduler.tick();
+        },
+        log
+      })
+    : null;
+
+  /** The composed cockpit payload. Every field is owned by another module; nothing is re-derived. */
+  async function cockpitProvider() {
+    const snapshot = controls ? await controls.snapshot().catch(() => null) : null;
+    const presence = nexusRuntime && typeof nexusRuntime.presence === "function"
+      ? await nexusRuntime.presence().catch(() => null)
+      : null;
+    const listed = taskRepository && typeof taskRepository.list === "function"
+      ? await taskRepository.list({ limit: 200 }).catch(() => null)
+      : null;
+    const tasks = Array.isArray(listed) ? listed : Array.isArray(listed?.tasks) ? listed.tasks : null;
+    const status = {
+      generatedAt: new Date().toISOString(),
+      commit: env.HABITAT_VERSION || null,
+      components: {
+        workers: { execution: presence?.executor || null, heartbeat: presence?.heartbeat || null },
+        tasks: tasks ? countTaskStates(tasks) : null
+      }
+    };
+    const queue = presence?.queue || null;
+    const events = controls ? await controls.events({ limit: 25 }).catch(() => []) : [];
+    return buildCockpitPayload({
+      status,
+      controls: snapshot,
+      scheduler: boundedScheduler ? await boundedScheduler.status().catch(() => null) : null,
+      queue,
+      approvals: null,
+      events: Array.isArray(events) ? events : events?.events || [],
+      exceptions: detectExceptions({ status, queue, controls: snapshot })
+    });
+  }
+
+  /** The exception feed reads the same projection the cockpit renders; it owns no state. */
+  async function exceptionProvider() {
+    const snapshot = controls ? await controls.snapshot().catch(() => null) : null;
+    const presence = nexusRuntime && typeof nexusRuntime.presence === "function"
+      ? await nexusRuntime.presence().catch(() => null)
+      : null;
+    const listed = taskRepository && typeof taskRepository.list === "function"
+      ? await taskRepository.list({ limit: 200 }).catch(() => null)
+      : null;
+    const tasks = Array.isArray(listed) ? listed : Array.isArray(listed?.tasks) ? listed.tasks : null;
+    const status = {
+      generatedAt: new Date().toISOString(),
+      components: { tasks: tasks ? countTaskStates(tasks) : null }
+    };
+    return {
+      list: () => detectExceptions({ status, queue: presence?.queue || null, controls: snapshot })
+    };
   }
 
   /**
@@ -858,6 +963,18 @@ export function registerDeviceCommandBridge(app, {
       deviceRepository: store,
       ownerDeviceId: env.HABITAT_OWNER_DEVICE_ID,
       ownerDeviceIds: env.HABITAT_OWNER_DEVICE_IDS,
+      // Missions 052-055: the owner control surface. Without a control plane the routes are not
+      // mounted; with one they are authenticated exactly like every other command route.
+      controls,
+      scheduler: boundedScheduler,
+      cockpitProvider,
+      exceptionProvider,
+      // Queue depth for the admission gate, read from the same database and table as the queue.
+      admissionQueueCount: async () => {
+        if (!controlRowQuery) return null;
+        const rows = await controlRowQuery("SELECT COUNT(*) AS queued FROM habitat_command_tasks WHERE status = 'queued'");
+        return Number(rows?.[0]?.queued ?? NaN);
+      },
       // Ax asks whether NEXUS can execute. The answer comes from the mounted runtime; without one
       // it is "not mounted" plus the mount reason, never a guess.
       presenceProvider: async () => {
@@ -1012,6 +1129,7 @@ export function registerDeviceCommandBridge(app, {
         fetchImpl,
         repository: commandStore,
         query: runtimeQuery,
+        controls,
         engine: commandApi.engine,
         registry: commandApi.registry,
         adapters: adapterMap,
@@ -1243,6 +1361,10 @@ export function registerDeviceCommandBridge(app, {
     // Read-only accessor for embedders and tests; the channel itself is only reachable through the
     // authenticated routes.
     messageChannel: () => messages,
+    // Read-only accessors for the execution control plane and the bounded scheduler. Neither starts
+    // anything: both are disabled until the owner explicitly enables them through the cockpit.
+    controls: () => controls,
+    boundedScheduler: () => boundedScheduler,
     // Read-only identity facts for /system/status: name, digest and persistence, never a provider.
     identityStatus: () => identity.status(),
     // Read-only scheduler health for /system/status. The scheduler owns its own freshness verdict;
@@ -1273,12 +1395,29 @@ export function registerDeviceCommandBridge(app, {
       try {
         const status = await scheduler.status();
         if (status?.ok === false) return { ok: false, code: status.code || "scheduler_status_unavailable" };
-        return { ok: true, scheduler: status?.scheduler || null };
+        // Execution control state is reported beside scheduler health, from the one durable row.
+        const control = controls ? await controls.snapshot().catch(() => null) : null;
+        const bounded = boundedScheduler ? await boundedScheduler.status().catch(() => null) : null;
+        return {
+          ok: true,
+          scheduler: status?.scheduler || null,
+          // The bounded scheduler's own verdict (disabled by default) travels beside the legacy
+          // scheduler's, from its durable row, so /system/status never invents either.
+          bounded: bounded && bounded.ok !== false
+            ? { enabled: bounded.enabled, state: bounded.state, stale: bounded.stale, missedTicks: bounded.missedTicks }
+            : null,
+          control: control && control.ok !== false
+            ? { state: control.state || null, limits: control.limits || null, scheduler: control.scheduler || null }
+            : null
+        };
       } catch (error) {
         return { ok: false, code: "scheduler_status_unavailable" };
       }
     },
     async initialize({ startWorker = true } = {}) {
+      // The control row must exist before any claim is gated; an uninitialized row reads as
+      // control_unavailable, which the worker correctly treats as refuse-to-execute.
+      await controlsReady;
       if (initialized) {
         // A deferred or failed Nexus startup is retryable without restarting the process.
         if (nexusRuntime && nexusInit && nexusInit.started !== true) {

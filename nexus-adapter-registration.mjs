@@ -11,6 +11,7 @@
  */
 
 import { createReadOnlyAdapters } from "./nexus-adapters.mjs";
+import { createRepoHealthAdapter, REPO_HEALTH_ADAPTER, REPO_HEALTH_CHECKS, REPO_HEALTH_INPUT_FIELDS } from "./ax-workload-readonly.mjs";
 
 /**
  * Candidate mount set. `repo.test` is deliberately excluded until Ax accepts the namespace
@@ -19,7 +20,10 @@ import { createReadOnlyAdapters } from "./nexus-adapters.mjs";
 export const READ_ONLY_ADAPTER_NAMES = Object.freeze([
   "repo.inspect",
   "task.inspect",
-  "runtime.health"
+  "runtime.health",
+  // The first useful workload: a deterministic, evidence-producing repository health report. It
+  // reads a fixed set of files inside the repository and performs no external action.
+  REPO_HEALTH_ADAPTER
 ]);
 export const DISABLED_ADAPTER_NAMES = Object.freeze(["repo.test"]);
 
@@ -65,6 +69,17 @@ export const READ_ONLY_ADAPTER_SPECS = Object.freeze({
     input: {},
     timeoutMs: "bounded by defaultTimeoutMs (default 120000, overridable at mount)",
     evidence: "runtime:workers=<n>:live=<n>:stale=<n>:stopped=<n>:working=<n>@observed=<iso>"
+  }),
+  [REPO_HEALTH_ADAPTER]: Object.freeze({
+    permissions: ["read:repo-files"],
+    input: {
+      checks: "optional subset of " + REPO_HEALTH_CHECKS.join(","),
+      maxEntries: "optional integer 1..200 (evidence ceiling)"
+    },
+    timeoutMs: "10s per check; the worker's adapter deadline still bounds the whole run",
+    evidence: "check:ok:<name> | check:missing:<name>:<file> | check:unreadable:<name>:<code> | check:timeout:<name>",
+    inputFields: REPO_HEALTH_INPUT_FIELDS,
+    externalActions: "none; no network, no shell, no writes"
   })
 });
 
@@ -102,5 +117,17 @@ export function buildReadOnlyNexusAdapters(options = {}) {
     allowedTests: {},
     maxFileBytes: options.maxFileBytes
   });
-  return Object.freeze(Object.fromEntries(READ_ONLY_ADAPTER_NAMES.map(name => [name, adapters[name]])));
+  // The workload adapter builds its own map from the same root and the same prefix allowlist, so it
+  // cannot read anything the other read-only adapters could not read.
+  const workloadAdapters = createRepoHealthAdapter({
+    rootDir: options.rootDir,
+    allowedPrefixes: options.allowedPrefixes
+  });
+  const all = { ...adapters, ...workloadAdapters };
+  const registered = READ_ONLY_ADAPTER_NAMES.map(name => [name, all[name]]);
+  const missing = registered.filter(([, adapter]) => typeof adapter !== "function").map(([name]) => name);
+  if (missing.length) {
+    throw new Error("Read-only adapter registration is incomplete: " + missing.join(", "));
+  }
+  return Object.freeze(Object.fromEntries(registered));
 }

@@ -42,8 +42,8 @@ function miniD1() {
       }
     }
     if (text.startsWith("UPDATE habitat_command_tasks SET status = 'queued'")) {
-      // requeue: [attempts, at, at, id, fence]
-      const [attempts, at, , id, fence] = params;
+      // requeue: [attempts, notBefore, at, at, id, fence]
+      const [attempts, , at, , id, fence] = params;
       const task = state.tasks.get(id);
       const ownsFence = Boolean(task) && task.status === "working" && (task.fence ?? null) === (fence ?? null);
       if (!ownsFence) return [{ results: [] }];

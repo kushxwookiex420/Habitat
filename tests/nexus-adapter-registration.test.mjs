@@ -18,10 +18,10 @@ async function options() {
   };
 }
 
-test("registration returns exactly the three candidate adapters and never repo.test", async () => {
+test("registration returns exactly the declared read-only adapters and never repo.test", async () => {
   const adapters = buildReadOnlyNexusAdapters(await options());
   assert.deepEqual(Object.keys(adapters).sort(), [...READ_ONLY_ADAPTER_NAMES].sort());
-  assert.deepEqual(Object.keys(adapters).sort(), ["repo.inspect", "runtime.health", "task.inspect"]);
+  assert.deepEqual(Object.keys(adapters).sort(), ["repo.inspect", "runtime.health", "task.inspect", "workload.repo_health"]);
   assert.equal("repo.test" in adapters, false);
   assert.deepEqual([...DISABLED_ADAPTER_NAMES], ["repo.test"]);
   assert.equal(Object.isFrozen(adapters), true);

@@ -98,11 +98,11 @@ test("D1/SQLite: requeue is atomic on the fence and increments attempts", () => 
   const database = db();
   insert(database, "t5", { id: "t5", status: "working", fence: "f5", claimedBy: "w1", attempts: 0, leaseUntil: PAST, updatedAt: T0 }, "working");
 
-  const wrong = database.prepare(NEXUS_REQUEUE_SQL).all(1, T0, T0, "t5", "not-the-fence");
+  const wrong = database.prepare(NEXUS_REQUEUE_SQL).all(1, null, T0, T0, "t5", "not-the-fence");
   assert.equal(wrong.length, 0, "stale recoverer loses");
   assert.equal(read(database, "t5").status, "working");
 
-  const right = database.prepare(NEXUS_REQUEUE_SQL).all(1, T0, T0, "t5", "f5");
+  const right = database.prepare(NEXUS_REQUEUE_SQL).all(1, null, T0, T0, "t5", "f5");
   assert.equal(right.length, 1);
   const after = read(database, "t5");
   assert.equal(after.status, "queued");
