@@ -19,6 +19,8 @@ class HabitatOverlay(ctx: Context) : View(ctx) {
     private var missionRunning = false
     private var missionComplete = false
     private var systemCheckTaskStatus = "NOT LOADED"
+    private var coreStatus = "CHECKING"
+    private var meshStatus = "UNVERIFIED"
     private var chatScroll = 0f
     private var touchDownY = 0f
     private var lastTouchY = 0f
@@ -62,6 +64,16 @@ class HabitatOverlay(ctx: Context) : View(ctx) {
 
     fun setSystemCheckTaskStatus(status: String) {
         systemCheckTaskStatus = status
+        invalidate()
+    }
+
+    fun setCoreStatus(status: String) {
+        coreStatus = status.uppercase().take(14)
+        invalidate()
+    }
+
+    fun setMeshStatus(status: String) {
+        meshStatus = status.uppercase().take(14)
         invalidate()
     }
 
@@ -113,8 +125,8 @@ class HabitatOverlay(ctx: Context) : View(ctx) {
         drawGalaxy(c)
         text(c, "HABITAT", width / 2f, height * .060f, s * .050f, Color.WHITE)
         text(c, "AX  /  NEURAL COMMAND CENTER", width / 2f, height * .093f, s * .019f, Color.rgb(112, 236, 255))
-        chip(c, width * .055f, height * .118f, width * .315f, "● CORE ONLINE")
-        chip(c, width * .685f, height * .118f, width * .945f, "● MESH READY")
+        chip(c, width * .055f, height * .118f, width * .315f, "● CORE $coreStatus")
+        chip(c, width * .685f, height * .118f, width * .945f, "● WORKERS $meshStatus")
         drawAxBrain(c)
         drawOrbitHud(c)
         if (workerPanel != null) drawWorkerPanel(c) else if (panel) drawPanel(c)
