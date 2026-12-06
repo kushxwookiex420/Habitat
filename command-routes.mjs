@@ -98,6 +98,8 @@ function reply(res, outcome) {
   });
 }
 
+import { registerControlRoutes } from "./ax-control-routes.mjs";
+
 export function registerUniversalCommandRoutes(app, {
   env = process.env,
   fetchImpl = fetch,
@@ -122,6 +124,14 @@ export function registerUniversalCommandRoutes(app, {
   notificationProvider = null,
   diagnosticsProvider = null,
   providerStatusProvider = null,
+  // Missions 052-055: the durable execution control plane, the bounded scheduler and the composed
+  // cockpit payload. When `controls` is absent the control routes are not mounted at all: a surface
+  // that would mutate owner state without a durable store must not exist.
+  controls = null,
+  scheduler = null,
+  cockpitProvider = null,
+  exceptionProvider = null,
+  log = console,
   // Mission 10 capabilities. Each is a provider so a surface that is not mounted answers 503
   // instead of inventing state. None of these owns a second task store.
   objectiveProvider = null,
@@ -2075,5 +2085,30 @@ export function registerUniversalCommandRoutes(app, {
     networkReply(res, outcome);
   }));
 
-  return { engine, registry: registryInstance, store: () => store };
+  // Owner control surface. Authenticated with the same Ax credential as every other route; the
+  // consequential actions (stop, reset, limits, cancel) additionally require the owner's paired
+  // device, reusing the existing authorization path rather than a second one.
+  let controlSurface = null;
+  if (controls) {
+    const requireOwnerDevice = async (req, res, next) => {
+      const deviceId = await authorizeOwnerAction(req, res, "Execution control action");
+      if (!deviceId) return undefined;
+      req.ownerDeviceId = deviceId;
+      return next();
+    };
+    controlSurface = registerControlRoutes(app, {
+      requireAx,
+      requireOwnerDevice,
+      controls,
+      scheduler,
+      cockpit: cockpitProvider ? { load: cockpitProvider } : null,
+      exceptions: exceptionProvider || null,
+      audit: event => controls.audit(event),
+      engine,
+      taskRepository: store,
+      log
+    });
+  }
+
+  return { engine, registry: registryInstance, store: () => store, controlSurface };
 }

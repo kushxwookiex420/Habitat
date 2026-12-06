@@ -89,7 +89,8 @@ const ICONS = {
   device: '<rect x="7" y="3" width="10" height="18" rx="2.5"/><path d="M10.5 18h3"/>',
   recovery: '<path d="M20 12a8 8 0 1 1-2.4-5.7"/><path d="M20 4v5h-5"/>',
   security: '<path d="M12 3l7 3v6c0 4.5-3 7.5-7 9-4-1.5-7-4.5-7-9V6z"/><path d="M9 12l2 2 4-4"/>',
-  health: '<path d="M3 12h4l2-5 3 10 2-5h7"/>'
+  health: '<path d="M3 12h4l2-5 3 10 2-5h7"/>',
+  control: '<path d="M6 5v14M18 5v14"/><rect x="3" y="8" width="6" height="5" rx="1.5"/><rect x="15" y="11" width="6" height="5" rx="1.5"/>'
 };
 
 function navButton(key, label) {
@@ -117,7 +118,7 @@ export function renderControlCenter({ version = "unknown" } = {}) {
     '<nav role="tablist" aria-label="Control center sections">' +
     navButton("chat", "Chat") + navButton("workers", "Workers") + navButton("tasks", "Tasks") + navButton("memory", "Memory") +
     navButton("approvals", "Approvals") + navButton("missions", "Missions") + navButton("agents", "Agents") +
-    navButton("device", "Device") + navButton("browser", "Browser") + navButton("cockpit", "Cockpit") + navButton("recovery", "Recovery") + navButton("security", "Security") + navButton("health", "Health") +
+    navButton("device", "Device") + navButton("browser", "Browser") + navButton("cockpit", "Cockpit") + navButton("control", "Control") + navButton("recovery", "Recovery") + navButton("security", "Security") + navButton("health", "Health") +
     "</nav>" +
     '<div id="gate"><div class="sheet" role="dialog" aria-modal="true" aria-labelledby="gate-title">' +
     '<h2 id="gate-title" style="margin:0 0 6px;font-size:18px">Connect to Ax</h2>' +
@@ -142,7 +143,7 @@ function clientApp() {
   const TOKEN_KEY = "habitat.ax.token";
   const OWNER_ID_KEY = "habitat.owner.id";
   const OWNER_TOKEN_KEY = "habitat.owner.token";
-  const TABS = ["chat", "workers", "tasks", "memory", "approvals", "missions", "agents", "device", "browser", "cockpit", "recovery", "security", "health"];
+  const TABS = ["chat", "workers", "tasks", "memory", "approvals", "missions", "agents", "device", "browser", "cockpit", "control", "recovery", "security", "health"];
   const state = { tab: "chat", timer: null, busy: false };
 
   const $ = id => document.getElementById(id);
@@ -288,6 +289,7 @@ function clientApp() {
       agents: "Capability manifests: implemented and available are different claims.",
       device: "Topology and pairing state of the paired phone, with each state derived separately.",
       cockpit: "Ax, the AI provider, the durable working session and supervision — each state read separately.",
+      control: "Execution control: pause, resume, emergency stop, approvals and the exception feed. Every action shows the server's confirmed state.",
       recovery: "Durable incidents, the scheduler lease and the reversible repairs the owner can authorize.",
       security: "Append-only security audit with hash-chain integrity.",
       health: "Probe results, provider configuration and subsystem status."
@@ -1080,10 +1082,104 @@ function clientApp() {
     panel.replaceChildren(...cards);
   }
 
+  /**
+   * Execution control. One read composes the cockpit payload from the modules that own each fact;
+   * every mutation awaits the server and then re-reads, so a claimed success is never optimistic.
+   */
+  async function renderControl() {
+    const cards = [];
+    let payload = null;
+    try {
+      payload = await api("/ax/command/cockpit");
+    } catch (error) {
+      cards.push(el("div", { class: "card" }, el("h2", { text: "Execution control" }),
+        el("p", { class: "muted", text: "Control state unavailable: " + (error.code || error.message) }),
+        el("p", { class: "small muted", text: "The control plane is durable. If it cannot be read, nothing may be claimed or executed, and this page will not pretend otherwise." })));
+      panel.replaceChildren(...cards);
+      return;
+    }
+
+    const controls = payload.controls || {};
+    const scheduler = payload.scheduler || {};
+    const state = controls.state || "unknown";
+    const limits = controls.limits || {};
+    const summary = el("div", { class: "card" }, el("h2", { text: "Execution control" }));
+    summary.appendChild(row("State", state, state === "running" ? "good" : state === "paused" ? "warn" : "bad"));
+    summary.appendChild(row("Paused", controls.pausedAt ? controls.pausedAt + (controls.pauseReason ? " · " + controls.pauseReason : "") : "no"));
+    summary.appendChild(row("Stopped", controls.stoppedAt ? controls.stoppedAt + (controls.stopReason ? " · " + controls.stopReason : "") : "no"));
+    summary.appendChild(row("Scheduler", scheduler.enabled === true ? "enabled" : scheduler.enabled === false ? "disabled" : "unknown", scheduler.enabled ? "good" : "warn"));
+    summary.appendChild(row("Worker", payload.workers?.execution?.state || "unknown", payload.workers?.execution?.canExecute ? "good" : "warn"));
+    summary.appendChild(row("Queue", payload.queue ? String(payload.queue.eligible ?? "?") + " eligible · " + String(payload.queue.stale ?? 0) + " stale" : "unknown"));
+    summary.appendChild(row("Tasks", payload.tasks ? String(payload.tasks.queued ?? "?") + " queued · " + String(payload.tasks.running ?? 0) + " running · " + String(payload.tasks.failed ?? 0) + " failed" : "unknown"));
+    summary.appendChild(el("p", { class: "small muted", text: "Limits: " + [
+      limits.maxConcurrentTasks !== undefined ? limits.maxConcurrentTasks + " concurrent" : null,
+      limits.maxTaskDurationMs !== undefined ? Math.round(limits.maxTaskDurationMs / 1000) + "s per attempt" : null,
+      limits.maxAttempts !== undefined ? limits.maxAttempts + " attempts" : null,
+      limits.maxQueueSize !== undefined ? limits.maxQueueSize + " queue" : null
+    ].filter(Boolean).join(" · ") }));
+    const actions = el("div", { class: "actions" });
+    const act = async (label, path, body, owner) => {
+      try {
+        const result = owner
+          ? await ownerApi(path, { method: "POST", body: body || {} })
+          : await api(path, { method: "POST", body: body || {} });
+        const confirmed = result.controls || result.scheduler || result;
+        notify(label + " confirmed: " + (confirmed.state || confirmed.status || "recorded"));
+        render();
+      } catch (error) {
+        notify(label + " refused: " + (error.code || error.message));
+      }
+    };
+    actions.appendChild(el("button", { class: "btn", type: "button", text: "Pause", disabled: state !== "running", onclick: () => act("Pause", "/ax/command/control/pause", { reason: "owner paused from the cockpit" }) }));
+    actions.appendChild(el("button", { class: "btn primary", type: "button", text: "Resume", disabled: state !== "paused", onclick: () => act("Resume", "/ax/command/control/resume", {}) }));
+    actions.appendChild(el("button", { class: "btn danger", type: "button", text: "Emergency stop", onclick: () => act("Emergency stop", "/ax/command/control/stop", { reason: "owner emergency stop from the cockpit" }, true) }));
+    actions.appendChild(el("button", { class: "btn ghost", type: "button", text: "Reset to running", disabled: state !== "stopped", onclick: () => act("Reset", "/ax/command/control/reset", { reason: "owner reset from the cockpit" }, true) }));
+    actions.appendChild(el("button", { class: "btn ghost", type: "button", text: scheduler.enabled ? "Disable scheduler" : "Enable scheduler", onclick: () => act("Scheduler", "/ax/command/control/scheduler", { enabled: !scheduler.enabled, reason: "owner changed scheduler from the cockpit" }, true) }));
+    summary.appendChild(actions);
+    summary.appendChild(el("p", { class: "small muted", text: "Pause blocks new claims and leaves running work untouched. Emergency stop freezes claims and recovery; recoverable work stays recoverable after Reset. Scheduler enable/disable never installs a timer." }));
+    cards.push(summary);
+
+    const cancelCard = el("div", { class: "card" }, el("h2", { text: "Cancel a task" }));
+    const cancelInput = el("input", { id: "control-cancel-id", placeholder: "cmd_…", autocomplete: "off", spellcheck: "false" });
+    cancelCard.appendChild(cancelInput);
+    cancelCard.appendChild(el("div", { class: "actions" }, el("button", { class: "btn danger", type: "button", text: "Cancel task", onclick: async () => {
+      const taskId = (cancelInput.value || "").trim();
+      if (!taskId) return notify("Enter a task id.");
+      try {
+        const result = await ownerApi("/ax/command/control/cancel/" + encodeURIComponent(taskId), { method: "POST", body: { reason: "owner cancelled from the cockpit" } });
+        notify("Cancel confirmed: " + ((result.task && result.task.status) || result.status || "recorded"));
+        render();
+      } catch (error) {
+        notify("Cancel refused: " + (error.code || error.message));
+      }
+    } })));
+    cancelCard.appendChild(el("p", { class: "small muted", text: "A task owned by an active worker is refused (409) rather than cancelled behind its back." }));
+    cards.push(cancelCard);
+
+    const exceptionCard = el("div", { class: "card" }, el("h2", { text: "Exceptions" }));
+    const exceptions = payload.exceptions || [];
+    if (!exceptions.length) exceptionCard.appendChild(el("p", { class: "small muted", text: "No exception observed in the reported state. An unobserved signal is not reported as healthy." }));
+    for (const item of exceptions.slice(0, 12)) {
+      exceptionCard.appendChild(row(item.title || item.kind, item.detail || "", item.severity === "critical" ? "bad" : "warn"));
+    }
+    cards.push(exceptionCard);
+
+    const eventCard = el("div", { class: "card" }, el("h2", { text: "Owner decisions and execution events" }));
+    const events = payload.events || [];
+    if (!events.length) eventCard.appendChild(el("p", { class: "small muted", text: "No audited control event yet." }));
+    for (const event of events.slice(0, 20)) {
+      eventCard.appendChild(row((event.event || "event") + (event.outcome ? " · " + event.outcome : ""), (event.createdAt || event.created_at || "") + " · " + (event.actor || "system")));
+    }
+    eventCard.appendChild(el("p", { class: "small muted", text: "Append-only and durable. A duplicate decision is recorded once." }));
+    cards.push(eventCard);
+    panel.replaceChildren(...cards);
+  }
+
   const renderers = {
     chat: renderChat,
     browser: renderBrowser,
     cockpit: renderCockpit,
+    control: renderControl,
     workers: renderWorkers,
     tasks: renderTasks,
     memory: renderMemory,

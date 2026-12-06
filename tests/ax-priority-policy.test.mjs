@@ -138,7 +138,7 @@ test("representative tasks enter the real claim SQL in derived-priority order", 
 
   const claimed = [];
   for (let round = 0; round < tasks.length; round += 1) {
-    const rows = database.prepare(NEXUS_CLAIM_SQL).all("w" + round, "2026-11-25T00:00:00.000Z", "fence-" + round, createdAt, createdAt);
+    const rows = database.prepare(NEXUS_CLAIM_SQL).all("w" + round, "2026-11-25T00:00:00.000Z", "fence-" + round, createdAt, createdAt, createdAt);
     claimed.push(JSON.parse(rows[0].record_json).id);
   }
   assert.deepEqual(claimed, ["critical-deploy", "high-listing", "medium-report", "low-tidy"]);

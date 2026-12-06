@@ -1,0 +1,79 @@
+# Owner cockpit guide
+
+The cockpit is the owner's phone surface for Habitat. It is served by the same Node process as the
+API at `/control`, with no build step, no CDN and no desktop dependency, so it stays usable on the
+free staging instance and on the Galaxy S26 Ultra in portrait.
+
+## What the owner sees
+
+The page renders one composed payload from `GET /ax/command/cockpit`. Every section is copied from
+the module that owns it, so the cockpit can never disagree with the API:
+
+| Section | Source | Notes |
+|---|---|---|
+| AX Core | system status collector | backend, brain, environment |
+| Nexus | `components.workers.execution` | configured / started / canExecute |
+| Scheduler | `ax-bounded-scheduler.mjs` | enabled, state, interval, missed ticks, failures |
+| Workers | worker registry | registered, running, stale, last run |
+| Queue | command queue health | eligible, blocked, stale |
+| Tasks | command task ledger | running, completed, failed, queued, total |
+| Recovery | tick-run ledger | last run, outcome, counters, freshness |
+| Approvals | approval owner | pending requests with expiry |
+| Recent events | control audit log | owner decisions and execution events |
+| Exceptions | `ax-exceptions.mjs` | concise, deduplicated, actionable |
+
+A section that a subsystem did not report is shown as **unknown**, never as healthy. Zero is shown as
+zero. The page has no sample data.
+
+## Controls and their authorization
+
+| Control | Route | Authorization | Durable effect |
+|---|---|---|---|
+| Pause | `POST /ax/command/control/pause` | Ax credential | New claims refused; running work finishes or fails normally |
+| Resume | `POST /ax/command/control/resume` | Ax credential | Claims resume; only valid from `paused` |
+| Emergency stop | `POST /ax/command/control/stop` | Ax credential **and** owner device | All claims and recovery requeues refused; a `working` row keeps its lease so nothing is corrupted |
+| Reset | `POST /ax/command/control/reset` | Ax credential **and** owner device | `stopped` → `running`, audited with the reason |
+| Limits | `POST /ax/command/control/limits` | Ax credential **and** owner device | Bounded limits written; state fields in the body are ignored |
+| Cancel a task | `POST /ax/command/control/cancel/:id` | Ax credential **and** owner device | `engine.cancel`, audited, refused while a worker owns the task |
+| Scheduler settings | `POST /ax/command/control/scheduler` | Ax credential **and** owner device | Enable/interval/limits written; still needs an operator to run a tick |
+| Audit tail | `GET /ax/command/control/events` | Ax credential | Read-only, bounded to 200 |
+| Exceptions | `GET /ax/command/control/exceptions` | Ax credential | Read-only |
+| Cockpit | `GET /ax/command/cockpit` | Ax credential | Read-only, `cache-control: no-store` |
+
+The Ax command token can pause and resume, but it can never satisfy an owner action. Stop, reset,
+limits, cancel and scheduler changes require the owner's paired device headers
+(`x-owner-device-id`, `x-owner-device-token`) and are verified server-side on every call. A leaked
+command token therefore cannot stop, restart or reconfigure the system.
+
+## No optimistic success
+
+Every mutation returns the state read back from durable storage **after** the write. The UI renders
+that response and nothing else. If a subsystem is not mounted, the route answers `503` with a machine
+code (`control_unavailable`, `scheduler_unavailable`, `cockpit_unavailable`, `audit_unavailable`,
+`task_store_unavailable`, `exceptions_unavailable`) instead of a success. If authentication is not
+configured, the routes mount deny-all rather than open.
+
+## Deliberately read-only
+
+The cockpit cannot admit tasks, run a tick, approve an owner decision, deploy, migrate, change Render
+settings, edit environment variables or contact production. Approvals are decided through the
+existing approval routes, not the control routes, so the approval ledger remains the single source of
+truth. Execution itself is still off unless the owner separately enables it.
+
+## Mobile usage
+
+- Portrait-first: single column, 46–52 px tap targets, bottom navigation, safe-area padding.
+- The token is entered once per tab and kept in `sessionStorage`; it is never in the URL, a cookie or
+  the HTML.
+- Pull-to-refresh is not required: the app re-fetches the cockpit payload on tab focus and on demand.
+- Destructive controls are visually separated and require an explicit confirmation step before the
+  request is sent.
+- The 3D brain canvas is decorative context only; every operational value is text.
+
+## What the owner should do with it
+
+1. Read AX Core and Nexus first: if either is unknown or degraded, nothing else is trustworthy.
+2. Check the scheduler and recovery rows for staleness before expecting queued work to move.
+3. Clear pending approvals oldest-first; an expired approval is not an approval.
+4. Use pause for planned stops and emergency stop only when execution must not continue.
+5. After an emergency stop, inspect the recovery row and the audit tail before resetting.

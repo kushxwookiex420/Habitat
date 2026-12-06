@@ -161,6 +161,9 @@ export const NEXUS_CLAIM_SQL =
   "AND json_extract(record_json, '$.adapter') <> '' " +
   // Owner-assigned priority decides order first; equal priorities keep FIFO by updated_at. A task
   // without a priority field sorts as 0, so old rows are unaffected.
+  // A retry backoff is a durable not-before timestamp written by recoverExpired; a task is not
+  // claimable before it elapses. Legacy rows have no such field and stay claimable.
+  "AND (json_extract(record_json, '$.notBefore') IS NULL OR json_extract(record_json, '$.notBefore') <= ?) " +
   "ORDER BY COALESCE(json_extract(record_json, '$.priority'), 0) DESC, updated_at ASC LIMIT 1) " +
   "AND (status = 'queued' OR (status = 'working' AND json_extract(record_json, '$.fence') IS NULL)) " +
   "AND json_extract(record_json, '$.adapter') IS NOT NULL " +
@@ -176,7 +179,7 @@ export const NEXUS_RENEW_SQL =
 export const NEXUS_REQUEUE_SQL =
   // Atomic recovery: only one recoverer can move a given fence back to queued.
   "UPDATE habitat_command_tasks SET status = 'queued', " +
-  "record_json = json_set(record_json, '$.status', 'queued', '$.attempts', ?, '$.leaseUntil', NULL, " +
+  "record_json = json_set(record_json, '$.status', 'queued', '$.attempts', ?, '$.notBefore', ?, '$.leaseUntil', NULL, " +
   "'$.claimedBy', NULL, '$.fence', NULL, '$.updatedAt', ?), " +
   "updated_at = ? WHERE id = ? AND status = 'working' " +
   "AND json_extract(record_json, '$.fence') IS ? RETURNING id";
@@ -186,6 +189,11 @@ export const NEXUS_SEIZE_SQL =
   "UPDATE habitat_command_tasks SET record_json = json_set(record_json, '$.claimedBy', ?, '$.fence', ?, '$.updatedAt', ?), " +
   "updated_at = ? WHERE id = ? AND status = 'working' " +
   "AND json_extract(record_json, '$.fence') IS ? RETURNING id";
+
+export const NEXUS_QUEUE_COUNTS_SQL =
+  // Two bounded counts for the control plane's claim gate. Nothing here mutates a row.
+  "SELECT SUM(CASE WHEN status = 'queued' THEN 1 ELSE 0 END) AS queued, " +
+  "SUM(CASE WHEN status = 'working' THEN 1 ELSE 0 END) AS working FROM habitat_command_tasks";
 
 export const NEXUS_EXPIRED_SQL =
   // Two cases are expired: a lease that has run out, and a 'working' row that never got a lease
@@ -321,6 +329,9 @@ export function createNexusWorker({
   // result is persisted before completion, so a process that dies between the two is resumed from the
   // stored evidence on the next claim instead of running the adapter a second time.
   checkpoints = null,
+  // Optional execution control plane ({gateClaim, gateTask, snapshot, audit}). When present, every
+  // claim and every adapter run is gated by it. When absent, the worker behaves exactly as before.
+  controls = null,
   now = () => new Date().toISOString(),
   log = console
 } = {}) {
@@ -443,6 +454,16 @@ export function createNexusWorker({
     const leaseFloor = new Date(Date.now() - leaseMs).toISOString();
     const rows = await query(NEXUS_EXPIRED_SQL, [now(), leaseFloor]);
     const expired = rows?.[0]?.results || [];
+    // The live limits own the retry ceiling and the backoff. An unreadable control state falls back
+    // to the worker's construction-time values; the tick's claim gate already refuses that case.
+    let limits = null;
+    if (controls) {
+      try {
+        const snapshot = await controls.snapshot();
+        if (snapshot && snapshot.ok !== false) limits = snapshot.limits || null;
+      } catch { limits = null; }
+    }
+    const attemptCeiling = Number(limits?.maxAttempts || maxAttempts);
     let requeued = 0;
     let exhausted = 0;
     let lost = 0;
@@ -451,7 +472,7 @@ export function createNexusWorker({
       try { task = JSON.parse(row.record_json); } catch { continue; }
       const fence = task?.fence ?? null;
       const attempts = Number(task?.attempts || 0) + 1;
-      if (attempts >= maxAttempts) {
+      if (attempts >= attemptCeiling) {
         const takeoverFence = randomUUID();
         const seized = await query(NEXUS_SEIZE_SQL, [workerId, takeoverFence, now(), now(), task.id, fence]);
         if ((seized?.[0]?.results || []).length !== 1) { lost += 1; continue; }
@@ -467,7 +488,18 @@ export function createNexusWorker({
         counters.failed += 1;
         continue;
       }
-      const updated = await query(NEXUS_REQUEUE_SQL, [attempts, now(), now(), task.id, fence]);
+      // Real backoff: the requeue records a durable not-before timestamp and the claim SQL refuses
+      // the task until it elapses, so a failing adapter is not retried in a tight loop.
+      let delayMs = 0;
+      if (controls && typeof controls.retryDecision === "function") {
+        const decision = controls.retryDecision({ attempts, limits: limits || undefined });
+        delayMs = Number(decision?.nextDelayMs || 0);
+      }
+      // The first recovery after an interruption resumes immediately (Mission 051's contract); a
+      // repeated interruption backs off, so a task that crashes its worker is not thrashing.
+      delayMs = attempts > 1 ? Math.max(0, Math.min(delayMs * Math.max(1, attempts), 15 * 60_000)) : 0;
+      const notBefore = delayMs > 0 ? new Date(Date.now() + delayMs).toISOString() : null;
+      const updated = await query(NEXUS_REQUEUE_SQL, [attempts, notBefore, now(), now(), task.id, fence]);
       if ((updated?.[0]?.results || []).length === 1) {
         requeued += 1;
         counters.recovered += 1;
@@ -481,11 +513,17 @@ export function createNexusWorker({
     return { requeued, exhausted, lost };
   }
 
+  async function queueCounts() {
+    const rows = await query(NEXUS_QUEUE_COUNTS_SQL, []);
+    const row = rows?.[0]?.results?.[0] || {};
+    return { queueSize: Number(row.queued || 0), runningCount: Number(row.working || 0) };
+  }
+
   async function claim() {
     const at = now();
     const leaseUntil = new Date(Date.now() + leaseMs).toISOString();
     const fence = randomUUID();
-    const rows = await query(NEXUS_CLAIM_SQL, [workerId, leaseUntil, fence, at, at]);
+    const rows = await query(NEXUS_CLAIM_SQL, [workerId, leaseUntil, fence, at, at, at]);
     const row = rows?.[0]?.results?.[0];
     if (!row?.record_json) return null;
     let task = null;
@@ -493,6 +531,18 @@ export function createNexusWorker({
     task.fence = fence;
     counters.claimed += 1;
     return task;
+  }
+
+  /** The live per-attempt ceiling: the smaller of the configured bound and the durable limit. */
+  async function attemptTimeout() {
+    if (!controls) return adapterTimeoutMs;
+    try {
+      const snapshot = await controls.snapshot();
+      const limit = Number(snapshot?.ok === false ? null : snapshot?.limits?.maxTaskDurationMs);
+      return Number.isFinite(limit) && limit > 0 ? Math.min(adapterTimeoutMs, limit) : adapterTimeoutMs;
+    } catch {
+      return adapterTimeoutMs;
+    }
   }
 
   function adapterFor(task) {
@@ -579,11 +629,60 @@ export function createNexusWorker({
       return { ok: false, reason: "approval_pending" };
     }
 
-    const { name, run } = adapterFor(task);
-    if (!run) {
-      // Fail closed: an unknown or unavailable adapter must never look like success.
-      return failTask(task, name ? 'No adapter registered for "' + name + '".' : "Task has no adapter and cannot be executed.");
+    // An unavailable adapter is an execution error, not a risk decision: it fails closed with an
+    // explicit error before the gate, exactly as it did before controls existed.
+    const adapter = adapterFor(task);
+    if (!adapter.run) {
+      return failTask(task, adapter.name ? 'No adapter registered for "' + adapter.name + '".' : "Task has no adapter and cannot be executed.");
     }
+
+    // Risk gate. The control plane owns the decision; this path only applies it, before any adapter
+    // runs. Consequential or destructive work is parked for owner approval and never executed here.
+    if (controls) {
+      const decision = await controls.gateTask({ task, approvals: task.approvals });
+      if (decision && decision.ok === false) {
+        const parked = {
+          ...task,
+          status: "needs_approval",
+          updatedAt: now(),
+          approvalRequirement: {
+            code: decision.code || "approval_required",
+            riskClass: decision.riskClass || null,
+            requestedAt: now(),
+            source: "execution_controls"
+          }
+        };
+        // Parking always releases the fence, exactly like an approval request, so the owner's
+        // decision route can reach the task instead of seeing a worker-owned row.
+        delete parked.fence;
+        delete parked.claimedBy;
+        delete parked.leaseUntil;
+        try {
+          if (!task.fence) await repository.update(task.id, parked);
+          else if (typeof repository.transition === "function") {
+            await repository.transition(task.id, {
+              expect: { status: "working", fence: task.fence, claimedBy: workerId },
+              next: parked
+            });
+          } else {
+            await repository.update(task.id, parked);
+          }
+          await controls.audit({
+            event: "task.approval_required",
+            actor: workerId,
+            subject: String(task.id),
+            detail: decision.code || "approval_required",
+            outcome: "parked",
+            dedupeKey: "approval_required:" + task.id + ":" + (decision.code || "approval_required")
+          });
+        } catch (error) {
+          log.warn?.("NEXUS_WORKER: could not park task for approval: " + String(error?.message || error));
+        }
+        return { ok: false, reason: decision.code === "approval_rejected" || decision.code === "approval_expired" ? decision.code : "approval_pending" };
+      }
+    }
+
+    const { name, run } = adapter;
 
     // Resume before doing the work again. Only a checkpoint this adapter wrote at the `verified`
     // boundary is accepted, and completion still goes through the same fenced engine call, so a
@@ -627,6 +726,7 @@ export function createNexusWorker({
     }
 
     startRenewal(task);
+    const attemptTimeoutMs = await attemptTimeout();
     let result;
     let timeout = null;
     const controller = new AbortController();
@@ -637,8 +737,8 @@ export function createNexusWorker({
       const deadline = new Promise((_, reject) => {
         timeout = setTimeout(() => {
           controller.abort();
-          reject(new Error("adapter timed out after " + adapterTimeoutMs + "ms"));
-        }, adapterTimeoutMs);
+          reject(new Error("adapter timed out after " + attemptTimeoutMs + "ms"));
+        }, attemptTimeoutMs);
         deadlines.add(timeout);
         // Deliberately referenced while the adapter runs: this deadline is the only thing bounding
         // it and the caller is awaiting the race, so unreferencing it would let the event loop
@@ -646,7 +746,7 @@ export function createNexusWorker({
         // the task neither timed out nor failed). stop() releases it if shutdown gives up.
       });
       result = await Promise.race([
-        Promise.resolve().then(() => run(task, { signal: controller.signal, timeoutMs: adapterTimeoutMs })),
+        Promise.resolve().then(() => run(task, { signal: controller.signal, timeoutMs: attemptTimeoutMs })),
         deadline
       ]);
     } catch (error) {
@@ -753,7 +853,28 @@ export function createNexusWorker({
     try {
       await heartbeat("idle");
       await pruneWorkerHeartbeats();
-      await recoverExpired();
+      // The control plane decides whether this tick may recover and claim. A pause leaves running
+      // work untouched and still allows safe lease recovery; an emergency stop freezes both.
+      let controlState = null;
+      if (controls) {
+        const snapshot = await controls.snapshot();
+        if (!snapshot || snapshot.ok === false) {
+          lastTick = {
+            ok: false, at, skipped: true, reason: "control_unavailable", ...delta(),
+            error: "Execution controls are unreadable; refusing to claim or recover.", stage: "control"
+          };
+          return lastTick;
+        }
+        controlState = snapshot.state;
+      }
+      // Recovery comes first: an expired row is not live work, and counting it as running before it
+      // is requeued would make the concurrency bound refuse the very claim that resumes it.
+      if (controlState !== "stopped") await recoverExpired();
+      const gate = controls ? await controls.gateClaim(await queueCounts()) : null;
+      if (gate && gate.ok === false) {
+        lastTick = { ok: true, at, skipped: true, reason: gate.code || "blocked", ...delta(), error: null, stage: "gated" };
+        return lastTick;
+      }
       const task = await claim();
       if (task) {
         await heartbeat("executing", task.id);
@@ -860,6 +981,9 @@ export function registerNexusRuntime(app, {
   audit = null,
   // Supplied by the server so a terminal failure reaches Ax's durable message channel.
   escalate = null,
+  // Optional execution control plane. Passed through to the worker so claims and adapter runs are
+  // gated by durable owner state, not by this process's flags.
+  controls = null,
   // Refuse to mount an adapter that is not in the read-only set. Side-effecting adapters stay off
   // until idempotency protection exists; an embedder may only lower this after that work lands.
   enforceReadOnlyAdapters = true,
@@ -894,6 +1018,7 @@ export function registerNexusRuntime(app, {
   const runtime = worker || (store && d1Query ? createNexusWorker({
     repository: store, engine, query: d1Query, log,
     ...config,
+    ...(controls ? { controls } : {}),
     ...(adapters ? { adapters } : {}),
     ...(typeof escalate === "function" ? { escalate } : {})
   }) : null);

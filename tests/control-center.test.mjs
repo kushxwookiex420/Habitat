@@ -10,13 +10,35 @@ import { clientSource, CONTROL_CENTER_PATH, registerControlCenter, renderControl
 
 test("the page exposes every required control-center section", () => {
   const html = renderControlCenter({ version: "0.5.0" });
-  for (const tab of ["chat", "workers", "tasks", "memory", "approvals", "missions", "agents", "device", "browser", "cockpit", "recovery", "security", "health"]) {
+  for (const tab of ["chat", "workers", "tasks", "memory", "approvals", "missions", "agents", "device", "browser", "cockpit", "control", "recovery", "security", "health"]) {
     assert.match(html, new RegExp('data-tab="' + tab + '"'), "tab " + tab);
   }
-  assert.equal((html.match(/role="tab"/g) || []).length, 13);
+  assert.equal((html.match(/role="tab"/g) || []).length, 14);
   assert.match(html, /id="brain"/);
   assert.match(html, /viewport-fit=cover/);
   assert.match(html, /Version 0\.5\.0/);
+});
+
+test("the control tab is wired to the durable control routes and re-reads server state", () => {
+  const source = clientSource();
+  for (const path of [
+    "/ax/command/cockpit",
+    "/ax/command/control/pause",
+    "/ax/command/control/resume",
+    "/ax/command/control/stop",
+    "/ax/command/control/reset",
+    "/ax/command/control/scheduler",
+    "/ax/command/control/cancel/"
+  ]) {
+    assert.ok(source.includes(path), "wired to " + path);
+  }
+  // Consequential actions use the owner-device path, never the plain command token.
+  assert.match(source, /ownerApi\("\/ax\/command\/control\/cancel\//);
+  // Stop/reset/scheduler are dispatched with the owner flag, which routes them through ownerApi.
+  assert.match(source, /"\/ax\/command\/control\/stop", \{[^}]*\}, true\)/);
+  assert.match(source, /"\/ax\/command\/control\/reset", \{[^}]*\}, true\)/);
+  // A mutation re-reads the composed payload afterwards; success is reported from the response.
+  assert.match(source, /render\(\);\s*\}\s*catch \(error\) \{\s*notify\(label \+ " refused: "/);
 });
 
 test("the brain is a real 3D neural renderer, not a decorative sphere", () => {
