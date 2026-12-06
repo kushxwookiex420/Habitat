@@ -94,7 +94,8 @@ jobs:
           runner_status=$?
           set -e
           if [[ "$runner_status" -ne 0 ]]; then
-            jq 'del(.databaseId)' staging-migration-evidence.raw.json || true
+            jq 'del(.databaseId)' staging-migration-evidence.raw.json > staging-migration-evidence.json || true
+            rm -f staging-migration-evidence.raw.json
             echo "::error::staging migration runner failed; inspect the redacted evidence artifact"
             exit "$runner_status"
           fi
@@ -117,6 +118,7 @@ jobs:
             ((.recovery | has("bookmark")) == false)
           ' staging-migration-evidence.raw.json > /dev/null
           jq 'del(.databaseId)' staging-migration-evidence.raw.json > staging-migration-evidence.json
+          rm -f staging-migration-evidence.raw.json
           echo "All five authorized migrations applied and the resulting schema verified."
 
       - name: Upload redacted migration and recovery evidence
@@ -126,7 +128,6 @@ jobs:
           name: habitat-staging-migrations-0023-0027
           path: |
             staging-migration-evidence.json
-            staging-migration-evidence.raw.json
             staging-migration-runner.log
           if-no-files-found: warn
           retention-days: 30
