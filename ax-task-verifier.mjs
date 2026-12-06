@@ -38,16 +38,19 @@ function check(name, ok, detail) {
  * @param {Function} [options.statImpl]
  */
 export function createTaskVerifier({
-  artifactsDir,
+  artifactsDir = null,
+  store = null,
   rootDir = process.cwd(),
   readFileImpl = readFile,
   statImpl = stat,
   verifierId = INDEPENDENT_VERIFIER_ID
 } = {}) {
-  if (typeof artifactsDir !== "string" || !path.isAbsolute(artifactsDir)) {
-    throw new Error("task verifier requires an absolute artifactsDir.");
+  // Exactly one source of truth: a durable store when one is configured, otherwise the contained
+  // local directory. Never both, so a verdict cannot be assembled from two different backends.
+  if (!store && (typeof artifactsDir !== "string" || !path.isAbsolute(artifactsDir))) {
+    throw new Error("task verifier requires an absolute artifactsDir or an artifact store.");
   }
-  const artifactRoot = path.resolve(artifactsDir) + path.sep;
+  const artifactRoot = artifactsDir ? path.resolve(artifactsDir) + path.sep : null;
   const repoRoot = path.resolve(rootDir) + path.sep;
 
   async function verifyArtifact(task, evidence) {
@@ -132,6 +135,20 @@ export function createTaskVerifier({
    * @param {object} input.result        { summary, evidence, ... } as returned by the adapter
    */
   async function verify({ task = {}, adapterName = "", result = {} } = {}) {
+    if (store) {
+      // The store re-reads bytes, manifest, task and objective binding itself; this wrapper only
+      // translates its verdict into the worker's vocabulary and keeps its identity.
+      const verdict = await store.verify({ taskId: task.id, objective: task.objective });
+      const checks = (verdict.checks || []).map(entry => check(entry.name, entry.ok, entry.detail));
+      return {
+        verified: verdict.verified === true,
+        verifierId,
+        capability: "output",
+        checks,
+        reason: verdict.reason || (verdict.verified ? "artifact and manifest match on the backend" : "unverified"),
+        durable: verdict.durable === true
+      };
+    }
     const evidence = (Array.isArray(result.evidence) ? result.evidence : []).map(value => String(value || "").trim()).filter(Boolean);
     const checks = [];
     checks.push(check("evidence.present", evidence.length > 0, evidence.length + " entries"));

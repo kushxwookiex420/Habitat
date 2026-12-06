@@ -44,7 +44,24 @@ function safeName(value, fallback) {
  * @param {string} options.artifactsDir   absolute directory; every write resolves inside it
  * @param {number} [options.maxBytes]     content ceiling; larger input is refused, never truncated
  */
-export function createContainedArtifactAdapter({ artifactsDir, maxBytes = DEFAULT_MAX_BYTES, log = console } = {}) {
+export function createContainedArtifactAdapter({ artifactsDir = null, store = null, maxBytes = DEFAULT_MAX_BYTES, log = console } = {}) {
+  // Store mode: the bytes go through the storage-independent artifact engine, so the write is
+  // content addressed and the verifier can re-derive it from the backend rather than from a
+  // container directory that disappears with the instance.
+  if (store) {
+    async function runStored(task = {}) {
+      const input = task.input && typeof task.input === "object" ? task.input : {};
+      const saved = await store.put({ taskId: task.id, objective: task.objective, name: input.name, content: input.content });
+      if (!saved.ok) return { ok: false, error: "artifact store refused the write: " + String(saved.code || "unknown") };
+      return {
+        ok: true,
+        summary: "Stored artifact for " + task.id + " at " + saved.manifest.artifactId.slice(0, 16) + "… (" + saved.manifest.bytes + " bytes).",
+        evidence: saved.evidence,
+        artifacts: [{ path: saved.manifest.key, sha256: saved.manifest.artifactId, bytes: saved.manifest.bytes }]
+      };
+    }
+    return { [CONTAINED_ARTIFACT_ADAPTER]: runStored };
+  }
   if (typeof artifactsDir !== "string" || !path.isAbsolute(artifactsDir)) {
     throw new Error("contained.artifact requires an absolute artifactsDir.");
   }

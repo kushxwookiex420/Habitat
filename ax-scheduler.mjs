@@ -443,9 +443,14 @@ export function createSchedulerService({
     const at = nowMs();
     const lastSuccessMs = state.lastSuccessAt ? Date.parse(state.lastSuccessAt) : null;
     const lastStartMs = state.lastStartAt ? Date.parse(state.lastStartAt) : null;
-    const missedTicks = lastStartMs === null || !Number.isFinite(lastStartMs)
+    // Clamped and split: an idle month is not 43,000 pieces of missed work, and the raw gap is
+    // reported separately so nothing is lost while the status stops implying a catch-up backlog
+    // that must never be executed.
+    const missedRaw = lastStartMs === null || !Number.isFinite(lastStartMs)
       ? null
       : Math.max(0, Math.floor((at - lastStartMs) / tickIntervalMs) - 1);
+    const missedTicks = missedRaw === null ? null : Math.min(missedRaw, 144);
+    const missedBeyondWindow = missedRaw === null ? null : Math.max(0, missedRaw - 144);
     const leaseActive = Boolean(state.lease && Date.parse(state.lease.expiresAt) > at);
     const healthy = Boolean(
       state.lastStatus !== "failed" &&
