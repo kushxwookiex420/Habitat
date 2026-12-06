@@ -1,0 +1,248 @@
+/**
+ * Storage-independent artifact engine.
+ *
+ * The contained adapter wrote to a local directory and the verifier read that directory. On Render
+ * the directory is replaced with the instance, so "verified" could be true at completion and false
+ * one restart later. This module separates *what an artifact is* from *where the bytes live*:
+ *
+ *   - a backend contract (put/get/has/remove/health) that a durable store can implement later;
+ *   - a local filesystem backend for development and tests, clearly not production durability;
+ *   - content-addressed identities, so two writes of the same bytes are one object;
+ *   - a task- and objective-bound manifest, so an artifact cannot be replayed for other work;
+ *   - integrity verification on every read, not only at write time.
+ *
+ * The store reports its own availability state instead of pretending a missing backend is fine:
+ * `ready`, `degraded`, or `unavailable`. Nothing here claims durability that the backend does not
+ * provide; `durable: true` is only ever set by a backend that can survive instance replacement.
+ */
+
+import { createHash } from "node:crypto";
+import { mkdir, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
+import path from "node:path";
+
+export const ARTIFACT_STORE_STATES = Object.freeze(["ready", "degraded", "unavailable"]);
+
+export function sha256Hex(value) {
+  return createHash("sha256").update(value).digest("hex");
+}
+
+export function artifactObjectiveDigest(objective) {
+  return sha256Hex(String(objective || "").trim());
+}
+
+const TASK_ID = /^[A-Za-z0-9_-]{1,80}$/;
+const FILE_NAME = /^[A-Za-z0-9._-]{1,64}$/;
+
+function cleanName(value, fallback = "result.txt") {
+  const name = String(value || "").trim() || fallback;
+  if (!FILE_NAME.test(name) || name === "." || name === ".." || name.includes("..")) return null;
+  return name;
+}
+
+/**
+ * Local filesystem backend. Layout is content addressed: sha256/<aa>/<digest> for bytes, and
+ * manifests/<taskId>.json for the binding. `durable` is false on purpose - a container filesystem
+ * is not durable across instance replacement, and calling it durable is how a false green happens.
+ */
+export function createLocalFsBackend({ root, maxBytes = 65_536 } = {}) {
+  if (typeof root !== "string" || !path.isAbsolute(root)) {
+    throw new Error("artifact store requires an absolute backend root.");
+  }
+  const base = path.resolve(root) + path.sep;
+
+  function resolveKey(key) {
+    const file = path.resolve(root, String(key || ""));
+    if (!file.startsWith(base)) throw new Error("artifact key escapes the backend root.");
+    return file;
+  }
+
+  async function put(key, bytes) {
+    const file = resolveKey(key);
+    if (bytes.length > maxBytes) return { ok: false, code: "too_large", bytes: bytes.length };
+    await mkdir(path.dirname(file), { recursive: true });
+    const tmp = file + ".tmp-" + process.pid + "-" + Date.now();
+    await writeFile(tmp, bytes);
+    await rename(tmp, file);
+    return { ok: true, key, bytes: bytes.length };
+  }
+
+  async function get(key) {
+    try {
+      return { ok: true, bytes: await readFile(resolveKey(key)) };
+    } catch (error) {
+      return { ok: false, code: error?.code === "ENOENT" ? "missing" : "unreadable", error: String(error?.code || error) };
+    }
+  }
+
+  async function has(key) {
+    try {
+      await stat(resolveKey(key));
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  async function remove(key) {
+    try {
+      await rm(resolveKey(key), { force: true });
+      return { ok: true };
+    } catch (error) {
+      return { ok: false, code: "remove_failed", error: String(error?.code || error) };
+    }
+  }
+
+  async function health() {
+    try {
+      await mkdir(root, { recursive: true });
+      const probe = path.join(root, ".health-" + process.pid);
+      await writeFile(probe, "ok");
+      await rm(probe, { force: true });
+      return { state: "ready", durable: false, detail: "local filesystem; not durable across instance replacement" };
+    } catch (error) {
+      return { state: "unavailable", durable: false, detail: String(error?.code || error) };
+    }
+  }
+
+  return { name: "local-fs", durable: false, put, get, has, remove, health, root };
+}
+
+export function createArtifactStore({ backend, maxBytes = 65_536, now = () => new Date() } = {}) {
+  if (!backend || typeof backend.put !== "function" || typeof backend.get !== "function") {
+    throw new Error("artifact store requires a backend implementing put/get/has/remove/health.");
+  }
+
+  function objectKey(digest) {
+    return "sha256/" + digest.slice(0, 2) + "/" + digest;
+  }
+
+  function manifestKey(taskId) {
+    return "manifests/" + taskId + ".json";
+  }
+
+  async function put({ taskId, objective, name, content } = {}) {
+    const id = String(taskId || "").trim();
+    if (!TASK_ID.test(id)) return { ok: false, code: "invalid_task_id" };
+    const fileName = cleanName(name);
+    if (!fileName) return { ok: false, code: "invalid_name" };
+    if (typeof content !== "string" || !content.length) return { ok: false, code: "invalid_content" };
+    const bytes = Buffer.from(content, "utf8");
+    if (bytes.length > maxBytes) return { ok: false, code: "too_large", bytes: bytes.length };
+
+    const digest = sha256Hex(bytes);
+    const key = objectKey(digest);
+    // Content addressed, so a retry writes the same object: idempotent by construction.
+    const already = await backend.has(key);
+    const written = already ? { ok: true, key, reused: true } : await backend.put(key, bytes);
+    if (!written.ok) return { ok: false, code: written.code || "write_failed" };
+
+    const readBack = await backend.get(key);
+    if (!readBack.ok || sha256Hex(readBack.bytes) !== digest) {
+      return { ok: false, code: "write_unverified", error: "bytes on the backend do not match the digest" };
+    }
+
+    const manifest = {
+      taskId: id,
+      objectiveSha256: artifactObjectiveDigest(objective),
+      name: fileName,
+      artifactId: digest,
+      key,
+      sha256: digest,
+      bytes: bytes.length,
+      backend: backend.name || "unknown",
+      durable: backend.durable === true,
+      at: now().toISOString()
+    };
+    const storedManifest = await backend.put(manifestKey(id), Buffer.from(JSON.stringify(manifest, null, 2) + "\n", "utf8"));
+    if (!storedManifest.ok) return { ok: false, code: "manifest_write_failed" };
+    return { ok: true, reused: Boolean(already), manifest, evidence: ["artifact:" + key + "#sha256:" + digest + "#bytes:" + bytes.length] };
+  }
+
+  async function get({ artifactId } = {}) {
+    const id = String(artifactId || "").trim();
+    if (!/^[a-f0-9]{64}$/.test(id)) return { ok: false, code: "invalid_artifact_id" };
+    const read = await backend.get(objectKey(id));
+    if (!read.ok) return { ok: false, code: read.code || "unreadable" };
+    const actual = sha256Hex(read.bytes);
+    if (actual !== id) return { ok: false, code: "corrupt", expected: id, actual };
+    return { ok: true, bytes: read.bytes, text: read.bytes.toString("utf8"), digest: actual, length: read.bytes.length };
+  }
+
+  /**
+   * Re-derive everything that matters from the backend alone. No parameter of the verdict comes from
+   * the process that produced the artifact, so this is safe to run after a restart.
+   */
+  async function verify({ taskId, objective, artifactId } = {}) {
+    const checks = [];
+    const add = (name, ok, detail) => checks.push({ name, ok: ok === true, detail: String(detail || "").slice(0, 240) });
+    const id = String(taskId || "").trim();
+    add("task_id.valid", TASK_ID.test(id), id);
+    if (!TASK_ID.test(id)) return { verified: false, checks, reason: "invalid task id" };
+
+    const manifestRead = await backend.get(manifestKey(id));
+    if (!manifestRead.ok) {
+      add("manifest.present", false, manifestRead.code || "missing");
+      return { verified: false, checks, reason: "manifest missing" };
+    }
+    let manifest;
+    try {
+      manifest = JSON.parse(manifestRead.bytes.toString("utf8"));
+    } catch {
+      add("manifest.parse", false, "unreadable json");
+      return { verified: false, checks, reason: "manifest unreadable" };
+    }
+    add("manifest.present", true, "read from backend");
+    add("manifest.task", manifest.taskId === id, manifest.taskId);
+    add("manifest.objective", manifest.objectiveSha256 === artifactObjectiveDigest(objective), "objective digest compared");
+    add("manifest.digest_well_formed", /^[a-f0-9]{64}$/.test(String(manifest.sha256 || "")), String(manifest.sha256 || "").slice(0, 12));
+
+    const artifact = await get({ artifactId: artifactId || manifest.artifactId });
+    if (!artifact.ok) {
+      add("artifact.retrievable", false, artifact.code || "missing");
+      return { verified: false, checks, reason: "artifact " + (artifact.code || "missing") };
+    }
+    add("artifact.retrievable", true, artifact.length + " bytes");
+    add("artifact.digest", artifact.digest === manifest.sha256, artifact.digest === manifest.sha256 ? "matches manifest" : "differs from manifest");
+    add("artifact.bytes", artifact.length === Number(manifest.bytes), artifact.length + " vs " + manifest.bytes);
+    add("artifact.name", cleanName(manifest.name) === manifest.name, manifest.name);
+
+    const failed = checks.filter(check => check.ok === false);
+    return {
+      verified: failed.length === 0,
+      checks,
+      reason: failed.length === 0 ? "artifact and manifest match on the backend" : failed.map(check => check.name).join(", "),
+      artifactId: manifest.sha256,
+      durable: manifest.durable === true
+    };
+  }
+
+  async function remove({ artifactId }) {
+    const id = String(artifactId || "").trim();
+    if (!/^[a-f0-9]{64}$/.test(id)) return { ok: false, code: "invalid_artifact_id" };
+    // Object removal only: the manifest stays so a missing artifact is reported as missing rather
+    // than as a task that never produced one.
+    return backend.remove(objectKey(id));
+  }
+
+  async function locate({ artifactId }) {
+    const id = String(artifactId || "").trim();
+    if (!/^[a-f0-9]{64}$/.test(id)) return { ok: false, code: "invalid_artifact_id" };
+    return { ok: true, key: objectKey(id) };
+  }
+
+  return { put, get, verify, remove, locate, health: () => backend.health(), backend: { name: backend.name, durable: backend.durable === true } };
+}
+
+/** Reusable in-memory backend, for tests that must not touch a filesystem. */
+export function createMemoryBackend({ name = "memory-test", durable = false } = {}) {
+  const objects = new Map();
+  return {
+    name,
+    durable,
+    async put(key, bytes) { objects.set(key, Buffer.from(bytes)); return { ok: true, key, bytes: bytes.length }; },
+    async get(key) { return objects.has(key) ? { ok: true, bytes: Buffer.from(objects.get(key)) } : { ok: false, code: "missing" }; },
+    async has(key) { return objects.has(key); },
+    async remove(key) { objects.delete(key); return { ok: true }; },
+    async health() { return { state: "ready", durable, detail: "in-memory test backend" }; }
+  };
+}
