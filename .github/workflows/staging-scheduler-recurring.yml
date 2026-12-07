@@ -1,0 +1,232 @@
+name: Staging scheduler recurring tick
+
+# Drives the staging AX scheduler from GitHub Actions. Scheduled runs stay disabled until the owner
+# sets the repository variable HABITAT_STAGING_SCHEDULER_ENABLED=true; manual runs need the exact
+# confirmation input. The target is hard-pinned to the staging service and re-checked at runtime;
+# this workflow cannot reach production, cannot deploy, and never sets NEXUS_RUNTIME_ENABLED.
+#
+# Render keepalive is separate (.github/workflows/habitat-staging-keepalive.yml). This workflow only
+# performs a short health warm-up and then exactly one scheduler tick.
+on:
+  schedule:
+    - cron: "*/10 * * * *"
+  workflow_dispatch:
+    inputs:
+      confirm:
+        description: "Type tick to run one staging scheduler tick now"
+        required: true
+        type: string
+
+permissions:
+  contents: read
+  issues: write
+
+concurrency:
+  group: staging-scheduler-recurring
+  cancel-in-progress: false
+
+jobs:
+  tick:
+    name: One guarded staging scheduler tick
+    runs-on: ubuntu-latest
+    timeout-minutes: 6
+    env:
+      STAGING_SERVICE_URL: "https://habitat-staging-e3ie.onrender.com"
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Gate the schedule and the manual confirmation
+        id: gate
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          CONFIRM: ${{ inputs.confirm || '' }}
+          SCHEDULER_ENABLED: ${{ vars.HABITAT_STAGING_SCHEDULER_ENABLED }}
+        run: |
+          set -euo pipefail
+          if [[ "$EVENT_NAME" == "schedule" && "$SCHEDULER_ENABLED" != "true" ]]; then
+            echo "execute=false" >> "$GITHUB_OUTPUT"
+            echo "Recurring staging scheduler is disabled. Set repository variable HABITAT_STAGING_SCHEDULER_ENABLED=true only after the owner approves recurring execution." >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          if [[ "$EVENT_NAME" == "workflow_dispatch" && "${CONFIRM:-}" != "tick" ]]; then
+            echo "execute=false" >> "$GITHUB_OUTPUT"
+            echo "Manual confirmation must be exactly 'tick'; nothing was sent." >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          echo "execute=true" >> "$GITHUB_OUTPUT"
+          echo "Gate passed for event \`$EVENT_NAME\`; target is staging only." >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Verify the staging target, credential and database isolation
+        if: steps.gate.outputs.execute == 'true'
+        shell: bash
+        env:
+          BASE_URL: ${{ env.STAGING_SERVICE_URL }}
+          AX_SCHEDULER_TOKEN: ${{ secrets.AX_SCHEDULER_TOKEN }}
+          HABITAT_AX_COMMAND_TOKEN: ${{ secrets.HABITAT_AX_COMMAND_TOKEN }}
+          STAGING_DB: ${{ vars.HABITAT_STAGING_D1_DATABASE_ID }}
+          PROD_DB: ${{ vars.HABITAT_D1_DATABASE_ID }}
+        run: |
+          set -euo pipefail
+          base="${BASE_URL%/}"
+          case "$base" in
+            https://habitat-staging-e3ie.onrender.com) echo "target: staging service" ;;
+            *) echo "::error::target is not the staging service; refusing"; exit 1 ;;
+          esac
+          if [[ -z "${AX_SCHEDULER_TOKEN:-}" && -z "${HABITAT_AX_COMMAND_TOKEN:-}" ]]; then
+            echo "::error::neither AX_SCHEDULER_TOKEN nor HABITAT_AX_COMMAND_TOKEN is available"
+            exit 1
+          fi
+          db="$(printf '%s' "${STAGING_DB:-}" | tr -d '[:space:]')"
+          prod="$(printf '%s' "${PROD_DB:-}" | tr -d '[:space:]')"
+          uuid_re='^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$'
+          [[ "$db" =~ $uuid_re && "$prod" =~ $uuid_re ]] || { echo "::error::staging and production database ids must both be present"; exit 1; }
+          [[ "${db,,}" != "${prod,,}" ]] || { echo "::error::staging database id equals production; refusing"; exit 1; }
+          echo "staging identity verified; ids and credentials stay redacted"
+
+      - name: Warm the staging service (separate from the tick)
+        if: steps.gate.outputs.execute == 'true'
+        shell: bash
+        env:
+          BASE_URL: ${{ env.STAGING_SERVICE_URL }}
+        run: |
+          set -euo pipefail
+          for attempt in 1 2 3; do
+            code="$(curl -sS --max-time 30 -o /tmp/health.json -w '%{http_code}' "${BASE_URL%/}/health" || true)"
+            if [[ "$code" == "200" ]]; then
+              echo "health warm-up: 200 on attempt $attempt"
+              jq -c '{ok: (.ok // .status // null), commit: (.commit // null)}' /tmp/health.json 2>/dev/null || true
+              exit 0
+            fi
+            echo "health warm-up attempt $attempt returned ${code:-no-response}; retrying"
+            sleep 15
+          done
+          echo "::error::staging service did not answer /health; no tick was sent"
+          exit 1
+
+      - name: Capture the durable scheduler row before the tick
+        if: steps.gate.outputs.execute == 'true'
+        shell: bash
+        env:
+          CF_ACCOUNT: ${{ vars.CLOUDFLARE_ACCOUNT_ID }}
+          CF_TOKEN: ${{ secrets.HABITAT_D1_API_TOKEN }}
+          STAGING_DB: ${{ vars.HABITAT_STAGING_D1_DATABASE_ID }}
+        run: |
+          set -euo pipefail
+          db="$(printf '%s' "${STAGING_DB:-}" | tr -d '[:space:]')"
+          sqlq="SELECT updated_at, revision FROM habitat_ax_scheduler WHERE id = 'primary'"
+          payload="$(jq -n --arg s "$sqlq" '{sql:$s}')"
+          out="$(curl -sS --max-time 60 -X POST "https://api.cloudflare.com/client/v4/accounts/${CF_ACCOUNT}/d1/database/${db}/query" \
+            -H "Authorization: Bearer ${CF_TOKEN}" -H "Content-Type: application/json" --data "$payload")"
+          [[ "$(printf '%s' "$out" | jq -r '.success // false')" == "true" ]] || { echo "::error::staging D1 read failed"; exit 1; }
+          row="$(printf '%s' "$out" | jq -c '.result[0].results[0] // {}')"
+          printf '%s' "$row" | jq -e '.updated_at != null' > /dev/null || { echo "::error::no durable scheduler row; refusing to tick"; exit 1; }
+          echo "BEFORE_ROW=$row" >> "$GITHUB_ENV"
+
+      - name: Send exactly one scheduler tick
+        if: steps.gate.outputs.execute == 'true'
+        shell: bash
+        env:
+          BASE_URL: ${{ env.STAGING_SERVICE_URL }}
+          AX_SCHEDULER_TOKEN: ${{ secrets.AX_SCHEDULER_TOKEN }}
+          HABITAT_AX_COMMAND_TOKEN: ${{ secrets.HABITAT_AX_COMMAND_TOKEN }}
+        run: |
+          set -euo pipefail
+          if [[ -n "${AX_SCHEDULER_TOKEN:-}" ]]; then
+            auth=(-H "X-Scheduler-Token: ${AX_SCHEDULER_TOKEN}")
+          else
+            auth=(-H "Authorization: Bearer ${HABITAT_AX_COMMAND_TOKEN}")
+          fi
+          response="$(curl -sS --max-time 90 --fail-with-body -X POST "${BASE_URL%/}/ax/command/scheduler/tick" \
+            "${auth[@]}" -H "Content-Type: application/json" \
+            --data '{"trigger":"github-actions-scheduled"}')"
+          printf '%s\n' "$response" | jq .
+          printf '%s\n' "$response" | jq -e '.ok == true' > /dev/null
+          printf '%s' "$response" > /tmp/tick-response.json
+          {
+            echo "## Staging scheduler tick: PASS"
+            echo ""
+            echo '```json'
+            printf '%s\n' "$response" | jq .
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Verify the durable row stayed fresh
+        if: steps.gate.outputs.execute == 'true'
+        shell: bash
+        env:
+          CF_ACCOUNT: ${{ vars.CLOUDFLARE_ACCOUNT_ID }}
+          CF_TOKEN: ${{ secrets.HABITAT_D1_API_TOKEN }}
+          STAGING_DB: ${{ vars.HABITAT_STAGING_D1_DATABASE_ID }}
+          BEFORE_ROW: ${{ env.BEFORE_ROW }}
+        run: |
+          set -euo pipefail
+          db="$(printf '%s' "${STAGING_DB:-}" | tr -d '[:space:]')"
+          sqlq="SELECT updated_at, revision FROM habitat_ax_scheduler WHERE id = 'primary'"
+          payload="$(jq -n --arg s "$sqlq" '{sql:$s}')"
+          out="$(curl -sS --max-time 60 -X POST "https://api.cloudflare.com/client/v4/accounts/${CF_ACCOUNT}/d1/database/${db}/query" \
+            -H "Authorization: Bearer ${CF_TOKEN}" -H "Content-Type: application/json" --data "$payload")"
+          [[ "$(printf '%s' "$out" | jq -r '.success // false')" == "true" ]] || { echo "::error::staging D1 read after tick failed"; exit 1; }
+          after="$(printf '%s' "$out" | jq -c '.result[0].results[0] // {}')"
+          echo "before: ${BEFORE_ROW}"
+          echo "after:  ${after}"
+          now_epoch="$(date -u +%s)"
+          updated="$(printf '%s' "$after" | jq -r '.updated_at // empty')"
+          updated_epoch="$(date -u -d "$updated" +%s 2>/dev/null || echo 0)"
+          age=$(( now_epoch - updated_epoch ))
+          if (( updated_epoch == 0 || age > 300 )); then
+            echo "::error::scheduler row is not fresh after the tick (age ${age}s)"
+            exit 1
+          fi
+          {
+            echo "## Durable scheduler record advanced"
+            echo ""
+            echo "before: \`${BEFORE_ROW}\`"
+            echo ""
+            echo "after:  \`${after}\`"
+            echo ""
+            echo "row age after tick: ${age}s (limit 300s)"
+          } >> "$GITHUB_STEP_SUMMARY"
+          printf '%s' "$after" > /tmp/scheduler-row.json
+
+      - name: Record an observable last-success timestamp
+        if: success() && steps.gate.outputs.execute == 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          jq -n \
+            --arg at "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+            --arg runId "$GITHUB_RUN_ID" \
+            --arg runUrl "${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}" \
+            --arg event "$GITHUB_EVENT_NAME" \
+            --slurpfile tick /tmp/tick-response.json \
+            --slurpfile row /tmp/scheduler-row.json \
+            '{at: $at, runId: $runId, runUrl: $runUrl, event: $event, tick: $tick[0], schedulerRow: $row[0]}' \
+            > last-success.json
+          cat last-success.json >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload the last-success record
+        if: always() && steps.gate.outputs.execute == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: staging-scheduler-last-success
+          path: last-success.json
+          if-no-files-found: warn
+          retention-days: 30
+
+      - name: Open or update an actionable failure issue
+        if: failure() && steps.gate.outputs.execute == 'true'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          title="Staging scheduler tick failed"
+          body="$(printf 'The staging scheduler recurring tick failed on %s.\n\nRun: %s\n\nCheck the run summary, the staging /health endpoint and the D1 scheduler row before re-enabling or retrying.' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$RUN_URL")"
+          existing="$(gh issue list --state open --search "${title} in:title" --json number --jq '.[0].number // empty')"
+          if [[ -n "$existing" ]]; then
+            gh issue comment "$existing" --body "$body"
+          else
+            gh issue create --title "$title" --body "$body"
+          fi
