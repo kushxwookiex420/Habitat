@@ -95,10 +95,10 @@ test("the 0032 artifact migration is manual-dispatch only with no push, schedule
   assert.match(text, /CONFIRM: \$\{\{ inputs\.confirm \}\}/);
   assert.match(text, /apply-0032-staging/);
   assert.match(text, /execute=false/);
-  assert.match(text, /if: steps\\.gate\\.outputs\\.execute == 'true'/);
+  assert.match(text, /if: steps\.gate\\.outputs\\.execute == 'true'/);
   assert.match(text, /Apply exactly 0032 and verify schema/);
   assert.match(text, /Prove artifact persistence against staging D1/);
-  assert.equal((text.match(/if: steps\\.gate\\.outputs\\.execute == 'true'/g) || []).length, 3);
+  assert.equal((text.match(/if: steps\.gate\\.outputs\\.execute == 'true'/g) || []).length, 3);
   assert.match(text, /concurrency:\n\s+group: habitat-staging-d1-migration-0032/);
   assert.match(text, /if: github\.ref == 'refs\/heads\/staging\/integration'/);
 });
