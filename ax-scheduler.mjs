@@ -386,22 +386,33 @@ export function createSchedulerService({
         }
       }
       const high = findings.filter(item => ["high", "critical"].includes(item.severity));
+      const ownerAttention = findings.filter(item =>
+        ["high", "critical"].includes(item.severity) ||
+        ["autonomy.unavailable", "mission.unavailable", "workforce.execution_failed"].includes(item.kind)
+      );
       const deadLetters = findings.filter(item => !item.safeAction);
       let notification = null;
-      if (notifications && high.length) {
+      if (notifications && ownerAttention.length) {
         try {
           notification = await notifications.notify({
             type: "scheduler.tick",
             severity: high.length ? "high" : "warning",
-            title: "Scheduler detected " + findings.length + " finding(s)",
-            body: high.slice(0, 5).map(item => item.title).join("; ") || "Review the recovery tab.",
+            title: "Scheduler detected " + ownerAttention.length + " owner-attention finding(s)",
+            body: ownerAttention.slice(0, 5).map(item => item.title).join("; ") || "Review the recovery tab.",
             dedupeKey: "scheduler:" + new Date(startedAtMs).toISOString().slice(0, 13)
           });
         } catch (error) {
           log.error?.("AX_SCHEDULER_NOTIFY_FAILED", clean(error?.message, 160));
         }
       }
-      const status = high.length ? "degraded" : "ok";
+      const laneFailed = recoveryResult?.ok === false ||
+        missionResult?.ok === false ||
+        autonomyResult?.ok === false ||
+        approvalMonitor.report?.ok === false ||
+        improvementMonitor.report?.ok === false ||
+        workforceRun?.ok === false ||
+        workforceTasks.some(item => Boolean(item.code));
+      const status = high.length || laneFailed ? "degraded" : "ok";
       const detail = findings.length ? findings.length + " finding(s), " + high.length + " high" : "no findings";
       const completion = await ticks.complete({ tickId, status, detail, nowIso: now() });
       if (!completion?.ok) {
@@ -479,14 +490,14 @@ export function createSchedulerService({
     const missedBeyondWindow = missedRaw === null ? null : Math.max(0, missedRaw - 144);
     const leaseActive = Boolean(state.lease && Date.parse(state.lease.expiresAt) > at);
     const healthy = Boolean(
-      state.lastStatus !== "failed" &&
+      state.lastStatus === "ok" &&
       lastSuccessMs !== null &&
       at - lastSuccessMs <= tickIntervalMs * 2.5 &&
       !(state.lease && !leaseActive)
     );
     const statusValue = !state.lastSuccessAt && !state.lease ? "never_run"
       : state.lastStatus === "failed" ? "failed"
-        : missedTicks !== null && missedTicks > 1 ? "degraded"
+        : state.lastStatus === "degraded" || (missedTicks !== null && missedTicks > 1) ? "degraded"
           : healthy ? "healthy" : "stale";
     return {
       ok: true,
