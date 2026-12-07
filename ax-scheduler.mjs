@@ -403,7 +403,20 @@ export function createSchedulerService({
       }
       const status = high.length ? "degraded" : "ok";
       const detail = findings.length ? findings.length + " finding(s), " + high.length + " high" : "no findings";
-      await ticks.complete({ tickId, status, detail, nowIso: now() });
+      const completion = await ticks.complete({ tickId, status, detail, nowIso: now() });
+      if (!completion?.ok) {
+        return {
+          ok: false,
+          code: "tick_completion_not_persisted",
+          statePersisted: false,
+          completionCode: clean(completion?.code || "completion_write_failed", 80),
+          tickId,
+          workMayHaveRun: true,
+          status,
+          detail: "Scheduler work ran, but its durable completion record could not be confirmed.",
+          findings: findings.slice(0, SCHEDULER_LIMITS.maxFindings)
+        };
+      }
       return {
         ok: true,
         tickId,
@@ -429,12 +442,25 @@ export function createSchedulerService({
       };
     } catch (error) {
       log.error?.("AX_SCHEDULER_TICK_FAILED", clean(error?.message, 200));
+      let failureRecordPersisted = false;
+      let failureRecordCode = null;
       try {
-        await ticks.fail({ tickId, error: clean(error?.message, 200) || "tick failed", nowIso: now() });
+        const failureRecord = await ticks.fail({ tickId, error: clean(error?.message, 200) || "tick failed", nowIso: now() });
+        failureRecordPersisted = failureRecord?.ok === true;
+        failureRecordCode = failureRecordPersisted ? null : clean(failureRecord?.code || "failure_record_not_persisted", 80);
       } catch (recordError) {
+        failureRecordCode = "failure_record_write_failed";
         log.error?.("AX_SCHEDULER_FAIL_RECORD_FAILED", clean(recordError?.message, 160));
       }
-      return { ok: false, code: "tick_failed", tickId, error: "The scheduler tick failed before it could finish.", findings };
+      return {
+        ok: false,
+        code: "tick_failed",
+        tickId,
+        error: "The scheduler tick failed before it could finish.",
+        failureRecordPersisted,
+        failureRecordCode,
+        findings
+      };
     }
   }
 
