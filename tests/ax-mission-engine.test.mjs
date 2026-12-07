@@ -429,3 +429,67 @@ test("mission runtime is disabled by default, reads no schema, and reports why",
   assert.equal((await runtime.intake(spec())).code, "missions_disabled");
   assert.equal((await runtime.tick()).code, "missions_disabled");
 });
+
+test("advance refuses an already-aborted run before reading or mutating mission state", async () => {
+  const { engine, missionStore, workforce, db } = await setup();
+  const intake = await engine.intake(spec());
+  const engine2 = createMissionEngine({ store: missionStore, workforce, executors: EXECUTORS, verifierAgentId: "verifier.one", now, log: quiet });
+  const controller = new AbortController();
+  controller.abort();
+  const result = await engine2.advance({ signal: controller.signal, runId: "cancel-before-start" });
+  assert.equal(result.ok, false);
+  assert.equal(result.interrupted, true);
+  assert.equal(result.code, "advance_aborted");
+  assert.equal(result.runId, "cancel-before-start");
+  assert.equal(result.recovered, 0);
+  assert.equal((await missionStore.get(intake.missionId)).record.status, "planned");
+  db.close();
+});
+
+test("advance refuses an expired deadline before starting mission work", async () => {
+  const { engine, missionStore, workforce, db } = await setup();
+  const intake = await engine.intake(spec());
+  const engine2 = createMissionEngine({ store: missionStore, workforce, executors: EXECUTORS, verifierAgentId: "verifier.one", now, log: quiet });
+  const result = await engine2.advance({ deadlineMs: Date.now() - 1, runId: "expired-before-start" });
+  assert.equal(result.ok, false);
+  assert.equal(result.interrupted, true);
+  assert.equal(result.code, "deadline_exceeded");
+  assert.equal(result.runId, "expired-before-start");
+  assert.equal(result.recovered, 0);
+  assert.equal((await missionStore.get(intake.missionId)).record.status, "planned");
+  db.close();
+});
+
+test("advance stops between tasks after an in-flight task finishes verification", async () => {
+  const { engine, missionStore, workforce, db } = await setup();
+  const intake = await engine.intake(spec({
+    acceptanceCriteria: ["First task is verified.", "Second task is verified."],
+    tasks: [
+      { id: "t1", title: "First task", requires: ["coding", "tests"], criteria: [0] },
+      { id: "t2", title: "Second task", requires: ["coding", "tests"], dependsOn: ["t1"], criteria: [1] }
+    ]
+  }));
+  const controller = new AbortController();
+  const executed = [];
+  const executors = {
+    ...EXECUTORS,
+    "coder-adapter": async ({ task }) => {
+      executed.push(task.id);
+      if (task.id === "t1") controller.abort();
+      return EXECUTORS["coder-adapter"]({ task });
+    }
+  };
+  const engine2 = createMissionEngine({ store: missionStore, workforce, executors, verifierAgentId: "verifier.one", now, log: quiet, maxTasksPerRun: 3 });
+  const result = await engine2.advance({ limit: 1, signal: controller.signal, runId: "stop-between-tasks" });
+  assert.equal(result.ok, false);
+  assert.equal(result.interrupted, true);
+  assert.equal(result.code, "advance_aborted");
+  assert.equal(result.runId, "stop-between-tasks");
+  assert.deepEqual(executed, ["t1"], "the second task must not start after cancellation");
+  assert.equal(result.results[0].processed, 1);
+  assert.equal(result.results[0].tasks.find(task => task.id === "t1").status, "completed");
+  assert.equal(result.results[0].tasks.find(task => task.id === "t2").status, "pending");
+  const events = await missionStore.events(intake.missionId);
+  assert.ok(events.some(event => event.type === "mission.interrupted" && event.runId === "stop-between-tasks"));
+  db.close();
+});
