@@ -95,10 +95,8 @@ test("the 0032 artifact migration is manual-dispatch only with no push, schedule
   assert.match(text, /CONFIRM: \$\{\{ inputs\.confirm \}\}/);
   assert.match(text, /ACTOR: \$\{\{ github\.actor \}\}/);
   assert.match(text, /OWNER: \$\{\{ github\.repository_owner \}\}/);
-  assert.match(text, /only the repository owner may dispatch this migration/);
-  assert.ok(text.indexOf("only the repository owner may dispatch") < text.indexOf('CONFIRM:-'));
+  assert.match(text, /run: node scripts\/staging-d1-0032-gate\.mjs/);
   assert.match(text, /apply-0032-staging/);
-  assert.match(text, /execute=false/);
   assert.match(text, /if: steps\.gate\.outputs\.execute == 'true'/);
   assert.match(text, /Apply exactly 0032 and verify schema/);
   assert.match(text, /Prove artifact persistence against staging D1/);
@@ -107,17 +105,20 @@ test("the 0032 artifact migration is manual-dispatch only with no push, schedule
   assert.match(text, /if: github\.ref == 'refs\/heads\/staging\/integration'/);
 });
 
-test("the 0032 migration proves staging identity and refuses production", () => {
+test("the 0032 gate proves owner dispatch, staging identity and refuses production", () => {
   const text = read("staging-d1-0032-artifacts.yml");
   assert.match(text, /TARGET: \$\{\{ vars\.HABITAT_STAGING_D1_DATABASE_ID \}\}/);
   assert.match(text, /PRODUCTION: \$\{\{ vars\.HABITAT_D1_DATABASE_ID \}\}/);
-  assert.match(text, /target.*!=.*production/s);
-  assert.match(text, /staging target equals production; refusing/);
-  assert.match(text, /staging D1 id missing or malformed/);
-  assert.match(text, /production D1 id missing or malformed/);
-  assert.match(text, /Cloudflare account id missing or malformed/);
-  assert.match(text, /D1 API token is missing/);
   assert.match(text, /staging-preflight\.mjs/);
+  const gate = readFileSync(new URL("../scripts/staging-d1-0032-gate.mjs", import.meta.url), "utf8");
+  assert.match(gate, /owner_dispatch_required/);
+  assert.match(gate, /staging_target_equals_production/);
+  assert.match(gate, /staging_database_id_missing_or_malformed/);
+  assert.match(gate, /production_database_id_missing_or_malformed/);
+  assert.match(gate, /cloudflare_account_id_missing_or_malformed/);
+  assert.match(gate, /d1_api_token_missing/);
+  assert.match(gate, /confirmation_required/);
+  assert.doesNotMatch(gate, /fetch\(|https?:\/\//);
 });
 
 test("the 0032 migration applies exactly one file and probes artifact persistence", () => {

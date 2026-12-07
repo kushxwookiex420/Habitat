@@ -78,6 +78,7 @@ jobs:
             tests/ax-provider-runtime.test.mjs \
             tests/scheduler-health.test.mjs \
             tests/staging-autonomy-workflows.test.mjs \
+            tests/staging-d1-0032-gate.test.mjs \
             tests/mission-graph-acceptance.test.mjs \
             tests/scheduler-mission-acceptance.test.mjs \
             tests/provider-mission-acceptance.test.mjs

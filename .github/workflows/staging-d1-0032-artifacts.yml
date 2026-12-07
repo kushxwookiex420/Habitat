@@ -1,10 +1,11 @@
 name: Staging D1 migration 0032 only (owner dispatch)
 
 # Applies exactly migrations/0032_ax_artifacts.sql to the non-production staging database.
-# Manual workflow_dispatch only. No push, schedule, or request-file activation path exists.
-# The configured staging target must be a valid D1 UUID and differ from production. The token
-# is only read from secrets; no
-# identifier or credential is echoed.
+# Manual workflow_dispatch only. No push, schedule, request-file or other automatic trigger exists;
+# a repository push can never reach the migration or the live D1 probe. Only the repository owner
+# may dispatch, and the exact confirmation phrase is required. The configured staging target must be
+# a valid D1 UUID and differ from production. The token is only read from secrets; no identifier or
+# credential is echoed.
 #
 # After the schema check the workflow writes one object, one chunk and one verification record, reads
 # them back, and removes them again. That proves persistence and the real shape against staging D1
@@ -38,7 +39,6 @@ jobs:
 
       - name: Require manual confirmation and a non-production target
         id: gate
-        shell: bash
         env:
           CONFIRM: ${{ inputs.confirm }}
           ACTOR: ${{ github.actor }}
@@ -47,28 +47,7 @@ jobs:
           PRODUCTION: ${{ vars.HABITAT_D1_DATABASE_ID }}
           ACCOUNT: ${{ vars.CLOUDFLARE_ACCOUNT_ID }}
           TOKEN: ${{ secrets.HABITAT_D1_API_TOKEN }}
-        run: |
-          set -euo pipefail
-          if [[ "${ACTOR,,}" != "${OWNER,,}" ]]; then
-            echo "::error::only the repository owner may dispatch this migration"; exit 1
-          fi
-          if [[ "${CONFIRM:-}" != "apply-0032-staging" ]]; then
-            echo "execute=false" >> "$GITHUB_OUTPUT"
-            echo "Confirmation phrase did not match; no database access occurred." >> "$GITHUB_STEP_SUMMARY"
-            exit 0
-          fi
-          target="$(printf '%s' "${TARGET:-}" | tr -d '[:space:]')"
-          production="$(printf '%s' "${PRODUCTION:-}" | tr -d '[:space:]')"
-          account="$(printf '%s' "${ACCOUNT:-}" | tr -d '[:space:]')"
-          uuid_re='^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$'
-          account_re='^[0-9a-fA-F]{32}$'
-          [[ "$target" =~ $uuid_re ]] || { echo "::error::staging D1 id missing or malformed"; exit 1; }
-          [[ "$production" =~ $uuid_re ]] || { echo "::error::production D1 id missing or malformed; cannot prove isolation"; exit 1; }
-          [[ "${target,,}" != "${production,,}" ]] || { echo "::error::staging target equals production; refusing"; exit 1; }
-          [[ "$account" =~ $account_re ]] || { echo "::error::Cloudflare account id missing or malformed"; exit 1; }
-          [[ -n "${TOKEN:-}" ]] || { echo "::error::D1 API token is missing"; exit 1; }
-          echo "execute=true" >> "$GITHUB_OUTPUT"
-          echo "Manual 0032 request accepted; staging identity differs from production and identifiers stay redacted." >> "$GITHUB_STEP_SUMMARY"
+        run: node scripts/staging-d1-0032-gate.mjs
 
       - name: Run staging preflight (read only)
         if: steps.gate.outputs.execute == 'true'
