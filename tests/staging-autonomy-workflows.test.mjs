@@ -85,3 +85,52 @@ test("the independent health check covers both the row and the tick history", ()
   assert.match(text, /Staging scheduler is stale or not recurring/);
   assert.match(text, /timeout-minutes: 5/);
 });
+
+test("the 0032 artifact migration is manual-dispatch only with no push, schedule or request-file activation", () => {
+  const text = read("staging-d1-0032-artifacts.yml");
+  const triggers = text.split(/^on:\s*$/m)[1]?.split(/^permissions:/m)[0] || "";
+  assert.match(triggers, /^  workflow_dispatch:/m);
+  assert.doesNotMatch(triggers, /^  (push|schedule|workflow_run|repository_dispatch):/m);
+  assert.doesNotMatch(text, /EVENT_NAME|staging-d1-0032\.request|cat \.github\//);
+  assert.match(text, /CONFIRM: \$\{\{ inputs\.confirm \}\}/);
+  assert.match(text, /ACTOR: \$\{\{ github\.actor \}\}/);
+  assert.match(text, /OWNER: \$\{\{ github\.repository_owner \}\}/);
+  assert.match(text, /run: node scripts\/staging-d1-0032-gate\.mjs/);
+  assert.match(text, /apply-0032-staging/);
+  assert.match(text, /if: steps\.gate\.outputs\.execute == 'true'/);
+  assert.match(text, /Apply exactly 0032 and verify schema/);
+  assert.match(text, /Prove artifact persistence against staging D1/);
+  assert.equal((text.match(/if: steps\.gate\.outputs\.execute == 'true'/g) || []).length, 3);
+  assert.match(text, /concurrency:\n\s+group: habitat-staging-d1-migration-0032/);
+  assert.match(text, /if: github\.ref == 'refs\/heads\/staging\/integration'/);
+});
+
+test("the 0032 gate proves owner dispatch, staging identity and refuses production", () => {
+  const text = read("staging-d1-0032-artifacts.yml");
+  assert.match(text, /TARGET: \$\{\{ vars\.HABITAT_STAGING_D1_DATABASE_ID \}\}/);
+  assert.match(text, /PRODUCTION: \$\{\{ vars\.HABITAT_D1_DATABASE_ID \}\}/);
+  assert.match(text, /staging-preflight\.mjs/);
+  const gate = readFileSync(new URL("../scripts/staging-d1-0032-gate.mjs", import.meta.url), "utf8");
+  assert.match(gate, /owner_dispatch_required/);
+  assert.match(gate, /staging_target_equals_production/);
+  assert.match(gate, /staging_database_id_missing_or_malformed/);
+  assert.match(gate, /production_database_id_missing_or_malformed/);
+  assert.match(gate, /cloudflare_account_id_missing_or_malformed/);
+  assert.match(gate, /d1_api_token_missing/);
+  assert.match(gate, /confirmation_required/);
+  assert.doesNotMatch(gate, /fetch\(|https?:\/\//);
+});
+
+test("the 0032 migration applies exactly one file and probes artifact persistence", () => {
+  const text = read("staging-d1-0032-artifacts.yml");
+  assert.match(text, /STAGING_MIGRATE_FROM: "0032"/);
+  assert.match(text, /STAGING_MIGRATE_EXPECT: "0032_ax_artifacts\.sql"/);
+  assert.match(text, /\.applied == \["0032_ax_artifacts\.sql"\]/);
+  assert.match(text, /habitat_ax_artifact_objects/);
+  assert.match(text, /habitat_ax_artifact_chunks/);
+  assert.match(text, /habitat_ax_artifact_manifests/);
+  assert.match(text, /habitat_ax_artifact_verifications/);
+  assert.match(text, /DELETE FROM habitat_ax_artifact_manifests/);
+  assert.match(text, /DELETE FROM habitat_ax_artifact_verifications/);
+  assert.match(text, /actions\/upload-artifact@v4/);
+});

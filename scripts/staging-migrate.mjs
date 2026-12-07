@@ -43,7 +43,10 @@ export const EXPECTED_TABLES = Object.freeze([
   // 0028 durable tick runs
   "habitat_ax_tick_runs",
   // 0031 durable provider execution records
-  "habitat_ax_provider_executions"
+  "habitat_ax_provider_executions",
+  // 0032 durable artifacts and verification records
+  "habitat_ax_artifact_objects", "habitat_ax_artifact_chunks", "habitat_ax_artifact_manifests",
+  "habitat_ax_artifact_verifications"
 ]);
 export const EXPECTED_INDEXES = Object.freeze([
   "habitat_ax_workers_specialty", "habitat_ax_worker_assignments_active_task",
@@ -67,7 +70,9 @@ export const EXPECTED_INDEXES = Object.freeze([
   "habitat_ax_wake_admissions_agent", "habitat_ax_wake_admissions_task",
   "habitat_ax_wake_admissions_one_claim",
   "habitat_ax_tick_runs_lane_started", "habitat_ax_tick_runs_lane_outcome_started",
-  "habitat_ax_provider_executions_provider_state", "habitat_ax_provider_executions_task"
+  "habitat_ax_provider_executions_provider_state", "habitat_ax_provider_executions_task",
+  "habitat_ax_artifact_objects_created", "habitat_ax_artifact_manifests_created",
+  "habitat_ax_artifact_verifications_state"
 ]);
 
 // The runner's postcondition requires the complete pre-existing AX schema plus the P1
@@ -127,6 +132,19 @@ export const MIGRATION_CREATES = Object.freeze({
     indexes: Object.freeze([
       "habitat_ax_provider_executions_provider_state",
       "habitat_ax_provider_executions_task"
+    ])
+  }),
+  "0032_ax_artifacts.sql": Object.freeze({
+    tables: Object.freeze([
+      "habitat_ax_artifact_objects",
+      "habitat_ax_artifact_chunks",
+      "habitat_ax_artifact_manifests",
+      "habitat_ax_artifact_verifications"
+    ]),
+    indexes: Object.freeze([
+      "habitat_ax_artifact_objects_created",
+      "habitat_ax_artifact_manifests_created",
+      "habitat_ax_artifact_verifications_state"
     ])
   })
 });

@@ -48,6 +48,8 @@ jobs:
           node --check device-command-bridge.mjs
           node --check scripts/scheduler-health.mjs
           node --check ax-provider-runtime.mjs
+          node --check d1-artifact-store.mjs
+          node --check ax-durable-artifact-verifier.mjs
 
       - name: Run the AX status, authorization and command tests
         run: |
@@ -57,7 +59,11 @@ jobs:
             tests/command-routes.test.mjs \
             tests/capability-status.test.mjs \
             tests/command-authorization.test.mjs \
-            tests/chat-command-auth-http.test.mjs
+            tests/chat-command-auth-http.test.mjs \
+            tests/ax-provider-runtime.test.mjs \
+            tests/durable-artifacts.test.mjs \
+            tests/durable-artifacts-runtime.test.mjs \
+            tests/durable-artifacts-concurrency.test.mjs
 
       # Mission graph, scheduler integration and agent providers. These run the acceptance suites
       # that prove dispatch, cancellation, idempotency, independent verification and scheduler
@@ -72,6 +78,7 @@ jobs:
             tests/ax-provider-runtime.test.mjs \
             tests/scheduler-health.test.mjs \
             tests/staging-autonomy-workflows.test.mjs \
+            tests/staging-d1-0032-gate.test.mjs \
             tests/mission-graph-acceptance.test.mjs \
             tests/scheduler-mission-acceptance.test.mjs \
             tests/provider-mission-acceptance.test.mjs

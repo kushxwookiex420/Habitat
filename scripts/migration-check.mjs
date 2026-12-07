@@ -84,7 +84,11 @@ export async function runMigrationChecks() {
       "habitat_ax_session_facts",
       "habitat_ax_supervisor_incidents",
       "habitat_ax_control_flags",
-      "habitat_ax_provider_executions"
+      "habitat_ax_provider_executions",
+      "habitat_ax_artifact_objects",
+      "habitat_ax_artifact_chunks",
+      "habitat_ax_artifact_manifests",
+      "habitat_ax_artifact_verifications"
     ]) {
       check("fresh table " + name, freshTables.includes(name));
     }
@@ -128,7 +132,10 @@ export async function runMigrationChecks() {
       "habitat_ax_browser_actions_decision",
       "habitat_ax_browser_captures_session",
       "habitat_ax_provider_executions_provider_state",
-      "habitat_ax_provider_executions_task"
+      "habitat_ax_provider_executions_task",
+      "habitat_ax_artifact_objects_created",
+      "habitat_ax_artifact_manifests_created",
+      "habitat_ax_artifact_verifications_state"
     ]) {
       check("fresh index " + name, freshIndexes.includes(name));
     }
@@ -161,7 +168,20 @@ export async function runMigrationChecks() {
       hash: "0".repeat(64),
       created_at: new Date().toISOString()
     });
+    fresh.prepare("INSERT INTO habitat_ax_artifact_objects (object_key, sha256, bytes, content_type, chunk_bytes, created_at) VALUES (?, ?, ?, ?, ?, ?)")
+      .run("probe/artifact", "a".repeat(64), 5, "text/plain", 4_096, new Date().toISOString());
+    fresh.prepare("INSERT INTO habitat_ax_artifact_manifests (task_id, sha256, object_key, name, objective_sha256, content_type, bytes, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)")
+      .run("probe-task", "a".repeat(64), "probe/artifact", "probe.txt", "b".repeat(64), "text/plain", 5, new Date().toISOString());
+    fresh.prepare("INSERT INTO habitat_ax_artifact_chunks (object_key, seq, content_b64, bytes) VALUES (?, 0, ?, 5)")
+      .run("probe/artifact", Buffer.from("probe").toString("base64"));
+    fresh.prepare("INSERT INTO habitat_ax_artifact_verifications (task_id, artifact_id, state, verifier_id, checks_json, created_at, updated_at) VALUES (?, ?, 'verified', ?, '[]', ?, ?)")
+      .run("probe-task", "a".repeat(64), "verifier:probe", new Date().toISOString(), new Date().toISOString());
     await applyAll(fresh, files);
+    check("re-running migrations preserves artifact objects and verdicts",
+      fresh.prepare("SELECT COUNT(*) AS n FROM habitat_ax_artifact_objects").get().n === 1 &&
+      fresh.prepare("SELECT COUNT(*) AS n FROM habitat_ax_artifact_manifests").get().n === 1 &&
+      fresh.prepare("SELECT COUNT(*) AS n FROM habitat_ax_artifact_chunks").get().n === 1 &&
+      fresh.prepare("SELECT COUNT(*) AS n FROM habitat_ax_artifact_verifications WHERE state = 'verified'").get().n === 1);
     const schedulerRow = fresh.prepare("SELECT record_json FROM habitat_ax_scheduler WHERE id = 'primary'").get();
     const eventRow = fresh.prepare("SELECT record_json FROM habitat_ax_security_events WHERE id = 'sec_test'").get();
     check("re-running migrations preserves scheduler state", schedulerRow?.record_json?.includes("tickCount"));

@@ -120,7 +120,15 @@ export function createArtifactStore({ backend, maxBytes = 65_536, now = () => ne
     return "manifests/" + taskId + ".json";
   }
 
-  async function put({ taskId, objective, name, content } = {}) {
+  function contentTypeFor(fileName, contentType) {
+    const declared = String(contentType || "").trim().toLowerCase();
+    if (declared) return declared;
+    if (/\.json$/i.test(fileName)) return "application/json";
+    if (/\.md$/i.test(fileName)) return "text/markdown";
+    return "text/plain";
+  }
+
+  async function put({ taskId, objective, name, content, contentType = null } = {}) {
     const id = String(taskId || "").trim();
     if (!TASK_ID.test(id)) return { ok: false, code: "invalid_task_id" };
     const fileName = cleanName(name);
@@ -131,10 +139,12 @@ export function createArtifactStore({ backend, maxBytes = 65_536, now = () => ne
 
     const digest = sha256Hex(bytes);
     const key = objectKey(digest);
-    // Content addressed, so a retry writes the same object: idempotent by construction.
-    const already = await backend.has(key);
-    const written = already ? { ok: true, key, reused: true } : await backend.put(key, bytes);
-    if (!written.ok) return { ok: false, code: written.code || "write_failed" };
+    // Always call the backend. Content addressing makes identical writes idempotent, and the backend
+    // is the only component that can decide whether an existing object needs chunk repair or is an
+    // immutable conflict. A local `has()` shortcut would skip that repair and could return success
+    // over incomplete bytes.
+    const written = await backend.put(key, bytes);
+    if (!written.ok) return { ok: false, code: written.code || "write_failed", detail: written.detail };
 
     const readBack = await backend.get(key);
     if (!readBack.ok || sha256Hex(readBack.bytes) !== digest) {
@@ -147,15 +157,42 @@ export function createArtifactStore({ backend, maxBytes = 65_536, now = () => ne
       name: fileName,
       artifactId: digest,
       key,
+      contentType: contentTypeFor(fileName, contentType),
       sha256: digest,
       bytes: bytes.length,
       backend: backend.name || "unknown",
-      durable: backend.durable === true,
-      at: now().toISOString()
+      durable: backend.durable === true
+      // Deliberately no wall-clock field: the manifest must be byte-identical for identical writes,
+      // otherwise two concurrent writers race the same key with different bytes. Creation time lives
+      // on the durable object row (`created_at`), not in a hash-bound manifest.
     };
+
+    // A task's output is immutable. The backend binds it with a conditional insert (first writer
+    // wins); this call is not a read-before-write permission check. Retrying the same bytes is
+    // idempotent, and a different payload is an explicit conflict.
     const storedManifest = await backend.put(manifestKey(id), Buffer.from(JSON.stringify(manifest, null, 2) + "\n", "utf8"));
-    if (!storedManifest.ok) return { ok: false, code: "manifest_write_failed" };
-    return { ok: true, reused: Boolean(already), manifest, evidence: ["artifact:" + key + "#sha256:" + digest + "#bytes:" + bytes.length] };
+    if (!storedManifest.ok) {
+      return {
+        ok: false,
+        code: storedManifest.code || "manifest_write_failed",
+        detail: storedManifest.detail
+      };
+    }
+    return { ok: true, reused: written.reused === true, manifest, evidence: ["artifact:" + key + "#sha256:" + digest + "#bytes:" + bytes.length] };
+  }
+
+  async function manifest({ taskId } = {}) {
+    const id = String(taskId || "").trim();
+    if (!TASK_ID.test(id)) return { ok: false, code: "invalid_task_id" };
+    const read = await backend.get(manifestKey(id));
+    if (!read.ok) return { ok: false, code: read.code || "missing" };
+    try {
+      const parsed = JSON.parse(read.bytes.toString("utf8"));
+      if (!parsed || typeof parsed !== "object") return { ok: false, code: "manifest_invalid" };
+      return { ok: true, manifest: parsed };
+    } catch {
+      return { ok: false, code: "manifest_invalid" };
+    }
   }
 
   async function get({ artifactId } = {}) {
@@ -230,7 +267,17 @@ export function createArtifactStore({ backend, maxBytes = 65_536, now = () => ne
     return { ok: true, key: objectKey(id) };
   }
 
-  return { put, get, verify, remove, locate, health: () => backend.health(), backend: { name: backend.name, durable: backend.durable === true } };
+  return {
+    put,
+    get,
+    verify,
+    manifest,
+    remove,
+    locate,
+    health: () => backend.health(),
+    limits: { maxBytes },
+    backend: { name: backend.name, durable: backend.durable === true, raw: backend }
+  };
 }
 
 /** Reusable in-memory backend, for tests that must not touch a filesystem. */

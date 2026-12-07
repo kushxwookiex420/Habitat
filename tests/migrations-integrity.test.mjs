@@ -45,7 +45,9 @@ test("a fresh database installs every migration with the expected tables and lea
     "habitat_ax_workforce_executions", "habitat_ax_workforce_recovery",
     "habitat_ax_workforce_credentials", "habitat_ax_workforce_auth_nonces",
     "habitat_ax_workforce_operations", "habitat_ax_workforce_reassignments",
-    "habitat_ax_provider_executions"
+    "habitat_ax_provider_executions",
+    "habitat_ax_artifact_objects", "habitat_ax_artifact_chunks", "habitat_ax_artifact_manifests",
+    "habitat_ax_artifact_verifications"
   ]) {
     assert.ok(present.includes(table), "missing table " + table);
   }
@@ -125,5 +127,47 @@ test("an upgrade from 0014 preserves existing rows and adds MCP plus lease table
   // Re-running the full set must not fail or duplicate objects.
   await apply(db, names);
   assert.equal(tables(db).filter(name => name === "habitat_ax_mcp_delivery_leases").length, 1);
+  db.close();
+});
+
+test("0032 artifact storage is additive and enforces object, chunk and verification identity", async () => {
+  const names = await files();
+  const db = new DatabaseSync(":memory:");
+  await apply(db, names);
+  const present = tables(db);
+  for (const table of ["habitat_ax_artifact_objects", "habitat_ax_artifact_chunks", "habitat_ax_artifact_manifests", "habitat_ax_artifact_verifications"]) {
+    assert.ok(present.includes(table), "missing artifact table " + table);
+  }
+  const objectColumns = db.prepare("PRAGMA table_info(habitat_ax_artifact_objects)").all().map(row => row.name);
+  for (const column of ["object_key", "sha256", "bytes", "content_type", "chunk_bytes", "created_at"]) {
+    assert.ok(objectColumns.includes(column), "artifact object missing " + column);
+  }
+  const chunkColumns = db.prepare("PRAGMA table_info(habitat_ax_artifact_chunks)").all().map(row => row.name);
+  assert.deepEqual(chunkColumns.sort(), ["bytes", "content_b64", "object_key", "seq"]);
+  const verificationColumns = db.prepare("PRAGMA table_info(habitat_ax_artifact_verifications)").all().map(row => row.name);
+  for (const column of ["task_id", "artifact_id", "state", "verifier_id", "checks_json", "created_at", "updated_at"]) {
+    assert.ok(verificationColumns.includes(column), "verification table missing " + column);
+  }
+  const now = "2026-12-07T00:00:00Z";
+  db.prepare("INSERT INTO habitat_ax_artifact_objects (object_key, sha256, bytes, content_type, chunk_bytes, created_at) VALUES (?, ?, ?, ?, ?, ?)")
+    .run("sha256/aa/" + "a".repeat(64), "a".repeat(64), 5, "text/plain", 4_096, now);
+  assert.throws(() => db.prepare("INSERT INTO habitat_ax_artifact_objects (object_key, sha256, bytes, content_type, chunk_bytes, created_at) VALUES (?, ?, ?, ?, ?, ?)")
+    .run("sha256/aa/" + "a".repeat(64), "b".repeat(64), 5, "text/plain", 4_096, now), /UNIQUE|PRIMARY/);
+  const manifestColumns = db.prepare("PRAGMA table_info(habitat_ax_artifact_manifests)").all().map(row => row.name);
+  for (const column of ["task_id", "sha256", "object_key", "name", "objective_sha256", "content_type", "bytes", "created_at"]) {
+    assert.ok(manifestColumns.includes(column), "manifest table missing " + column);
+  }
+  db.prepare("INSERT INTO habitat_ax_artifact_manifests (task_id, sha256, object_key, name, objective_sha256, content_type, bytes, created_at) VALUES (?, ?, ?, 'probe.txt', ?, 'text/plain', 5, ?)")
+    .run("task_1", "a".repeat(64), "sha256/aa/" + "a".repeat(64), "b".repeat(64), now);
+  assert.throws(() => db.prepare("INSERT INTO habitat_ax_artifact_manifests (task_id, sha256, object_key, name, objective_sha256, content_type, bytes, created_at) VALUES (?, ?, ?, 'probe.txt', ?, 'text/plain', 5, ?)")
+    .run("task_1", "c".repeat(64), "sha256/cc/" + "c".repeat(64), "d".repeat(64), now), /UNIQUE|PRIMARY/);
+  db.prepare("INSERT INTO habitat_ax_artifact_chunks (object_key, seq, content_b64, bytes) VALUES (?, 0, ?, 5)")
+    .run("sha256/aa/" + "a".repeat(64), Buffer.from("probe").toString("base64"));
+  assert.throws(() => db.prepare("INSERT INTO habitat_ax_artifact_chunks (object_key, seq, content_b64, bytes) VALUES (?, 0, ?, 5)")
+    .run("sha256/aa/" + "a".repeat(64), Buffer.from("other").toString("base64")), /UNIQUE|PRIMARY/);
+  db.prepare("INSERT INTO habitat_ax_artifact_verifications (task_id, artifact_id, state, verifier_id, checks_json, created_at, updated_at) VALUES (?, ?, 'verified', ?, '[]', ?, ?)")
+    .run("task_1", "a".repeat(64), "verifier:test", now, now);
+  assert.throws(() => db.prepare("INSERT INTO habitat_ax_artifact_verifications (task_id, artifact_id, state, verifier_id, checks_json, created_at, updated_at) VALUES (?, ?, 'rejected', ?, '[]', ?, ?)")
+    .run("task_1", "a".repeat(64), "verifier:test", now, now), /UNIQUE|PRIMARY/);
   db.close();
 });
