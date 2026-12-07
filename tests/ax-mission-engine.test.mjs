@@ -192,6 +192,29 @@ test("a mission assigned before a restart recovers without a duplicate assignmen
   db.close();
 });
 
+test("mission execution adopts an active workforce assignment after a partial mission-record write", async () => {
+  const { engine, missionStore, workforce, db } = await setup();
+  const intake = await engine.intake(spec());
+  const taskKey = intake.missionId + ".t1";
+  const workspaceKey = "mission/" + intake.missionId + "/t1";
+  const assigned = await workforce.assign({
+    taskId: taskKey,
+    agentId: "coder.one",
+    requires: ["coding", "tests"],
+    workspaceKey
+  });
+  assert.equal(assigned.ok, true);
+
+  // Simulate a crash after the workforce assignment persisted but before assignmentId reached the mission CAS.
+  const recovered = await engine.execute(intake.missionId);
+  assert.equal(recovered.status, "completed");
+  assert.equal(recovered.tasks[0].assignmentId, assigned.assignmentId);
+  const sameTaskAssignments = workforce.assignments().filter(item => item.taskId === taskKey);
+  assert.equal(sameTaskAssignments.length, 1);
+  assert.equal(sameTaskAssignments[0].id, assigned.assignmentId);
+  db.close();
+});
+
 test("recover() finds running missions and finishes them", async () => {
   const { engine, missionStore, workforce, db } = await setup();
   const intake = await engine.intake(spec());
