@@ -7,10 +7,9 @@ name: Staging scheduler tick (manual, one shot)
 # NEXUS runtime tick that sets NEXUS_RUNTIME_ENABLED=true. That is not wanted while the runtime is meant
 # to stay off, so this workflow does the scheduler half only.
 #
-# Credentials (either one is enough, exactly as requireScheduler accepts them):
-#   AX_SCHEDULER_TOKEN  external scheduler token, compared against AX_SCHEDULER_TOKEN on the service
-#   HABITAT_AX_COMMAND_TOKEN  an Ax credential already provisioned on both sides; the route accepts any
-#                             verified Ax role, so no new secret has to be minted or copied by hand.
+# Credentials:
+#   HABITAT_AX_COMMAND_TOKEN is required for authenticated /system/status preflight and mission submission.
+#   AX_SCHEDULER_TOKEN may be used for the scheduler tick itself; otherwise the Ax command token is used.
 #
 # Modes, taken from .github/staging-tick.request (or the dispatch input):
 #   status  read-only. GET /ax/command/scheduler/status. Writes nothing.
