@@ -26,6 +26,11 @@ import { createWorkerExecutors } from "../worker-executors.mjs";
 
 export const REQUIRED_EVENTS = Object.freeze(["mission.planned", "mission.run", "task.assigned", "task.verified", "mission.completed"]);
 
+// Terminal evidence may be appended once. A repeated delivery of the same completion or verification
+// means the clock, not the work, advanced; accepting it would let a duplicate or a replayed event
+// stand in for a second independent verification.
+export const UNIQUE_EVENTS = Object.freeze(["task.verified", "task.failed", "mission.completed"]);
+
 const fail = (code, detail = null) => ({ ok: false, code, detail });
 
 function evidenceLine(lines, prefix) {
@@ -47,6 +52,15 @@ export async function auditDurableMission({ mission = null, events = [], recompu
     if (seqs[index] <= seqs[index - 1]) return fail("event_order_invalid", { at: seqs[index], previous: seqs[index - 1] });
   }
   const types = events.map((event) => String(event.type));
+  for (const unique of UNIQUE_EVENTS) {
+    const occurrences = events.filter((event) => String(event.type) === unique);
+    if (occurrences.length > 1) {
+      const payloads = occurrences.map((event) => JSON.stringify(event.payload ?? {}));
+      if (new Set(payloads).size < payloads.length) {
+        return fail("event_duplicate", { event: unique, count: occurrences.length });
+      }
+    }
+  }
   if (types.includes("task.failed") && record.status === "completed") {
     return fail("event_state_conflict", { event: "task.failed" });
   }
