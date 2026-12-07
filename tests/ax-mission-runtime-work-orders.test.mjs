@@ -27,7 +27,7 @@ function serviceHarness() {
     async operationsStatus() { calls.push("status"); return { ok: true, workOrders: { total: 2 } }; },
     async intakeOperations(spec, options) { calls.push(["intake", spec, options]); return { ok: true, missionId: "mission-1" }; },
     async applyWorkOrderVerification(input) { calls.push(["verify", input]); return { ok: true, missionStatus: "completed" }; },
-    async scanWorkOrders() { calls.push("scan"); return { ok: true, findings: [] }; },
+    async scanWorkOrders() { calls.push("scan"); return { ok: true, findings: [], decisions: [{ workOrderId: "wo-safe", action: "reassign" }, { workOrderId: "wo-ambiguous", action: "escalate" }] }; },
     async recoverWorkOrder(input) { calls.push(["recover", input]); return { ok: true, action: "reassign" }; }
   };
   return { service, calls };
@@ -44,12 +44,18 @@ test("mission runtime exposes the attached operations coordinator without creati
   assert.deepEqual(await runtime.applyWorkOrderVerification({ orderId: "wo-1" }), { ok: true, missionStatus: "completed" });
   assert.deepEqual(await runtime.scanWorkOrders(), { ok: true, findings: [] });
   assert.deepEqual(await runtime.recoverWorkOrder({ workOrderId: "wo-1" }), { ok: true, action: "reassign" });
+  const tick = await runtime.tick();
+  assert.equal(tick.ok, true);
+  assert.equal(tick.workOrders.recoveries.length, 1);
+  assert.deepEqual(tick.workOrders.recoveries[0], { ok: true, action: "reassign" });
 
   assert.equal(calls[0], "status");
   assert.deepEqual(calls[1], ["intake", { objective: "test" }, { by: "owner" }]);
   assert.deepEqual(calls[2], ["verify", { orderId: "wo-1" }]);
   assert.equal(calls[3], "scan");
   assert.deepEqual(calls[4], ["recover", { workOrderId: "wo-1" }]);
+  assert.equal(calls[5], "scan");
+  assert.deepEqual(calls[6], ["recover", { workOrderId: "wo-safe" }]);
 });
 
 test("mission runtime refuses operations while disabled", async () => {
