@@ -86,12 +86,15 @@ test("the independent health check covers both the row and the tick history", ()
   assert.match(text, /timeout-minutes: 5/);
 });
 
-test("the 0032 artifact migration is branch-pinned, confirmation-gated and cannot run on a schedule", () => {
+test("the 0032 artifact migration is manual-dispatch only with no push, schedule or request-file activation", () => {
   const text = read("staging-d1-0032-artifacts.yml");
-  assert.doesNotMatch(text, /^\s{2}schedule:/m);
-  assert.match(text, /^  push:\n    branches: \[staging\/integration\]\n    paths:\n      - '\.github\/staging-d1-0032\.request'/m);
-  assert.match(text, /^  workflow_dispatch:/m);
+  const triggers = text.split(/^on:\s*$/m)[1]?.split(/^permissions:/m)[0] || "";
+  assert.match(triggers, /^  workflow_dispatch:/m);
+  assert.doesNotMatch(triggers, /^  (push|schedule|workflow_run|repository_dispatch):/m);
+  assert.doesNotMatch(text, /EVENT_NAME|staging-d1-0032\.request|cat \.github\//);
+  assert.match(text, /CONFIRM: \$\{\{ inputs\.confirm \}\}/);
   assert.match(text, /apply-0032-staging/);
+  assert.match(text, /execute=false/);
   assert.match(text, /concurrency:\n\s+group: habitat-staging-d1-migration-0032/);
   assert.match(text, /if: github\.ref == 'refs\/heads\/staging\/integration'/);
 });
@@ -100,7 +103,9 @@ test("the 0032 migration proves staging identity and refuses production", () => 
   const text = read("staging-d1-0032-artifacts.yml");
   assert.match(text, /target.*!=.*production/s);
   assert.match(text, /staging target equals production; refusing/);
-  assert.match(text, /HABITAT_STAGING_D1_EXPECTED_ID/);
+  assert.match(text, /EXPECTED: \$\{\{ vars\.HABITAT_STAGING_D1_EXPECTED_ID \}\}/);
+  assert.match(text, /expected staging D1 id missing or malformed; refusing/);
+  assert.match(text, /staging target does not match the known non-production id; refusing/);
   assert.match(text, /production D1 id missing or malformed/);
   assert.match(text, /staging-preflight\.mjs/);
 });
