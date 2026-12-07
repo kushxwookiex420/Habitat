@@ -76,6 +76,44 @@ function memoryRepository() {
 }
 
 
+test("command bridge mounts the workforce mission provider on the HTTP mission routes", async () => {
+  const app = makeApp();
+  const missions = {
+    async submit(spec) {
+      return { ok: true, missionId: "mission-http-1", replay: false, commandTaskId: null, objective: spec.objective };
+    },
+    async get(id) {
+      return id === "mission-http-1"
+        ? { id, objective: "Read-only staging mission", status: "planned", acceptanceCriteria: ["evidence"], approvals: [], milestones: [], tasks: [] }
+        : null;
+    },
+    async run(id, options) {
+      return { ok: true, missionId: id, status: "completed", maxRounds: options.maxRounds };
+    }
+  };
+  const bridge = registerDeviceCommandBridge(app, {
+    env: { HABITAT_AX_COMMAND_TOKEN: "command-secret" },
+    repository: memoryRepository(),
+    missions
+  });
+  await bridge.initialize();
+
+  const submitted = await invoke(app, "POST /ax/missions", {
+    headers: { authorization: "Bearer command-secret" },
+    body: { objective: "Read-only staging mission", acceptanceCriteria: ["evidence"] }
+  });
+  assert.equal(submitted.statusCode, 201);
+  assert.equal(submitted.body.mission.missionId, "mission-http-1");
+
+  const run = await invoke(app, "POST /ax/missions/:missionId/run", {
+    headers: { authorization: "Bearer command-secret" },
+    params: { missionId: "mission-http-1" },
+    body: { maxRounds: 2 }
+  });
+  assert.equal(run.statusCode, 200);
+  assert.equal(run.body.run.status, "completed");
+});
+
 test("bootstrap pairing is short-lived, single-use, and never exposes an Ax token", async () => {
   const app = makeApp();
   const repository = memoryRepository();
