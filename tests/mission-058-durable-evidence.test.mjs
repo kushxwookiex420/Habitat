@@ -274,3 +274,88 @@ test("the auditor itself never writes: an audit leaves the stored bytes unchange
     await rm(fixture.dir, { recursive: true, force: true });
   }
 });
+
+
+test("the exported auditor refuses certification when independent recomputation is omitted", async () => {
+  const fixture = await completedMission();
+  try {
+    const verdict = await auditDurableMission({
+      mission: await fixture.service.get(fixture.missionId),
+      events: await fixture.service.events(fixture.missionId)
+    });
+    assert.equal(verdict.ok, false);
+    assert.equal(verdict.code, "recompute_missing");
+  } finally {
+    fixture.db.close();
+    await rm(fixture.dir, { recursive: true, force: true });
+  }
+});
+
+test("verification event identity must match the durable task and final assignment", async () => {
+  for (const [field, value] of [["agentId", "worker-qa"], ["assignmentId", "asg_swapped"], ["verifier", "worker-engineering"]]) {
+    const fixture = await completedMission();
+    try {
+      mutate(fixture.dbPath, (db) => {
+        const row = db.prepare("SELECT seq, payload_json FROM habitat_ax_mission_events WHERE mission_id = ? AND type = 'task.verified'").get(fixture.missionId);
+        const payload = JSON.parse(row.payload_json);
+        payload[field] = value;
+        db.prepare("UPDATE habitat_ax_mission_events SET payload_json = ? WHERE seq = ?").run(JSON.stringify(payload), row.seq);
+      });
+      const verdict = await audit(fixture);
+      assert.equal(verdict.ok, false, field + ": " + JSON.stringify(verdict));
+      assert.equal(verdict.code, "verification_event_identity_invalid");
+    } finally {
+      fixture.db.close();
+      await rm(fixture.dir, { recursive: true, force: true });
+    }
+  }
+});
+
+test("a second verification event with a different payload is still a duplicate", async () => {
+  const fixture = await completedMission();
+  try {
+    mutate(fixture.dbPath, (db) => {
+      const row = db.prepare("SELECT seq, at, payload_json FROM habitat_ax_mission_events WHERE mission_id = ? AND type = 'task.verified'").get(fixture.missionId);
+      const payload = JSON.parse(row.payload_json);
+      payload.verifier = "different-verifier";
+      db.prepare("INSERT INTO habitat_ax_mission_events (mission_id, type, at, payload_json) VALUES (?, 'task.verified', ?, ?)").run(fixture.missionId, row.at, JSON.stringify(payload));
+    });
+    const verdict = await audit(fixture);
+    assert.equal(verdict.ok, false);
+    assert.equal(verdict.code, "event_verification_count_invalid");
+  } finally {
+    fixture.db.close();
+    await rm(fixture.dir, { recursive: true, force: true });
+  }
+});
+
+test("strictly increasing global event sequence accepts valid gaps", async () => {
+  const fixture = await completedMission();
+  try {
+    mutate(fixture.dbPath, (db) => {
+      db.prepare("UPDATE habitat_ax_mission_events SET seq = seq + 100 WHERE mission_id = ?").run(fixture.missionId);
+    });
+    const verdict = await audit(fixture);
+    assert.equal(verdict.ok, true, JSON.stringify(verdict));
+  } finally {
+    fixture.db.close();
+    await rm(fixture.dir, { recursive: true, force: true });
+  }
+});
+
+test("missing or malformed test counters are not treated as zero failures", async () => {
+  const fixture = await completedMission();
+  try {
+    mutate(fixture.dbPath, (db) => {
+      const record = storedRecord(db, fixture.missionId);
+      delete record.tasks[0].tests;
+      writeRecord(db, fixture.missionId, record);
+    });
+    const verdict = await audit(fixture);
+    assert.equal(verdict.ok, false);
+    assert.equal(verdict.code, "verification_test_evidence_invalid");
+  } finally {
+    fixture.db.close();
+    await rm(fixture.dir, { recursive: true, force: true });
+  }
+});
