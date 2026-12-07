@@ -322,7 +322,7 @@ test("a second verification event with a different payload is still a duplicate"
     });
     const verdict = await audit(fixture);
     assert.equal(verdict.ok, false);
-    assert.equal(verdict.code, "event_verification_count_invalid");
+    assert.equal(verdict.code, "event_duplicate");
   } finally {
     fixture.db.close();
     await rm(fixture.dir, { recursive: true, force: true });
