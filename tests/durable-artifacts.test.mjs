@@ -91,7 +91,9 @@ test("duplicate submissions of the same bytes are idempotent", async () => {
   assert.equal(second.ok, true);
   assert.equal(second.reused, true);
   assert.equal(second.manifest.sha256, first.manifest.sha256);
-  assert.equal((await ctx.backend.counts()).objects, 2, "one content object and one manifest");
+  const counts = await ctx.backend.counts();
+  assert.equal(counts.objects, 1, "one content object");
+  assert.equal(counts.manifests, 1, "one immutable manifest");
   assert.equal((await ctx.verifier.verify({ task: TASK })).state, "verified");
 });
 
@@ -100,7 +102,8 @@ test("concurrent identical writes converge on one object and one verified manife
   const results = await Promise.all(Array.from({ length: 6 }, () => seed(ctx)));
   assert.equal(results.every(result => result.ok === true), true);
   assert.equal(new Set(results.map(result => result.manifest.sha256)).size, 1);
-  assert.equal((await ctx.backend.counts()).objects, 2);
+  assert.equal((await ctx.backend.counts()).objects, 1);
+  assert.equal((await ctx.backend.counts()).manifests, 1);
   const verdict = await ctx.verifier.verify({ task: TASK });
   assert.equal(verdict.verified, true, verdict.reason);
 });
@@ -208,6 +211,7 @@ test("schema mismatch is reported without inventing durability", async () => {
   assert.equal(schema.ok, false);
   assert.deepEqual(schema.missing.sort(), [
     "habitat_ax_artifact_chunks",
+    "habitat_ax_artifact_manifests",
     "habitat_ax_artifact_objects",
     "habitat_ax_artifact_verifications"
   ]);

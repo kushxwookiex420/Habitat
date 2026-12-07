@@ -123,15 +123,17 @@ jobs:
             .applied == ["0032_ax_artifacts.sql"] and
             (.after.tables | index("habitat_ax_artifact_objects")) != null and
             (.after.tables | index("habitat_ax_artifact_chunks")) != null and
+            (.after.tables | index("habitat_ax_artifact_manifests")) != null and
             (.after.tables | index("habitat_ax_artifact_verifications")) != null and
             (.after.indexes | index("habitat_ax_artifact_objects_created")) != null and
+            (.after.indexes | index("habitat_ax_artifact_manifests_created")) != null and
             (.after.indexes | index("habitat_ax_artifact_verifications_state")) != null and
             (.recovery.timestamp | type == "string") and
             (.recovery.restore | type == "string")
           ' staging-migration-evidence.raw.json > /dev/null
           jq 'del(.databaseId)' staging-migration-evidence.raw.json > staging-migration-evidence.json
           rm -f staging-migration-evidence.raw.json
-          echo "Exactly 0032_ax_artifacts.sql applied; three tables and two indexes verified."
+          echo "Exactly 0032_ax_artifacts.sql applied; four tables and three indexes verified."
 
       - name: Prove artifact persistence against staging D1
         if: steps.gate.outputs.execute == 'true'
@@ -166,20 +168,22 @@ jobs:
           now="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
           sha="$(printf '%s' "$probe" | sha256sum | cut -d' ' -f1)"
           b64="$(printf '%s' 'probe' | base64 -w0)"
-          d1q "INSERT INTO habitat_ax_artifact_objects (object_key, sha256, bytes, content_type, created_at) VALUES ('${probe}', '${sha}', 5, 'text/plain', '${now}')" > /dev/null
+          d1q "INSERT INTO habitat_ax_artifact_objects (object_key, sha256, bytes, content_type, chunk_bytes, created_at) VALUES ('${probe}', '${sha}', 5, 'text/plain', 5, '${now}')" > /dev/null
           d1q "INSERT INTO habitat_ax_artifact_chunks (object_key, seq, content_b64, bytes) VALUES ('${probe}', 0, '${b64}', 5)" > /dev/null
+          d1q "INSERT INTO habitat_ax_artifact_manifests (task_id, sha256, object_key, name, objective_sha256, content_type, bytes, created_at) VALUES ('${probe}', '${sha}', '${probe}', 'probe.txt', '${sha}', 'text/plain', 5, '${now}')" > /dev/null
           d1q "INSERT INTO habitat_ax_artifact_verifications (task_id, artifact_id, state, verifier_id, objective_sha256, checks_json, reason, created_at, updated_at) VALUES ('${probe}', '${sha}', 'pending', 'staging-probe', '${sha}', '[]', 'probe', '${now}', '${now}')" > /dev/null
-          row="$(d1q "SELECT o.bytes AS bytes, c.bytes AS chunk_bytes, v.state AS state FROM habitat_ax_artifact_objects o JOIN habitat_ax_artifact_chunks c ON c.object_key = o.object_key JOIN habitat_ax_artifact_verifications v ON v.task_id = o.object_key WHERE o.object_key = '${probe}'")"
-          printf '%s\n' "$row" | jq -e '.bytes == 5 and .chunk_bytes == 5 and .state == "pending"' > /dev/null
+          row="$(d1q "SELECT o.bytes AS bytes, c.bytes AS chunk_bytes, m.name AS name, v.state AS state FROM habitat_ax_artifact_objects o JOIN habitat_ax_artifact_chunks c ON c.object_key = o.object_key JOIN habitat_ax_artifact_manifests m ON m.object_key = o.object_key JOIN habitat_ax_artifact_verifications v ON v.task_id = m.task_id WHERE o.object_key = '${probe}'")"
+          printf '%s\n' "$row" | jq -e '.bytes == 5 and .chunk_bytes == 5 and .name == "probe.txt" and .state == "pending"' > /dev/null
           d1q "DELETE FROM habitat_ax_artifact_chunks WHERE object_key = '${probe}'" > /dev/null
           d1q "DELETE FROM habitat_ax_artifact_objects WHERE object_key = '${probe}'" > /dev/null
+          d1q "DELETE FROM habitat_ax_artifact_manifests WHERE task_id = '${probe}'" > /dev/null
           d1q "DELETE FROM habitat_ax_artifact_verifications WHERE task_id = '${probe}'" > /dev/null
           remaining="$(d1q "SELECT COUNT(*) AS n FROM habitat_ax_artifact_objects WHERE object_key = '${probe}'")"
           printf '%s\n' "$remaining" | jq -e '.n == 0' > /dev/null
           {
             echo "## Staging artifact persistence probe: PASS"
             echo ""
-            echo "One object, one chunk and one \`pending\` verification row were written and read back, then removed."
+            echo "One object, one chunk, one immutable manifest and one \`pending\` verification row were written and read back, then removed."
             echo "Probe id \`${probe}\` was scoped to this run; no other table was touched."
           } >> "$GITHUB_STEP_SUMMARY"
 

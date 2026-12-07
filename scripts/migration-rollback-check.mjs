@@ -80,11 +80,13 @@ export function providerExecutionRollbackStatements() {
 export const ARTIFACT_TABLES = Object.freeze([
   "habitat_ax_artifact_objects",
   "habitat_ax_artifact_chunks",
+  "habitat_ax_artifact_manifests",
   "habitat_ax_artifact_verifications"
 ]);
 
 export const ARTIFACT_INDEXES = Object.freeze([
   "habitat_ax_artifact_objects_created",
+  "habitat_ax_artifact_manifests_created",
   "habitat_ax_artifact_verifications_state"
 ]);
 

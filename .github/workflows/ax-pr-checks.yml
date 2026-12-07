@@ -62,7 +62,8 @@ jobs:
             tests/chat-command-auth-http.test.mjs \
             tests/ax-provider-runtime.test.mjs \
             tests/durable-artifacts.test.mjs \
-            tests/durable-artifacts-runtime.test.mjs
+            tests/durable-artifacts-runtime.test.mjs \
+            tests/durable-artifacts-concurrency.test.mjs
 
       # Mission graph, scheduler integration and agent providers. These run the acceptance suites
       # that prove dispatch, cancellation, idempotency, independent verification and scheduler

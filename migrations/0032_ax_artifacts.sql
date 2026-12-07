@@ -12,6 +12,20 @@ CREATE TABLE IF NOT EXISTS habitat_ax_artifact_objects (
   sha256 TEXT NOT NULL,
   bytes INTEGER NOT NULL,
   content_type TEXT NOT NULL,
+  chunk_bytes INTEGER NOT NULL,
+  created_at TEXT NOT NULL
+);
+
+-- One immutable binding per task. The primary key is the compare-and-set boundary: an insert with
+-- ON CONFLICT DO NOTHING can create it, but no later write can replace its digest or ownership.
+CREATE TABLE IF NOT EXISTS habitat_ax_artifact_manifests (
+  task_id TEXT PRIMARY KEY NOT NULL,
+  sha256 TEXT NOT NULL,
+  object_key TEXT NOT NULL,
+  name TEXT NOT NULL,
+  objective_sha256 TEXT NOT NULL,
+  content_type TEXT NOT NULL,
+  bytes INTEGER NOT NULL,
   created_at TEXT NOT NULL
 );
 
@@ -39,13 +53,18 @@ CREATE TABLE IF NOT EXISTS habitat_ax_artifact_verifications (
 CREATE INDEX IF NOT EXISTS habitat_ax_artifact_objects_created
   ON habitat_ax_artifact_objects (created_at);
 
+CREATE INDEX IF NOT EXISTS habitat_ax_artifact_manifests_created
+  ON habitat_ax_artifact_manifests (created_at);
+
 CREATE INDEX IF NOT EXISTS habitat_ax_artifact_verifications_state
   ON habitat_ax_artifact_verifications (state, updated_at);
 
 -- Rollback (safe, additive-only; no existing data is affected):
 --   DROP INDEX IF EXISTS habitat_ax_artifact_verifications_state;
+--   DROP INDEX IF EXISTS habitat_ax_artifact_manifests_created;
 --   DROP INDEX IF EXISTS habitat_ax_artifact_objects_created;
 --   DROP TABLE IF EXISTS habitat_ax_artifact_verifications;
+--   DROP TABLE IF EXISTS habitat_ax_artifact_manifests;
 --   DROP TABLE IF EXISTS habitat_ax_artifact_chunks;
 --   DROP TABLE IF EXISTS habitat_ax_artifact_objects;
 -- Dropping these tables loses only stored artifacts and their verdicts. Task rows, provider execution

@@ -72,7 +72,7 @@ test("runtime attaches durable artifacts and a durable verifier without authoriz
   assert.equal(status.artifacts.schema.verified, true);
   assert.equal(status.artifacts.schema.migration, "0032_ax_artifacts");
   assert.equal(status.artifacts.maxBytes, 262_144);
-  assert.deepEqual(status.artifacts.counts, { objects: 0, verifications: 0, verified: 0, rejected: 0 });
+  assert.deepEqual(status.artifacts.counts, { objects: 0, manifests: 0, verifications: 0, verified: 0, rejected: 0 });
   assert.equal(status.verifier.mode, "durable-artifacts");
   assert.equal(status.verifier.ready, true);
   assert.equal(status.verifier.durable, true);
@@ -122,7 +122,8 @@ test("runtime stores and independently verifies an artifact through the attached
   assert.equal(verdict.persisted, true);
   const counts = await runtime.artifacts().backend.raw.counts();
   assert.equal(counts.verified, 1);
-  assert.equal(counts.objects, 2);
+  assert.equal(counts.objects, 1);
+  assert.equal(counts.manifests, 1);
 });
 
 test("missing artifact schema keeps provider durability but refuses verification", async () => {
@@ -138,6 +139,7 @@ test("missing artifact schema keeps provider durability but refuses verification
   assert.equal(status.artifacts.schema.verified, false);
   assert.deepEqual(status.artifacts.schema.missing.sort(), [
     "habitat_ax_artifact_chunks",
+    "habitat_ax_artifact_manifests",
     "habitat_ax_artifact_objects",
     "habitat_ax_artifact_verifications"
   ]);

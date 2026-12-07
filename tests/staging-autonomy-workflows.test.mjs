@@ -112,7 +112,9 @@ test("the 0032 migration applies exactly one file and probes artifact persistenc
   assert.match(text, /\.applied == \["0032_ax_artifacts\.sql"\]/);
   assert.match(text, /habitat_ax_artifact_objects/);
   assert.match(text, /habitat_ax_artifact_chunks/);
+  assert.match(text, /habitat_ax_artifact_manifests/);
   assert.match(text, /habitat_ax_artifact_verifications/);
+  assert.match(text, /DELETE FROM habitat_ax_artifact_manifests/);
   assert.match(text, /DELETE FROM habitat_ax_artifact_verifications/);
   assert.match(text, /actions\/upload-artifact@v4/);
 });
