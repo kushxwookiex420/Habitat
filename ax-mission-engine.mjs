@@ -757,7 +757,19 @@ export function createMissionEngine({
     await reconcile(mission);
     const afterReconcileStop = stopReason(signal, deadlineMs);
     if (afterReconcileStop) {
-      return { ok: false, interrupted: true, code: afterReconcileStop, missionId: mission.id, runId: contextRunId, status: mission.status, processed: 0 };
+      mission.status = deriveStatus(mission);
+      await persist(mission);
+      await emit(mission.id, "mission.interrupted", { code: afterReconcileStop, runId: contextRunId, processed: 0 });
+      return {
+        ok: false,
+        interrupted: true,
+        code: afterReconcileStop,
+        missionId: mission.id,
+        runId: contextRunId,
+        status: mission.status,
+        processed: 0,
+        tasks: mission.tasks.map(task => ({ id: task.id, status: task.status, error: task.error }))
+      };
     }
     // Refusals that only mean "not this worker, not this moment" are retryable on the next tick. Refusals
     // that mean "the operation may already have run" (`outcome_uncertain`, `execution_already_succeeded`)
