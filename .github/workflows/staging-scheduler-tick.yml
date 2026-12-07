@@ -123,12 +123,12 @@ jobs:
             code="$(curl -sS --max-time 120 -o "${tmp}" -w '%{http_code}' "${base}/ax/command/scheduler/status" -H "Authorization: Bearer ${HABITAT_AX_COMMAND_TOKEN}")"
           fi
           echo "status http ${code}"
-          jq -r 'if type=="object" then {ok: .ok, code: (.code // null), trigger: (.trigger // null), leaseHeld: (.leaseHeld // null), objectives: (.objectives // null), findings: (.findings // null), lastTickAt: (.lastTickAt // null)} else . end' "${tmp}" || cat "${tmp}"
+          jq -r 'if type=="object" then {ok: .ok, code: (.code // null), scheduler: (.scheduler // null), state: (.state // null), enabled: (.enabled // null), controlState: (.controlState // null), trigger: (.trigger // null), leaseHeld: (.leaseHeld // null), objectives: (.objectives // null), findings: (.findings // null), lastTickAt: (.lastTickAt // null)} else . end' "${tmp}" || cat "${tmp}"
           {
             echo "## Scheduler status (read only)"
             echo ""
             echo '```json'
-            jq -r 'if type=="object" then {ok: .ok, code: (.code // null), trigger: (.trigger // null), leaseHeld: (.leaseHeld // null), objectives: (.objectives // null), findings: (.findings // null), lastTickAt: (.lastTickAt // null)} else . end' "${tmp}" 2>/dev/null || cat "${tmp}"
+            jq -r 'if type=="object" then {ok: .ok, code: (.code // null), scheduler: (.scheduler // null), state: (.state // null), enabled: (.enabled // null), controlState: (.controlState // null), trigger: (.trigger // null), leaseHeld: (.leaseHeld // null), objectives: (.objectives // null), findings: (.findings // null), lastTickAt: (.lastTickAt // null)} else . end' "${tmp}" 2>/dev/null || cat "${tmp}"
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
 
