@@ -175,3 +175,25 @@ test("a failed tick reports when its failure record could not be persisted", asy
   assert.equal(result.failureRecordCode, "lease_lost");
   assert.ok((await base.status()).lease, "a lease not cleared by the failed CAS remains visible");
 });
+
+
+test("a stale scheduler owner cannot record failure over a newer lease", async () => {
+  const ticks = createMemorySchedulerRepository();
+  const acquired = await ticks.acquire({
+    tickId: "tick-new-owner",
+    owner: "new-owner",
+    ttlMs: 60_000,
+    nowMs: NOW
+  });
+  assert.equal(acquired.ok, true);
+  const result = await ticks.fail({
+    tickId: "tick-old-owner",
+    error: "stale failure",
+    nowIso: new Date(NOW).toISOString()
+  });
+  assert.deepEqual(result, { ok: false, code: "lease_lost" });
+  const state = await ticks.status();
+  assert.equal(state.lease.tickId, "tick-new-owner");
+  assert.equal(state.lastStatus, null);
+  assert.equal(state.failures, 0);
+});
