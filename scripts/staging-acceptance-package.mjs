@@ -28,6 +28,10 @@
  * Usage:
  *   node scripts/staging-acceptance-package.mjs            # everything
  *   node scripts/staging-acceptance-package.mjs --skip-tests  # skip the full unit suite
+ *   node scripts/staging-acceptance-package.mjs --live        # add the read-only staging stage
+ *
+ * `--live` is opt-in because it is the only stage that needs the staging service to be awake. It
+ * still issues GET requests only and refuses every non-staging host.
  */
 
 import { spawnSync } from "node:child_process";
@@ -37,6 +41,7 @@ import path from "node:path";
 const ROOT = process.cwd();
 const LOG_DIR = path.join(ROOT, ".scratch", "staging-acceptance");
 const SKIP_TESTS = process.argv.includes("--skip-tests");
+const LIVE = process.argv.includes("--live");
 const NOW = () => new Date().toISOString();
 
 const STAGES = [
@@ -94,6 +99,15 @@ const STAGES = [
     command: ["node", ["scripts/mission-049-staging-activation-acceptance.mjs"]],
     timeout: 120_000,
     evidence: ".scratch/mission-049/activation-guards.json"
+  },
+  {
+    id: "mission-056",
+    label: "Mission 056 bounded worker path for the first verified staging mission",
+    kind: "acceptance",
+    infrastructure: "simulated",
+    command: ["node", ["scripts/mission-056-first-mission-acceptance.mjs"]],
+    timeout: 300_000,
+    evidence: ".scratch/mission-056/acceptance.json"
   },
   {
     id: "migrations",
@@ -165,6 +179,17 @@ const STAGES = [
     command: ["node", ["scripts/autonomy-completion-report.mjs"]],
     timeout: 120_000,
     evidence: ".scratch/autonomy-completion/matrix.json"
+  },
+  {
+    id: "live-staging",
+    label: "Live staging autonomy classification (read-only, GET only)",
+    kind: "acceptance",
+    infrastructure: "live",
+    command: ["node", ["scripts/live-staging-acceptance.mjs"]],
+    timeout: 300_000,
+    optional: !LIVE,
+    skipReason: "--live not given",
+    evidence: ".scratch/mission-055/live-acceptance.json"
   }
 ];
 
@@ -234,8 +259,8 @@ async function main() {
     failed: failed.length,
     skipped: results.filter((result) => result.skipped).length,
     infrastructure: {
-      liveD1: false,
-      liveStagingService: false,
+      liveD1: null,
+      liveStagingService: LIVE,
       productionTouched: false,
       deployed: false,
       migrated: false,
@@ -243,13 +268,15 @@ async function main() {
       providerActivated: false,
       externalCalls: false
     },
-    note: "Persistence stages use SQLite behind the D1 query shape. Live Cloudflare D1 and live staging are NOT exercised by this command."
+    note: LIVE
+      ? "The live stage reads the deployed staging service with GET requests only and classifies each capability from that response. Durable D1 writes are not performed by this command; they are proven separately by the owner-dispatched staging tick workflow, which reads its own record back."
+      : "Persistence stages use SQLite behind the D1 query shape. Live Cloudflare D1 and live staging are NOT exercised by this command; pass --live to add the read-only staging classification."
   };
   await writeFile(path.join(LOG_DIR, "report.json"), JSON.stringify(report, null, 2) + "\n", "utf8");
 
   console.log("\n" + (report.passed + "/" + (results.length - report.skipped)) + " stages passed" +
     (report.skipped ? ", " + report.skipped + " skipped" : ""));
-  console.log("live D1: no · live staging: no · production touched: no");
+  console.log("live D1 writes: not performed · live staging read: " + (LIVE ? "yes" : "no") + " · production touched: no");
   console.log("report: .scratch/staging-acceptance/report.json");
   if (failed.length) {
     console.log("failed: " + failed.map((result) => result.id).join(", "));

@@ -493,3 +493,126 @@ test("advance stops between tasks after an in-flight task finishes verification"
   assert.ok(events.some(event => event.type === "mission.interrupted" && event.runId === "stop-between-tasks"));
   db.close();
 });
+
+test("interruption reports when its durable event append fails", async () => {
+  const { engine, missionStore, workforce, db } = await setup();
+  const intake = await engine.intake(spec({
+    acceptanceCriteria: ["First task is verified.", "Second task is verified."],
+    tasks: [
+      { id: "t1", title: "First task", requires: ["coding", "tests"], criteria: [0] },
+      { id: "t2", title: "Second task", requires: ["coding", "tests"], dependsOn: ["t1"], criteria: [1] }
+    ]
+  }));
+  const controller = new AbortController();
+  const failingStore = {
+    ...missionStore,
+    async appendEvent(missionId, type, payload) {
+      if (type === "mission.interrupted") throw new Error("simulated event-store outage");
+      return missionStore.appendEvent(missionId, type, payload);
+    }
+  };
+  const executors = {
+    ...EXECUTORS,
+    "coder-adapter": async ({ task }) => {
+      if (task.id === "t1") controller.abort();
+      return EXECUTORS["coder-adapter"]({ task });
+    }
+  };
+  const engine2 = createMissionEngine({
+    store: failingStore, workforce, executors, verifierAgentId: "verifier.one",
+    now, log: quiet, maxTasksPerRun: 3
+  });
+  const result = await engine2.advance({ limit: 1, signal: controller.signal, runId: "event-store-outage" });
+  assert.equal(result.ok, false);
+  assert.equal(result.interrupted, true);
+  assert.equal(result.code, "advance_aborted");
+  assert.equal(result.interruptionEventDurable, false);
+  assert.equal(result.results[0].interruptionEventDurable, false);
+  assert.equal(result.results[0].interruptionEventCode, "mission_event_append_failed");
+  const events = await missionStore.events(intake.missionId);
+  assert.equal(events.some(event => event.type === "mission.interrupted"), false);
+  db.close();
+});
+
+
+test("advance refuses to execute when the initial mission CAS save fails", async () => {
+  const { engine, missionStore, workforce, db } = await setup();
+  const intake = await engine.intake(spec());
+  let executions = 0;
+  const failingStore = {
+    ...missionStore,
+    async save() { return { ok: false, code: "mission_conflict" }; }
+  };
+  const engine2 = createMissionEngine({
+    store: failingStore, workforce,
+    executors: { ...EXECUTORS, "coder-adapter": async () => { executions += 1; return EXECUTORS["coder-adapter"]({ task: { id: "t1" } }); } },
+    verifierAgentId: "verifier.one", now, log: quiet
+  });
+  const result = await engine2.advance({ limit: 1, runId: "cas-conflict-before-execution" });
+  assert.equal(result.ok, false);
+  assert.equal(result.blocked, true);
+  assert.equal(result.code, "mission_state_persist_failed");
+  assert.equal(result.statePersisted, false);
+  assert.equal(result.results[0].persistenceCode, "mission_conflict");
+  assert.equal(executions, 0, "no executor may start before the mission's running state is durable");
+  assert.equal((await missionStore.get(intake.missionId)).record.status, "planned");
+  db.close();
+});
+
+test("advance stops after a post-task CAS failure and recovers the completed task without replay", async () => {
+  const { engine, missionStore, workforce, db } = await setup();
+  const intake = await engine.intake(spec({
+    acceptanceCriteria: ["First task is verified.", "Second task is verified."],
+    tasks: [
+      { id: "t1", title: "First task", requires: ["coding", "tests"], criteria: [0] },
+      { id: "t2", title: "Second task", requires: ["coding", "tests"], dependsOn: ["t1"], criteria: [1] }
+    ]
+  }));
+  let saves = 0;
+  const failingStore = {
+    ...missionStore,
+    async save(record, expectedVersion) {
+      saves += 1;
+      if (saves === 3) return { ok: false, code: "mission_conflict" };
+      return missionStore.save(record, expectedVersion);
+    }
+  };
+  const firstExecutions = [];
+  const firstEngine = createMissionEngine({
+    store: failingStore, workforce,
+    executors: {
+      ...EXECUTORS,
+      "coder-adapter": async ({ task }) => {
+        firstExecutions.push(task.id);
+        return EXECUTORS["coder-adapter"]({ task });
+      }
+    },
+    verifierAgentId: "verifier.one", now, log: quiet, maxTasksPerRun: 2
+  });
+  const interrupted = await firstEngine.advance({ limit: 1, runId: "cas-conflict-after-task" });
+  assert.equal(interrupted.ok, false);
+  assert.equal(interrupted.blocked, true);
+  assert.equal(interrupted.statePersisted, false);
+  assert.equal(interrupted.code, "mission_state_persist_failed");
+  assert.deepEqual(firstExecutions, ["t1"], "the second task must not start after a failed state save");
+
+  const recoveredExecutions = [];
+  const recoveryEngine = createMissionEngine({
+    store: missionStore, workforce,
+    executors: {
+      ...EXECUTORS,
+      "coder-adapter": async ({ task }) => {
+        recoveredExecutions.push(task.id);
+        return EXECUTORS["coder-adapter"]({ task });
+      }
+    },
+    verifierAgentId: "verifier.one", now, log: quiet, maxTasksPerRun: 1
+  });
+  const recovered = await recoveryEngine.advance({ limit: 1, runId: "cas-conflict-recovery" });
+  assert.equal(recovered.ok, true);
+  assert.deepEqual(recoveredExecutions, ["t2"], "the verified first task is reconciled, not replayed");
+  const stored = (await missionStore.get(intake.missionId)).record;
+  assert.equal(stored.tasks.find(task => task.id === "t1").status, "completed");
+  assert.equal(stored.tasks.find(task => task.id === "t2").status, "completed");
+  db.close();
+});

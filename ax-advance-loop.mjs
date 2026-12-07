@@ -133,6 +133,12 @@ export function createAdvanceLoop({
         const code = clean(missionReport.code || "mission_recovery_failed", 80);
         if (!blocked.includes(code)) blocked.push(code);
       }
+      if (missionReport?.interruptionEventDurable === false) {
+        blocked.push("mission_interruption_event_not_durable");
+      }
+      if (missionReport?.blocked === true || missionReport?.statePersisted === false) {
+        blocked.push("mission_state_not_durable");
+      }
     }
 
     // ── 2. Work orders: scan, act only on provably safe recovery, persist escalations ────────
@@ -140,8 +146,8 @@ export function createAdvanceLoop({
     if (!workOrders) {
       workOrderReport = { ready: false, code: "work_order_runtime_unavailable" };
       degraded.push("work_order_runtime_unavailable");
-    } else if (stopped()) {
-      const reason = stopCode();
+    } else if (stopped() || missionReport?.blocked === true || missionReport?.statePersisted === false) {
+      const reason = stopCode() || clean(missionReport?.code || "mission_state_not_durable", 80);
       workOrderReport = { ready: true, skipped: true, code: reason, recoveries: [], escalations: [] };
       blocked.push(reason);
       degraded.push("work_order_scan_skipped_" + reason);
@@ -209,8 +215,8 @@ export function createAdvanceLoop({
     let graphReport = null;
     if (!graph) {
       graphReport = { ready: false, code: "mission_graph_not_attached" };
-    } else if (stopped()) {
-      const reason = stopCode();
+    } else if (stopped() || missionReport?.blocked === true || missionReport?.statePersisted === false) {
+      const reason = stopCode() || clean(missionReport?.code || "mission_state_not_durable", 80);
       graphReport = { ready: true, skipped: true, code: reason };
       blocked.push(reason);
       degraded.push("mission_graph_skipped_" + reason);
