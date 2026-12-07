@@ -1,0 +1,54 @@
+name: Habitat Staging Keepalive
+
+# Staging-only synthetic traffic. This wakes the free Render staging service
+# before its 15-minute idle timeout. It does not call production or run tasks.
+on:
+  schedule:
+    - cron: "*/5 * * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: habitat-staging-keepalive
+  cancel-in-progress: false
+
+jobs:
+  keepalive:
+    name: Wake staging and verify its health response
+    runs-on: ubuntu-latest
+    timeout-minutes: 4
+    steps:
+      - name: Wake staging and verify health
+        shell: bash
+        run: |
+          set -euo pipefail
+          BASE="https://habitat-staging-e3ie.onrender.com"
+
+          for attempt in 1 2 3 4; do
+            if health="$(curl --fail --silent --show-error --connect-timeout 10 --max-time 45 "$BASE/health" 2>&1)"; then
+              printf '%s\n' "$health" | jq -e 'type == "object"' >/dev/null
+              printf '%s\n' "$health" | jq '{habitat, backend, brain, version, commit}'
+              {
+                echo "## Habitat staging keepalive: PASS"
+                echo ""
+                echo "- Target: staging only"
+                echo "- HTTP health response: received"
+                echo "- This job does not execute missions, modify data, or contact production."
+                echo "- Checked at: $(date -u +'%Y-%m-%d %H:%M:%S UTC')"
+              } >> "$GITHUB_STEP_SUMMARY"
+              exit 0
+            fi
+            echo "Staging health attempt $attempt did not succeed; retrying."
+            sleep 10
+          done
+
+          {
+            echo "## Habitat staging keepalive: FAIL"
+            echo ""
+            echo "Staging did not return a valid health response after four attempts."
+            echo "Inspect this run and the staging Render logs. No restart or deployment was attempted."
+            echo "- Checked at: $(date -u +'%Y-%m-%d %H:%M:%S UTC')"
+          } >> "$GITHUB_STEP_SUMMARY"
+          exit 1
