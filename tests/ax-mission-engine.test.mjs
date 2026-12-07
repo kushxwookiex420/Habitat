@@ -215,7 +215,8 @@ test("mission execution adopts an active workforce assignment after a partial mi
   partial.status = "blocked";
   await missionStore.save(partial, partial.version);
 
-  const recovered = await engine.execute(intake.missionId);
+  const recoveryEngine = createMissionEngine({ store: missionStore, workforce, executors: EXECUTORS, verifierAgentId: "verifier.one", now, log: quiet, maxTasksPerRun: 3 });
+  const recovered = await recoveryEngine.execute(intake.missionId);
   assert.equal(recovered.status, "completed");
   assert.equal(recovered.tasks[0].assignmentId, assigned.assignmentId);
   const sameTaskAssignments = workforce.assignments().filter(item => item.taskId === taskKey);
