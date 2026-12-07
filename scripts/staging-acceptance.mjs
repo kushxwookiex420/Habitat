@@ -93,6 +93,52 @@ async function main() {
     process.exitCode = 1;
     return;
   }
+
+  // Read-only diagnostics explain why mission intake is or is not available before attempting it.
+  const system = await call(base.origin, "/system/status");
+  const components = system.json?.components || {};
+  const missionState = components.missions || {};
+  const workforceState = components.workforce || {};
+  const schedulerState = components.scheduler || {};
+  const workerState = components.workers || {};
+  const providerState = components.providers || {};
+  report.steps.systemStatus = {
+    status: system.status,
+    commit: system.json?.commit || null,
+    missions: {
+      state: missionState.state || null,
+      enabled: missionState.enabled ?? null,
+      initialized: missionState.initialized ?? null,
+      running: missionState.running ?? null,
+      verified: missionState.verified ?? null,
+      migrationReady: missionState.migration?.ready ?? null,
+      lastError: missionState.lastError || null,
+      counts: missionState.counts || null
+    },
+    workforce: {
+      state: workforceState.state || null,
+      enabled: workforceState.enabled ?? null,
+      configured: workforceState.configured ?? null,
+      initialized: workforceState.initialized ?? null,
+      running: workforceState.running ?? null,
+      verified: workforceState.verified ?? null
+    },
+    scheduler: {
+      state: schedulerState.state || null,
+      enabled: schedulerState.enabled ?? null,
+      stale: schedulerState.stale ?? null,
+      missedTicks: schedulerState.missedTicks ?? null
+    },
+    workers: {
+      state: workerState.state || null,
+      counts: workerState.counts || null
+    },
+    providers: {
+      state: providerState.state || null,
+      readiness: providerState.readiness?.state || null
+    }
+  };
+
   if (!token) {
     report.blocked = "ax_credential_missing";
     console.log(JSON.stringify(report, null, 2));
