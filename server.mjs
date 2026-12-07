@@ -42,7 +42,9 @@ import { createPlaywrightAdapter } from "./ax-playwright-adapter.mjs";
 import { createHeartbeatMonitor, heartbeatEnabled, createWebhookNotifier, HEARTBEAT_FLAG, HEARTBEAT_INTERVAL_MS } from "./ax-heartbeat.mjs";
 import { createD1HeartbeatRepository, HEARTBEAT_MIGRATION } from "./d1-heartbeat-repository.mjs";
 import { ownerVerifierFromEnv } from "./ax-owner-attestation.mjs";
-import { databaseAllowed } from "./staging-guard.mjs";
+import { databaseAllowed, stagingEnvironment } from "./staging-guard.mjs";
+import { createD1ProviderExecutionStore } from "./d1-provider-execution-repository.mjs";
+import { resolveProviderExecutionPolicy } from "./ax-provider-execution-policy.mjs";
 
 import express from "express";
 
@@ -342,6 +344,61 @@ if (String(process.env.CLOUDFLARE_ACCOUNT_ID || "").trim() && String(process.env
 }
 const pipelineService = pipelineRepository ? createOpportunityService({ repository: pipelineRepository }) : null;
 
+// Provider execution observability is attached only to an explicitly staging process. This code
+// performs schema/count reads only: it never applies DDL, registers a provider, or submits inference.
+let providerExecutionStore = null;
+let providerExecutionSchema = { ok: false, reason: "not_staging" };
+if (stagingEnvironment(process.env) && databaseCheck.ok &&
+    [process.env.CLOUDFLARE_ACCOUNT_ID, process.env.HABITAT_D1_DATABASE_ID, process.env.HABITAT_D1_API_TOKEN]
+      .every(value => String(value || "").trim())) {
+  try {
+    const candidate = createD1ProviderExecutionStore({
+      accountId: process.env.CLOUDFLARE_ACCOUNT_ID,
+      databaseId: process.env.HABITAT_D1_DATABASE_ID,
+      apiToken: process.env.HABITAT_D1_API_TOKEN
+    });
+    providerExecutionSchema = await candidate.verifySchema();
+    if (providerExecutionSchema.ok) providerExecutionStore = candidate;
+  } catch (error) {
+    providerExecutionSchema = { ok: false, reason: "schema_probe_failed" };
+    console.warn("AX_PROVIDER_EXECUTION_SCHEMA_PROBE_FAILED", String(error?.message || error).slice(0, 160));
+  }
+}
+const providerReadiness = async () => {
+  const policy = resolveProviderExecutionPolicy({
+    env: process.env,
+    executionSchemaReady: providerExecutionSchema.ok === true
+  });
+  let counts = null;
+  if (providerExecutionStore) {
+    try { counts = await providerExecutionStore.counts(); }
+    catch { counts = null; }
+  }
+  return {
+    environment: policy.environment,
+    policy: {
+      requested: policy.requested,
+      prerequisitesSatisfied: policy.enabled,
+      blockers: policy.blockers
+    },
+    execution: {
+      enabled: false,
+      submissionsAllowed: false,
+      reason: "provider_dispatch_not_registered",
+      note: "The provider gateway is not wired to a verified independent artifact backend."
+    },
+    durableStore: {
+      configured: providerExecutionStore !== null,
+      schemaReady: providerExecutionSchema.ok === true,
+      migration: providerExecutionSchema.migration || "0031_ax_provider_executions",
+      counts
+    },
+    providers: { registered: 0, available: 0, status: "not_registered" },
+    verification: { configured: false, status: "blocked", reason: "independent_artifact_verifier_unavailable" },
+    scheduler: { enabled: false, tickRequested: false }
+  };
+};
+
 registerAxGateway(app, {
   enabled: gatewayEnabled(),
   repository: gatewayRepository,
@@ -364,6 +421,7 @@ registerAxGateway(app, {
   browser: axBrowser,
   cockpit: cockpitRepository ? { repository: cockpitRepository, consults: consultService, sessions: workSessions, supervisor } : null,
   pipeline: pipelineService,
+  providerStatus: providerReadiness,
   log: console
 });
 const deviceCommandBridge = registerDeviceCommandBridge(app, {
