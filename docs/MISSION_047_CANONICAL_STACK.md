@@ -11,12 +11,17 @@ re-implementation of its prerequisite.
 ```
 staging/integration
   └── mission/041-autonomy-breakthrough        (#190)  authoritative autonomy status model
-        └── mission/042-execution-loop-closure (#191)  lifecycle durability + durable escalation
+        └── mission/042-execution-loop-closure  (c912c821)  lifecycle durability + durable escalation
               └── mission/044-operations-runtime-integration (#192)  work-order runtime integration
                     └── mission/045-authoritative-advance-loop (#193)  one advancement authority
                           └── mission/046-durable-mission-artifacts (#194)  D1 artifacts + verification
-                                └── mission/047-canonical-staging-stack (#196)  integration corrections
+                                └── mission/047-canonical-staging-stack (#199)  integration corrections
 ```
+
+PR #191 (`mission/042-execution-loop-closure`) was closed by the owner after its commits had been
+merged into #192, so Mission 042 has no separate open PR; its commits remain ancestors of the whole
+stack and its files appear once in #192's diff. PR #195 (the second Mission 045 implementation) was
+closed by the owner after its unique work was transplanted into #193.
 
 Repair performed by this mission:
 
