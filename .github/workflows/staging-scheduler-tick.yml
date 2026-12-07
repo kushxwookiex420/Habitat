@@ -180,6 +180,28 @@ jobs:
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
 
+      - name: Diagnose workforce assignments and the failed mission (read only)
+        if: inputs.confirm == 'status'
+        env:
+          HABITAT_BASE_URL: ${{ vars.HABITAT_BASE_URL }}
+          HABITAT_AX_COMMAND_TOKEN: ${{ secrets.HABITAT_AX_COMMAND_TOKEN }}
+          CF_ACCOUNT: ${{ vars.CLOUDFLARE_ACCOUNT_ID }}
+          CF_TOKEN: ${{ secrets.HABITAT_D1_API_TOKEN }}
+          STAGING_DB: ${{ vars.HABITAT_STAGING_D1_DATABASE_ID }}
+        run: |
+          set -euo pipefail
+          base="${HABITAT_BASE_URL%/}"
+          db="$(printf '%s' "${STAGING_DB}" | tr -d '[:space:]')"
+          sqlq="SELECT id, task_id, agent_id, state, attempts, assigned_at, updated_at FROM habitat_ax_worker_assignments ORDER BY assigned_at"
+          payload="$(jq -n --arg s "${sqlq}" '{sql:$s}')"
+          out="$(curl -sS --max-time 60 -X POST "https://api.cloudflare.com/client/v4/accounts/${CF_ACCOUNT}/d1/database/${db}/query" -H "Authorization: Bearer ${CF_TOKEN}" -H "Content-Type: application/json" --data "${payload}")"
+          echo "assignments:"; printf '%s' "${out}" | jq -c '.result[0].results // []'
+          for mission in msn_005a7c9114480fcae63c0c50 msn_3361727f7f532594e7e4df82; do
+            code="$(curl -sS --max-time 60 -o /tmp/m.json -w '%{http_code}' "${base}/ax/missions/${mission}" -H "Authorization: Bearer ${HABITAT_AX_COMMAND_TOKEN}")"
+            echo "mission ${mission} http ${code}"
+            jq -c '{status:.mission.status,tasks:[.mission.tasks[]? | {id,status,agentId,assignmentId,verifierAgentId,attempts,error}],events:[.events[]? | {seq,type}]}' /tmp/m.json || cat /tmp/m.json
+          done
+
       - name: Refuse a tick until the caller asked for one
         env:
           INPUT_CONFIRM: ${{ inputs.confirm || '' }}
