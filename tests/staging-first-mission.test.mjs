@@ -105,6 +105,12 @@ test("missing verifier recomputation or evidence is degraded", () => {
   assert.equal(classifyMission({ mission: noEvidence, events: eventsFor(noEvidence) }).code, "task_evidence_missing");
 });
 
+test("required mission lifecycle anchors cannot be omitted", () => {
+  const mission = completedMission();
+  const events = eventsFor(mission).filter((event) => event.type !== "mission.run");
+  assert.equal(classifyMission({ mission, events }).code, "event_anchor_missing");
+});
+
 test("assignment and verification event identities must match durable task identity", () => {
   const mission = completedMission();
   const mismatchedAssignment = eventsFor(mission);
