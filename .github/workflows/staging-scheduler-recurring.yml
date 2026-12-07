@@ -40,6 +40,8 @@ jobs:
         shell: bash
         env:
           EVENT_NAME: ${{ github.event_name }}
+          EVENT_ACTOR: ${{ github.actor }}
+          REPOSITORY_OWNER: ${{ github.repository_owner }}
           CONFIRM: ${{ inputs.confirm || '' }}
           SCHEDULER_ENABLED: ${{ vars.HABITAT_STAGING_SCHEDULER_ENABLED }}
         run: |
@@ -47,6 +49,11 @@ jobs:
           if [[ "$EVENT_NAME" == "schedule" && "$SCHEDULER_ENABLED" != "true" ]]; then
             echo "execute=false" >> "$GITHUB_OUTPUT"
             echo "Recurring staging scheduler is disabled. Set repository variable HABITAT_STAGING_SCHEDULER_ENABLED=true only after the owner approves recurring execution." >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          if [[ "$EVENT_NAME" == "workflow_dispatch" && "${EVENT_ACTOR,,}" != "${REPOSITORY_OWNER,,}" ]]; then
+            echo "execute=false" >> "$GITHUB_OUTPUT"
+            echo "Manual scheduler dispatch is restricted to the repository owner; nothing was sent." >> "$GITHUB_STEP_SUMMARY"
             exit 0
           fi
           if [[ "$EVENT_NAME" == "workflow_dispatch" && "${CONFIRM:-}" != "tick" ]]; then
