@@ -67,8 +67,18 @@ jobs:
 
           health_json=false
           status_json=false
-          jq -e 'type == "object"' /tmp/health.json >/dev/null 2>&1 && health_json=true
-          jq -e 'type == "object"' /tmp/status.json >/dev/null 2>&1 && status_json=true
+          if jq -e 'type == "object"' /tmp/health.json >/dev/null 2>&1; then
+            health_json=true
+          else
+            printf '{}' > /tmp/health.safe.json
+          fi
+          if jq -e 'type == "object"' /tmp/status.json >/dev/null 2>&1; then
+            status_json=true
+            cp /tmp/status.json /tmp/status.safe.json
+          else
+            printf '{}' > /tmp/status.safe.json
+          fi
+          if [[ "$health_json" == true ]]; then cp /tmp/health.json /tmp/health.safe.json; fi
 
           # Extract only the booleans and state words the status contract defines. A body can carry
           # device identifiers or queue details the watcher has no reason to publish.
@@ -77,8 +87,8 @@ jobs:
             --argjson statusHttp "$status_num" \
             --argjson healthJson "$health_json" \
             --argjson statusJson "$status_json" \
-            --slurpfile health /tmp/health.json \
-            --slurpfile status /tmp/status.json \
+            --slurpfile health /tmp/health.safe.json \
+            --slurpfile status /tmp/status.safe.json \
             'def safe(f): (try f catch null);
              {
                at: (now | todate),
