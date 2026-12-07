@@ -41,12 +41,17 @@ jobs:
         shell: bash
         env:
           CONFIRM: ${{ inputs.confirm }}
+          ACTOR: ${{ github.actor }}
+          OWNER: ${{ github.repository_owner }}
           TARGET: ${{ vars.HABITAT_STAGING_D1_DATABASE_ID }}
           PRODUCTION: ${{ vars.HABITAT_D1_DATABASE_ID }}
           ACCOUNT: ${{ vars.CLOUDFLARE_ACCOUNT_ID }}
           TOKEN: ${{ secrets.HABITAT_D1_API_TOKEN }}
         run: |
           set -euo pipefail
+          if [[ "${ACTOR,,}" != "${OWNER,,}" ]]; then
+            echo "::error::only the repository owner may dispatch this migration"; exit 1
+          fi
           if [[ "${CONFIRM:-}" != "apply-0032-staging" ]]; then
             echo "execute=false" >> "$GITHUB_OUTPUT"
             echo "Confirmation phrase did not match; no database access occurred." >> "$GITHUB_STEP_SUMMARY"
