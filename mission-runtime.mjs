@@ -5,6 +5,11 @@ import { createMissionRepository } from "./d1-mission-repository.mjs";
 import { createMissionEngine } from "./ax-mission-engine.mjs";
 import { createWorkerExecutors, EXECUTOR_ADAPTERS, WORKER_ADAPTER_KINDS, WORKER_SPECS } from "./worker-executors.mjs";
 import { createMissionExecutors, createMissionPipeline } from "./mission-pipeline.mjs";
+import { createWorkOrderStore, WORK_ORDER_MIGRATION } from "./ax-work-order.mjs";
+import { createOperationsCoordinator, createWorkOrderSupervisor } from "./ax-operations.mjs";
+import { createD1ArtifactBackend } from "./d1-artifact-store.mjs";
+import { createArtifactStore } from "./ax-artifact-store.mjs";
+import { createDurableArtifactVerifier } from "./ax-durable-artifact-verifier.mjs";
 
 /**
  * The mission service: the pipeline from `mission-pipeline.mjs` bound to the durable mission store and the
@@ -70,10 +75,40 @@ export async function createMissionService({
   } catch (error) {
     artifactsError = String(error?.message || error).slice(0, 160);
   }
+  // Durable mission artifacts are optional until migration 0032 is explicitly applied.
+  // Startup only inspects the schema; it never runs DDL. If unavailable, the worker remains
+  // on the existing local artifact path and status reports that it is not D1-durable.
+  let artifactBackend = null;
+  let artifactStore = null;
+  let artifactVerifier = null;
+  let artifactSchema = { ok: false, migration: "0032_ax_artifacts", missing: ["schema_not_checked"] };
+  try {
+    const activeDatabaseId = String(env.HABITAT_D1_DATABASE_ID || "").trim();
+    const productionDatabaseId = String(env.HABITAT_PRODUCTION_D1_DATABASE_ID || env.HABITAT_D1_PRODUCTION_DATABASE_ID || "").trim();
+    if (activeDatabaseId && productionDatabaseId && activeDatabaseId.toLowerCase() === productionDatabaseId.toLowerCase()) {
+      throw new Error("production_database_target_refused");
+    }
+    artifactBackend = createD1ArtifactBackend({ query, now });
+    artifactSchema = await artifactBackend.verifySchema();
+    if (artifactSchema.ok) {
+      artifactStore = createArtifactStore({ backend: artifactBackend });
+      artifactVerifier = createDurableArtifactVerifier({ store: artifactStore, backend: artifactBackend, now });
+    }
+  } catch (error) {
+    artifactSchema = {
+      ok: false,
+      migration: "0032_ax_artifacts",
+      missing: [...(artifactSchema.missing || [])],
+      error: String(error?.message || error).replace(/\s+/g, " ").slice(0, 160)
+    };
+  }
+
   const kit = createWorkerExecutors({
     rootDir,
     artifactsDir: directory,
     allowExternalArtifacts: true,
+    artifactStore,
+    artifactVerifier,
     health: health || (async () => ({ status: "ready", checks: { storage: true } })),
     log
   });
@@ -113,6 +148,28 @@ export async function createMissionService({
     log
   });
 
+  // Work orders are an optional, separately-migrated external execution lane. The mission
+  // service must remain available when 0023 is absent, but it must report the blocker honestly.
+  // Startup only inspects the schema; migrations are always an operator action.
+  const orders = createWorkOrderStore({ query, now, log });
+  let workOrderSchema = { ok: false, missing: [], migration: WORK_ORDER_MIGRATION };
+  let operations = null;
+  let workOrderSupervisor = null;
+  try {
+    workOrderSchema = await orders.verifySchema();
+    if (workOrderSchema.ok) {
+      operations = createOperationsCoordinator({ missions, orders, now });
+      workOrderSupervisor = createWorkOrderSupervisor({ orders, now });
+    }
+  } catch (error) {
+    workOrderSchema = {
+      ok: false,
+      missing: ["schema_inspection_failed"],
+      migration: WORK_ORDER_MIGRATION,
+      error: String(error?.message || error).replace(/\\s+/g, " ").slice(0, 160)
+    };
+  }
+
   const escalations = [];
   const pipeline = createMissionPipeline({
     missions,
@@ -128,13 +185,59 @@ export async function createMissionService({
     log
   });
 
+  const thisWorkOrderReadiness = () => ({
+    ready: Boolean(operations && workOrderSupervisor),
+    queryBacked: true,
+      durability: "depends_on_query_backend",
+    migration: workOrderSchema.migration,
+    missing: [...(workOrderSchema.missing || [])],
+    error: workOrderSchema.error || null,
+    appliedByRuntime: false
+  });
+
   return Object.freeze({
     // Expose the exact durable engine/store used by this service so the legacy HTTP mission surface
     // can project the same runtime instead of constructing a second, unconfigured engine.
     engine: missions,
     store,
+    artifactStore,
+    artifactVerifier,
+    artifactStorage: () => ({
+      ready: Boolean(artifactStore && artifactVerifier),
+      backend: artifactStore?.backend?.name || "local-filesystem-fallback",
+      durable: artifactStore?.backend?.durable === true,
+      migration: artifactSchema.migration || "0032_ax_artifacts",
+      schema: { ok: artifactSchema.ok === true, missing: [...(artifactSchema.missing || [])], error: artifactSchema.error || null },
+      appliedByRuntime: false
+    }),
     workforce,
     leases,
+    // One coordinator over this exact mission engine and D1-backed work-order store.
+    operations,
+    workOrderReadiness: () => ({
+      ready: Boolean(operations && workOrderSupervisor),
+      queryBacked: true,
+      durability: "depends_on_query_backend",
+      migration: workOrderSchema.migration,
+      missing: [...(workOrderSchema.missing || [])],
+      error: workOrderSchema.error || null,
+      appliedByRuntime: false
+    }),
+    operationsStatus: async () => operations
+      ? { ok: true, ...(await operations.status()), storage: { adapter: "query", queryBacked: true, durability: "depends_on_query_backend" } }
+      : { ok: false, code: "work_order_schema_unavailable", ...thisWorkOrderReadiness() },
+    intakeOperations: (spec, options) => operations
+      ? operations.intake(spec, options)
+      : Promise.resolve({ ok: false, code: "work_order_schema_unavailable", migration: workOrderSchema.migration, missing: workOrderSchema.missing || [] }),
+    applyWorkOrderVerification: (input) => operations
+      ? operations.applyVerification(input)
+      : Promise.resolve({ ok: false, code: "work_order_schema_unavailable", migration: workOrderSchema.migration, missing: workOrderSchema.missing || [] }),
+    scanWorkOrders: () => workOrderSupervisor
+      ? workOrderSupervisor.scan()
+      : Promise.resolve({ ok: false, code: "work_order_schema_unavailable", migration: workOrderSchema.migration, missing: workOrderSchema.missing || [] }),
+    recoverWorkOrder: (input) => workOrderSupervisor
+      ? workOrderSupervisor.recover(input)
+      : Promise.resolve({ ok: false, code: "work_order_schema_unavailable", migration: workOrderSchema.migration, missing: workOrderSchema.missing || [] }),
     submit: (spec) => pipeline.submit(spec),
     run: (missionId, options) => pipeline.run(missionId, options),
     approve: (spec) => missions.approve(spec),
@@ -158,10 +261,22 @@ export async function createMissionService({
       artifactsError,
       // Persistent means: the operator named a durable location AND it is writable now. A temporary
       // directory is reported as not persistent, because on Render it is lost on every deploy.
-      artifactsPersistent: artifactsConfigured && artifactsWritable,
-      artifactsNote: artifactsConfigured && artifactsWritable
-        ? "Artifacts are stored in the configured directory; durability depends on that path being a mounted disk or shared volume."
-        : "Artifacts are NOT durable: set HABITAT_MISSION_ARTIFACTS_DIR to a mounted persistent disk, or they are lost on redeploy.",
+      artifactsPersistent: artifactStore?.backend?.durable === true || (artifactsConfigured && artifactsWritable),
+      artifactStorage: {
+        ready: Boolean(artifactStore && artifactVerifier),
+        backend: artifactStore?.backend?.name || "local-filesystem-fallback",
+        durable: artifactStore?.backend?.durable === true,
+        migration: artifactSchema.migration || "0032_ax_artifacts",
+        schemaReady: artifactSchema.ok === true,
+        missing: [...(artifactSchema.missing || [])],
+        error: artifactSchema.error || null,
+        appliedByRuntime: false
+      },
+      artifactsNote: artifactStore?.backend?.durable === true
+        ? "Mission content artifacts use the D1 content-addressed store and are independently verified from backend reads."
+        : artifactsConfigured && artifactsWritable
+          ? "Artifacts use the configured directory; durability depends on that path being a mounted disk or shared volume."
+          : "Artifacts are NOT durable: set HABITAT_MISSION_ARTIFACTS_DIR to a mounted persistent disk or apply migration 0032 for D1-backed content artifacts.",
       rootDir
     })
   });

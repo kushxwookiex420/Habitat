@@ -31,6 +31,10 @@ jobs:
         run: npm test
       - name: Check application and pipeline scripts
         run: npm run check
+      - name: Check database migrations
+        run: npm run migrations:check
+      - name: Check the OpenAPI contract
+        run: npm run openapi:check
       - name: Generate DropPilot product decision report
         run: node scripts/rank-droppilot-products.mjs --out dist/droppilot-ranked-products.json
       - name: Publish review report as workflow artifact
