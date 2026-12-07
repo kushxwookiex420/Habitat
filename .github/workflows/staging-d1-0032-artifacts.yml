@@ -1,8 +1,7 @@
 name: Staging D1 migration 0032 only (owner dispatch)
 
 # Applies exactly migrations/0032_ax_artifacts.sql to the non-production staging database.
-# Accepts either manual dispatch with the confirmation phrase or a one-file staging request commit
-# containing that exact phrase. Push requests are path-filtered and branch-pinned; no schedule.
+# Manual workflow_dispatch only. No push, schedule, or request-file activation path exists.
 # The target must be a D1 UUID, must differ from the production id and, when
 # HABITAT_STAGING_D1_EXPECTED_ID is set, must equal it. The token is only read from secrets; no
 # identifier or credential is echoed.
@@ -11,10 +10,6 @@ name: Staging D1 migration 0032 only (owner dispatch)
 # them back, and removes them again. That proves persistence and the real shape against staging D1
 # without touching any other table.
 on:
-  push:
-    branches: [staging/integration]
-    paths:
-      - '.github/staging-d1-0032.request'
   workflow_dispatch:
     inputs:
       confirm:
@@ -46,7 +41,6 @@ jobs:
         shell: bash
         env:
           CONFIRM: ${{ inputs.confirm }}
-          EVENT_NAME: ${{ github.event_name }}
           TARGET: ${{ vars.HABITAT_STAGING_D1_DATABASE_ID }}
           PRODUCTION: ${{ vars.HABITAT_D1_DATABASE_ID }}
           EXPECTED: ${{ vars.HABITAT_STAGING_D1_EXPECTED_ID }}
@@ -54,10 +48,6 @@ jobs:
           TOKEN: ${{ secrets.HABITAT_D1_API_TOKEN }}
         run: |
           set -euo pipefail
-          if [[ "${EVENT_NAME:-}" == "push" ]]; then
-            [[ -f .github/staging-d1-0032.request ]] || { echo "::error::staging request file missing"; exit 1; }
-            CONFIRM="$(cat .github/staging-d1-0032.request)"
-          fi
           if [[ "${CONFIRM:-}" != "apply-0032-staging" ]]; then
             echo "execute=false" >> "$GITHUB_OUTPUT"
             echo "Confirmation phrase did not match; no database access occurred." >> "$GITHUB_STEP_SUMMARY"
@@ -72,9 +62,8 @@ jobs:
           [[ "$target" =~ $uuid_re ]] || { echo "::error::staging D1 id missing or malformed"; exit 1; }
           [[ "$production" =~ $uuid_re ]] || { echo "::error::production D1 id missing or malformed; cannot prove isolation"; exit 1; }
           [[ "${target,,}" != "${production,,}" ]] || { echo "::error::staging target equals production; refusing"; exit 1; }
-          if [[ -n "$expected" ]]; then
-            [[ "${target,,}" == "${expected,,}" ]] || { echo "::error::staging target does not match the known non-production id; refusing"; exit 1; }
-          fi
+          [[ "$expected" =~ $uuid_re ]] || { echo "::error::expected staging D1 id missing or malformed; refusing"; exit 1; }
+          [[ "${target,,}" == "${expected,,}" ]] || { echo "::error::staging target does not match the known non-production id; refusing"; exit 1; }
           [[ "$account" =~ $account_re ]] || { echo "::error::Cloudflare account id missing or malformed"; exit 1; }
           [[ -n "${TOKEN:-}" ]] || { echo "::error::D1 API token is missing"; exit 1; }
           echo "execute=true" >> "$GITHUB_OUTPUT"
