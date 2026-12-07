@@ -1,0 +1,266 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+
+import {
+  AUTONOMY_LOOP,
+  AUTONOMY_STATES,
+  AUTONOMY_SUBSYSTEMS,
+  REQUIRED_FOR_AUTONOMY,
+  artifactObservationsFromProviderStatus,
+  autonomyFromSystemStatus,
+  evaluateAutonomyStatus,
+  evaluateSubsystem,
+  observationsFromSystemStatus
+} from "../ax-autonomy-status.mjs";
+
+const NOW = "2026-12-07T12:00:00.000Z";
+const VERIFICATION = Object.freeze({ verifierId: "verifier.independent", evidenceDigest: "sha256:abc123", verifiedAt: NOW });
+
+function healthy(extra = {}) {
+  return { configured: true, mounted: true, running: true, healthy: true, evidence: { observed: true }, ...extra };
+}
+
+function verified(extra = {}) {
+  return { ...healthy(), verified: true, verification: VERIFICATION, ...extra };
+}
+
+function allRequired(factsFor) {
+  const observations = {};
+  for (const id of REQUIRED_FOR_AUTONOMY) observations[id] = factsFor(id);
+  return observations;
+}
+
+test("the required lifecycle vocabulary and subsystem inventory are fixed", () => {
+  assert.deepEqual([...AUTONOMY_STATES].slice(0, 10), [
+    "CONFIGURED", "MOUNTED", "RUNNING", "HEALTHY", "DEGRADED", "BLOCKED", "STALE", "RECOVERING", "FAILED", "VERIFIED"
+  ]);
+  assert.ok(AUTONOMY_STATES.includes("UNKNOWN"));
+  assert.ok(Object.isFrozen(AUTONOMY_STATES));
+  assert.ok(Object.isFrozen(AUTONOMY_SUBSYSTEMS));
+  assert.deepEqual([...AUTONOMY_SUBSYSTEMS], [
+    "api", "database", "artifact_store", "artifact_verifier", "scheduler", "nexus_worker",
+    "task_queue", "mission_runtime", "workforce", "provider_gateway", "recovery", "device_bridge", "cockpit"
+  ]);
+  assert.equal(AUTONOMY_LOOP.length, 13);
+});
+
+test("missing observations are UNKNOWN and never operational", () => {
+  const result = evaluateAutonomyStatus({ now: NOW });
+  assert.equal(result.overall, "UNKNOWN");
+  assert.equal(result.operational, false);
+  assert.equal(result.verified, false);
+  assert.equal(result.subsystems.length, AUTONOMY_SUBSYSTEMS.length);
+  for (const subsystem of result.subsystems) {
+    assert.equal(subsystem.state, "UNKNOWN", subsystem.id);
+    assert.equal(subsystem.operational, false, subsystem.id);
+    assert.equal(subsystem.reason, "not_observed", subsystem.id);
+  }
+  assert.equal(result.loop.operational, false);
+  assert.equal(result.loop.completed, 0);
+});
+
+test("configured, mounted and running are reported as stages, never as operational", () => {
+  const configured = evaluateSubsystem("scheduler", { configured: true });
+  assert.equal(configured.state, "CONFIGURED");
+  assert.equal(configured.operational, false);
+
+  const mounted = evaluateSubsystem("scheduler", { configured: true, mounted: true });
+  assert.equal(mounted.state, "MOUNTED");
+  assert.equal(mounted.operational, false);
+
+  const running = evaluateSubsystem("scheduler", { configured: true, mounted: true, running: true, evidence: { pid: 1 } });
+  assert.equal(running.state, "RUNNING");
+  assert.equal(running.operational, false);
+
+  const result = evaluateAutonomyStatus({ observations: allRequired(() => ({ configured: true })), now: NOW });
+  assert.equal(result.overall, "CONFIGURED");
+  assert.equal(result.operational, false);
+});
+
+test("a healthy claim without observable evidence is blocked", () => {
+  const result = evaluateSubsystem("database", { configured: true, mounted: true, healthy: true });
+  assert.equal(result.state, "BLOCKED");
+  assert.equal(result.reason, "evidence_missing");
+  assert.equal(result.operational, false);
+});
+
+test("a verified claim needs both an independent verifier and an evidence digest", () => {
+  const missingVerification = evaluateSubsystem("artifact_verifier", {
+    configured: true, mounted: true, verified: true, evidence: { checks: 3 }
+  });
+  assert.equal(missingVerification.state, "BLOCKED");
+  assert.equal(missingVerification.reason, "verification_evidence_missing");
+
+  const partialVerification = evaluateSubsystem("artifact_verifier", {
+    configured: true, mounted: true, verified: true, evidence: { checks: 3 },
+    verification: { verifierId: "verifier.independent" }
+  });
+  assert.equal(partialVerification.state, "BLOCKED");
+  assert.equal(partialVerification.reason, "verification_evidence_missing");
+
+  const missingEvidence = evaluateSubsystem("artifact_verifier", {
+    configured: true, mounted: true, verified: true, verification: VERIFICATION
+  });
+  assert.equal(missingEvidence.state, "BLOCKED");
+  assert.equal(missingEvidence.reason, "evidence_missing");
+
+  const verified = evaluateSubsystem("artifact_verifier", {
+    configured: true, mounted: true, verified: true, evidence: { checks: 3 }, verification: VERIFICATION
+  });
+  assert.equal(verified.state, "VERIFIED");
+  assert.equal(verified.operational, true);
+  assert.deepEqual(verified.verification, VERIFICATION);
+});
+
+test("only a fully healthy or verified core is operational", () => {
+  const healthyCore = evaluateAutonomyStatus({ observations: allRequired(() => healthy()), now: NOW });
+  assert.equal(healthyCore.overall, "HEALTHY");
+  assert.equal(healthyCore.operational, true);
+  assert.equal(healthyCore.verified, false);
+
+  const verifiedCore = evaluateAutonomyStatus({ observations: allRequired(() => verified()), now: NOW });
+  assert.equal(verifiedCore.overall, "VERIFIED");
+  assert.equal(verifiedCore.operational, true);
+  assert.equal(verifiedCore.verified, true);
+
+  const oneUnknown = allRequired(() => verified());
+  delete oneUnknown.recovery;
+  const partial = evaluateAutonomyStatus({ observations: oneUnknown, now: NOW });
+  assert.equal(partial.overall, "UNKNOWN");
+  assert.equal(partial.operational, false);
+});
+
+test("worst state wins and blocked/failed states stay visible", () => {
+  const failed = allRequired(() => healthy());
+  failed.database = { configured: true, failed: true, reason: "d1_unreachable", evidence: { status: 503 } };
+  failed.recovery = { configured: true, blocked: true, reason: "owner_approval_required", evidence: { approvalId: "ap_1" } };
+  const result = evaluateAutonomyStatus({ observations: failed, now: NOW });
+  assert.equal(result.overall, "FAILED");
+  assert.deepEqual(result.blockers.find(item => item.id === "database"), { id: "database", state: "FAILED", reason: "d1_unreachable" });
+  assert.ok(result.blockers.find(item => item.id === "recovery"));
+});
+
+test("stale and recovering are distinct from degraded and healthy", () => {
+  assert.equal(evaluateSubsystem("scheduler", { configured: true, mounted: true, stale: true, evidence: { ageMs: 900000 } }).state, "STALE");
+  assert.equal(evaluateSubsystem("recovery", { configured: true, mounted: true, recovering: true, evidence: { runId: "run_1" } }).state, "RECOVERING");
+  assert.equal(evaluateSubsystem("workforce", { configured: true, mounted: true, degraded: true, evidence: { error: "lease" } }).state, "DEGRADED");
+});
+
+test("owner action is explicit and never inferred from a failed request alone", () => {
+  const result = evaluateAutonomyStatus({
+    observations: {
+      ...allRequired(() => healthy()),
+      device_bridge: { configured: true, blocked: true, requiresOwner: true, reason: "device_pairing_required", evidence: { paired: 0 } }
+    },
+    now: NOW
+  });
+  assert.equal(result.ownerActionRequired, true);
+  assert.equal(result.subsystems.find(item => item.id === "device_bridge").state, "BLOCKED");
+});
+
+test("the loop is operational only when every step has evidence", () => {
+  const steps = {};
+  for (const id of AUTONOMY_LOOP) steps[id] = verified();
+  const result = evaluateAutonomyStatus({ observations: allRequired(() => healthy()), loop: steps, now: NOW });
+  assert.equal(result.loop.total, 13);
+  assert.equal(result.loop.completed, 13);
+  assert.equal(result.loop.operational, true);
+  assert.equal(result.loop.verified, true);
+
+  delete steps.notify_owner;
+  const missing = evaluateAutonomyStatus({ observations: allRequired(() => healthy()), loop: steps, now: NOW });
+  assert.equal(missing.loop.operational, false);
+  assert.equal(missing.loop.steps.find(item => item.id === "notify_owner").state, "UNKNOWN");
+});
+
+test("system status translation does not promote configuration or mounting", () => {
+  const status = {
+    ok: true,
+    generatedAt: NOW,
+    commit: "abc123",
+    components: {
+      storage: { state: "ready", durable: true, taskRepositoryReady: true, adapter: "cloudflare-d1" },
+      scheduler: { state: "disabled", enabled: false, configured: true },
+      workers: { execution: { configured: true, started: false, canExecute: false } },
+      tasks: { total: 0, queued: 0, claimed: 0, running: 0, completed: 0, failed: 0, blocked: 0 },
+      missions: { state: "disabled", enabled: false, configured: false, initialized: false, running: false, counts: { total: 0, byStatus: {} } },
+      workforce: { state: "disabled", enabled: false, configured: false, initialized: false, running: false, verified: false },
+      recovery: { state: "not_mounted", mountedCount: 0, observedCount: 0 },
+      providerGateway: { stage: "disabled", durable: "initialized", executionEnabled: false }
+    }
+  };
+  const observations = observationsFromSystemStatus(status);
+  const model = autonomyFromSystemStatus(status, {}, NOW);
+  assert.equal(observations.scheduler.running, false);
+  assert.notEqual(observations.scheduler.healthy, true);
+  assert.equal(observations.nexus_worker.running, false);
+  assert.notEqual(observations.nexus_worker.healthy, true);
+  assert.equal(observations.provider_gateway.running, false);
+  assert.equal(model.operational, false);
+  assert.equal(model.subsystems.find(item => item.id === "scheduler").state, "MOUNTED");
+  assert.equal(model.subsystems.find(item => item.id === "provider_gateway").state, "MOUNTED");
+  assert.equal(model.subsystems.find(item => item.id === "artifact_store").state, "UNKNOWN");
+});
+
+test("a fully observed system can be operational without claiming verified artifacts", () => {
+  const status = {
+    ok: true,
+    generatedAt: NOW,
+    commit: "abc123",
+    components: {
+      storage: { state: "ready", durable: true, taskRepositoryReady: true, adapter: "cloudflare-d1" },
+      scheduler: { state: "healthy", enabled: true, configured: true, lastRunAt: NOW, missedTicks: 0, fresh: true },
+      workers: { execution: { configured: true, started: true, canExecute: true, heartbeat: { verified: true, lastHeartbeatAgeSeconds: 2 } } },
+      tasks: { total: 1, queued: 0, completed: 1, failed: 0 },
+      missions: { state: "ready", enabled: true, configured: true, initialized: true, running: false, counts: { total: 1, byStatus: { completed: 1 } } },
+      workforce: { state: "ready", enabled: true, configured: true, initialized: true, running: true, verified: true },
+      recovery: { state: "observed", mountedCount: 2, observedCount: 2, lastSuccessfulRunAt: NOW, lastResult: "ok" },
+      providerGateway: { stage: "disabled", durable: "initialized", executionEnabled: false },
+      device: { state: "online", paired: 1, lastSeenAt: NOW }
+    }
+  };
+  const model = autonomyFromSystemStatus(status, {
+    queue: { ok: true, stale: false, stalled: 0 },
+    artifactStore: { configured: true, mounted: true, verified: true, evidence: { rows: 1 }, verification: VERIFICATION },
+    artifactVerifier: { configured: true, mounted: true, verified: true, evidence: { checks: 4 }, verification: VERIFICATION },
+    cockpit: { configured: true, mounted: true, healthy: true, evidence: { rendered: true } }
+  }, NOW);
+  assert.equal(model.overall, "HEALTHY");
+  assert.equal(model.operational, true);
+  assert.equal(model.verified, false);
+  assert.equal(model.subsystems.find(item => item.id === "artifact_store").state, "VERIFIED");
+  assert.equal(model.subsystems.find(item => item.id === "provider_gateway").state, "MOUNTED");
+  assert.equal(model.subsystems.find(item => item.id === "device_bridge").state, "HEALTHY");
+  assert.equal(model.ownerActionRequired, false);
+});
+
+test("artifact observations distinguish a missing schema from a ready store", () => {
+  const missing = artifactObservationsFromProviderStatus({
+    artifacts: { durable: "unavailable", schema: { verified: false, missing: ["habitat_ax_artifact_objects"] } },
+    verifier: { ready: false }
+  });
+  assert.equal(missing.artifactStore.configured, false);
+  assert.equal(missing.artifactStore.reason, "artifact_schema_missing");
+  assert.equal(missing.artifactVerifier.configured, false);
+  assert.equal(evaluateSubsystem("artifact_store", missing.artifactStore).state, "UNKNOWN");
+
+  const ready = artifactObservationsFromProviderStatus({
+    artifacts: { durable: "initialized", schema: { verified: true, migration: "0032_ax_artifacts" }, counts: { objects: 2 } },
+    verifier: { ready: true, mode: "durable-artifacts", verifierId: "verifier:durable" }
+  });
+  assert.equal(evaluateSubsystem("artifact_store", ready.artifactStore).state, "HEALTHY");
+  assert.equal(evaluateSubsystem("artifact_verifier", ready.artifactVerifier).state, "HEALTHY");
+  assert.equal(JSON.stringify(ready).includes("token"), false);
+});
+
+test("the status payload never copies credentials", () => {
+  const status = {
+    ok: true,
+    generatedAt: NOW,
+    components: { storage: { state: "ready", durable: true, taskRepositoryReady: true }, token: "super-secret-token" },
+    token: "super-secret-token"
+  };
+  const model = autonomyFromSystemStatus(status, {}, NOW);
+  assert.equal(JSON.stringify(model).includes("super-secret-token"), false);
+  assert.equal(JSON.stringify(model).includes("Bearer"), false);
+});

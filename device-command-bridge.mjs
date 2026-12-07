@@ -41,6 +41,7 @@ import { createExecutionControls } from "./ax-execution-controls.mjs";
 import { createQueryControlRepository } from "./ax-control-repository.mjs";
 import { createBoundedScheduler, createQuerySchedulerStore } from "./ax-bounded-scheduler.mjs";
 import { buildCockpitPayload } from "./ax-cockpit.mjs";
+import { artifactObservationsFromProviderStatus, autonomyFromSystemStatus } from "./ax-autonomy-status.mjs";
 import { detectExceptions } from "./ax-exceptions.mjs";
 import { buildReadiness } from "./ax-readiness.mjs";
 import { createAcceptanceMode } from "./ax-acceptance-mode.mjs";
@@ -440,8 +441,14 @@ export function registerDeviceCommandBridge(app, {
     // Recovery comes from the tick ledger, the same record /system/status reads.
     const run = await latestTickRun();
     status.components.recovery = tickRunStore ? { ok: Boolean(run), latestRun: run || null } : null;
+    const autonomy = autonomyFromSystemStatus(status, {
+      queue,
+      ...artifactObservationsFromProviderStatus(providerRuntime ? providerRuntime.status() : {}),
+      cockpit: { configured: true, mounted: true, healthy: true, evidence: { route: "/ax/command/cockpit" } }
+    });
     return buildCockpitPayload({
       status,
+      autonomy,
       controls: snapshot,
       scheduler: boundedScheduler ? await boundedScheduler.status().catch(() => null) : null,
       queue,

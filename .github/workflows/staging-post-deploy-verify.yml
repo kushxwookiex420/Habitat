@@ -88,6 +88,26 @@ jobs:
             }'
           } >> "$GITHUB_STEP_SUMMARY"
 
+      - name: Autonomy status model (read only)
+        env:
+          HABITAT_BASE_URL: ${{ vars.HABITAT_BASE_URL }}
+        run: |
+          set -euo pipefail
+          base="${HABITAT_BASE_URL%/}"
+          body="$(curl -sS --max-time 180 "${base}/system/autonomy")"
+          printf '%s\n' "${body}" | jq -e '
+            .ok == true and
+            (.subsystems | length) == 13 and
+            (.loop.steps | length) == 13 and
+            (.overall != null) and
+            (.operational == false or .operational == true)
+          ' > /dev/null
+          printf '%s\n' "${body}" | jq '{
+            ok, overall, operational, verified, ownerActionRequired,
+            blockers: [.blockers[] | select(.state != "HEALTHY" and .state != "VERIFIED")],
+            core: [.subsystems[] | select(.id == "database" or .id == "artifact_store" or .id == "scheduler" or .id == "nexus_worker" or .id == "mission_runtime" or .id == "recovery") | {id, state, reason}]
+          }' >> "$GITHUB_STEP_SUMMARY"
+
       - name: Boundary refusals (no credential, must not change data)
         env:
           HABITAT_BASE_URL: ${{ vars.HABITAT_BASE_URL }}

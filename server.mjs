@@ -20,6 +20,7 @@ import { registerControlCenter } from "./control-center.mjs";
 import { readFile } from "node:fs/promises";
 import { createHash } from "node:crypto";
 import { buildSystemStatus, classifyWorkers, inferReadOnlyAdapter, isSystemStatusRequest, parseAxCommand, summarizeWorkerCounts } from "./system-status.mjs";
+import { artifactObservationsFromProviderStatus, autonomyFromSystemStatus } from "./ax-autonomy-status.mjs";
 import { buildWorkerList, buildWorkerDetail, resolveWorkerId, describeVerification, normalizeError } from "./worker-catalog.mjs";
 import { createChatCommandAuthorizer } from "./command-auth.mjs";
 import { createWorkforceRuntime } from "./ax-workforce-runtime.mjs";
@@ -2026,6 +2027,24 @@ app.get("/system/status", async (_req, res) => {
     return res.status(503).json({
       ok: false,
       error: "System status could not be assembled on this process.",
+      secretsExposed: false
+    });
+  }
+});
+
+// One authoritative, redacted autonomy model. It is composed from the same status collector the owner
+// already reads; an unobserved capability stays UNKNOWN and cannot be promoted by this route.
+app.get("/system/autonomy", async (_req, res) => {
+  try {
+    const status = await collectSystemStatus();
+    const artifactObservations = artifactObservationsFromProviderStatus(providerRuntime.status());
+    res.setHeader("cache-control", "no-store");
+    return res.json(autonomyFromSystemStatus(status, artifactObservations));
+  } catch (error) {
+    console.error("SYSTEM_AUTONOMY_FAILED", String(error?.message || error));
+    return res.status(503).json({
+      ok: false,
+      error: "Autonomy status could not be assembled on this process.",
       secretsExposed: false
     });
   }

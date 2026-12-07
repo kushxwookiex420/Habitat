@@ -1100,6 +1100,7 @@ function clientApp() {
     const recovery = state.recovery || {};
     const scheduler = state.scheduler || {};
     const controls = state.controls || {};
+    const autonomy = state.autonomy || {};
     const pendingApprovals = Array.isArray(approvals.pending) ? approvals.pending.length : (approvals.count || 0);
     const overview = el("div", { class: "card" }, el("h2", { text: "Cockpit" }));
     overview.appendChild(row("Commit", state.commit ? String(state.commit).slice(0, 12) : "unknown"));
@@ -1113,8 +1114,23 @@ function clientApp() {
     overview.appendChild(row("Last successful run", recovery.lastSuccessfulRunAt || "never"));
     overview.appendChild(row("Exceptions", String((state.exceptions || []).length)));
     overview.appendChild(row("Workloads ready", String((state.workloads || []).length)));
+    overview.appendChild(row("Autonomy", autonomy.overall || "unknown", autonomy.overall === "HEALTHY" || autonomy.overall === "VERIFIED" ? "good" : "warn"));
+    overview.appendChild(row("Operational core", autonomy.operational === true ? "yes" : autonomy.operational === false ? "no" : "unknown", autonomy.operational === true ? "good" : "warn"));
+    overview.appendChild(row("Owner action", autonomy.ownerActionRequired === true ? "required" : "none", autonomy.ownerActionRequired === true ? "warn" : "good"));
     overview.appendChild(el("p", { class: "small muted", text: "Read through the Ax command token from the control plane that owns each value. Supervision detail, consultations and durable sessions below need a separate gateway client token." }));
     cards.push(overview);
+
+    // The autonomy model reports every non-operational capability with its state and reason. This is
+    // the owner's shortest path from "not operational" to the actual blocked subsystem.
+    const autonomyBlockers = Array.isArray(autonomy.blockers) ? autonomy.blockers.slice(0, 12) : [];
+    if (autonomyBlockers.length) {
+      const blockerCard = el("div", { class: "card" }, el("h2", { text: "Autonomy blockers" }));
+      for (const blocker of autonomyBlockers) {
+        blockerCard.appendChild(row(blocker.id || "unknown", (blocker.state || "UNKNOWN") + (blocker.reason ? " · " + blocker.reason : ""), blocker.state === "HEALTHY" || blocker.state === "VERIFIED" ? "good" : "warn"));
+      }
+      blockerCard.appendChild(el("p", { class: "small muted", text: "Configured and mounted are not operational. A subsystem appears here until it reports observed health or independent verification." }));
+      cards.push(blockerCard);
+    }
 
     if (!gatewayToken()) {
       cards.push(gatewayCredentialCard("cockpit:read (cockpit:operate for the scan and stop controls)"));

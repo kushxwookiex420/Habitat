@@ -40,6 +40,37 @@ export function summarizeTaskCounts(components = null) {
   return out;
 }
 
+function summarizeAutonomy(value) {
+  const model = objectOrNull(value);
+  if (!model) return null;
+  return {
+    version: numberOrNull(model.version),
+    generatedAt: model.generatedAt ?? null,
+    overall: model.overall ?? null,
+    // Only the model's own booleans are copied. The cockpit never re-derives operational state.
+    operational: model.operational === true,
+    verified: model.verified === true,
+    ownerActionRequired: model.ownerActionRequired === true,
+    blockers: copyList(model.blockers, 25),
+    subsystems: copyList(model.subsystems, 25).map(item => ({
+      id: item?.id ?? null,
+      label: item?.label ?? null,
+      state: item?.state ?? null,
+      operational: item?.operational === true,
+      configured: item?.configured === true,
+      mounted: item?.mounted === true,
+      running: item?.running === true,
+      requiresOwner: item?.requiresOwner === true,
+      reason: item?.reason ?? null,
+      evidence: objectOrNull(item?.evidence),
+      verification: item?.verification
+        ? { verifierId: item.verification.verifierId ?? null, evidenceDigest: item.verification.evidenceDigest ?? null }
+        : null
+    })),
+    loop: objectOrNull(model.loop)
+  };
+}
+
 function coreFrom(status) {
   const components = objectOrNull(status?.components) || {};
   return {
@@ -65,6 +96,7 @@ function coreFrom(status) {
  * @param {Array}      [input.exceptions] detected exceptions
  * @param {Array}      [input.failures]   bounded recent failures reported by the task owner
  * @param {Array}      [input.workloads]  business-workload readiness from ax-workloads.mjs
+ * @param {object}     [input.autonomy]   authoritative output of ax-autonomy-status.mjs
  * @param {string}     [input.now]        caller-supplied timestamp
  */
 export function buildCockpitPayload({
@@ -77,6 +109,7 @@ export function buildCockpitPayload({
   exceptions = [],
   failures = [],
   workloads = [],
+  autonomy = null,
   now = null
 } = {}) {
   const statusObject = objectOrNull(status);
@@ -104,6 +137,8 @@ export function buildCockpitPayload({
     exceptions: copyList(exceptions, 25),
     failures: copyList(failures, 10),
     workloads: copyList(workloads, 20),
+    // One authoritative status model. Null means it was not supplied; it is never synthesized here.
+    autonomy: summarizeAutonomy(autonomy),
     controls: {
       state: control?.state ?? null,
       limits: objectOrNull(control?.limits),

@@ -121,6 +121,15 @@ test("the 0032 gate proves owner dispatch, staging identity and refuses producti
   assert.doesNotMatch(gate, /fetch\(|https?:\/\//);
 });
 
+test("post-deploy verification reads the authoritative autonomy model", () => {
+  const text = read("staging-post-deploy-verify.yml");
+  assert.match(text, /\/system\/autonomy/);
+  assert.match(text, /\(\.subsystems \| length\) == 13/);
+  assert.match(text, /\(\.loop\.steps \| length\) == 13/);
+  assert.match(text, /artifact_store/);
+  assert.match(text, /ownerActionRequired/);
+});
+
 test("the 0032 migration applies exactly one file and probes artifact persistence", () => {
   const text = read("staging-d1-0032-artifacts.yml");
   assert.match(text, /STAGING_MIGRATE_FROM: "0032"/);
