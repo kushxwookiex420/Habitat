@@ -1,21 +1,19 @@
 name: Staging scheduler tick (manual, one shot)
 
-# Runs at most ONE scheduler tick against the staging service, then probes duplicate protection by
-# firing two ticks at the same moment. It never enables the schedule, never sets NEXUS_RUNTIME_ENABLED,
+# Runs at most ONE scheduler tick against the staging service. It never enables the schedule, never sets NEXUS_RUNTIME_ENABLED,
 # never runs the NEXUS tick and never deploys anything.
 #
 # Why this exists separately: the existing NEXUS scheduler workflow bundles the scheduler tick with a
 # NEXUS runtime tick that sets NEXUS_RUNTIME_ENABLED=true. That is not wanted while the runtime is meant
 # to stay off, so this workflow does the scheduler half only.
 #
-# Credentials (either one is enough, exactly as requireScheduler accepts them):
-#   AX_SCHEDULER_TOKEN  external scheduler token, compared against AX_SCHEDULER_TOKEN on the service
-#   HABITAT_AX_COMMAND_TOKEN  an Ax credential already provisioned on both sides; the route accepts any
-#                             verified Ax role, so no new secret has to be minted or copied by hand.
+# Credentials:
+#   HABITAT_AX_COMMAND_TOKEN is required for authenticated /system/status preflight and mission submission.
+#   AX_SCHEDULER_TOKEN may be used for the scheduler tick itself; otherwise the Ax command token is used.
 #
 # Modes, taken from .github/staging-tick.request (or the dispatch input):
 #   status  read-only. GET /ax/command/scheduler/status. Writes nothing.
-#   tick    binds-proof, one tick, durable-record check, overlap probe.
+#   tick    live identity + fresh staging-D1 preflight, one tick, durable-record check.
 on:
   # Manual dispatch only. This workflow used to trigger on a push to .github/staging-tick.request,
   # which meant an ordinary commit could execute a scheduler tick against the live service with no
@@ -26,6 +24,11 @@ on:
       confirm:
         description: "Type tick (or status) to run against staging"
         required: true
+        type: string
+      first_mission:
+        description: "Optional. Type submit-first to queue ONE bounded read-only mission before the tick; leave empty to do nothing extra"
+        required: false
+        default: ""
         type: string
 
 permissions:
@@ -40,14 +43,16 @@ jobs:
     name: Manual staging scheduler run
     if: github.actor == github.repository_owner
     runs-on: ubuntu-latest
-    timeout-minutes: 6
+    timeout-minutes: 12
     steps:
       - uses: actions/checkout@v4
 
       - name: Check staging target, mode and credential
         env:
           INPUT_CONFIRM: ${{ inputs.confirm || '' }}
+          INPUT_FIRST_MISSION: ${{ inputs.first_mission || '' }}
           HABITAT_BASE_URL: ${{ vars.HABITAT_BASE_URL }}
+          EXPECTED_STAGING_COMMIT: ${{ vars.HABITAT_EXPECTED_STAGING_COMMIT }}
           AX_SCHEDULER_TOKEN: ${{ secrets.AX_SCHEDULER_TOKEN }}
           HABITAT_AX_COMMAND_TOKEN: ${{ secrets.HABITAT_AX_COMMAND_TOKEN }}
         run: |
@@ -59,51 +64,96 @@ jobs:
             tick|status) echo "mode: ${mode}" ;;
             *) echo "::error::mode must be exactly 'tick' or 'status'; nothing was sent"; exit 1 ;;
           esac
+          # An optional second, explicit input. Submitting work and executing it stay separate
+          # decisions: queueing requires the owner to have asked for a tick in the same dispatch.
+          first="${INPUT_FIRST_MISSION:-}"
+          case "${first}" in
+            "") ;;
+            submit-first)
+              [ "${mode}" = "tick" ] || { echo "::error::first_mission=submit-first requires confirm=tick"; exit 1 ;}
+              echo "optional step: submit one bounded read-only mission" ;;
+            *) echo "::error::first_mission must be empty or 'submit-first'; nothing was sent"; exit 1 ;;
+          esac
           base="${HABITAT_BASE_URL%/}"
           case "${base}" in
             https://habitat-staging-e3ie.onrender.com) echo "target: staging service" ;;
             *) echo "::error::HABITAT_BASE_URL is not the staging service; refusing"; exit 1 ;;
           esac
+          if [ -z "${HABITAT_AX_COMMAND_TOKEN:-}" ]; then
+            echo "::error::HABITAT_AX_COMMAND_TOKEN is required to authenticate the live /system/status identity preflight"
+            exit 1
+          fi
           if [ -z "${AX_SCHEDULER_TOKEN:-}" ] && [ -z "${HABITAT_AX_COMMAND_TOKEN:-}" ]; then
-            echo "::error::neither AX_SCHEDULER_TOKEN nor HABITAT_AX_COMMAND_TOKEN is available to this job"
+            echo "::error::no scheduler tick credential is available"
+            exit 1
+          fi
+          if [ -z "${EXPECTED_STAGING_COMMIT:-}" ]; then
+            echo "::error::HABITAT_EXPECTED_STAGING_COMMIT is required; refusing live execution"
             exit 1
           fi
           echo "gate passed"
 
-      - name: Prove the live service writes staging D1
+      - name: Prove live staging identity and inspect staging D1 row
         env:
+          HABITAT_BASE_URL: ${{ vars.HABITAT_BASE_URL }}
+          EXPECTED_STAGING_COMMIT: ${{ vars.HABITAT_EXPECTED_STAGING_COMMIT }}
+          AX_SCHEDULER_TOKEN: ${{ secrets.AX_SCHEDULER_TOKEN }}
+          HABITAT_AX_COMMAND_TOKEN: ${{ secrets.HABITAT_AX_COMMAND_TOKEN }}
           CF_ACCOUNT: ${{ vars.CLOUDFLARE_ACCOUNT_ID }}
           CF_TOKEN: ${{ secrets.HABITAT_D1_API_TOKEN }}
           STAGING_DB: ${{ vars.HABITAT_STAGING_D1_DATABASE_ID }}
           PROD_DB: ${{ vars.HABITAT_D1_DATABASE_ID }}
         run: |
           set -euo pipefail
-          db="$(printf '%s' "${STAGING_DB}" | tr -d '[:space:]')"
-          prod="$(printf '%s' "${PROD_DB}" | tr -d '[:space:]')"
-          if [ -z "${db}" ] || [ "${db}" = "${prod}" ]; then
-            echo "::error::the staging database id is missing or equals production; refusing"
+          base="${HABITAT_BASE_URL%/}"
+          expected="${EXPECTED_STAGING_COMMIT}"
+          auth=(-H "Authorization: Bearer ${HABITAT_AX_COMMAND_TOKEN}")
+          status_file="$(mktemp)"
+          code="$(curl -sS --max-time 90 -o "${status_file}" -w '%{http_code}' "${base}/system/status" "${auth[@]}")"
+          if [ "${code}" != "200" ]; then
+            echo "::error::authenticated staging /system/status returned HTTP ${code}; refusing before tick"
             exit 1
           fi
-          sqlq="SELECT (SELECT MAX(last_seen_at) FROM habitat_ax_heartbeat_state) AS heartbeat_at, (SELECT updated_at FROM habitat_ax_scheduler WHERE id = 'primary') AS scheduler_row_at, (SELECT lease_expires_at FROM habitat_ax_scheduler WHERE id = 'primary') AS lease_until"
+          jq -e --arg expected "${expected}" '
+            .commit == $expected and
+            .components.environment.name == "staging" and
+            .components.environment.marked == true and
+            .components.environment.databaseGuardActive == true and
+            .components.environment.productionDatabaseRefused == false
+          ' "${status_file}" > /dev/null || {
+            echo "::error::live process identity, database guard, or deployed commit mismatch; refusing before tick"
+            jq '{commit, environment: .components.environment}' "${status_file}" || true
+            exit 1
+          }
+          echo "Live process identity verified for commit ${expected}"
+          db="$(printf '%s' "${STAGING_DB}" | tr -d '[:space:]')"
+          prod="$(printf '%s' "${PROD_DB}" | tr -d '[:space:]')"
+          if [ -z "${db}" ] || [ "${db}" = "${prod}" ] || [ -z "${CF_ACCOUNT:-}" ] || [ -z "${CF_TOKEN:-}" ]; then
+            echo "::error::staging D1 identity or Cloudflare credentials invalid; refusing"
+            exit 1
+          fi
+          sqlq="SELECT updated_at AS scheduler_row_at, revision FROM habitat_ax_scheduler WHERE id = 'primary' LIMIT 1"
           payload="$(jq -n --arg s "${sqlq}" '{sql:$s}')"
           out="$(curl -sS --max-time 60 -X POST "https://api.cloudflare.com/client/v4/accounts/${CF_ACCOUNT}/d1/database/${db}/query" \
             -H "Authorization: Bearer ${CF_TOKEN}" -H "Content-Type: application/json" --data "${payload}")"
           if [ "$(printf '%s' "${out}" | jq -r '.success // false')" != "true" ]; then
-            printf '%s\n' "${out}" | jq -c '.errors // .' || true
-            echo "::error::the staging D1 probe failed; refusing to tick"
+            echo "::error::staging D1 read failed; refusing before tick"
             exit 1
           fi
           row="$(printf '%s' "${out}" | jq -c '.result[0].results[0] // {}')"
-          echo "staging row: ${row}"
-          printf '%s\n' "${row}" | jq -e '.heartbeat_at != null or .scheduler_row_at != null' > /dev/null \
-            || { echo "::error::staging D1 has no heartbeat or scheduler row, so the live service is not demonstrably pointed at it; refusing to tick"; exit 1; }
+          printf '%s\n' "${row}" | jq -e '.revision != null and .scheduler_row_at != null' > /dev/null || {
+            echo "::error::the non-production D1 scheduler row is missing; refusing before tick"
+            exit 1
+          }
+          echo "Pre-tick staging D1 row: ${row}"
           echo "BEFORE_ROW=${row}" >> "$GITHUB_ENV"
           {
-            echo "## Staging D1 binding evidence"
+            echo "## Live staging identity and D1 binding"
             echo ""
-            echo '```json'
+            echo "Commit: ${expected}"
+            echo ""
+            echo 'JSON evidence:'
             printf '%s\n' "${row}" | jq .
-            echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Scheduler status (read only)
@@ -144,6 +194,28 @@ jobs:
             echo "SKIP_TICK=1" >> "$GITHUB_ENV"
           fi
 
+      - name: Submit one bounded read-only mission (optional)
+        if: inputs.first_mission == 'submit-first'
+        id: submit_mission
+        env:
+          HABITAT_AX_COMMAND_TOKEN: ${{ secrets.HABITAT_AX_COMMAND_TOKEN }}
+          HABITAT_EXPECTED_STAGING_COMMIT: ${{ vars.HABITAT_EXPECTED_STAGING_COMMIT }}
+          STAGING_BASE_URL: https://habitat-staging-e3ie.onrender.com
+        run: |
+          set -euo pipefail
+          node scripts/staging-first-mission.mjs --submit --out .scratch/mission-056/first-mission.json
+          mission_id="$(jq -r '.missionId // empty' .scratch/mission-056/first-mission.json)"
+          if [ -z "${mission_id}" ]; then
+            echo "::error::the submission returned no mission id"
+            exit 1
+          fi
+          echo "mission_id=${mission_id}" >> "$GITHUB_OUTPUT"
+          {
+            echo "## Bounded mission submitted (not yet executed)"
+            echo ""
+            echo "mission ${mission_id} — a scheduler tick is required before it can run."
+          } >> "$GITHUB_STEP_SUMMARY"
+
       - name: One scheduler tick
         if: env.SKIP_TICK != '1'
         env:
@@ -172,7 +244,7 @@ jobs:
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
 
-      - name: Confirm the tick wrote a durable record
+      - name: Confirm the tick advanced the staging D1 scheduler row
         if: env.SKIP_TICK != '1'
         env:
           CF_ACCOUNT: ${{ vars.CLOUDFLARE_ACCOUNT_ID }}
@@ -182,58 +254,47 @@ jobs:
         run: |
           set -euo pipefail
           db="$(printf '%s' "${STAGING_DB}" | tr -d '[:space:]')"
-          sqlq="SELECT updated_at AS scheduler_row_at, lease_expires_at AS lease_until, revision FROM habitat_ax_scheduler WHERE id = 'primary'"
+          sqlq="SELECT updated_at AS scheduler_row_at, revision FROM habitat_ax_scheduler WHERE id = 'primary' LIMIT 1"
           payload="$(jq -n --arg s "${sqlq}" '{sql:$s}')"
-          out="$(curl -sS --max-time 60 -X POST "https://api.cloudflare.com/client/v4/accounts/${CF_ACCOUNT}/d1/database/${db}/query" \
-            -H "Authorization: Bearer ${CF_TOKEN}" -H "Content-Type: application/json" --data "${payload}")"
+          out="$(curl -sS --max-time 60 -X POST "https://api.cloudflare.com/client/v4/accounts/${CF_ACCOUNT}/d1/database/${db}/query" -H "Authorization: Bearer ${CF_TOKEN}" -H "Content-Type: application/json" --data "${payload}")"
+          if [ "$(printf '%s' "${out}" | jq -r '.success // false')" != "true" ]; then
+            echo "::error::post-tick staging D1 read failed"
+            exit 1
+          fi
           row="$(printf '%s' "${out}" | jq -c '.result[0].results[0] // {}')"
+          advanced="$(node -e 'const before=JSON.parse(process.argv[1]); const after=JSON.parse(process.argv[2]); const t=Date.parse(after.scheduler_row_at || ""); const now=Date.now(); process.stdout.write(Number.isFinite(Number(after.revision)) && Number(after.revision)>Number(before.revision) && Number.isFinite(t) && t<=now && now-t<=900000 ? "true" : "false")' "${BEFORE_ROW}" "${row}")"
+          if [ "${advanced}" != "true" ]; then
+            echo "::error::the live tick did not advance the staging D1 scheduler revision with a fresh timestamp"
+            echo "before: ${BEFORE_ROW}"
+            echo "after:  ${row}"
+            exit 1
+          fi
           echo "before: ${BEFORE_ROW}"
           echo "after:  ${row}"
           {
             echo "## Durable scheduler record in staging D1"
             echo ""
-            echo "before: \`${BEFORE_ROW}\`"
+            echo "Before: ${BEFORE_ROW}"
             echo ""
-            echo "after: \`$(printf '%s' "${row}" | jq -c .)\`"
+            echo "After: ${row}"
+            echo ""
+            echo "Verified: revision advanced and updated_at is fresh within 15 minutes."
           } >> "$GITHUB_STEP_SUMMARY"
 
-      - name: Duplicate protection probe (two simultaneous ticks)
-        if: env.SKIP_TICK != '1'
+      - name: Read the mission result and its independent verification
+        if: inputs.first_mission == 'submit-first'
         env:
-          HABITAT_BASE_URL: ${{ vars.HABITAT_BASE_URL }}
-          AX_SCHEDULER_TOKEN: ${{ secrets.AX_SCHEDULER_TOKEN }}
           HABITAT_AX_COMMAND_TOKEN: ${{ secrets.HABITAT_AX_COMMAND_TOKEN }}
+          HABITAT_EXPECTED_STAGING_COMMIT: ${{ vars.HABITAT_EXPECTED_STAGING_COMMIT }}
+          STAGING_BASE_URL: https://habitat-staging-e3ie.onrender.com
         run: |
           set -euo pipefail
-          base="${HABITAT_BASE_URL%/}"
-          if [ -n "${AX_SCHEDULER_TOKEN:-}" ]; then
-            auth=(-H "X-Scheduler-Token: ${AX_SCHEDULER_TOKEN}")
-          else
-            auth=(-H "Authorization: Bearer ${HABITAT_AX_COMMAND_TOKEN}")
-          fi
-          hit() {
-            curl -sS --max-time 120 -o "/tmp/$1.json" -w '%{http_code}' \
-              -X POST "${base}/ax/command/scheduler/tick" \
-              "${auth[@]}" \
-              -H "Content-Type: application/json" \
-              --data "{\"trigger\":\"$1\"}"
-          }
-          hit a > /tmp/a.code & hit b > /tmp/b.code & wait
-          a_code="$(cat /tmp/a.code)"; b_code="$(cat /tmp/b.code)"
-          a_ok="$(jq -r '.ok // empty' /tmp/a.json 2>/dev/null || true)"
-          b_ok="$(jq -r '.ok // empty' /tmp/b.json 2>/dev/null || true)"
-          {
-            echo "## Duplicate tick probe"
-            echo ""
-            echo "| request | http | ok |"
-            echo "| --- | --- | --- |"
-            echo "| a | ${a_code} | ${a_ok} |"
-            echo "| b | ${b_code} | ${b_ok} |"
-            echo ""
-            if [ "${a_code}" = "409" ] || [ "${b_code}" = "409" ]; then
-              echo "Result: one tick was refused with 409 tick_overlap, so the lease serialised them."
-            else
-              echo "Result: both ticks were accepted; they did not overlap in time, so this probe proves nothing about the lease. Re-run to catch a real overlap."
-            fi
-          } >> "$GITHUB_STEP_SUMMARY"
-          echo "a=${a_code}/${a_ok} b=${b_code}/${b_ok}"
+          node scripts/staging-first-mission.mjs --poll --mission "${{ steps.submit_mission.outputs.mission_id }}" --timeout 180000
+
+      - name: Upload the mission evidence
+        if: always() && inputs.first_mission == 'submit-first'
+        uses: actions/upload-artifact@v4
+        with:
+          name: first-staging-mission
+          path: .scratch/mission-056/first-mission.json
+          if-no-files-found: warn
