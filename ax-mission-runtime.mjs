@@ -201,6 +201,9 @@ export function createMissionRuntime({
 
   async function status() {
     const counts = state.initialized ? await engine.status() : { total: 0, byStatus: {} };
+    const operations = state.initialized && typeof sharedService?.operationsStatus === "function"
+      ? await sharedService.operationsStatus()
+      : { ok: false, code: "operations_runtime_unavailable", migration: "0023_ax_work_orders" };
     return {
       flag: configuration.flag,
       state: state.status,
@@ -214,6 +217,7 @@ export function createMissionRuntime({
       workforceEnabled: configuration.workforceEnabled,
       nexusRuntimeEnabled: configuration.nexusRuntimeEnabled,
       counts: { total: counts.total || 0, byStatus: counts.byStatus || {} },
+      operations,
       steps: state.steps,
       lastError: state.lastError,
       detail: describe(state.status)
