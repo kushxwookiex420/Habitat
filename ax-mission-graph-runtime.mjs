@@ -47,6 +47,8 @@ export function createMissionGraphRuntime({
   commands,
   verifier,
   adapter = CONTAINED_ARTIFACT_ADAPTER,
+  adapterFor = null,
+  inputFor = null,
   now = () => new Date().toISOString(),
   maxTasks = 4,
   log = console
@@ -55,6 +57,8 @@ export function createMissionGraphRuntime({
     if (!value || typeof value !== "object") throw new Error("The mission graph runtime needs a " + name + " collaborator.");
   }
   if (typeof graph.transitionTask !== "function") throw new Error("The mission graph repository needs transitionTask().");
+  if (adapterFor !== null && typeof adapterFor !== "function") throw new Error("adapterFor must be a function returning an adapter name.");
+  if (inputFor !== null && typeof inputFor !== "function") throw new Error("inputFor must be a function returning adapter input.");
   const limitPerAdvance = Math.max(1, Math.min(8, Number(maxTasks) || 1));
 
   async function event(missionId, type, payload) {
@@ -180,14 +184,39 @@ export function createMissionGraphRuntime({
     return { ok: true, verifierId: verdict.verifierId, checks: (verdict.checks || []).length, reason: verdict.reason || "verified" };
   }
 
+  /**
+   * Which adapter and input a graph task gets. Routing is configuration, not mission data: admission
+   * still validates the graph, and the engine still validates every adapter name and input schema. A
+   * mission can therefore mix contained artifacts with approved provider tasks per task key.
+   */
+  function executionFor(graphTask, missionId, objective) {
+    const selected = adapterFor ? adapterFor({ graphTask, missionId, objective }) : adapter;
+    const name = String(selected || "").trim();
+    if (!name) throw new Error("no adapter selected for mission task " + graphTask.taskKey);
+    const input = inputFor
+      ? inputFor({ graphTask, missionId, objective })
+      : { name: "result.txt", content: "mission " + missionId + " task " + graphTask.taskKey + " verified output\n" };
+    return { adapter: name, input };
+  }
+
   /** Submit the command task for one graph task, or adopt the one a previous pass already submitted. */
   async function submit(graphTask, missionId, objective) {
+    let execution;
+    try {
+      execution = executionFor(graphTask, missionId, objective);
+    } catch (error) {
+      const moved = await graph.transitionTask({
+        missionId, missionTaskId: graphTask.missionTaskId, from: graphTask.state, to: "failed"
+      });
+      if (moved.changed) await event(missionId, "mission.task.submit_failed", { taskKey: graphTask.taskKey, code: "execution_invalid" });
+      return { ok: false, code: "execution_invalid", error: String(error?.message || error).slice(0, 200), task: moved.task || { ...graphTask, state: "failed" } };
+    }
     const result = await commands.submit({
       objective: String(objective).slice(0, 2000),
       requestedBy: "mission-graph:" + missionId,
       role: "ax",
-      adapter,
-      input: { name: "result.txt", content: "mission " + missionId + " task " + graphTask.taskKey + " verified output\n" },
+      adapter: execution.adapter,
+      input: execution.input,
       idempotencyKey: commandKeyFor(missionId, graphTask.taskKey)
     });
     if (!result.ok) {

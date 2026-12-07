@@ -33,6 +33,7 @@ and contract tests exist, but it refuses to run until configured; **assessed** =
 | Integration | Implemented | Tested | Runnable now | Configured | Missing prerequisite |
 | --- | --- | --- | --- | --- | --- |
 | Provider gateway + local fixture | yes | yes — 18 contract tests, 12 acceptance checks | yes (in acceptance only) | n/a | none |
+| `agent.provider` command path | yes — `ax-provider-command-adapter.mjs` | yes — 11 adapter tests, 7 cross-process acceptance checks | yes, with the local fixture | fixture only | a configured provider to use a real agent |
 | OpenCode | yes — `ax-provider-opencode.mjs` | yes, including env refusal and disabled path | no | `false` | OpenCode CLI binary (`bin`) and an absolute `workspaceRoot` directory |
 | OpenHands | yes — `ax-provider-openhands.mjs` | yes, including cloud-host refusal and disabled path | no | `false` | self-hosted OpenHands base URL + API key, on a host that is not the 512 MB Render service |
 | Goose | yes — `ax-provider-goose.mjs` | yes, including disabled path | no | `false` | Goose CLI binary + workspace, or an https/loopback HTTP endpoint + API key |
@@ -44,6 +45,32 @@ and contract tests exist, but it refuses to run until configured; **assessed** =
 No adapter is reported as operational because a file exists. OpenCode, OpenHands and Goose all return
 `provider_not_configured` with their exact `missing` list and never spawn a process or make a request
 while unconfigured; the agent acceptance asserts that.
+
+## Driving mission graph tasks
+
+An approved provider executes a graph task through the command engine's fifth adapter,
+`agent.provider`. The mission runtime chooses it per task:
+
+```js
+createMissionGraphRuntime({
+  graph, missions, commands, verifier,
+  adapter: "agent.provider",
+  adapterFor: ({ graphTask }) => graphTask.taskKey === "research" ? "agent.provider" : "contained.artifact",
+  inputFor: ({ graphTask, objective }) => ({
+    provider: "opencode",              // must be registered and configured
+    prompt: objective + " :: " + graphTask.taskKey,
+    scope: ["research", "workspace.edit"]  // must already be granted
+  })
+});
+```
+
+What the provider cannot do: see the command task, claim or fence it, write its state, or declare
+its output verified. The worker claims and fences; the adapter writes the provider's summary and
+execution ids as a contained artifact; the worker's independent verifier re-hashes it before the
+fenced completion; the graph runtime re-hashes and re-verifies before `verified`. A provider that is
+not configured, or a scope it was not granted, fails the command closed with the exact refusal code
+and never completes. The acceptance proves all of this across processes: dispatch, execution,
+verification, restart, denial and tampering (7/7).
 
 ## Security model
 
@@ -65,6 +92,7 @@ while unconfigured; the agent acceptance asserts that.
 | Service | Host | Account | API key | Paid model |
 | --- | --- | --- | --- | --- |
 | Provider gateway (local) | none | none | none | none |
+| `agent.provider` graph tasks | none | none | none | none; the configured provider's own model applies |
 | OpenCode | local binary on the execution host | none | none | caller-supplied `model` only; no default |
 | OpenHands | self-hosted host (not the 512 MB Render instance) | self-hosted install | yes, `apiKey` | model is the self-hosted deployment's choice |
 | Goose | local binary or compatible HTTP endpoint | none / self-hosted | only for HTTP | caller-supplied |

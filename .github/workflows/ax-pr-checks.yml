@@ -65,8 +65,10 @@ jobs:
           node --test \
             tests/ax-scheduler-missions.test.mjs \
             tests/ax-agent-provider.test.mjs \
+            tests/ax-provider-command-adapter.test.mjs \
             tests/mission-graph-acceptance.test.mjs \
-            tests/scheduler-mission-acceptance.test.mjs
+            tests/scheduler-mission-acceptance.test.mjs \
+            tests/provider-mission-acceptance.test.mjs
 
       - name: Security contract tests
         run: |
@@ -80,6 +82,7 @@ jobs:
           node scripts/mission-graph-lifecycle-acceptance.mjs
           node scripts/scheduler-mission-acceptance.mjs
           node scripts/agent-provider-acceptance.mjs
+          node scripts/provider-mission-acceptance.mjs
           node scripts/migration-rollback-check.mjs
 
       - name: Run the full syntax gate used by production startup
