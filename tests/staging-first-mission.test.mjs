@@ -54,11 +54,13 @@ test("staging origin is pinned and production is refused before any request", ()
 });
 
 test("live identity requires staging marker, active database guard and exact expected commit", () => {
-  const status = { commit: "abc123", components: { environment: { name: "staging", marked: true, databaseGuardActive: true } } };
+  const status = { commit: "abc123", components: { environment: { name: "staging", marked: true, databaseGuardActive: true, productionDatabaseRefused: false } } };
   assert.equal(validateStagingIdentity(status, "abc123", { requireExpectedCommit: true }).ok, true);
   assert.equal(validateStagingIdentity(status, null, { requireExpectedCommit: true }).code, "expected_staging_commit_required");
   assert.equal(validateStagingIdentity({ ...status, components: { environment: { name: "production", marked: true, databaseGuardActive: true } } }, "abc123").code, "staging_identity_not_confirmed");
   assert.equal(validateStagingIdentity({ ...status, components: { environment: { name: "staging", marked: true, databaseGuardActive: false } } }, "abc123").code, "staging_identity_not_confirmed");
+  assert.equal(validateStagingIdentity({ ...status, components: { environment: { name: "staging", marked: true, databaseGuardActive: true, productionDatabaseRefused: true } } }, "abc123").code, "staging_identity_not_confirmed");
+  assert.equal(validateStagingIdentity({ ...status, components: { environment: { name: "staging", marked: true, databaseGuardActive: true } } }, "abc123").code, "staging_identity_not_confirmed");
   assert.equal(validateStagingIdentity(status, "different").code, "deployed_commit_mismatch");
 });
 
@@ -209,6 +211,7 @@ test("one-shot scheduler workflow has exactly one scheduler tick POST and a live
   assert.ok(workflow.includes("HABITAT_EXPECTED_STAGING_COMMIT"));
   assert.ok(workflow.includes("/system/status"));
   assert.ok(workflow.includes(".components.environment.databaseGuardActive == true"));
+  assert.ok(workflow.includes(".components.environment.productionDatabaseRefused == false"));
   assert.ok(workflow.includes("revision advanced and updated_at is fresh within 15 minutes"));
   assert.ok(workflow.includes("Number(after.revision)>Number(before.revision)"));
   assert.ok(workflow.includes("Confirm the tick advanced the staging D1 scheduler row"));
