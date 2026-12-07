@@ -133,6 +133,9 @@ export function createAdvanceLoop({
         const code = clean(missionReport.code || "mission_recovery_failed", 80);
         if (!blocked.includes(code)) blocked.push(code);
       }
+      if (missionReport?.interruptionEventDurable === false) {
+        blocked.push("mission_interruption_event_not_durable");
+      }
     }
 
     // ── 2. Work orders: scan, act only on provably safe recovery, persist escalations ────────
