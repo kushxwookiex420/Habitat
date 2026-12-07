@@ -100,6 +100,25 @@ test("external delivery retries safely and records each attempt", async () => {
   assert.ok(delivered.deliveredAt);
 });
 
+test("a transport that reports failure without throwing is never recorded as delivered", async () => {
+  const { repository, service } = harness();
+  await repository.initialize();
+  await service.record({ type: "run.failed", runId: "run_refused", channel: "external", title: "t", body: "b" });
+
+  const refused = await service.deliverPending({ deliver: async () => ({ ok: false, code: "provider_rejected" }) });
+  assert.equal(refused.delivered, 0);
+  const pending = (await service.list({ status: "pending" })).notifications[0];
+  assert.equal(pending.attempts, 1);
+  assert.match(pending.lastError, /provider_rejected/);
+  assert.equal(pending.deliveredAt, null);
+
+  const accepted = await service.deliverPending({ deliver: async () => ({ ok: true, receipt: "msg_1" }) });
+  assert.equal(accepted.delivered, 1);
+  const delivered = (await service.list({ status: "delivered" })).notifications[0];
+  assert.equal(delivered.attempts, 2);
+  assert.ok(delivered.deliveredAt);
+});
+
 test("delivery stops at maxAttempts instead of retrying forever", async () => {
   const { repository, service } = harness({ failFirst: 10 });
   await repository.initialize();

@@ -284,6 +284,30 @@ export async function main(argv = process.argv.slice(2), env = process.env) {
     }
   }
 
+  // Durable artifact/evidence readback. This is read-only and never rewrites a mission: a failed
+  // mission keeps the evidence it produced. A digest missing from an otherwise completed task is
+  // reported, not repaired.
+  const tasks = Array.isArray(report.mission?.tasks) ? report.mission.tasks : [];
+  report.artifacts = {
+    source: "mission.task.evidence (fresh GET, same terminal state)",
+    tasks: tasks.map((task) => {
+      const evidence = Array.isArray(task.evidence) ? task.evidence.map(String) : [];
+      const verification = Array.isArray(task.verificationEvidence) ? task.verificationEvidence.map(String) : [];
+      return {
+        id: task.id,
+        status: task.status,
+        digest: evidence.find((line) => line.startsWith("eng.tree_sha256=")) || null,
+        evidenceCount: evidence.length,
+        verificationEvidenceCount: verification.length,
+        recomputed: verification.includes("verifier:recomputed=true") && verification.includes("verifier:evidence_match=true")
+      };
+    })
+  };
+  const completedWithoutDigest = report.artifacts.tasks.filter((task) => task.status === "completed" && !task.digest);
+  if (completedWithoutDigest.length > 0) {
+    report.artifacts.warning = "completed task without a persisted evidence digest: " + completedWithoutDigest.map((task) => task.id).join(", ");
+  }
+
   await write(report, args.out);
   console.log("staging: " + target.origin + (report.staging.commit ? " @ " + report.staging.commit : ""));
   console.log("mission: " + (report.missionId || "none") + " · status " + (report.mission?.status || "unknown") + " · " + report.outcome.state + (report.outcome.code ? " — " + report.outcome.code : ""));

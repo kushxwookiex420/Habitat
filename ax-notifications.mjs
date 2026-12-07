@@ -167,7 +167,13 @@ export function createNotificationService({ repository = null, project = "habita
     for (const notification of pending) {
       const attempt = Number(notification.attempts || 0) + 1;
       try {
-        await deliver(notification);
+        // A transport may report failure without throwing. Only an explicit success (or no result at
+        // all, for a transport that throws on failure) counts as delivery; a refusal is retried like
+        // any other failure and never becomes a delivered row.
+        const receipt = await deliver(notification);
+        if (receipt && typeof receipt === "object" && receipt.ok === false) {
+          throw Object.assign(new Error(receipt.code || receipt.error || "delivery_refused"), { code: receipt.code || "delivery_refused" });
+        }
         await repository.markDelivered({ id: notification.id, attempts: attempt, at: at });
         delivered += 1;
       } catch (error) {
