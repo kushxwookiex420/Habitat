@@ -432,7 +432,8 @@ export function createSchedulerService({
       const high = findings.filter(item => ["high", "critical"].includes(item.severity));
       const ownerAttention = findings.filter(item =>
         ["high", "critical"].includes(item.severity) ||
-        ["autonomy.unavailable", "mission.unavailable", "workforce.execution_failed", "workforce.intake_failed", "recovery.unavailable"].includes(item.kind)
+        item.safeAction === "notify_owner" ||
+        ["autonomy.unavailable", "mission.unavailable", "workforce.execution_failed", "workforce.intake_failed", "recovery.unavailable", "improvement.failed"].includes(item.kind)
       );
       const deadLetters = findings.filter(item => !item.safeAction);
       let notification = null;
