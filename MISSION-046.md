@@ -8,10 +8,10 @@
 - Tracked evidence file `.scratch/mission-043/lifecycle.json` was dirty from acceptance
   runs and has been restored to its committed content.
 
-## Current phase
+## Historical checkpoint (superseded by the Mission 046 integration below)
 
-PHASE 0 complete. PHASE 3 (authoritative scheduler) NOT STARTED on this branch.
-No scheduler, route, worker or configuration change is included.
+The baseline and next-action notes in this section describe the earlier checkpoint at `952be205`.
+They are retained as history and must not be read as the current branch state.
 
 ## Confirmed gaps (from the repository)
 
@@ -48,11 +48,28 @@ production and `main` untouched.
 ## Checkpoint 2 — Mission 047 scorecard
 
 - Branch `mission/046-operational-core`; code unchanged from `952be205`.
-- Added `docs/HABITAT-OPERATIONAL-SCORECARD.md`: **38/100**, scored only from evidence, with
+- Added `docs/HABITAT-OPERATIONAL-SCORECARD.md`: **45/100 at its recorded checkpoint** (`f287fd04`), scored only from evidence, with
   per-capability limitations and the dependency-ordered path to 90.
-- Scheduler unification remains NOT STARTED; no unprovable change was made.
+- Scheduler unification was subsequently locally verified at `00966adf` (10/10 acceptance checks), as recorded in the scorecard.
 - Next action unchanged: `ax-scheduler-compat.mjs`, explicit configure, route wiring, `reapStale`
   in the bounded tick, `scripts/scheduler-unification-acceptance.mjs` (A–J, two OS processes),
   tests 730–733 green, then full suite + three acceptance scripts against the final SHA.
 - Worker disabled, recovery disabled, autonomy Level 0, no deploy, no env change, no R2, no spend,
   production and `main` untouched.
+
+
+## Current integration checkpoint — PR #173
+
+- PR: https://github.com/kushxwookiex420/Habitat/pull/173
+- Head at review: `daf736686e4f0edd20f2a4563dde1c6dff11eae2`; base: `staging/integration` at `952be205`.
+- Full GitHub Actions build/test job and AX PR checks both passed on that exact head SHA.
+- Added durable mission graph tables/repository and a mission runtime that reconciles graph tasks with the existing command engine, uses deterministic task identity, and independently verifies artifacts before marking graph tasks verified.
+- Added bounded scheduler-to-mission advancement, bounded conflict retries, cancellation handling, and local SQLite / cross-process acceptance coverage.
+- Added a provider-neutral gateway with scope checks, idempotency, bounded concurrency/retries/timeouts, audit redaction, kill switch, and independent verification. OpenCode, OpenHands, and Goose remain unconfigured and disabled; tests prove they do not spawn or make requests while disabled.
+- Important limitation: the provider gateway is deliberately in-memory/pure at this stage (no database persistence of provider executions). It is a provider seam, not yet restart-durable external-agent execution.
+- The mission graph migration `0030_ax_mission_graph.sql` is source-only. It has NOT been applied to staging or production.
+- This PR does not deploy Render, enable the worker, enable recovery, change environment variables, provision R2, pair the phone, or modify production.
+- Render staging auto-deploy remains disabled. The live staging health/commit has not been re-confirmed at this PR head.
+- The scorecard's 45/100 is a historical evidence score at `f287fd04`; it has not been rescored at this PR head. No points are claimed for live operation or autonomy from local acceptance tests alone.
+- Merge gate: full CI is green; documentation is now reconciled; before merge, review the final diff and confirm the worker/provider kill switches remain disabled. After merge, staging deployment and migration remain separate gated steps.
+- Current operational status: worker disabled, recovery disabled, autonomy Level 0, no provider configured, no R2 bucket, no live 24-hour soak evidence.
