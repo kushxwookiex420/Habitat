@@ -302,3 +302,31 @@ test("the scheduler never invents a timer or a recurring trigger", async () => {
   assert.equal(typeof scheduler.tick, "function");
   assert.equal(SCHEDULER_DEFAULTS.enabled, false);
 });
+
+test("scheduler propagates its abort signal, deadline and run ID into mission advancement", async () => {
+  let received = null;
+  const missions = {
+    advance: async ({ signal, deadlineMs, runId }) => {
+      received = { signal, deadlineMs, runId };
+      // Model an in-flight mission coordinator. The scheduler must interrupt its own tick
+      // and abort the exact signal it handed to the coordinator at the configured deadline.
+      await new Promise(() => {});
+    }
+  };
+  const { scheduler, tickRuns } = build({
+    controls: fakeControls({ limits: { maxTickDurationMs: 1_000 } }),
+    missions
+  });
+  await scheduler.configure({ enabled: true, maxTickDurationMs: 1_000, failureThreshold: 10 });
+  const result = await scheduler.tick({ trigger: "bounded-stop-contract" });
+  assert.equal(result.ok, false);
+  assert.equal(result.code, "duration_exceeded");
+  assert.equal(result.outcome, "interrupted");
+  assert.ok(received, "mission advancement was invoked");
+  assert.equal(received.signal.aborted, true, "the scheduler aborts the same signal passed to mission advancement");
+  assert.equal(Number.isFinite(received.deadlineMs), true);
+  assert.equal(received.runId, result.runId);
+  const latest = await tickRuns.latest();
+  assert.equal(latest.outcome, "interrupted");
+  assert.equal(latest.runId, received.runId);
+});
