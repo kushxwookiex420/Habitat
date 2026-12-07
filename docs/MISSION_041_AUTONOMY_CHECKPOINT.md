@@ -6,6 +6,10 @@
 
 **Starting commit:** `70dd1617c4eb8900df80a7f338a17be71996f61e` (merge of PR #188, `staging/integration`)
 
+**Implementation commit:** `0a21ec705010cd0f8504330cb58d8ef5eba3c24f`
+
+**PR:** [#190 — AX Mission 041: authoritative autonomy status model](https://github.com/kushxwookiex420/Habitat/pull/190)
+
 **Owner gates:** migration 0032 dispatch, live D1 writes, staging/production deploys and provider activation remain unauthorized.
 
 ## What was already working
@@ -84,6 +88,8 @@ One pure model over 13 subsystems and the 13-step autonomy loop:
 | `scripts/supervisor-acceptance.mjs` | 18 / 18 checks passed |
 | `scripts/artifact-store-acceptance.mjs` | 11 / 11 checks passed; local backend, `durable=false` |
 | Local `/system/autonomy` smoke | HTTP 200; 13 subsystems; honest `FAILED` overall with no D1 configured |
+| CI AX PR checks | run `47744784865` — success |
+| CI Habitat Build Test | run `47744784876` — success |
 
 The acceptance scripts use real Habitat modules over a local SQLite shim with the D1 HTTP shape. They do not prove Cloudflare D1, Render staging, a paired phone or external ChatGPT transport.
 
