@@ -124,8 +124,9 @@ test("delivery stops at maxAttempts instead of retrying forever", async () => {
   await repository.initialize();
   await service.record({ type: "run.failed", runId: "run_4", channel: "external", title: "t", body: "b" });
 
-  for (let attempt = 0; attempt < 3; attempt += 1) {
-    await service.deliverPending({ deliver: async () => { throw new Error("down"); }, maxAttempts: 3 });
+  const base = Date.now();
+  for (const offset of [0, 61_000, 182_000]) {
+    await service.deliverPending({ deliver: async () => { throw new Error("down"); }, maxAttempts: 3, now: new Date(base + offset).toISOString() });
   }
   const failed = (await service.list({ status: "failed" })).notifications[0];
   assert.equal(failed.attempts, 3, "attempts stop at the configured ceiling");
@@ -179,4 +180,56 @@ test("notification bodies redact credential shapes", () => {
   assert.doesNotMatch(normalized.notification.body, /sk-a{10}/);
   assert.doesNotMatch(normalized.notification.body, /Bearer b{10}/);
   assert.match(normalized.notification.body, /\[redacted\]/);
+});
+
+
+test("concurrent dispatchers atomically claim a notification only once", async () => {
+  const { repository, service } = harness();
+  await repository.initialize();
+  await service.record({ type: "run.failed", runId: "run_concurrent", channel: "external", title: "t", body: "b" });
+  let calls = 0;
+  let release;
+  const barrier = new Promise((resolve) => { release = resolve; });
+  const deliver = async () => {
+    calls += 1;
+    await barrier;
+    return { ok: true, receiptId: "one-receipt" };
+  };
+  const first = service.deliverPending({ deliver });
+  const second = service.deliverPending({ deliver });
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  release();
+  const results = await Promise.all([first, second]);
+  assert.equal(calls, 1);
+  assert.equal(results.reduce((sum, item) => sum + item.delivered, 0), 1);
+  const rows = await service.list({ status: "delivered" });
+  assert.equal(rows.notifications.length, 1);
+});
+
+test("ambiguous transport results never count as delivered", async () => {
+  const { repository, service } = harness();
+  await repository.initialize();
+  await service.record({ type: "run.failed", runId: "run_ambiguous", channel: "external", title: "t", body: "b" });
+  const result = await service.deliverPending({ deliver: async () => ({}) });
+  assert.equal(result.delivered, 0);
+  assert.equal(result.failed, 0);
+  assert.equal(result.uncertain, 0);
+  const pending = (await service.list({ status: "pending" })).notifications[0];
+  assert.equal(pending.attempts, 1);
+  assert.match(pending.lastError, /delivery_result_ambiguous/);
+});
+
+test("retry backoff prevents immediate redispatch after a failed attempt", async () => {
+  const { repository, service } = harness();
+  await repository.initialize();
+  await service.record({ type: "run.failed", runId: "run_backoff", channel: "external", title: "t", body: "b" });
+  const base = Date.now();
+  await service.deliverPending({ deliver: async () => { throw new Error("temporary"); }, now: new Date(base).toISOString() });
+  let calls = 0;
+  const early = await service.deliverPending({ deliver: async () => { calls += 1; return { ok: true }; }, now: new Date(base + 30_000).toISOString() });
+  assert.equal(calls, 0);
+  assert.equal(early.skipped, 1);
+  const due = await service.deliverPending({ deliver: async () => { calls += 1; return { ok: true }; }, now: new Date(base + 61_000).toISOString() });
+  assert.equal(calls, 1);
+  assert.equal(due.delivered, 1);
 });
