@@ -2,8 +2,8 @@ name: Staging D1 migration 0032 only (owner dispatch)
 
 # Applies exactly migrations/0032_ax_artifacts.sql to the non-production staging database.
 # Manual workflow_dispatch only. No push, schedule, or request-file activation path exists.
-# The target must be a D1 UUID, must differ from the production id and, when
-# must equal the independently configured HABITAT_STAGING_D1_EXPECTED_ID. The token is only read from secrets; no
+# The target must be a D1 UUID, differ from production, and equal the independently configured
+# HABITAT_STAGING_D1_EXPECTED_ID. The token is only read from secrets; no
 # identifier or credential is echoed.
 #
 # After the schema check the workflow writes one object, one chunk and one verification record, reads
