@@ -29,12 +29,17 @@ export const REQUIRED_EVENTS = Object.freeze(["mission.planned", "mission.run", 
 // Terminal evidence may be appended once. A repeated delivery of the same completion or verification
 // means the clock, not the work, advanced; accepting it would let a duplicate or a replayed event
 // stand in for a second independent verification.
-export const UNIQUE_EVENTS = Object.freeze(["task.verified", "task.failed", "mission.completed"]);
+export const UNIQUE_EVENTS = Object.freeze(["task.failed", "mission.completed"]);
 
 const fail = (code, detail = null) => ({ ok: false, code, detail });
 
 function evidenceLine(lines, prefix) {
   return (Array.isArray(lines) ? lines : []).map(String).find((line) => line.startsWith(prefix)) || null;
+}
+
+function eventPayload(event) {
+  // Repository.events() flattens payload_json onto the event; accept nested payloads too for direct callers.
+  return event?.payload && typeof event.payload === "object" ? event.payload : (event || {});
 }
 
 /**
@@ -52,14 +57,9 @@ export async function auditDurableMission({ mission = null, events = [], recompu
     if (seqs[index] <= seqs[index - 1]) return fail("event_order_invalid", { at: seqs[index], previous: seqs[index - 1] });
   }
   const types = events.map((event) => String(event.type));
-  for (const unique of UNIQUE_EVENTS) {
+  for (const unique of ["task.failed", "mission.completed"]) {
     const occurrences = events.filter((event) => String(event.type) === unique);
-    if (occurrences.length > 1) {
-      const payloads = occurrences.map((event) => JSON.stringify(event.payload ?? {}));
-      if (new Set(payloads).size < payloads.length) {
-        return fail("event_duplicate", { event: unique, count: occurrences.length });
-      }
-    }
+    if (occurrences.length > 1) return fail("event_duplicate", { event: unique, count: occurrences.length });
   }
   if (types.includes("task.failed") && record.status === "completed") {
     return fail("event_state_conflict", { event: "task.failed" });
@@ -70,23 +70,71 @@ export async function auditDurableMission({ mission = null, events = [], recompu
     if (index === -1) return fail("event_missing", { event: anchor });
     cursor = index + 1;
   }
-  const verifiedEvents = types.filter((type) => type === "task.verified").length;
 
   // 2. Terminal state and task consistency.
   if (record.status !== "completed") return fail("mission_not_terminal", { status: record.status });
   const tasks = Array.isArray(record.tasks) ? record.tasks : [];
   if (tasks.length === 0) return fail("task_missing");
-  if (verifiedEvents < tasks.length) return fail("event_missing", { event: "task.verified", expected: tasks.length, found: verifiedEvents });
+  const taskIds = new Set(tasks.map((task) => String(task?.id || "")));
+  if (taskIds.size !== tasks.length || taskIds.has("")) return fail("task_identity_invalid");
+  for (const event of events.filter((item) => ["task.assigned", "task.verified"].includes(String(item.type)))) {
+    const taskId = String(eventPayload(event).taskId || "");
+    if (!taskIds.has(taskId)) return fail("event_task_unknown", { event: event.type, taskId: taskId || null });
+  }
+  const verificationEvents = events.filter((event) => String(event.type) === "task.verified");
+  const verifiedTaskIds = new Set();
+  for (const event of verificationEvents) {
+    const taskId = String(eventPayload(event).taskId || "");
+    if (verifiedTaskIds.has(taskId)) return fail("event_duplicate", { event: "task.verified", taskId });
+    verifiedTaskIds.add(taskId);
+  }
+  if (verificationEvents.length !== tasks.length) {
+    return fail("event_verification_count_invalid", { expected: tasks.length, found: verificationEvents.length });
+  }
+  if (typeof recompute !== "function") return fail("recompute_missing");
+
+  // Completion is a single, durable fact. Every task's verification must be sealed by it: a
+  // verification appended after completion is not evidence the mission was completed on, even when
+  // the event stream is otherwise ordered and unique.
+  const completions = events.filter((event) => String(event.type) === "mission.completed");
+  if (completions.length === 0) return fail("event_missing", { event: "mission.completed" });
+  if (completions.length > 1) return fail("event_duplicate", { event: "mission.completed", count: completions.length });
+  const completionSeq = Number(completions[0].seq);
 
   for (const task of tasks) {
     const id = task?.id || "?";
     if (task.status !== "completed") return fail("task_not_completed", { task: id, status: task.status });
     if (task.error) return fail("task_error_recorded", { task: id, error: String(task.error) });
 
-    // 3. Identity: two different recorded agents.
+    // 3. Bind durable task identity to its final assignment and independent verification events.
     if (!task.agentId) return fail("worker_identity_missing", { task: id });
+    if (!task.assignmentId) return fail("assignment_identity_missing", { task: id });
     if (!task.verifierAgentId) return fail("verifier_identity_missing", { task: id });
     if (task.verifierAgentId === task.agentId) return fail("verifier_not_independent", { task: id, agentId: task.agentId });
+    const assignments = events.filter((event) => String(event.type) === "task.assigned" &&
+      String(eventPayload(event).taskId || "") === String(id));
+    const finalAssignments = assignments.filter((event) =>
+      String(eventPayload(event).assignmentId || "") === String(task.assignmentId) &&
+      String(eventPayload(event).agentId || "") === String(task.agentId));
+    if (finalAssignments.length !== 1) {
+      return fail("assignment_event_identity_invalid", { task: id, matching: finalAssignments.length });
+    }
+    const verifications = events.filter((event) => String(event.type) === "task.verified" &&
+      String(eventPayload(event).taskId || "") === String(id));
+    if (verifications.length !== 1) return fail("verification_event_count_invalid", { task: id, count: verifications.length });
+    const verification = verifications[0];
+    const verificationPayload = eventPayload(verification);
+    if (String(verificationPayload.agentId || "") !== String(task.agentId) ||
+        String(verificationPayload.assignmentId || "") !== String(task.assignmentId) ||
+        String(verificationPayload.verifier || "") !== String(task.verifierAgentId)) {
+      return fail("verification_event_identity_invalid", { task: id });
+    }
+    if (Number(verification.seq) <= Number(finalAssignments[0].seq)) {
+      return fail("event_order_invalid", { task: id, event: "task.verified" });
+    }
+    if (!(Number(verification.seq) < completionSeq)) {
+      return fail("event_order_invalid", { task: id, event: "mission.completed", verification: Number(verification.seq), completion: completionSeq });
+    }
 
     // 4. Evidence presence.
     if (!Array.isArray(task.evidence) || task.evidence.length === 0) return fail("worker_evidence_missing", { task: id });
@@ -100,23 +148,31 @@ export async function auditDurableMission({ mission = null, events = [], recompu
     if (flags.some((flag) => flag === "verifier:recomputed=false" || flag === "verifier:evidence_match=false")) {
       return fail("verifier_did_not_recompute", { task: id });
     }
-    const failed = Number(task.tests?.failed || 0);
-    if (Number.isNaN(failed) || failed > 0) return fail("verification_result_failed", { task: id, failed });
+    const ran = task.tests?.ran;
+    const passed = task.tests?.passed;
+    const failed = task.tests?.failed;
+    if (![ran, passed, failed].every((value) => Number.isInteger(value) && Number.isFinite(value) && value >= 0) ||
+        passed + failed > ran) {
+      return fail("verification_test_evidence_invalid", { task: id });
+    }
+    if (failed > 0) return fail("verification_result_failed", { task: id, failed });
+    const eventTests = verificationPayload.tests;
+    if (!eventTests || eventTests.ran !== ran || eventTests.passed !== passed || eventTests.failed !== failed) {
+      return fail("verification_event_test_evidence_mismatch", { task: id });
+    }
     if (flags.some((flag) => flag.startsWith("verifier:artifact_failures="))) return fail("verification_result_failed", { task: id });
 
     // 6. Digest: the worker's claim must equal a fresh recomputation from the same tree.
-    if (typeof recompute === "function") {
-      const claimed = evidenceLine(task.evidence, "eng.tree_sha256=");
-      if (!claimed) return fail("worker_evidence_digest_missing", { task: id });
-      let fresh = null;
-      try {
-        fresh = evidenceLine(await recompute(task), "eng.tree_sha256=");
-      } catch (error) {
-        return fail("recompute_failed", { task: id, error: String(error?.message || error).slice(0, 120) });
-      }
-      if (!fresh) return fail("recompute_failed", { task: id, error: "no digest produced" });
-      if (claimed !== fresh) return fail("worker_evidence_digest_mismatch", { task: id, claimed, recomputed: fresh });
+    const claimed = evidenceLine(task.evidence, "eng.tree_sha256=");
+    if (!claimed) return fail("worker_evidence_digest_missing", { task: id });
+    let fresh = null;
+    try {
+      fresh = evidenceLine(await recompute(task), "eng.tree_sha256=");
+    } catch (error) {
+      return fail("recompute_failed", { task: id, error: String(error?.message || error).slice(0, 120) });
     }
+    if (!fresh) return fail("recompute_failed", { task: id, error: "no digest produced" });
+    if (claimed !== fresh) return fail("worker_evidence_digest_mismatch", { task: id, claimed, recomputed: fresh });
   }
 
   return {

@@ -740,7 +740,7 @@ export function createMissionEngine({
       task.status = "completed";
       task.error = null;
       if (lease) await leases.release({ leaseId: lease.leaseId, workerId: agent.id, state: "completed", reason: "verified" });
-      await emit(mission.id, "task.verified", { taskId: task.id, verifier, tests: task.tests });
+      await emit(mission.id, "task.verified", { taskId: task.id, agentId: agent.id, assignmentId: task.assignmentId, verifier, tests: task.tests });
     } else {
       task.status = "failed";
       task.error = finalized.code || record?.code || "verification_failed";
