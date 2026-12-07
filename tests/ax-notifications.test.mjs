@@ -213,10 +213,10 @@ test("ambiguous transport results never count as delivered", async () => {
   const result = await service.deliverPending({ deliver: async () => ({}) });
   assert.equal(result.delivered, 0);
   assert.equal(result.failed, 0);
-  assert.equal(result.uncertain, 0);
-  const pending = (await service.list({ status: "pending" })).notifications[0];
-  assert.equal(pending.attempts, 1);
-  assert.match(pending.lastError, /delivery_result_ambiguous/);
+  assert.equal(result.uncertain, 1);
+  const quarantined = (await service.list({ status: "failed" })).notifications[0];
+  assert.equal(quarantined.attempts, 1);
+  assert.match(quarantined.lastError, /delivery_result_ambiguous/);
 });
 
 test("retry backoff prevents immediate redispatch after a failed attempt", async () => {
@@ -232,4 +232,54 @@ test("retry backoff prevents immediate redispatch after a failed attempt", async
   const due = await service.deliverPending({ deliver: async () => { calls += 1; return { ok: true }; }, now: new Date(base + 61_000).toISOString() });
   assert.equal(calls, 1);
   assert.equal(due.delivered, 1);
+});
+
+
+test("an expired delivery lease is reclaimed once with the same idempotency key", async () => {
+  const { repository, service } = harness();
+  await repository.initialize();
+  const created = await service.record({ type: "run.failed", runId: "run_stale_lease", channel: "external", title: "t", body: "b" });
+  const firstAt = new Date(Date.now() - 10 * 60_000).toISOString();
+  const pending = (await repository.list({ status: "pending", channel: "external" }))[0];
+  const claim = await repository.claim({
+    id: created.notification.id,
+    now: firstAt,
+    expectedStatus: "pending",
+    expectedAttempts: 0,
+    expectedUpdatedAt: pending.updatedAt,
+    staleBefore: firstAt
+  });
+  assert.equal(claim.ok, true);
+  let calls = 0;
+  let key = null;
+  const recovered = await service.deliverPending({
+    now: new Date(Date.parse(firstAt) + 6 * 60_000).toISOString(),
+    deliver: async (_notification, options) => {
+      calls += 1;
+      key = options.idempotencyKey;
+      return { ok: true, receiptId: "recovered" };
+    }
+  });
+  assert.equal(calls, 1);
+  assert.equal(key, created.notification.id);
+  assert.equal(recovered.delivered, 1);
+  assert.equal((await repository.get(created.notification.id)).status, "delivered");
+});
+
+test("a lost delivery claim cannot mark a notification delivered", async () => {
+  const { repository, service } = harness();
+  await repository.initialize();
+  const created = await service.record({ type: "run.failed", runId: "run_lost_claim", channel: "external", title: "t", body: "b" });
+  const pending = (await repository.list({ status: "pending", channel: "external" }))[0];
+  const claim = await repository.claim({
+    id: created.notification.id,
+    now: new Date().toISOString(),
+    expectedStatus: "pending",
+    expectedAttempts: 0,
+    expectedUpdatedAt: pending.updatedAt
+  });
+  assert.equal(claim.ok, true);
+  const lost = await repository.markDelivered({ id: created.notification.id, at: new Date().toISOString(), claimAt: "not-the-lease" });
+  assert.equal(lost.ok, false);
+  assert.equal((await repository.get(created.notification.id)).status, "delivering");
 });
