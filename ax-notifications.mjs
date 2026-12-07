@@ -172,7 +172,7 @@ export function createNotificationService({ repository = null, project = "habita
       return { ok: false, code: "notification_store_unavailable", delivered: 0, failed: 0, skipped: 0, uncertain: 0 };
     }
     const nowMs = Date.parse(at);
-    const staleBefore = new Date(nowMs - Math.max(1_000, Number(leaseMs) || 5 * 60_000)).toISOString();
+    const staleBefore = new Date(nowMs - Math.min(15 * 60_000, Math.max(1_000, Number(leaseMs) || 5 * 60_000))).toISOString();
     let delivered = 0;
     let failed = 0;
     let skipped = 0;
