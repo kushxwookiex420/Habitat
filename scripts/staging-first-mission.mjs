@@ -153,6 +153,13 @@ export function classifyMission({ mission = null, events = [] } = {}) {
     return degraded("event_order_invalid", "The event sequence is invalid or not strictly increasing.", tasks);
   }
   const payload = (event) => event?.payload && typeof event.payload === "object" ? event.payload : event;
+  const types = events.map((event) => String(event?.type || ""));
+  let anchorCursor = 0;
+  for (const anchor of ["mission.planned", "mission.run", "task.assigned", "task.verified", "mission.completed"]) {
+    const found = types.indexOf(anchor, anchorCursor);
+    if (found < 0) return degraded("event_anchor_missing", "The ordered event stream is missing " + anchor + ".", tasks);
+    anchorCursor = found + 1;
+  }
   const completed = events.filter((event) => event?.type === "mission.completed");
   if (completed.length !== 1) return degraded("completion_event_invalid", "Exactly one mission.completed event is required.", tasks);
   if (events.some((event) => event?.type === "task.failed")) return degraded("task_failure_event", "A task.failed event conflicts with mission completion.", tasks);
@@ -177,7 +184,9 @@ export function classifyMission({ mission = null, events = [] } = {}) {
     const matchingAssignments = assignments.filter((event) =>
       String(payload(event).agentId || "") === String(task.agentId) &&
       String(payload(event).assignmentId || "") === String(task.assignmentId));
-    if (matchingAssignments.length !== 1) return degraded("assignment_event_identity_invalid", "Task " + id + " must have exactly one assignment event matching its durable identity.", tasks);
+    if (matchingAssignments.length !== 1 || assignments[assignments.length - 1] !== matchingAssignments[0]) {
+      return degraded("assignment_event_identity_invalid", "The final assignment event for task " + id + " must match its durable worker and assignment identity.", tasks);
+    }
     const verifications = events.filter((event) => event?.type === "task.verified" && String(payload(event).taskId || "") === id);
     if (verifications.length !== 1) return degraded("verification_event_count_invalid", "Task " + id + " must have exactly one verification event.", tasks);
     const verification = payload(verifications[0]);
