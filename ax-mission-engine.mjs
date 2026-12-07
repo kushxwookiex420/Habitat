@@ -735,7 +735,17 @@ export function createMissionEngine({
     task.error = status === "failed" ? clean(code || "external_failed", 80) : null;
 
     mission.status = deriveStatus(mission);
-    await persist(mission);
+    const saved = await persist(mission);
+    if (!saved.ok) {
+      return {
+        ok: false,
+        code: "mission_state_persist_failed",
+        persistenceCode: clean(saved.code || "mission_save_failed", 80),
+        statePersisted: false,
+        missionId,
+        missionStatus: mission.status
+      };
+    }
     await emit(missionId, status === "completed" ? "task.external_verified" : "task.external_failed", {
       taskId, by, evidence: task.evidence.length, verifierAgentId: task.verifierAgentId
     });
