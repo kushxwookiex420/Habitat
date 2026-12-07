@@ -17,11 +17,10 @@ name: Staging scheduler tick (manual, one shot)
 #   status  read-only. GET /ax/command/scheduler/status. Writes nothing.
 #   tick    binds-proof, one tick, durable-record check, overlap probe.
 on:
-  push:
-    branches:
-      - staging/integration
-    paths:
-      - ".github/staging-tick.request"
+  # Manual dispatch only. This workflow used to trigger on a push to .github/staging-tick.request,
+  # which meant an ordinary commit could execute a scheduler tick against the live service with no
+  # human decision. A tick can claim and run queued work, so it is an execution path, not a probe:
+  # only the repository owner may dispatch it now, and nothing in a commit can reach it.
   workflow_dispatch:
     inputs:
       confirm:
@@ -39,6 +38,7 @@ concurrency:
 jobs:
   tick:
     name: Manual staging scheduler run
+    if: github.actor == github.repository_owner
     runs-on: ubuntu-latest
     timeout-minutes: 6
     steps:
@@ -47,16 +47,14 @@ jobs:
       - name: Check staging target, mode and credential
         env:
           INPUT_CONFIRM: ${{ inputs.confirm || '' }}
-          REQUEST_FILE: .github/staging-tick.request
           HABITAT_BASE_URL: ${{ vars.HABITAT_BASE_URL }}
           AX_SCHEDULER_TOKEN: ${{ secrets.AX_SCHEDULER_TOKEN }}
           HABITAT_AX_COMMAND_TOKEN: ${{ secrets.HABITAT_AX_COMMAND_TOKEN }}
         run: |
           set -euo pipefail
+          # The dispatch input is authoritative. A committed request file must never be able to
+          # override it, because checkout would otherwise let a blob in the branch pick the mode.
           mode="${INPUT_CONFIRM}"
-          if [ -f "${REQUEST_FILE}" ]; then
-            mode="$(tr -d '[:space:]' < "${REQUEST_FILE}")"
-          fi
           case "${mode}" in
             tick|status) echo "mode: ${mode}" ;;
             *) echo "::error::mode must be exactly 'tick' or 'status'; nothing was sent"; exit 1 ;;
@@ -134,12 +132,13 @@ jobs:
 
       - name: Refuse a tick until the caller asked for one
         env:
-          REQUEST_FILE: .github/staging-tick.request
           INPUT_CONFIRM: ${{ inputs.confirm || '' }}
         run: |
           set -euo pipefail
+          # Same rule as the gate above: the dispatch input decides. A committed request file used to
+          # override it here, which silently turned an owner-requested tick into a read-only status
+          # when the branch happened to carry a file saying "status".
           mode="${INPUT_CONFIRM}"
-          if [ -f "${REQUEST_FILE}" ]; then mode="$(tr -d '[:space:]' < "${REQUEST_FILE}")"; fi
           if [ "${mode}" != "tick" ]; then
             echo "read-only mode '${mode}'; no tick was sent"
             echo "SKIP_TICK=1" >> "$GITHUB_ENV"
