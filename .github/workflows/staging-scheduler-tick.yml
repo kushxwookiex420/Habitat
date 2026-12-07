@@ -61,7 +61,7 @@ jobs:
           # override it, because checkout would otherwise let a blob in the branch pick the mode.
           mode="${INPUT_CONFIRM}"
           case "${mode}" in
-            tick|status) echo "mode: ${mode}" ;;
+            tick|status|recover) echo "mode: ${mode}" ;;
             *) echo "::error::mode must be exactly 'tick' or 'status'; nothing was sent"; exit 1 ;;
           esac
           # An optional second, explicit input. Submitting work and executing it stay separate
@@ -201,6 +201,22 @@ jobs:
             echo "mission ${mission} http ${code}"
             jq -c '{status:.mission.status,tasks:[.mission.tasks[]? | {id,status,agentId,assignmentId,verifierAgentId,attempts,error}],events:[.events[]? | {seq,type}]}' /tmp/m.json || cat /tmp/m.json
           done
+
+      - name: Release one orphaned assignment from the failed msn_a276 mission (recovery only)
+        if: inputs.confirm == 'recover'
+        env:
+          CF_ACCOUNT: ${{ vars.CLOUDFLARE_ACCOUNT_ID }}
+          CF_TOKEN: ${{ secrets.HABITAT_D1_API_TOKEN }}
+          STAGING_DB: ${{ vars.HABITAT_STAGING_D1_DATABASE_ID }}
+        run: |
+          set -euo pipefail
+          db="$(printf '%s' "${STAGING_DB}" | tr -d '[:space:]')"
+          sqlq="UPDATE habitat_ax_worker_assignments SET state='released', record_json=json_set(record_json,'$.state','released','$.releasedAt',strftime('%Y-%m-%dT%H:%M:%fZ','now'),'$.releaseReason','orphaned_assignment_recovery_msn_a276'), updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE id='asg_0001' AND state='active' AND task_id='msn_a276b3c141a5c5eddade05c6.t1'"
+          payload="$(jq -n --arg s "${sqlq}" '{sql:$s}')"
+          out="$(curl -sS --max-time 60 -X POST "https://api.cloudflare.com/client/v4/accounts/${CF_ACCOUNT}/d1/database/${db}/query" -H "Authorization: Bearer ${CF_TOKEN}" -H "Content-Type: application/json" --data "${payload}")"
+          echo "recovery:"; printf '%s' "${out}" | jq -c '{success, changes:(.result[0].meta.changes // null), error:.errors}'
+          test "$(printf '%s' "${out}" | jq -r '.success')" = "true"
+          test "$(printf '%s' "${out}" | jq -r '.result[0].meta.changes // 0')" = "1"
 
       - name: Refuse a tick until the caller asked for one
         env:
