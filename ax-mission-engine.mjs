@@ -805,7 +805,7 @@ export function createMissionEngine({
    * whose owner died without an outcome is marked uncertain instead of being replayed. Then every mission
    * that was mid-flight is resumed through the same gate every other run uses.
    */
-  async function recover({ limit = 10 } = {}) {
+  async function advance({ limit = 10, missionId = null } = {}) {
     let leaseRecovery = null;
     if (leases && typeof leases.recover === "function") {
       try {
@@ -815,7 +815,10 @@ export function createMissionEngine({
         leaseRecovery = { ok: false, code: "lease_recovery_failed" };
       }
     }
-    const active = (await Promise.all(["running", "planned", "blocked", "failed"].map(status => store.list({ status, limit })))).flat();
+    const activeStatuses = ["running", "planned", "blocked", "failed"];
+    const active = missionId
+      ? [await store.get(missionId)].filter(Boolean).map(item => item.record || item).filter(mission => activeStatuses.includes(mission.status))
+      : (await Promise.all(activeStatuses.map(status => store.list({ status, limit })))).flat();
     const results = [];
     for (const mission of active.slice(0, limit)) {
       await emit(mission.id, "mission.resumed", {
@@ -1025,7 +1028,10 @@ export function createMissionEngine({
   return Object.freeze({
     intake,
     execute,
-    recover,
+    // One authoritative advancement contract. Scheduler ticks and explicit mission runs both enter here;
+    // recover remains a compatibility alias, not a second progression implementation.
+    advance,
+    recover: advance,
     approve,
     revoke,
     authorizations,
