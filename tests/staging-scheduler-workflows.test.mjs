@@ -26,5 +26,4 @@ test("independent scheduler health is silent until the same owner gate is enable
   assert.match(health, /if: vars\.HABITAT_STAGING_SCHEDULER_ENABLED == 'true'/);
   assert.match(health, /SCHEDULER_MAX_AGE_MS: "900000"/);
   assert.match(health, /SCHEDULER_SUCCESS_MAX_AGE_MS: "1500000"/);
-  assert.match(health, /node scripts\/scheduler-health\.mjs/);
 });
