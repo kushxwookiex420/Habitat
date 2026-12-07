@@ -1,5 +1,10 @@
 # Mission 045 — authoritative advancement contract
 
+> **Canonical map:** see [`MISSION_047_CANONICAL_STACK.md`](./MISSION_047_CANONICAL_STACK.md).
+> `engine.advance()` is the only progression implementation; `ax-advance-loop.mjs` is the bounded
+> coordinator the runtime contract uses, and it calls `engine.advance()`. This file describes the
+> engine boundary only.
+
 ## Decision
 
 The mission engine now exposes `advance({ limit, missionId? })` as the single bounded entry point for progressing durable mission work. The existing `recover()` name remains a compatibility alias to that same implementation; it is not a second advancement path.
