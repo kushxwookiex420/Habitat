@@ -383,7 +383,7 @@ const deviceCommandBridge = registerDeviceCommandBridge(app, {
   workforceIntake: workforceRuntime.intake,
   workforceRunner: workforceRuntime.run,
   missions: workforceRuntime.missions,
-  missionTick: missionRuntime.tick
+  missionTick: missionRuntime.advance
 });
 const chatCommandAuthorizer = createChatCommandAuthorizer({ env: process.env, deviceBridge: deviceCommandBridge });
 
