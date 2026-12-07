@@ -38,6 +38,34 @@ jobs:
           echo "HABITAT_MCP_SECRET_KEY=$(openssl rand -base64 32)" >> "$GITHUB_ENV"
           echo "HABITAT_MCP_SECRET_KEY_ALT=$(openssl rand -base64 32)" >> "$GITHUB_ENV"
 
+      - name: Read-only staging D1 schema preflight
+        env:
+          CLOUDFLARE_ACCOUNT_ID: ${{ vars.CLOUDFLARE_ACCOUNT_ID }}
+          HABITAT_D1_API_TOKEN: ${{ secrets.HABITAT_D1_API_TOKEN }}
+          STAGING_D1_DATABASE_ID: ${{ vars.HABITAT_STAGING_D1_DATABASE_ID }}
+          PRODUCTION_D1_DATABASE_ID: ${{ vars.HABITAT_D1_DATABASE_ID }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          account="$(printf '%s' "$CLOUDFLARE_ACCOUNT_ID" | tr -d '[:space:]')"
+          staging="$(printf '%s' "$STAGING_D1_DATABASE_ID" | tr -d '[:space:]')"
+          production="$(printf '%s' "$PRODUCTION_D1_DATABASE_ID" | tr -d '[:space:]')"
+          token="$HABITAT_D1_API_TOKEN"
+          [[ -n "$account" && -n "$token" && -n "$staging" && -n "$production" ]]
+          [[ "${staging,,}" != "${production,,}" ]] || { echo "::error::D1 isolation guard failed"; exit 1; }
+          payload="$(jq -n '{sql: "SELECT name FROM sqlite_master WHERE type = ? AND name LIKE ? ORDER BY name", params: ["table", "habitat%"]}')"
+          result="$(curl -fsS --max-time 60 -X POST "https://api.cloudflare.com/client/v4/accounts/$account/d1/database/$staging/query" -H "Authorization: Bearer $token" -H "Content-Type: application/json" --data "$payload")"
+          printf '%s' "$result" | jq -e '.success == true' >/dev/null
+          names="$(printf '%s' "$result" | jq -r '.result[0].results[].name')"
+          echo "Staging Habitat tables:"
+          printf '%s\n' "$names"
+          {
+            echo "### Read-only D1 schema preflight"
+            echo ""
+            echo '```'
+            printf '%s\n' "$names"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
       - name: Real-D1 acceptance
         env:
           STAGING_BASE_URL: ${{ vars.HABITAT_BASE_URL }}
