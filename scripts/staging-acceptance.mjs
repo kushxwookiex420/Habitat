@@ -86,6 +86,8 @@ async function main() {
   }
   const token = String(process.env.HABITAT_AX_COMMAND_TOKEN || "").trim();
   report.credentialPresent = Boolean(token);
+  const diagnosticsOnly = String(process.env.HABITAT_ACCEPTANCE_DIAGNOSTICS_ONLY || "").toLowerCase() === "true";
+  const diagnosticsMissionId = String(process.env.HABITAT_ACCEPTANCE_MISSION_ID || "").trim();
 
   const health = await call(base.origin, "/health", { timeoutMs: 120_000 });
   report.steps.health = { status: health.status, commit: health.json?.commit || null };
@@ -145,6 +147,46 @@ async function main() {
     report.blocked = "ax_credential_missing";
     console.log(JSON.stringify(report, null, 2));
     process.exitCode = 1;
+    return;
+  }
+
+  if (diagnosticsOnly) {
+    if (!token || !diagnosticsMissionId) {
+      report.blocked = "diagnostics_credentials_or_mission_id_missing";
+      console.log(JSON.stringify(report, null, 2));
+      process.exitCode = 1;
+      return;
+    }
+    const existing = await call(base.origin, "/ax/missions/" + encodeURIComponent(diagnosticsMissionId), { token });
+    const mission = existing.json?.mission || null;
+    report.steps.existingMission = {
+      status: existing.status,
+      missionStatus: mission?.status || null,
+      tasks: (mission?.tasks || []).map(task => ({
+        id: task.id,
+        status: task.status,
+        agentId: task.agentId,
+        assignmentId: task.assignmentId,
+        attempts: task.attempts,
+        verifierAgentId: task.verifierAgentId,
+        error: task.error,
+        evidence: task.evidence,
+        verificationEvidence: task.verificationEvidence,
+        tests: task.tests
+      }))
+    };
+    const after = await call(base.origin, "/system/status");
+    const afterComponents = after.json?.components || {};
+    report.steps.afterStatus = {
+      status: after.status,
+      workforce: afterComponents.workforce || null,
+      workers: afterComponents.workers || null,
+      missions: afterComponents.missions || null,
+      scheduler: afterComponents.scheduler || null
+    };
+    report.ok = existing.status === 200 && Boolean(mission);
+    console.log(JSON.stringify(report, null, 2));
+    if (!report.ok) process.exitCode = 1;
     return;
   }
 
