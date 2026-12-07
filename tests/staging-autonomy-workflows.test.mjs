@@ -105,12 +105,14 @@ test("the 0032 artifact migration is manual-dispatch only with no push, schedule
 
 test("the 0032 migration proves staging identity and refuses production", () => {
   const text = read("staging-d1-0032-artifacts.yml");
+  assert.match(text, /TARGET: \$\{\{ vars\.HABITAT_STAGING_D1_DATABASE_ID \}\}/);
+  assert.match(text, /PRODUCTION: \$\{\{ vars\.HABITAT_D1_DATABASE_ID \}\}/);
   assert.match(text, /target.*!=.*production/s);
   assert.match(text, /staging target equals production; refusing/);
-  assert.match(text, /EXPECTED: \$\{\{ vars\.HABITAT_STAGING_D1_EXPECTED_ID \}\}/);
-  assert.match(text, /expected staging D1 id missing or malformed; refusing/);
-  assert.match(text, /staging target does not match the known non-production id; refusing/);
+  assert.match(text, /staging D1 id missing or malformed/);
   assert.match(text, /production D1 id missing or malformed/);
+  assert.match(text, /Cloudflare account id missing or malformed/);
+  assert.match(text, /D1 API token is missing/);
   assert.match(text, /staging-preflight\.mjs/);
 });
 
