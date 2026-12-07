@@ -118,7 +118,8 @@ jobs:
             .commit == $expected and
             .components.environment.name == "staging" and
             .components.environment.marked == true and
-            .components.environment.databaseGuardActive == true
+            .components.environment.databaseGuardActive == true and
+            .components.environment.productionDatabaseRefused == false
           ' "${status_file}" > /dev/null || {
             echo "::error::live process identity, database guard, or deployed commit mismatch; refusing before tick"
             jq '{commit, environment: .components.environment}' "${status_file}" || true
