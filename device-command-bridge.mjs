@@ -147,6 +147,10 @@ export function registerDeviceCommandBridge(app, {
   // Mission coordination, also invoked under the scheduler lease. The runtime refuses when its flag
   // is off, so passing it is attachment, not activation.
   missionTick = null,
+  // The durable provider runtime, when this process attached one. It is read-only here: the bridge
+  // exposes its truthful status through /health, /system/status and one authenticated AX route. No
+  // submit route is mounted, and the gateway itself refuses dispatch while its execution gate is off.
+  providerRuntime = null,
   // Owner attestation for memory writes. Verification happens here when a key is configured;
   // enforcement is a separate switch so an existing route-authenticated owner write is not silently
   // broken by installing a key. Attestations that are supplied are always verified.
@@ -1179,6 +1183,9 @@ export function registerDeviceCommandBridge(app, {
       readiness: { load: readinessProvider },
       avatar: { load: avatarProvider },
       acceptance: acceptanceSurface,
+      // Read-only gateway diagnostics. The provider gateway has no submit route here; the runtime's
+      // execution gate remains authoritative even if one is added later.
+      providerGateway: () => (providerRuntime ? providerRuntime.status() : null),
       // Queue depth for the admission gate, read from the same database and table as the queue.
       admissionQueueCount: async () => {
         if (!controlRowQuery) return null;
@@ -1827,7 +1834,8 @@ export function registerDeviceCommandBridge(app, {
         workforce: { intakeAttached: typeof workforceIntake === "function", runnerAttached: typeof workforceRunner === "function" },
         identity: { name: identity.core.name, repository: Boolean(memoryStore) },
         ownerAuthentication: Boolean(memoryStore?.ownerAuthentication) ? memoryStore.ownerAuthentication() : { verifierConfigured: Boolean(ownerVerifier), policy: ownerAttestationEnforce ? "required" : "optional" },
-        missions: { tickAttached: typeof missionTick === "function" }
+        missions: { tickAttached: typeof missionTick === "function" },
+        providerGateway: providerRuntime ? providerRuntime.status() : null
       };
     },
     nexus() {

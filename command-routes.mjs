@@ -124,6 +124,9 @@ export function registerUniversalCommandRoutes(app, {
   notificationProvider = null,
   diagnosticsProvider = null,
   providerStatusProvider = null,
+  // Read-only durable provider gateway status. There is deliberately no submit route: external
+  // inference stays off until a separate owner decision, and the gateway enforces its own flag.
+  providerGateway = null,
   // Missions 052-055: the durable execution control plane, the bounded scheduler and the composed
   // cockpit payload. When `controls` is absent the control routes are not mounted at all: a surface
   // that would mutate owner state without a durable store must not exist.
@@ -1846,6 +1849,15 @@ export function registerUniversalCommandRoutes(app, {
     if (verified.ok === false) return capabilityUnavailable(res, verified.code, "Security integrity could not be verified.");
     res.set("cache-control", "no-store");
     res.json(verified);
+  }));
+
+  route.get("/ax/command/provider/gateway", requireAx, serviceGuard(async (_req, res) => {
+    const current = typeof providerGateway === "function" ? await providerGateway() : providerGateway;
+    if (!current) {
+      return capabilityUnavailable(res, "provider_gateway_not_configured", "The durable provider gateway is not attached to this service.");
+    }
+    res.set("cache-control", "no-store");
+    res.json(current);
   }));
 
   route.get("/ax/command/scheduler/status", requireAx, serviceGuard(async (_req, res) => {

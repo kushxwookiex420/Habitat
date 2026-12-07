@@ -10,10 +10,12 @@ function read(name) {
   return readFileSync(new URL(name, WORKFLOWS), "utf8").replace(/\r\n/g, "\n");
 }
 
-test("the 0031 migration is manual only and cannot run on a push or a schedule", () => {
+test("the 0031 migration is branch-pinned, confirmation-gated and cannot run on a schedule", () => {
   const text = read("staging-d1-0031-provider-executions.yml");
-  assert.equal(/^\s{2}push:/m.test(text), false);
+  // A push is allowed only for the owner request file on the staging branch; there is no schedule
+  // and no child repository/branch path.
   assert.equal(/^\s{2}schedule:/m.test(text), false);
+  assert.match(text, /^  push:\n    branches: \[staging\/integration\]\n    paths:\n      - '\.github\/staging-d1-0031\.request'/m);
   assert.match(text, /workflow_dispatch:/);
   assert.match(text, /inputs:\n\s+confirm:/);
   assert.match(text, /if: github\.ref == 'refs\/heads\/staging\/integration'/);

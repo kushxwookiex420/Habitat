@@ -62,6 +62,10 @@ const EXCLUSIONS = Object.freeze([
     reason: "task state transitions belong to the owner or the fenced worker, not to a model"
   },
   {
+    test: key => key === "GET /ax/command/provider/gateway",
+    reason: "authenticated operator diagnostics; the provider gateway exposes no model-facing dispatch surface"
+  },
+  {
     test: key => key === "GET /ax/command/messages/:id",
     reason: "single-message read is covered by getNexusThread; keeps the Action surface minimal"
   },
