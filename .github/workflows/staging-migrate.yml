@@ -1,16 +1,23 @@
-name: Staging migration 0010-0016
+name: Staging migration 0010-latest (owner dispatch)
 
-# One-shot, guarded staging migration. It runs only for a push whose commit message contains
-# [staging-migrate], so a later change to this file cannot silently re-run it.
+# Manual dispatch only. This workflow previously triggered on a push to staging/integration whose
+# commit message contained [staging-migrate]; that meant an ordinary push could apply every migration
+# from 0010 through the latest, including durable artifact storage, without a second decision. It now
+# has no push, schedule, request-file or pull_request trigger at all: nothing in a commit can reach
+# the database.
 #
-# The token stays in the repository secret and is never printed. The script refuses production,
-# takes a D1 Time Travel bookmark before writing, and uploads the bookmark + schema evidence.
+# Only the repository owner may dispatch, from staging/integration, with the exact confirmation
+# phrase. The configured target must be a valid D1 UUID and differ from production before any network
+# request. The token is read from secrets and is never printed. The script refuses production, takes a
+# D1 Time Travel bookmark before writing, and uploads the bookmark plus schema evidence.
 
 on:
-  push:
-    branches: [staging/integration]
-    paths:
-      - ".github/workflows/staging-migrate.yml"
+  workflow_dispatch:
+    inputs:
+      confirm:
+        description: "Type apply-staging-migrations to apply 0010-latest to staging"
+        required: true
+        type: string
 
 permissions:
   contents: read
@@ -21,7 +28,7 @@ concurrency:
 
 jobs:
   migrate:
-    if: contains(github.event.head_commit.message, '[staging-migrate]')
+    if: github.ref == 'refs/heads/staging/integration'
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
@@ -31,29 +38,41 @@ jobs:
         with:
           node-version: "22"
 
-      - name: Confirm target is non-production
+      - name: Require an owner dispatch, the exact phrase and a non-production target
         env:
+          CONFIRM: ${{ inputs.confirm }}
+          ACTOR: ${{ github.actor }}
+          OWNER: ${{ github.repository_owner }}
           TARGET: ${{ vars.HABITAT_STAGING_D1_DATABASE_ID }}
           PRODUCTION: ${{ vars.HABITAT_D1_DATABASE_ID }}
+        shell: bash
         run: |
           set -euo pipefail
+          if [ "${ACTOR,,}" != "${OWNER,,}" ]; then
+            echo "::error::only the repository owner may apply staging migrations"
+            exit 1
+          fi
+          if [ "${CONFIRM:-}" != "apply-staging-migrations" ]; then
+            echo "::error::confirmation phrase must be exactly apply-staging-migrations; nothing was sent"
+            exit 1
+          fi
           if [ -z "${PRODUCTION:-}" ]; then
             echo "::error::repository variable HABITAT_D1_DATABASE_ID is not set; production cannot be excluded"
             exit 1
           fi
-          if [ "${TARGET}" = "${PRODUCTION}" ]; then
-            echo "::error::staging target equals production; nothing was sent"
+          if [ -z "${TARGET:-}" ] || [ "${TARGET}" = "${PRODUCTION}" ]; then
+            echo "::error::staging target is missing or equals production; nothing was sent"
             exit 1
           fi
-          echo "guard ok: staging differs from production"
+          echo "guard ok: owner dispatch, exact phrase, staging differs from production"
 
-      - name: Bookmark, migrate 0010-0016 and verify
+      - name: Bookmark, migrate 0010-latest and verify
         env:
           CLOUDFLARE_ACCOUNT_ID: ${{ vars.CLOUDFLARE_ACCOUNT_ID }}
           HABITAT_D1_API_TOKEN: ${{ secrets.HABITAT_D1_API_TOKEN }}
           STAGING_D1_DATABASE_ID: ${{ vars.HABITAT_STAGING_D1_DATABASE_ID }}
           PRODUCTION_D1_DATABASE_ID: ${{ vars.HABITAT_D1_DATABASE_ID }}
-        run: node scripts/staging-migrate.mjs | tee staging-migration-evidence.json
+        run: node scripts/staging-migrate.mjs > staging-migration-evidence.json
 
       - name: Upload evidence and restore point
         if: always()
