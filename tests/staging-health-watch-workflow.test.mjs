@@ -10,7 +10,7 @@ test("the watcher is manual-only and restricted to the staging branch", () => {
   assert.match(triggers, /^  workflow_dispatch:/m);
   assert.doesNotMatch(triggers, /^  (push|schedule|workflow_run|repository_dispatch):/m);
   assert.match(workflow, /if: github\.ref == 'refs\/heads\/staging\/integration'/);
-  assert.doesNotMatch(triggers, /base_url:/);
+  assert.match(workflow, /github\\.actor == github\\.repository_owner/);\n  assert.doesNotMatch(triggers, /base_url:/);
 });
 
 test("the only target is the known staging origin, never a caller-supplied URL", () => {
