@@ -1212,6 +1212,8 @@ export function registerDeviceCommandBridge(app, {
       agentProvider: () => resolveAgents(),
       workProvider: () => resolveWorkCycle(),
       plannerProvider: () => missionPlanner,
+      // The HTTP mission routes must resolve the same D1-backed service as the scheduler/workforce runtime.
+      missionProvider: () => (typeof missions === "function" ? missions() : missions),
       recoveryProvider: () => resolveRecovery(),
       incidentProvider: () => incidents,
       securityProvider: () => securityEvents,
