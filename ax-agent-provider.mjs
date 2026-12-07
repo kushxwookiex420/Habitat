@@ -7,14 +7,17 @@
  *   - permission: a provider declares the capability levels it was granted at construction. Nothing
  *     here can raise them, and a request for a scope the provider does not hold is refused.
  *   - identity: an execution id is derived deterministically from provider, task and idempotency key,
- *     so a repeated dispatch adopts the same execution instead of starting a second one.
+ *     so a repeated dispatch adopts the same execution instead of starting a second one. With an
+ *     injection of `executionStore` (see `d1-provider-execution-repository.mjs`), that intent is
+ *     written to D1 before the provider is called, so the adoption also survives a process restart.
  *   - authority: a provider's own "done"/"verified" claim means nothing. A result is `unverified`
  *     until Habitat's injected verifier re-derives it, and only `verdict.verified === true` flips it.
  *   - containment: bounded retries, a concurrency ceiling, per-provider resource limits, a timeout on
  *     every non-terminal execution and a kill switch that refuses new dispatch and verification.
  *
- * Deliberately pure: no database, no network, no clock of its own. Providers, the verifier, the clock
- * and the audit sink are injected, so the same gateway runs in tests, in acceptance and in a worker.
+ * Deliberately pure: no database, no network, no clock of its own. Providers, the verifier, the clock,
+ * the audit sink and (optionally) the durable execution store are injected, so the same gateway runs in
+ * tests, in acceptance and in a worker.
  */
 import { createHash } from "node:crypto";
 
@@ -98,6 +101,10 @@ export function createAgentProviderGateway({
   providers = [],
   verifier,
   audit = null,
+  // Optional durable execution records. Absent keeps the original in-memory behavior; present makes
+  // the dispatch intent durable before the provider is called. The store is never created here: a
+  // deployment passes one only after its migration has been applied.
+  executionStore = null,
   now = () => new Date().toISOString(),
   timeoutMs = 15 * 60_000,
   maxConcurrent = 4,
@@ -134,6 +141,123 @@ export function createAgentProviderGateway({
       audit.push(event);
     }
     return event;
+  }
+
+  /** Persist one transition. A failure is audited and never silently treated as durable. */
+  async function persist(operation, execution = null, label = "transition") {
+    if (!executionStore) return true;
+    try {
+      await operation();
+      return true;
+    } catch (error) {
+      record({
+        event: "execution.persist_failed",
+        executionId: execution?.executionId || null,
+        providerId: execution?.providerId || null,
+        outcome: "unavailable",
+        detail: { operation: label, error: clean(error?.message, 120) }
+      });
+      return false;
+    }
+  }
+
+  /** Rebuild an in-memory execution from its durable row, adopting rather than re-dispatching. */
+  function adoptRecord(durable, { scope = [], task = null } = {}) {
+    const known = executions.get(durable.executionId);
+    if (known) return known;
+    const dispatching = durable.state === "dispatching";
+    const execution = {
+      executionId: durable.executionId,
+      providerId: durable.providerId,
+      providerExecutionId: durable.providerExecutionId || null,
+      taskId: durable.taskId,
+      idempotencyKey: durable.idempotencyKey,
+      scope: [...scope],
+      task,
+      state: dispatching ? "queued" : durable.state,
+      dispatching,
+      attempts: Number(durable.attempt || 0) + 1,
+      submittedAt: durable.submittedAt || now(),
+      lastCheckedAt: null,
+      progress: null,
+      result: durable.result || null,
+      verified: durable.verified === true,
+      verifierId: durable.verifierId || null,
+      failureCode: durable.failureCode || null,
+      durable: true
+    };
+    executions.set(execution.executionId, execution);
+    if (execution.idempotencyKey) {
+      idempotency.set(execution.idempotencyKey, { intent: durable.intentDigest, executionId: execution.executionId });
+    }
+    return execution;
+  }
+
+  async function loadExecution(executionId) {
+    const id = String(executionId || "");
+    const existing = executions.get(id);
+    if (existing) return { ok: true, execution: existing };
+    if (!executionStore) return refusal("execution_not_found", { executionId: id });
+    let durable;
+    try {
+      durable = await executionStore.get(id);
+    } catch (error) {
+      return refusal("execution_store_unavailable", { executionId: id, detail: clean(error?.message, 120) });
+    }
+    if (!durable) return refusal("execution_not_found", { executionId: id });
+    return { ok: true, execution: adoptRecord(durable) };
+  }
+
+  function replayResponse(execution, { adopted = false } = {}) {
+    return {
+      ok: true, replay: true, adopted,
+      executionId: execution.executionId,
+      providerExecutionId: execution.providerExecutionId,
+      state: execution.state,
+      attempts: execution.attempts,
+      ...(execution.dispatching ? { ambiguous: true } : {})
+    };
+  }
+
+  /**
+   * A durable row left in 'dispatching' means a previous process wrote the intent and did not record
+   * the provider's answer. Ask the provider about the deterministic execution id that would have been
+   * sent. Only a definite state is adopted; anything else is `dispatch_indeterminate`, and the gateway
+   * refuses to resend because a second submit could duplicate real external work.
+   */
+  async function reconcileDispatch(execution) {
+    const entry = registry.get(execution.providerId);
+    if (!entry) return refusal("provider_unknown", { providerId: execution.providerId });
+    const providerExecutionId = execution.providerExecutionId || execution.executionId;
+    let reported;
+    try {
+      reported = await entry.provider.status(providerExecutionId);
+    } catch (error) {
+      record({
+        event: "execution.reconcile_failed", executionId: execution.executionId, providerId: execution.providerId,
+        outcome: "indeterminate", detail: { error: clean(error?.message, 120) }
+      });
+      return refusal("dispatch_indeterminate", { executionId: execution.executionId });
+    }
+    const next = normalizeState(reported?.state);
+    if (reported?.ok === false || !next) {
+      record({
+        event: "execution.reconcile_failed", executionId: execution.executionId, providerId: execution.providerId,
+        outcome: "indeterminate", detail: { code: clean(reported?.code, 60) }
+      });
+      return refusal("dispatch_indeterminate", { executionId: execution.executionId });
+    }
+    execution.dispatching = false;
+    execution.providerExecutionId = providerExecutionId;
+    execution.state = next;
+    execution.lastCheckedAt = now();
+    record({ event: "execution.reconciled", executionId: execution.executionId, providerId: execution.providerId, outcome: next });
+    await persist(
+      () => executionStore.bind({ executionId: execution.executionId, providerExecutionId, state: next, at: now() }),
+      execution,
+      "reconcile"
+    );
+    return { ok: true };
   }
 
   function validateProvider(provider) {
@@ -251,29 +375,93 @@ export function createAgentProviderGateway({
         return refusal("idempotency_conflict", { executionId: previous.executionId, providerId });
       }
       const existing = executions.get(previous.executionId);
+      if (existing) return replayResponse(existing);
       return {
         ok: true, replay: true, executionId: previous.executionId,
-        providerExecutionId: existing?.providerExecutionId || null,
-        state: existing?.state || "queued", attempts: existing?.attempts || 0
+        providerExecutionId: null, state: "queued", attempts: 0
       };
     }
 
+    // A replay must never be refused as "at capacity". The in-memory map is empty in a restarted
+    // process, so the durable row for attempt 0 is checked before capacity, exactly where the
+    // in-memory idempotency map is checked. A lost race is still caught atomically by claim().
+    if (executionStore) {
+      const attemptId = executionIdFor({ providerId, taskId: id, key, attempt: 0 });
+      let durable;
+      try {
+        durable = await executionStore.get(attemptId);
+      } catch (error) {
+        return refusal("execution_store_unavailable", { detail: clean(error?.message, 120) });
+      }
+      if (durable) {
+        if (durable.intentDigest !== intent) {
+          return refusal("idempotency_conflict", { executionId: durable.executionId, providerId });
+        }
+        const execution = adoptRecord(durable, { scope: requested, task });
+        record({
+          event: "execution.adopted", executionId: durable.executionId, providerId,
+          outcome: execution.state, detail: { attempt: 0, source: "durable" }
+        });
+        return replayResponse(execution, { adopted: true });
+      }
+    }
+
+    // With a durable store, capacity is counted from every process's rows, not just this process's
+    // map. A store that cannot answer is a refusal: capacity is a containment limit, so guessing
+    // "probably nothing is running" is not allowed.
+    let activeForProvider = activeCount(providerId);
+    let activeTotal = activeCount();
+    if (executionStore) {
+      try {
+        activeForProvider = await executionStore.countActive({ providerId });
+        activeTotal = await executionStore.countActive({});
+      } catch (error) {
+        return refusal("execution_store_unavailable", { detail: clean(error?.message, 120) });
+      }
+    }
+
     const providerLimits = entry.provider.limits && typeof entry.provider.limits === "object" ? entry.provider.limits : {};
-    if (Number.isFinite(Number(providerLimits.maxTasks)) && activeCount(providerId) >= Number(providerLimits.maxTasks)) {
+    if (Number.isFinite(Number(providerLimits.maxTasks)) && activeForProvider >= Number(providerLimits.maxTasks)) {
       return refusal("resource_limit", { providerId, limit: "maxTasks", value: Number(providerLimits.maxTasks) });
     }
     const bytes = Number.isFinite(Number(task?.bytes)) ? Number(task.bytes) : bytesOf(task);
     if (Number.isFinite(Number(providerLimits.maxBytes)) && bytes > Number(providerLimits.maxBytes)) {
       return refusal("resource_limit", { providerId, limit: "maxBytes", value: Number(providerLimits.maxBytes), bytes });
     }
-    if (activeCount() >= limits.maxConcurrent) {
+    if (activeTotal >= limits.maxConcurrent) {
       return refusal("concurrency_limit", { maxConcurrent: limits.maxConcurrent });
     }
 
     let attempt = 0;
     let lastFailure = null;
+    let lastAttempt = null;
     while (attempt <= limits.maxRetries) {
       const executionId = executionIdFor({ providerId, taskId: id, key, attempt });
+      lastAttempt = { executionId, providerId };
+      // Claim this attempt before the external call. The row exists before the provider can do any
+      // work, so a crash from here on leaves durable evidence that this attempt was dispatched. A
+      // lost race adopts the winner's record instead of calling the provider a second time.
+      if (executionStore) {
+        let claim;
+        try {
+          claim = await executionStore.claim({
+            executionId, providerId, taskId: id, idempotencyKey: key, attempt, intent, at: now()
+          });
+        } catch (error) {
+          return refusal("execution_store_unavailable", { detail: clean(error?.message, 120) });
+        }
+        if (!claim.created) {
+          if (claim.record.intentDigest !== intent) {
+            return refusal("idempotency_conflict", { executionId, providerId });
+          }
+          const execution = adoptRecord(claim.record, { scope: requested, task });
+          record({
+            event: "execution.adopted", executionId, providerId, outcome: execution.state,
+            detail: { attempt, source: "durable" }
+          });
+          return replayResponse(execution, { adopted: true });
+        }
+      }
       try {
         const submitted = await entry.provider.submit({
           task: { ...(task || {}), id }, scope: requested, executionId, attempt
@@ -286,6 +474,11 @@ export function createAgentProviderGateway({
             continue;
           }
           record({ event: "execution.refused", executionId, providerId, outcome: lastFailure.code, detail: { attempt: attempt + 1 } });
+          await persist(
+            () => executionStore.markFailed({ executionId, failureCode: lastFailure.code, at: now() }),
+            { executionId, providerId },
+            "mark_failed"
+          );
           return lastFailure;
         }
         const state = normalizeState(submitted?.state) || "queued";
@@ -309,12 +502,24 @@ export function createAgentProviderGateway({
         };
         executions.set(executionId, execution);
         idempotency.set(key, { intent, executionId });
+        // Record what the provider accepted. If this write fails the row stays 'dispatching', which a
+        // later process treats as indeterminate rather than as permission to dispatch again.
+        await persist(
+          () => executionStore.bind({ executionId, providerExecutionId: execution.providerExecutionId, state, at: now() }),
+          execution,
+          "bind"
+        );
         record({ event: "execution.submitted", executionId, providerId, outcome: "ok", detail: { state, attempt: attempt + 1, scope: requested } });
         return { ok: true, replay: false, executionId, providerExecutionId: execution.providerExecutionId, state, attempts: attempt + 1 };
       } catch (error) {
         lastFailure = refusal("provider_failed", { providerId, error: clean(error?.message, 160) });
         if (attempt < limits.maxRetries) {
           record({ event: "execution.retry", executionId, providerId, outcome: "retrying", detail: { attempt: attempt + 1, code: "provider_failed" } });
+          await persist(
+            () => executionStore.markFailed({ executionId, failureCode: "provider_failed", at: now() }),
+            { executionId, providerId },
+            "mark_failed"
+          );
           attempt += 1;
           continue;
         }
@@ -322,18 +527,36 @@ export function createAgentProviderGateway({
         break;
       }
     }
+    if (executionStore && lastAttempt) {
+      await persist(
+        () => executionStore.markFailed({ executionId: lastAttempt.executionId, failureCode: lastFailure?.code || "provider_failed", at: now() }),
+        lastAttempt,
+        "mark_failed"
+      );
+    }
     record({ event: "execution.refused", providerId, outcome: lastFailure?.code || "provider_failed", detail: { taskId: id } });
     return lastFailure || refusal("provider_failed", { providerId });
   }
 
   async function status(executionId) {
-    const found = lookup(executionId);
+    const found = await loadExecution(executionId);
     if (!found.ok) return found;
     const execution = found.execution;
+    if (execution.dispatching) {
+      const reconciled = await reconcileDispatch(execution);
+      // `dispatch_indeterminate` is deliberately not a status: guessing would hide the fact that the
+      // previous process's outcome is unknown, and resending is exactly what must not happen.
+      if (!reconciled.ok) return reconciled;
+    }
     if (TERMINAL_EXECUTION_STATES.includes(execution.state)) {
       return { ok: true, executionId: execution.executionId, state: execution.state, progress: execution.progress, terminal: true };
     }
     if (markTimeout(execution)) {
+      await persist(
+        () => executionStore.saveState({ executionId: execution.executionId, state: "timeout", failureCode: "timeout", at: now() }),
+        execution,
+        "timeout"
+      );
       return { ok: true, executionId: execution.executionId, state: "timeout", progress: execution.progress, terminal: true };
     }
     const entry = registry.get(execution.providerId);
@@ -357,6 +580,11 @@ export function createAgentProviderGateway({
     if (next !== execution.state) {
       execution.state = next;
       record({ event: "execution.state", executionId: execution.executionId, providerId: execution.providerId, outcome: next, detail: reported?.progress ?? null });
+      await persist(
+        () => executionStore.saveState({ executionId: execution.executionId, state: next, failureCode: null, at: now() }),
+        execution,
+        "state"
+      );
     }
     return {
       ok: true, executionId: execution.executionId, state: execution.state,
@@ -390,6 +618,11 @@ export function createAgentProviderGateway({
     const artifacts = Array.isArray(reported?.artifacts) ? reported.artifacts.map(value => clean(value, 400)).filter(Boolean) : [];
     if (artifacts.length > 100) return refusal("artifact_limit", { executionId, count: artifacts.length });
     execution.result = { summary: clean(reported?.summary, 2000), artifacts };
+    await persist(
+      () => executionStore.saveResult({ executionId, summary: execution.result.summary, artifacts, at: now() }),
+      execution,
+      "result"
+    );
     record({
       event: "execution.result", executionId, providerId: execution.providerId, outcome: execution.state,
       detail: { artifacts: artifacts.length }
@@ -403,7 +636,7 @@ export function createAgentProviderGateway({
   }
 
   async function cancel(executionId) {
-    const found = lookup(executionId);
+    const found = await loadExecution(executionId);
     if (!found.ok) return found;
     const execution = found.execution;
     if (TERMINAL_EXECUTION_STATES.includes(execution.state)) {
@@ -412,19 +645,26 @@ export function createAgentProviderGateway({
     const entry = registry.get(execution.providerId);
     if (!entry) return refusal("provider_unknown", { providerId: execution.providerId });
     try {
-      await entry.provider.cancel(execution.providerExecutionId);
+      // A row adopted while 'dispatching' has no provider id yet; the deterministic execution id is
+      // the id the provider was sent, so it is the only safe reconciliation target.
+      await entry.provider.cancel(execution.providerExecutionId || execution.executionId);
     } catch (error) {
       record({ event: "execution.cancel_failed", executionId, providerId: execution.providerId, outcome: "transient", detail: { error: clean(error?.message, 120) } });
       return refusal("provider_cancel_failed", { executionId, state: execution.state });
     }
     execution.state = "cancelled";
+    await persist(
+      () => executionStore.saveState({ executionId: execution.executionId, state: "cancelled", failureCode: null, at: now() }),
+      execution,
+      "cancel"
+    );
     record({ event: "execution.cancelled", executionId, providerId: execution.providerId, outcome: "cancelled" });
     return { ok: true, replay: false, executionId, state: "cancelled" };
   }
 
   async function verify(executionId) {
     if (killed) return refusal("killed", { reason: killed.reason });
-    const found = lookup(executionId);
+    const found = await loadExecution(executionId);
     if (!found.ok) return found;
     const execution = found.execution;
     if (execution.state !== "succeeded") {
@@ -444,6 +684,11 @@ export function createAgentProviderGateway({
     }
     execution.verified = verdict?.verified === true;
     execution.verifierId = clean(verdict?.verifierId, 120) || null;
+    await persist(
+      () => executionStore.saveVerification({ executionId: execution.executionId, verified: execution.verified, verifierId: execution.verifierId, at: now() }),
+      execution,
+      "verify"
+    );
     record({
       event: execution.verified ? "execution.verified" : "execution.verification_refused",
       executionId, providerId: execution.providerId,
@@ -478,7 +723,9 @@ export function createAgentProviderGateway({
       state: execution.state,
       attempts: execution.attempts,
       verified: execution.verified === true,
-      verifierId: execution.verifierId || null
+      verifierId: execution.verifierId || null,
+      durable: execution.durable === true,
+      dispatching: execution.dispatching === true
     }));
   }
 

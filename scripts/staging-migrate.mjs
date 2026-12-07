@@ -41,7 +41,9 @@ export const EXPECTED_TABLES = Object.freeze([
   // 0027 durable wake admissions
   "habitat_ax_wake_admissions",
   // 0028 durable tick runs
-  "habitat_ax_tick_runs"
+  "habitat_ax_tick_runs",
+  // 0031 durable provider execution records
+  "habitat_ax_provider_executions"
 ]);
 export const EXPECTED_INDEXES = Object.freeze([
   "habitat_ax_workers_specialty", "habitat_ax_worker_assignments_active_task",
@@ -64,7 +66,8 @@ export const EXPECTED_INDEXES = Object.freeze([
   "habitat_ax_run_checkpoints_thread",
   "habitat_ax_wake_admissions_agent", "habitat_ax_wake_admissions_task",
   "habitat_ax_wake_admissions_one_claim",
-  "habitat_ax_tick_runs_lane_started", "habitat_ax_tick_runs_lane_outcome_started"
+  "habitat_ax_tick_runs_lane_started", "habitat_ax_tick_runs_lane_outcome_started",
+  "habitat_ax_provider_executions_provider_state", "habitat_ax_provider_executions_task"
 ]);
 
 // The runner's postcondition requires the complete pre-existing AX schema plus the P1
@@ -118,6 +121,13 @@ export const MIGRATION_CREATES = Object.freeze({
   "0030_ax_mission_graph.sql": Object.freeze({
     tables: Object.freeze(["habitat_ax_mission_graphs", "habitat_ax_mission_graph_tasks"]),
     indexes: Object.freeze(["habitat_ax_mission_graph_tasks_state"])
+  }),
+  "0031_ax_provider_executions.sql": Object.freeze({
+    tables: Object.freeze(["habitat_ax_provider_executions"]),
+    indexes: Object.freeze([
+      "habitat_ax_provider_executions_provider_state",
+      "habitat_ax_provider_executions_task"
+    ])
   })
 });
 // 0022's own prerequisites (the 0021 cockpit objects) are part of the global pre-migration list,

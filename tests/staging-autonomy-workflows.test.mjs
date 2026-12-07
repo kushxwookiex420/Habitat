@@ -1,0 +1,85 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+
+const WORKFLOWS = new URL("../.github/workflows/", import.meta.url);
+const PRODUCTION_HOST = "habitat-1-szzd.onrender.com";
+const STAGING_HOST = "habitat-staging-e3ie.onrender.com";
+
+function read(name) {
+  return readFileSync(new URL(name, WORKFLOWS), "utf8").replace(/\r\n/g, "\n");
+}
+
+test("the 0031 migration is manual only and cannot run on a push or a schedule", () => {
+  const text = read("staging-d1-0031-provider-executions.yml");
+  assert.equal(/^\s{2}push:/m.test(text), false);
+  assert.equal(/^\s{2}schedule:/m.test(text), false);
+  assert.match(text, /workflow_dispatch:/);
+  assert.match(text, /inputs:\n\s+confirm:/);
+  assert.match(text, /if: github\.ref == 'refs\/heads\/staging\/integration'/);
+  assert.match(text, /timeout-minutes: 15/);
+  assert.match(text, /concurrency:\n\s+group: habitat-staging-d1-migration-0031/);
+});
+
+test("the 0031 migration proves staging identity and refuses production", () => {
+  const text = read("staging-d1-0031-provider-executions.yml");
+  assert.match(text, /TARGET: \$\{\{ vars\.HABITAT_STAGING_D1_DATABASE_ID \}\}/);
+  assert.match(text, /PRODUCTION: \$\{\{ vars\.HABITAT_D1_DATABASE_ID \}\}/);
+  assert.match(text, /EXPECTED: \$\{\{ vars\.HABITAT_STAGING_D1_EXPECTED_ID \}\}/);
+  assert.match(text, /staging target equals production; refusing/);
+  assert.match(text, /does not match the known non-production id; refusing/);
+  assert.match(text, /Confirmation phrase did not match/);
+  assert.equal(text.includes(PRODUCTION_HOST), false);
+  assert.equal(text.includes("wrangler"), false);
+});
+
+test("the 0031 migration applies exactly one file and probes persistence", () => {
+  const text = read("staging-d1-0031-provider-executions.yml");
+  assert.match(text, /STAGING_MIGRATE_FROM: "0031"/);
+  assert.match(text, /STAGING_MIGRATE_EXPECT: "0031_ax_provider_executions\.sql"/);
+  assert.match(text, /\.applied == \["0031_ax_provider_executions\.sql"\]/);
+  assert.match(text, /INSERT INTO habitat_ax_provider_executions/);
+  assert.match(text, /SELECT state, provider_id, verified FROM habitat_ax_provider_executions/);
+  assert.match(text, /DELETE FROM habitat_ax_provider_executions/);
+  assert.match(text, /state == "dispatching" and \.provider_id == "staging-probe" and \.verified == 0/);
+});
+
+test("the recurring tick is staging-only, gated and bounded", () => {
+  const text = read("staging-scheduler-recurring.yml");
+  assert.match(text, /schedule:\n\s+- cron: "\*\/10 \* \* \* \*"/);
+  assert.match(text, /HABITAT_STAGING_SCHEDULER_ENABLED/);
+  assert.match(text, /Recurring staging scheduler is disabled/);
+  assert.match(text, /confirmation must be exactly 'tick'/);
+  assert.match(text, new RegExp(STAGING_HOST.replace(/\./g, "\\.")));
+  assert.equal(text.includes(PRODUCTION_HOST), false);
+  assert.match(text, /timeout-minutes: 6/);
+  assert.match(text, /concurrency:\n\s+group: staging-scheduler-recurring\n\s+cancel-in-progress: false/);
+  assert.match(text, /--max-time 90 --fail-with-body/);
+  assert.equal(/NEXUS_RUNTIME_ENABLED: "true"/.test(text), false);
+  assert.equal(/wrangler deploy|render deploy/.test(text), false);
+});
+
+test("the recurring tick verifies durable freshness and reports failures", () => {
+  const text = read("staging-scheduler-recurring.yml");
+  assert.match(text, /issues: write/);
+  assert.match(text, /SELECT updated_at, revision FROM habitat_ax_scheduler WHERE id = 'primary'/);
+  assert.match(text, /scheduler row is not fresh after the tick/);
+  assert.match(text, /last-success\.json/);
+  assert.match(text, /gh issue list --state open --search/);
+  assert.match(text, /gh issue create/);
+  assert.match(text, /actions\/upload-artifact@v4/);
+});
+
+test("the independent health check covers both the row and the tick history", () => {
+  const text = read("staging-scheduler-health.yml");
+  assert.match(text, /workflow_run:\n\s+workflows: \["Staging scheduler recurring tick"\]\n\s+types: \[completed\]/);
+  assert.match(text, /schedule:\n\s+- cron: "\*\/30 \* \* \* \*"/);
+  assert.match(text, /actions: read/);
+  assert.match(text, /issues: write/);
+  assert.match(text, /node scripts\/scheduler-health\.mjs/);
+  assert.match(text, /SCHEDULER_WORKFLOW_FILE: staging-scheduler-recurring\.yml/);
+  assert.match(text, /SCHEDULER_MAX_AGE_MS: "900000"/);
+  assert.match(text, /SCHEDULER_SUCCESS_MAX_AGE_MS: "1500000"/);
+  assert.match(text, /Staging scheduler is stale or not recurring/);
+  assert.match(text, /timeout-minutes: 5/);
+});
