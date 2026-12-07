@@ -155,7 +155,28 @@ export function createMissionRuntime({
     state.steps += 1;
     state.running = true;
     state.status = "running";
-    return engine.recover({ limit: Math.max(1, Math.min(5, Number(maxTasksPerRun) || 2)) });
+    const limit = Math.max(1, Math.min(5, Number(maxTasksPerRun) || 2));
+    const missionRecovery = await engine.recover({ limit });
+
+    // The same bounded mission tick also reconciles external work orders. Scanning is read-only;
+    // only the supervisor's explicit "reassign" decision is applied, and its recover() method
+    // re-reads the order and refuses if evidence appeared after the scan. Ambiguous side effects
+    // are escalated by the supervisor and are never replayed here.
+    let workOrders = { ready: false, code: "operations_runtime_unavailable" };
+    if (typeof sharedService?.scanWorkOrders === "function" &&
+        typeof sharedService?.recoverWorkOrder === "function") {
+      const scan = await sharedService.scanWorkOrders();
+      if (scan?.ok) {
+        const recoveries = [];
+        for (const decision of (scan.decisions || []).filter(item => item.action === "reassign").slice(0, limit)) {
+          recoveries.push(await sharedService.recoverWorkOrder({ workOrderId: decision.workOrderId }));
+        }
+        workOrders = { ready: true, scan, recoveries };
+      } else {
+        workOrders = { ready: true, scan, recoveries: [], error: scan?.code || "work_order_scan_failed" };
+      }
+    }
+    return { ...missionRecovery, workOrders };
   }
 
   async function approve(input) {
