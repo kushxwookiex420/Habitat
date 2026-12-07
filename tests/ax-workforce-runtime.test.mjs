@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import { DatabaseSync } from "node:sqlite";
 import { createWorkforceRuntime, workforceConfiguration, inspectWorkforceSchema } from "../ax-workforce-runtime.mjs";
 import { createWorkforceRepository } from "../d1-workforce-repository.mjs";
+import { createMissionRepository } from "../d1-mission-repository.mjs";
 import { createSchedulerService } from "../ax-scheduler.mjs";
 import { createMemorySchedulerRepository } from "../ax-scheduler-repository.mjs";
 import { createImprovementMonitor } from "../ax-improvement.mjs";
@@ -44,6 +45,8 @@ async function preparedDatabase() {
   const db = new DatabaseSync(":memory:");
   const query = queryFrom(db);
   await createWorkforceRepository({ query, now }).initialize();
+  // Migration 0011 is an operator-applied prerequisite for the workforce mission service.
+  await createMissionRepository({ query, now }).initialize();
   return { db, query };
 }
 
