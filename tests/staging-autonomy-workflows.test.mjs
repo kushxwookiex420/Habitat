@@ -93,6 +93,10 @@ test("the 0032 artifact migration is manual-dispatch only with no push, schedule
   assert.doesNotMatch(triggers, /^  (push|schedule|workflow_run|repository_dispatch):/m);
   assert.doesNotMatch(text, /EVENT_NAME|staging-d1-0032\.request|cat \.github\//);
   assert.match(text, /CONFIRM: \$\{\{ inputs\.confirm \}\}/);
+  assert.match(text, /ACTOR: \$\{\{ github\.actor \}\}/);
+  assert.match(text, /OWNER: \$\{\{ github\.repository_owner \}\}/);
+  assert.match(text, /only the repository owner may dispatch this migration/);
+  assert.ok(text.indexOf("only the repository owner may dispatch") < text.indexOf('CONFIRM:-'));
   assert.match(text, /apply-0032-staging/);
   assert.match(text, /execute=false/);
   assert.match(text, /if: steps\.gate\.outputs\.execute == 'true'/);
