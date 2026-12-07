@@ -93,6 +93,14 @@ export async function auditDurableMission({ mission = null, events = [], recompu
   }
   if (typeof recompute !== "function") return fail("recompute_missing");
 
+  // Completion is a single, durable fact. Every task's verification must be sealed by it: a
+  // verification appended after completion is not evidence the mission was completed on, even when
+  // the event stream is otherwise ordered and unique.
+  const completions = events.filter((event) => String(event.type) === "mission.completed");
+  if (completions.length === 0) return fail("event_missing", { event: "mission.completed" });
+  if (completions.length > 1) return fail("event_duplicate", { event: "mission.completed", count: completions.length });
+  const completionSeq = Number(completions[0].seq);
+
   for (const task of tasks) {
     const id = task?.id || "?";
     if (task.status !== "completed") return fail("task_not_completed", { task: id, status: task.status });
@@ -123,6 +131,9 @@ export async function auditDurableMission({ mission = null, events = [], recompu
     }
     if (Number(verification.seq) <= Number(finalAssignments[0].seq)) {
       return fail("event_order_invalid", { task: id, event: "task.verified" });
+    }
+    if (!(Number(verification.seq) < completionSeq)) {
+      return fail("event_order_invalid", { task: id, event: "mission.completed", verification: Number(verification.seq), completion: completionSeq });
     }
 
     // 4. Evidence presence.
