@@ -97,8 +97,8 @@ jobs:
               status_unavailable: (.statusUnavailable == true),
               d1_unavailable: (.storageState != null and .storageState != "ready"),
               device_offline: (.paired != null and .paired > 0 and .deviceState == "paired_offline"),
-              scheduler_failing: (["failing", "failed", "degraded", "stale", "unavailable"] | index(.schedulerState) != null),
-              recovery_degraded: (["degraded", "failed", "stale", "unavailable"] | index(.recoveryState) != null),
+              scheduler_failing: (.schedulerState as $s | (["failing", "failed", "degraded", "stale", "unavailable"] | index($s) != null)),
+              recovery_degraded: (.recoveryState as $s | (["degraded", "failed", "stale", "unavailable"] | index($s) != null)),
               executor_unexpectedly_enabled: (.executorEnabled == true)
             }' /tmp/now.json)
           echo "conditions=$conditions" >> "$GITHUB_OUTPUT"
