@@ -16,7 +16,8 @@ function serviceHarness() {
   const service = {
     engine: {
       async intake(spec) { return { ok: true, mission: { id: "mission-1", spec } }; },
-      async recover() { return { ok: true }; },
+      async recover() { calls.push("legacy-recover"); return { ok: true }; },
+      async advance({ limit }) { calls.push(["advance", limit]); return { ok: true, recovered: 0, results: [] }; },
       async status() { return { total: 0, byStatus: {} }; },
       async list() { return []; },
       async get() { return null; },
@@ -47,6 +48,8 @@ test("mission runtime exposes the attached operations coordinator without creati
   const tick = await runtime.tick();
   assert.equal(tick.ok, true);
   assert.equal(tick.workOrders.recoveries.length, 1);
+  assert.ok(calls.includes("legacy-recover") === false, "scheduler tick does not call the legacy recovery entry point");
+  assert.ok(calls.some(call => Array.isArray(call) && call[0] === "advance" && call[1] === 2), "scheduler tick uses the authoritative bounded advance contract");
   assert.deepEqual(tick.workOrders.recoveries[0], { ok: true, action: "reassign" });
 
   // initialize() returns the runtime status, then the explicit operationsStatus() call
@@ -56,8 +59,9 @@ test("mission runtime exposes the attached operations coordinator without creati
   assert.deepEqual(calls[3], ["verify", { orderId: "wo-1" }]);
   assert.equal(calls[4], "scan");
   assert.deepEqual(calls[5], ["recover", { workOrderId: "wo-1" }]);
-  assert.equal(calls[6], "scan");
-  assert.deepEqual(calls[7], ["recover", { workOrderId: "wo-safe" }]);
+  assert.deepEqual(calls[6], ["advance", 2]);
+  assert.equal(calls[7], "scan");
+  assert.deepEqual(calls[8], ["recover", { workOrderId: "wo-safe" }]);
 });
 
 test("mission runtime refuses operations while disabled", async () => {
