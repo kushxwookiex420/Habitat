@@ -317,6 +317,20 @@ export function createMissionPipeline({
         detail: result.tasks.filter((task) => task.status !== "completed").map((task) => task.id + ":" + (task.error || task.status)).join(",") || "no terminal cause recorded"
       };
       result.escalations.push(event);
+      // An escalation that only exists in this process disappears on restart, so the mission event
+      // ledger is written first. The callback is a notification hook, not the record of what happened.
+      // A failed write is reported on the returned event rather than turning a terminal mission into
+      // a successful one.
+      let durable = false;
+      if (store && typeof store.appendEvent === "function") {
+        try {
+          const written = await store.appendEvent(missionId, "mission.escalated", event);
+          durable = written?.ok === true;
+        } catch (error) {
+          log.error?.("MISSION_ESCALATION_WRITE_FAILED", clean(error?.message, 120));
+        }
+      }
+      event.durable = durable;
       if (typeof escalate === "function") {
         try { await escalate(event); } catch (error) { log.error?.("MISSION_ESCALATION_FAILED", clean(error?.message, 120)); }
       }
