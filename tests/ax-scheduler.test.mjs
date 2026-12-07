@@ -131,3 +131,159 @@ test("scheduler status contains no fabricated health before its first tick", asy
   assert.equal(status.scheduler.healthy, false);
   assert.equal(status.scheduler.lastSuccessAt, null);
 });
+
+
+test("a tick cannot report success when its durable completion CAS fails", async () => {
+  const base = createMemorySchedulerRepository();
+  const ticks = {
+    ...base,
+    async complete() { return { ok: false, code: "lease_lost" }; }
+  };
+  const service = createSchedulerService({
+    ticks,
+    now: () => new Date(NOW).toISOString(),
+    nowMs: () => NOW,
+    tickIntervalMs: 60_000
+  });
+  const result = await service.tick({ trigger: "cas-conflict" });
+  assert.equal(result.ok, false);
+  assert.equal(result.code, "tick_completion_not_persisted");
+  assert.equal(result.statePersisted, false);
+  assert.equal(result.completionCode, "lease_lost");
+  assert.equal(result.workMayHaveRun, true);
+  const state = await base.status();
+  assert.ok(state.lease, "the failed completion must not be presented as a released lease");
+  assert.equal(state.lastSuccessAt, null);
+});
+
+test("a failed tick reports when its failure record could not be persisted", async () => {
+  const base = createMemorySchedulerRepository();
+  const ticks = {
+    ...base,
+    async fail() { return { ok: false, code: "lease_lost" }; }
+  };
+  const service = createSchedulerService({
+    ticks,
+    now: () => new Date(NOW).toISOString(),
+    nowMs: () => NOW,
+    recovery: { async scanAndRecord() { throw new Error("simulated recovery failure"); } }
+  });
+  const result = await service.tick({ trigger: "failure-record-conflict" });
+  assert.equal(result.ok, false);
+  assert.equal(result.code, "tick_failed");
+  assert.equal(result.failureRecordPersisted, false);
+  assert.equal(result.failureRecordCode, "lease_lost");
+  assert.ok((await base.status()).lease, "a lease not cleared by the failed CAS remains visible");
+});
+
+
+test("a stale scheduler owner cannot record failure over a newer lease", async () => {
+  const ticks = createMemorySchedulerRepository();
+  const acquired = await ticks.acquire({
+    tickId: "tick-new-owner",
+    owner: "new-owner",
+    ttlMs: 60_000,
+    nowMs: NOW
+  });
+  assert.equal(acquired.ok, true);
+  const result = await ticks.fail({
+    tickId: "tick-old-owner",
+    error: "stale failure",
+    nowIso: new Date(NOW).toISOString()
+  });
+  assert.deepEqual(result, { ok: false, code: "lease_lost" });
+  const state = await ticks.status();
+  assert.equal(state.lease.tickId, "tick-new-owner");
+  assert.equal(state.lastStatus, null);
+  assert.equal(state.failures, 0);
+});
+
+
+test("autonomy lane failure is degraded, unhealthy and sent as an owner warning", async () => {
+  const sent = [];
+  const { service, ticks } = scheduler({
+    autonomy: async () => ({ ok: false, code: "adapter_unavailable" }),
+    notifications: {
+      async notify(payload) { sent.push(payload); return { ok: true }; }
+    }
+  });
+  const result = await service.tick({ trigger: "autonomy-failure" });
+  assert.equal(result.ok, true, "the scheduler pass completed even though its autonomy lane did not");
+  assert.equal(result.status, "degraded");
+  assert.equal(result.findings.some(item => item.kind === "autonomy.unavailable"), true);
+  assert.equal(sent.length, 1);
+  assert.equal(sent[0].severity, "warning");
+  assert.match(sent[0].body, /Autonomous execution did not run/);
+  const state = await ticks.status();
+  assert.equal(state.lastStatus, "degraded");
+  const status = await service.status();
+  assert.equal(status.scheduler.healthy, false);
+  assert.equal(status.scheduler.status, "degraded");
+});
+
+test("mission and recovery lane failures are surfaced as owner-attention findings", async () => {
+  const sent = [];
+  const { service } = scheduler({
+    mission: async () => ({ ok: false, code: "mission_schema_missing" }),
+    recovery: { async scanAndRecord() { return { ok: false, code: "recovery_store_unavailable" }; } },
+    notifications: {
+      async notify(payload) { sent.push(payload); return { ok: true }; }
+    }
+  });
+  const result = await service.tick({ trigger: "mission-recovery-failure" });
+  assert.equal(result.status, "degraded");
+  assert.equal(result.findings.some(item => item.kind === "mission.unavailable"), true);
+  assert.equal(result.findings.some(item => item.kind === "recovery.unavailable"), true);
+  assert.equal(sent.length, 1);
+  assert.match(sent[0].body, /Mission advancement did not run/);
+  assert.match(sent[0].body, /Recovery scan did not complete/);
+});
+
+test("a recent degraded tick is not reported healthy", async () => {
+  const ticks = createMemorySchedulerRepository({
+    state: {
+      lastStartAt: new Date(NOW).toISOString(),
+      lastSuccessAt: new Date(NOW).toISOString(),
+      lastStatus: "degraded",
+      tickCount: 1
+    }
+  });
+  const service = createSchedulerService({
+    ticks,
+    now: () => new Date(NOW).toISOString(),
+    nowMs: () => NOW,
+    tickIntervalMs: 60_000
+  });
+  const status = await service.status();
+  assert.equal(status.scheduler.healthy, false);
+  assert.equal(status.scheduler.status, "degraded");
+});
+
+
+test("approval expiry and improvement monitor failures reach owner notifications", async () => {
+  const sent = [];
+  const { service } = scheduler({
+    approvalExpiry: async () => ({
+      ok: true,
+      expired: [],
+      expiringSoon: [{
+        id: "approval-soon",
+        kind: "purchase",
+        vendor: "staging-only-test",
+        amountCents: 0,
+        currency: "USD",
+        expiresAt: new Date(NOW + 60_000).toISOString()
+      }],
+      failed: []
+    }),
+    improvement: async () => { throw new Error("improvement store unavailable"); },
+    notifications: {
+      async notify(payload) { sent.push(payload); return { ok: true }; }
+    }
+  });
+  const result = await service.tick({ trigger: "owner-attention-test" });
+  assert.equal(result.status, "degraded");
+  assert.equal(sent.length, 1);
+  assert.match(sent[0].body, /Approval expires soon/);
+  assert.match(sent[0].body, /improvement pass did not complete/);
+});

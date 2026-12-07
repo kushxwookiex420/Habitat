@@ -4,18 +4,30 @@ name: Staging content auth acceptance
 # plaintext token is read from the secret and sent as a header only; it is never printed.
 on:
   workflow_dispatch:
-  push:
-    paths:
-      - ".github/staging-content-auth.request"
-
+    inputs:
+      confirm:
+        description: "Type run to execute this staging workflow"
+        required: true
+        type: string
 permissions:
   contents: read
 
 jobs:
   probe:
+    if: github.actor == github.repository_owner
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
+      - name: Require owner confirmation
+        shell: bash
+        env:
+          CONFIRM: ${{ inputs.confirm || '' }}
+        run: |
+          set -euo pipefail
+          if [ "${CONFIRM}" != "run" ]; then
+            echo "::error::confirmation must be exactly 'run'; nothing was sent"
+            exit 1
+          fi
       - uses: actions/checkout@v4
 
       - name: Confirm the nonproduction target

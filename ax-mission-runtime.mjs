@@ -164,10 +164,13 @@ export function createMissionRuntime({
     if (!allowed.ok) {
       const skipped = allowed.code === "missions_disabled";
       return {
-        ok: skipped,
         skipped,
         status: skipped ? ADVANCE_STATUS.SKIPPED : ADVANCE_STATUS.BLOCKED,
         ...allowed,
+        // `allowed` carries ok:false for every unguarded state. A deliberate skip is not a fault, so it
+        // is restored after the spread; otherwise every scheduler tick would fail while missions are
+        // intentionally disabled and the bounded scheduler would report a mission-pass failure.
+        ok: skipped === true,
         limit: Math.max(1, Math.min(5, Number(limit) || Number(maxTasksPerRun) || 2)),
         runId: runId ? String(runId).slice(0, 80) : null,
         missions: null,
@@ -267,6 +270,9 @@ export function createMissionRuntime({
       nexusRuntimeEnabled: configuration.nexusRuntimeEnabled,
       counts: { total: counts.total || 0, byStatus: counts.byStatus || {} },
       operations,
+      artifactStorage: state.initialized && typeof sharedService?.artifactStorage === "function"
+        ? sharedService.artifactStorage()
+        : { ready: false, durable: false, backend: "unavailable", migration: "0032_ax_artifacts", appliedByRuntime: false },
       steps: state.steps,
       lastError: state.lastError,
       detail: describe(state.status)
