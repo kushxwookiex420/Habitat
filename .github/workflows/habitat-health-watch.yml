@@ -1,8 +1,9 @@
 name: Habitat Continuous Health Watch
 
+# Production monitoring remains available on demand, but is not scheduled.
+# The free Render instance-hour pool is shared with staging. Staging-first
+# operation must not be starved by synthetic production traffic.
 on:
-  schedule:
-    - cron: "*/15 * * * *"
   workflow_dispatch:
 
 permissions:
@@ -14,7 +15,7 @@ concurrency:
 
 jobs:
   health:
-    name: Check live Habitat service
+    name: Check live Habitat service (manual only)
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
@@ -71,13 +72,10 @@ jobs:
           ' >/dev/null
 
           {
-            echo "## Habitat health watch: PASS"
+            echo "## Habitat production health watch: PASS"
             echo ""
-            echo "- Live backend responds over HTTPS."
-            echo "- AI provider configuration is present (this does not prove every model call succeeds)."
-            echo "- Continuity checkpoint and Cloudflare D1 persistence are reported ready."
-            echo "- Transient network/cold-start failures are retried before reporting failure."
-            echo "- AX phone bridge: $phone_state."
+            echo "- Production was checked only because this workflow was manually dispatched."
+            echo "- Live backend, AI provider configuration, phone bridge, promotion approval gate, and continuity checks were evaluated."
             echo "- Checked at: $(date -u +'%Y-%m-%d %H:%M:%S UTC')"
           } >> "$GITHUB_STEP_SUMMARY"
 
@@ -86,7 +84,7 @@ jobs:
         shell: bash
         run: |
           {
-            echo "## Habitat health watch: FAIL"
+            echo "## Habitat production health watch: FAIL"
             echo ""
             echo "At least one live endpoint or readiness assertion failed after retries."
             echo "Inspect this run's logs and the Render service logs before attempting a repair."
