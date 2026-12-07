@@ -461,7 +461,15 @@ export function createMissionEngine({
       task.attempts += 1;
       task.status = "running";
       await emit(mission.id, "task.assigned", { taskId: task.id, agentId: agent.id, assignmentId });
-      await persist(mission);
+      const assignmentSaved = await persist(mission);
+      if (!assignmentSaved.ok) {
+        return {
+          ok: false,
+          code: "mission_state_persist_failed",
+          persistenceCode: clean(assignmentSaved.code || "mission_save_failed", 80),
+          statePersisted: false
+        };
+      }
     } else {
       agent = agent || workforce.agent(task.agentId);
       if (!agent || ["unavailable", "degraded"].includes(agent.health?.status)) {
@@ -769,12 +777,30 @@ export function createMissionEngine({
     const afterReconcileStop = stopReason(signal, deadlineMs);
     if (afterReconcileStop) {
       mission.status = deriveStatus(mission);
-      await persist(mission);
+      const saved = await persist(mission);
+      if (!saved.ok) {
+        return {
+          ok: false,
+          blocked: true,
+          interrupted: true,
+          code: "mission_state_persist_failed",
+          interruptionReason: afterReconcileStop,
+          persistenceCode: clean(saved.code || "mission_save_failed", 80),
+          statePersisted: false,
+          interruptionEventDurable: false,
+          missionId: mission.id,
+          runId: contextRunId,
+          status: mission.status,
+          processed: 0,
+          tasks: mission.tasks.map(task => ({ id: task.id, status: task.status, error: task.error }))
+        };
+      }
       const interruptionEvent = await emit(mission.id, "mission.interrupted", { code: afterReconcileStop, runId: contextRunId, processed: 0 });
       return {
         ok: false,
         interrupted: true,
         code: afterReconcileStop,
+        statePersisted: true,
         interruptionEventDurable: interruptionEvent.durable,
         interruptionEventCode: interruptionEvent.code,
         missionId: mission.id,
@@ -800,7 +826,21 @@ export function createMissionEngine({
       }
     }
     mission.status = deriveStatus(mission);
-    await persist(mission);
+    const initialSaved = await persist(mission);
+    if (!initialSaved.ok) {
+      return {
+        ok: false,
+        blocked: true,
+        code: "mission_state_persist_failed",
+        persistenceCode: clean(initialSaved.code || "mission_save_failed", 80),
+        statePersisted: false,
+        missionId: mission.id,
+        runId: contextRunId,
+        status: mission.status,
+        processed: 0,
+        tasks: mission.tasks.map(task => ({ id: task.id, status: task.status, error: task.error }))
+      };
+    }
     await emit(mission.id, "mission.run", { status: mission.status, runId: contextRunId });
 
     const limits = Math.max(1, Math.min(5, Number(maxTasks) || 1));
@@ -824,11 +864,39 @@ export function createMissionEngine({
         break;
       }
       processed += 1;
-      await runTask(mission, ready);
+      const taskResult = await runTask(mission, ready);
+      if (taskResult?.statePersisted === false) {
+        return {
+          ok: false,
+          blocked: true,
+          code: "mission_state_persist_failed",
+          persistenceCode: clean(taskResult.persistenceCode || "mission_save_failed", 80),
+          statePersisted: false,
+          missionId: mission.id,
+          runId: contextRunId,
+          status: mission.status,
+          processed,
+          tasks: mission.tasks.map(task => ({ id: task.id, status: task.status, error: task.error }))
+        };
+      }
       // A started executor is allowed to finish its result/verification path. Cancellation is observed
       // at this boundary; we never claim to cancel an external side effect that has already started.
       mission.status = deriveStatus(mission);
-      await persist(mission);
+      const taskSaved = await persist(mission);
+      if (!taskSaved.ok) {
+        return {
+          ok: false,
+          blocked: true,
+          code: "mission_state_persist_failed",
+          persistenceCode: clean(taskSaved.code || "mission_save_failed", 80),
+          statePersisted: false,
+          missionId: mission.id,
+          runId: contextRunId,
+          status: mission.status,
+          processed,
+          tasks: mission.tasks.map(task => ({ id: task.id, status: task.status, error: task.error }))
+        };
+      }
       if (["blocked", "failed"].includes(mission.status)) break;
       interrupted = stopReason(signal, deadlineMs);
       if (interrupted) break;
@@ -837,13 +905,28 @@ export function createMissionEngine({
     interrupted = interrupted || stopReason(signal, deadlineMs);
     mission.status = deriveStatus(mission);
     const gaps = mission.status === "verification_failed" ? acceptanceGaps(mission) : [];
+    const finalSaved = await persist(mission);
+    if (!finalSaved.ok) {
+      return {
+        ok: false,
+        blocked: true,
+        code: "mission_state_persist_failed",
+        persistenceCode: clean(finalSaved.code || "mission_save_failed", 80),
+        statePersisted: false,
+        missionId: mission.id,
+        runId: contextRunId,
+        status: mission.status,
+        processed,
+        tasks: mission.tasks.map(task => ({ id: task.id, status: task.status, error: task.error })),
+        gaps
+      };
+    }
     if (mission.status === "approval_required") await emit(mission.id, "mission.approval_required", { approvals: mission.approvals.length });
     if (mission.status === "completed") await emit(mission.id, "mission.completed", { tasks: mission.tasks.length });
     if (mission.status === "blocked") await emit(mission.id, "mission.blocked", { code: mission.tasks.find(task => task.status === "blocked")?.error || null });
     const interruptionEvent = interrupted
       ? await emit(mission.id, "mission.interrupted", { code: interrupted, runId: contextRunId, processed })
       : null;
-    await persist(mission);
     return {
       ok: !interrupted,
       missionId: mission.id,
@@ -851,6 +934,7 @@ export function createMissionEngine({
       processed,
       interrupted: Boolean(interrupted),
       code: interrupted,
+      statePersisted: true,
       interruptionEventDurable: interruptionEvent ? interruptionEvent.durable : null,
       interruptionEventCode: interruptionEvent?.code || null,
       runId: contextRunId,
@@ -885,6 +969,8 @@ export function createMissionEngine({
       : (await Promise.all(activeStatuses.map(status => store.list({ status, limit })))).flat();
     const results = [];
     let interrupted = null;
+    let blocked = null;
+    let statePersisted = null;
     let interruptionEventDurable = null;
     for (const mission of active.slice(0, limit)) {
       interrupted = stopReason(signal, deadlineMs);
@@ -900,14 +986,24 @@ export function createMissionEngine({
       if (result?.interrupted) {
         interrupted = result.code || "advance_aborted";
         interruptionEventDurable = result.interruptionEventDurable ?? null;
+        statePersisted = result.statePersisted ?? null;
+        if (result.blocked === true || result.statePersisted === false) blocked = result.code || "mission_state_persist_failed";
         break;
       }
+      if (result?.statePersisted === false || result?.blocked === true) {
+        blocked = result.code || "mission_state_persist_failed";
+        statePersisted = false;
+        break;
+      }
+      if (result?.statePersisted === true) statePersisted = true;
     }
     interrupted = interrupted || stopReason(signal, deadlineMs);
     return {
-      ok: !interrupted,
-      code: interrupted,
+      ok: !interrupted && !blocked,
+      code: interrupted || blocked,
       interrupted: Boolean(interrupted),
+      blocked: Boolean(blocked),
+      statePersisted,
       runId: contextRunId,
       recovered: results.length,
       leaseRecovery,
