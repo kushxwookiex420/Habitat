@@ -262,6 +262,10 @@ export function createBoundedScheduler({
   controls,
   tickRuns,
   runOnce,
+  // Optional mission advancement ({ advance({limit, signal, deadlineMs, runId}) }). It runs inside the
+  // same tick, after the bounded work and before the tick is closed, so it inherits the deadline, the
+  // control-plane state and the overlap lock. The scheduler owns no mission state of its own.
+  missions = null,
   store = null,
   now = () => new Date().toISOString(),
   nowMs = () => Date.now(),
@@ -275,6 +279,9 @@ export function createBoundedScheduler({
   }
   if (typeof runOnce !== "function") {
     throw new Error("The bounded scheduler needs a bounded run callback.");
+  }
+  if (missions !== null && (typeof missions !== "object" || typeof missions.advance !== "function")) {
+    throw new Error("The bounded scheduler accepts mission advancement only as an object with an advance() function.");
   }
   const schedulerStore = store || createMemorySchedulerStore();
 
@@ -474,12 +481,42 @@ export function createBoundedScheduler({
     let outcome = "failed";
     let failureCode = null;
     let result = null;
+    let missionReport = null;
     let counters = {};
 
     try {
       const begun = await tickRuns.begin({ runId: id, lane: "nexus_tick", owner: "bounded-scheduler", startedAt });
       if (begun?.ok === false || begun?.duplicate) {
         return { ok: false, ran: false, code: begun?.duplicate ? "overlap" : "tick_run_conflict", trigger, runId: id };
+      }
+
+      // Stale-run maintenance belongs to the tick lifecycle, before any work is claimed: a row left
+      // `running` by a dead process is not live work, and leaving it open would make the ledger lie
+      // about what happened. A maintenance failure is recorded and fails the tick honestly rather
+      // than being swallowed; nothing here can turn an unsuccessful tick into a successful one.
+      let maintenance = { ok: true, reapedRunIds: [] };
+      if (typeof tickRuns.reapStale === "function") {
+        try {
+          const reaped = await tickRuns.reapStale({
+            lane: "nexus_tick",
+            maxAgeMs: facts.limits.maxTickDurationMs,
+            finishedAt: startedAt
+          });
+          // The ledger answers { ok, reaped, runIds }; older callers returned a bare array. Both are
+          // accepted so the ids are never silently dropped from the durable detail.
+          const ids = Array.isArray(reaped)
+            ? reaped.map(row => (typeof row === "string" ? row : row?.run_id || row?.runId))
+            : Array.isArray(reaped?.runIds) ? reaped.runIds : [];
+          maintenance = {
+            ok: reaped?.ok !== false,
+            reapedRunIds: ids.filter(Boolean).map(String).slice(0, 20)
+          };
+        } catch (error) {
+          maintenance = { ok: false, reapedRunIds: [], code: "reap_failed", error: clean(error?.message, 160) };
+          outcome = "failed";
+          failureCode = "reap_failed";
+          log.error?.("SCHEDULER_REAP_FAILED " + clean(error?.message, 160));
+        }
       }
 
       const deadline = new Promise((_, reject) => {
@@ -491,13 +528,33 @@ export function createBoundedScheduler({
 
       try {
         result = await Promise.race([
-          Promise.resolve().then(() => runOnce({
-            runId: id,
-            limits: facts.limits,
-            deadlineMs: nowMs() + facts.limits.maxTickDurationMs,
-            signal: controller.signal,
-            trigger
-          })),
+          Promise.resolve().then(async () => {
+            const report = await runOnce({
+              runId: id,
+              limits: facts.limits,
+              deadlineMs: nowMs() + facts.limits.maxTickDurationMs,
+              signal: controller.signal,
+              trigger
+            });
+            // A failed bounded run does not advance missions: the tick's own work did not complete, and
+            // starting more work on top of a known failure hides it.
+            if (!missions || report?.ok === false) return report;
+            try {
+              missionReport = await missions.advance({
+                limit: Math.min(facts.limits.maxTasksPerTick, 10),
+                signal: controller.signal,
+                deadlineMs: nowMs() + facts.limits.maxTickDurationMs,
+                runId: id
+              });
+            } catch (error) {
+              missionReport = { ok: false, code: "mission_pass_failed", error: clean(error?.message, 200) };
+            }
+            // A mission pass that could not even read its queue is a real fault, not "nothing to do".
+            if (missionReport && missionReport.ok === false) {
+              return { ...report, ok: false, code: missionReport.code || "mission_pass_failed", missions: missionReport };
+            }
+            return { ...report, missions: missionReport };
+          }),
           deadline
         ]);
         const failed = result?.ok === false;
@@ -519,12 +576,29 @@ export function createBoundedScheduler({
         if (timer) clearTimeout(timer);
       }
 
+      // The reaped ids and the maintenance verdict are durable on this run, so "what maintenance
+      // changed" is answerable from the ledger instead of from logs.
+      // An untouched tick records exactly the code it always did. Maintenance detail is appended only
+      // when it actually reaped or failed, so existing ledger expectations stay stable.
+      const maintenanceDetail = maintenance.ok
+        ? (maintenance.reapedRunIds.length ? "reaped:" + maintenance.reapedRunIds.length + "(" + maintenance.reapedRunIds.join(",") + ")" : null)
+        : "reap_failed";
+      const missionDetail = missionReport && Number(missionReport.failed || 0) > 0
+        ? "missions_failed:" + Number(missionReport.failed)
+        : null;
+      // A maintenance failure decided earlier must not be undone by a successful runOnce: the tick
+      // did not complete its own lifecycle, so it stays failed.
+      if (!maintenance.ok) {
+        outcome = "failed";
+        failureCode = "reap_failed";
+      }
+
       await tickRuns.finish({
         runId: id,
         outcome,
         stage: outcome === "ok" ? "complete" : "run",
         code: failureCode,
-        detail: failureCode,
+        detail: [failureCode, maintenanceDetail, missionDetail].filter(Boolean).join(";") || null,
         counters,
         checkpointStore: result?.checkpointStore || null
       });
@@ -564,6 +638,7 @@ export function createBoundedScheduler({
       runId: id,
       outcome,
       result,
+      missions: missionReport,
       counters,
       consecutiveFailures: failures,
       emergencyStop: emergency,

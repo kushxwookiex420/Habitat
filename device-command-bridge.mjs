@@ -7,6 +7,7 @@ import { createSupervisorService, signalsFromSystemStatus } from "./ax-superviso
 import { createQuerySupervisorRepository } from "./ax-supervisor-repository.mjs";
 import { createD1Query, createD1RowQuery, registerNexusRuntime } from "./nexus-runtime.mjs";
 import { createFailureEscalator } from "./ax-failure-escalation.mjs";
+import { createSchedulerCompat } from "./ax-scheduler-compat.mjs";
 import { buildReadOnlyNexusAdapters, READ_ONLY_ADAPTER_NAMES, READ_ONLY_ADAPTER_PREFIXES } from "./nexus-adapter-registration.mjs";
 import { createTaskVerifier } from "./ax-task-verifier.mjs";
 import path from "node:path";
@@ -404,6 +405,10 @@ export function registerDeviceCommandBridge(app, {
         },
         log
       })
+    : null;
+
+  const schedulerCompat = boundedScheduler
+    ? createSchedulerCompat({ bounded: boundedScheduler, legacy: () => resolveScheduler(), log })
     : null;
 
   /** The composed cockpit payload. Every field is owned by another module; nothing is re-derived. */
@@ -1214,7 +1219,11 @@ export function registerDeviceCommandBridge(app, {
       // `disabled` until it is configured, and four scheduler-driven integration tests prove the
       // difference. The switch belongs with its own acceptance test and an explicit configured state,
       // not in a fragment that turns working behaviour into `disabled`.
-      schedulerProvider: () => resolveScheduler(),
+      // Both scheduler routes go through one adapter: the bounded scheduler owns the tick (ledger,
+      // overlap lock, failure threshold) and the adapter preserves the legacy response contract the
+      // existing callers and integration tests depend on. Enabling scheduling never enables the
+      // executor, the Nexus worker or recovery - those remain independent controls.
+      schedulerProvider: () => schedulerCompat || resolveScheduler(),
       supervisorProvider: () => resolveSupervisor(),
       projectProvider: () => projects,
       deviceStateProvider: () => deviceSnapshot(),
