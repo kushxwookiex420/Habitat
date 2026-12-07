@@ -250,7 +250,6 @@ jobs:
           CF_ACCOUNT: ${{ vars.CLOUDFLARE_ACCOUNT_ID }}
           CF_TOKEN: ${{ secrets.HABITAT_D1_API_TOKEN }}
           STAGING_DB: ${{ vars.HABITAT_STAGING_D1_DATABASE_ID }}
-          BEFORE_ROW: ${{ env.BEFORE_ROW }}
         run: |
           set -euo pipefail
           db="$(printf '%s' "${STAGING_DB}" | tr -d '[:space:]')"
