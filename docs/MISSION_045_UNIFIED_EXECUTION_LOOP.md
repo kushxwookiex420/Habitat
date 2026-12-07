@@ -1,7 +1,14 @@
 # Mission 045 — one authoritative execution loop
 
-This document describes the contract implemented on `mission/045-unified-execution-loop`. It is
-written from the code and the acceptance run, not from intended behaviour.
+> **Canonical map:** see [`MISSION_047_CANONICAL_STACK.md`](./MISSION_047_CANONICAL_STACK.md).
+> The coordinator described here now runs on the canonical
+> `mission/045-authoritative-advance-loop` branch and calls `engine.advance()`, the single
+> progression implementation. The original `mission/045-unified-execution-loop` branch is
+> superseded; its coordinator, tests and acceptance suite were transplanted, not duplicated.
+
+This document describes the contract implemented by `ax-advance-loop.mjs` on the canonical
+Mission 045 branch. It is written from the code and the acceptance run, not from intended
+behaviour.
 
 ## Dependency and base
 

@@ -13,12 +13,12 @@ name: Staging Ax command round trip (manual)
 # It never enables the runtime, never approves anything, never touches production and performs no
 # external action. The objective is deliberately read-only in scope.
 on:
-  push:
-    branches:
-      - staging/integration
-    paths:
-      - ".github/ax-command.request"
   workflow_dispatch:
+    inputs:
+      confirm:
+        description: "Type run to execute this staging workflow"
+        required: true
+        type: string
 
 permissions:
   contents: read
@@ -29,10 +29,21 @@ concurrency:
 
 jobs:
   roundtrip:
+    if: github.actor == github.repository_owner
     name: Ax command round trip
     runs-on: ubuntu-latest
     timeout-minutes: 8
     steps:
+      - name: Require owner confirmation
+        shell: bash
+        env:
+          CONFIRM: ${{ inputs.confirm || '' }}
+        run: |
+          set -euo pipefail
+          if [ "${CONFIRM}" != "run" ]; then
+            echo "::error::confirmation must be exactly 'run'; nothing was sent"
+            exit 1
+          fi
       - name: Command round trip against staging
         env:
           HABITAT_BASE_URL: ${{ vars.HABITAT_BASE_URL }}
