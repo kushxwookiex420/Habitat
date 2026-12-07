@@ -72,7 +72,67 @@ export async function auditDurableMission({ mission = null, events = [], recompu
   }
   const verifiedEvents = types.filter((type) => type === "task.verified").length;
 
-  // 2. Terminal state and task consistency.
+  // 2. Event identity. A mission-level count is not enough: every assignment and verification must
+  // belong to the durable task it claims. `seq` is globally AUTOINCREMENT, so gaps between a
+  // mission's events are legal; strict ascending order and uniqueness are what matter.
+  const tasksForIdentity = Array.isArray(record.tasks) ? record.tasks : [];
+  const taskIds = new Set(tasksForIdentity.map((task) => String(task?.id)));
+  const completionIndex = types.indexOf("mission.completed");
+  // Stored events are flattened by the repository ({seq, at, type, ...payload}); an in-memory or
+  // explicit-payload event keeps its fields under `payload`. Both shapes are read identically.
+  const payloadOf = (event) => (event && typeof event.payload === "object" && event.payload) || event || {};
+
+  for (const event of events) {
+    if (event.type !== "task.assigned" && event.type !== "task.verified") continue;
+    const claimed = payloadOf(event).taskId;
+    if (!claimed || !taskIds.has(String(claimed))) {
+      return fail("event_unknown_task", { event: event.type, taskId: claimed ?? null, seq: Number(event.seq) });
+    }
+  }
+
+  for (const task of tasksForIdentity) {
+    const id = String(task?.id);
+    const assigned = events.filter((event) => event.type === "task.assigned" && String(payloadOf(event).taskId) === id);
+    const verified = events.filter((event) => event.type === "task.verified" && String(payloadOf(event).taskId) === id);
+
+    if (assigned.length === 0) return fail("assignment_missing", { task: id });
+    if (assigned.length > 1) return fail("assignment_duplicate", { task: id, count: assigned.length });
+    if (verified.length === 0) return fail("verification_missing", { task: id });
+    if (verified.length > 1) return fail("verification_duplicate", { task: id, count: verified.length });
+
+    const assignment = payloadOf(assigned[0]);
+    const verification = payloadOf(verified[0]);
+    if (!task.assignmentId) return fail("assignment_identity_missing", { task: id });
+    if (!assignment.assignmentId) return fail("assignment_identity_missing", { event: "task.assigned", task: id });
+    if (String(assignment.assignmentId) !== String(task.assignmentId)) {
+      return fail("assignment_id_mismatch", { task: id, record: task.assignmentId, event: assignment.assignmentId });
+    }
+    if (!assignment.agentId || String(assignment.agentId) !== String(task.agentId)) {
+      return fail("implementer_identity_mismatch", { task: id, record: task.agentId ?? null, event: assignment.agentId ?? null });
+    }
+    if (task.verifierAgentId && task.agentId && String(task.verifierAgentId) === String(task.agentId)) {
+      return fail("verifier_not_independent", { task: id, agentId: task.agentId });
+    }
+    if (!verification.verifier || String(verification.verifier) !== String(task.verifierAgentId)) {
+      return fail("verifier_identity_mismatch", { task: id, record: task.verifierAgentId ?? null, event: verification.verifier ?? null });
+    }
+
+    const assignedSeq = Number(assigned[0].seq);
+    const verifiedSeq = Number(verified[0].seq);
+    if (!(assignedSeq < verifiedSeq)) {
+      return fail("task_event_order_invalid", { task: id, assignment: assignedSeq, verification: verifiedSeq });
+    }
+    if (completionIndex !== -1 && !(verifiedSeq < Number(events[completionIndex].seq))) {
+      return fail("task_event_order_invalid", { task: id, verification: verifiedSeq, completion: Number(events[completionIndex].seq) });
+    }
+    if (Number(verification.tests?.failed || 0) > 0) {
+      return fail("verification_result_failed", { task: id, failed: Number(verification.tests.failed) });
+    }
+    const taskFailed = events.some((event) => event.type === "task.failed" && String(payloadOf(event).taskId) === id);
+    if (taskFailed) return fail("event_state_conflict", { task: id, event: "task.failed" });
+  }
+
+  // 3. Terminal state and task consistency.
   if (record.status !== "completed") return fail("mission_not_terminal", { status: record.status });
   const tasks = Array.isArray(record.tasks) ? record.tasks : [];
   if (tasks.length === 0) return fail("task_missing");

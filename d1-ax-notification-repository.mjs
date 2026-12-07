@@ -128,6 +128,76 @@ export function createD1AxNotificationRepository({ accountId, databaseId, apiTok
       return readRow(String(id));
     },
 
+    /**
+     * Atomically claim a due pending notification. The conditional UPDATE is the arbitration point:
+     * exactly one dispatcher can move `pending` -> `delivering`, and `attempts` is the fencing token
+     * used by the completion update. A zero-row result means the claim was lost, not that delivery
+     * happened.
+     */
+    async claim({ id, now, leaseMs = 120_000 } = {}) {
+      const at = String(now);
+      const rows = await query(
+        "UPDATE habitat_ax_notifications SET status = 'delivering', attempts = attempts + 1, updated_at = ?, last_error = NULL " +
+        "WHERE id = ? AND status = 'pending' AND (attempts = 0 OR (julianday(?) - julianday(updated_at)) * 86400000 >= MIN(600000, attempts * 60000)) " +
+        "RETURNING *",
+        [at, String(id), at]
+      );
+      const row = rows && rows[0] ? parseRow(rows[0]) : null;
+      if (!row) return { claimed: false, code: "claim_lost" };
+      return { claimed: true, notification: row, attempt: row.attempts, claimedAt: at, leaseMs };
+    },
+
+    /** Recover claims abandoned by a dead dispatcher. A live claim is never touched. */
+    async reclaimStale({ project = null, now, leaseMs = 120_000 } = {}) {
+      const at = String(now);
+      // `updated_at` is left at the original claim time: it is still the evidence of how long the
+      // claim was abandoned, and the retry backoff is measured from the last attempt, not from the
+      // moment recovery noticed it.
+      const sql =
+        "UPDATE habitat_ax_notifications SET status = 'pending', last_error = 'claim_expired' " +
+        "WHERE status = 'delivering' AND (julianday(?) - julianday(updated_at)) * 86400000 >= ? " +
+        (project ? "AND project = ? " : "") +
+        "RETURNING id";
+      const args = project ? [at, Number(leaseMs), String(project).toLowerCase()] : [at, Number(leaseMs)];
+      const rows = await query(sql, args);
+      return { ok: true, reclaimed: (rows || []).length };
+    },
+
+    /** Fail or retry a claim. Ownership is re-verified: a stale owner cannot settle someone else's claim. */
+    async failClaim({ id, attempt, claimedAt, error, exhausted, at }) {
+      const rows = await query(
+        "UPDATE habitat_ax_notifications SET status = ?, last_error = ?, updated_at = ? " +
+        "WHERE id = ? AND status = 'delivering' AND attempts = ? AND updated_at = ? RETURNING *",
+        [exhausted ? "failed" : "pending", error || null, String(at), String(id), Number(attempt), String(claimedAt)]
+      );
+      if (!rows || rows.length === 0) return { ok: false, code: "claim_lost" };
+      return { ok: true, notification: parseRow(rows[0]) };
+    },
+
+    /** Mark delivered only when this caller still owns the claim and the row is still `delivering`. */
+    async completeClaim({ id, attempt, claimedAt, at }) {
+      const rows = await query(
+        "UPDATE habitat_ax_notifications SET status = 'delivered', delivered_at = ?, updated_at = ?, last_error = NULL " +
+        "WHERE id = ? AND status = 'delivering' AND attempts = ? AND updated_at = ? RETURNING *",
+        [String(at), String(at), String(id), Number(attempt), String(claimedAt)]
+      );
+      if (!rows || rows.length === 0) return { ok: false, code: "claim_lost" };
+      return { ok: true, notification: parseRow(rows[0]) };
+    },
+
+    /** Pending rows whose persisted backoff has elapsed. Never returns a row before its retry time. */
+    async listDue({ project = null, now, limit = 20 } = {}) {
+      const at = String(now);
+      const params = [at];
+      let sql =
+        "SELECT * FROM habitat_ax_notifications WHERE status = 'pending' " +
+        "AND (attempts = 0 OR (julianday(?) - julianday(updated_at)) * 86400000 >= MIN(600000, attempts * 60000)) ";
+      if (project) sql += "AND project = ? ";
+      sql += "ORDER BY created_at ASC LIMIT " + Math.max(1, Math.min(100, Math.floor(Number(limit) || 20)));
+      if (project) params.push(String(project).toLowerCase());
+      return (await query(sql, params)).map(parseRow);
+    },
+
     async list({ project = null, status = null, channel = null, limit = 50 } = {}) {
       const params = [];
       const clauses = [];

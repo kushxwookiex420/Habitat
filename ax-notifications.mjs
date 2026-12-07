@@ -38,6 +38,9 @@ export const NOTIFICATION_LIMITS = Object.freeze({
   bodyMax: 600,
   maxAttempts: 5,
   retryBackoffMs: 60_000,
+  // A dispatcher that dies mid-delivery leaves a `delivering` row. It is reclaimed only after this
+  // lease, so a live dispatcher is never raced by a second one.
+  leaseMs: 120_000,
   listMax: 100
 });
 
@@ -149,46 +152,121 @@ export function createNotificationService({ repository = null, project = "habita
     deliver = null,
     limit = 20,
     maxAttempts = NOTIFICATION_LIMITS.maxAttempts,
-    now: at = now()
+    now: at = now(),
+    leaseMs = NOTIFICATION_LIMITS.leaseMs
   } = {}) {
-    if (!repository) return { ok: false, code: "notifications_not_configured", delivered: 0, failed: 0, skipped: 0 };
+    if (!repository) return { ok: false, code: "notifications_not_configured", delivered: 0, failed: 0, skipped: 0, uncertain: 0 };
     if (typeof deliver !== "function") {
-      return { ok: true, delivered: 0, failed: 0, skipped: 0, reason: "no_external_transport_configured" };
+      return { ok: true, delivered: 0, failed: 0, skipped: 0, uncertain: 0, reason: "no_external_transport_configured" };
     }
-    let pending;
-    try {
-      pending = await repository.list({ project: projectId, status: "pending", channel: "external", limit });
-    } catch (error) {
-      log.error?.("AX_NOTIFICATION_DELIVER_READ_FAILED", redact(error?.message || error));
-      return { ok: false, code: "notification_store_unavailable", delivered: 0, failed: 0, skipped: 0 };
-    }
-    let delivered = 0;
-    let failed = 0;
-    for (const notification of pending) {
-      const attempt = Number(notification.attempts || 0) + 1;
+
+    // A claim abandoned by a dead dispatcher is recovered only after its lease expires. A live claim is
+    // never touched, so two dispatchers cannot both send the same notification.
+    let reclaimed = 0;
+    if (typeof repository.reclaimStale === "function") {
       try {
-        // A transport may report failure without throwing. Only an explicit success (or no result at
-        // all, for a transport that throws on failure) counts as delivery; a refusal is retried like
-        // any other failure and never becomes a delivered row.
-        const receipt = await deliver(notification);
-        if (receipt && typeof receipt === "object" && receipt.ok === false) {
-          throw Object.assign(new Error(receipt.code || receipt.error || "delivery_refused"), { code: receipt.code || "delivery_refused" });
-        }
-        await repository.markDelivered({ id: notification.id, attempts: attempt, at: at });
-        delivered += 1;
+        reclaimed = (await repository.reclaimStale({ project: projectId, now: at, leaseMs })).reclaimed || 0;
       } catch (error) {
-        const exhausted = attempt >= maxAttempts;
-        await repository.markFailed({
-          id: notification.id,
-          attempts: attempt,
-          error: redact(error?.message || error),
-          exhausted,
-          at: at
-        });
-        if (exhausted) failed += 1;
+        log.error?.("AX_NOTIFICATION_CLAIM_RECOVERY_FAILED", redact(error?.message || error));
       }
     }
-    return { ok: true, delivered, failed, skipped: pending.length - delivered - failed };
+
+    let due;
+    try {
+      due = typeof repository.listDue === "function"
+        ? await repository.listDue({ project: projectId, now: at, limit })
+        : await repository.list({ project: projectId, status: "pending", limit });
+    } catch (error) {
+      log.error?.("AX_NOTIFICATION_DELIVER_READ_FAILED", redact(error?.message || error));
+      return { ok: false, code: "notification_store_unavailable", delivered: 0, failed: 0, skipped: 0, uncertain: 0, reclaimed };
+    }
+
+    let delivered = 0;
+    let failed = 0;
+    let uncertain = 0;
+    let lost = 0;
+    for (const candidate of due) {
+      let claim;
+      try {
+        claim = await repository.claim({ id: candidate.id, now: at, leaseMs });
+      } catch (error) {
+        log.error?.("AX_NOTIFICATION_CLAIM_FAILED", redact(error?.message || error));
+        lost += 1;
+        continue;
+      }
+      // A zero-row claim update is a lost race, not a delivery.
+      if (!claim?.claimed) { lost += 1; continue; }
+
+      let receipt;
+      try {
+        // The transport contract is explicit: a result must carry `ok: true` or `delivered: true`.
+        // Anything else — a bare value, `{ok:false}`, or no result — is not a success. The notification
+        // id travels with the call so a provider that supports idempotency can dedupe a retry.
+        receipt = await deliver({ ...claim.notification, idempotencyKey: claim.notification.id });
+      } catch (error) {
+        const message = redact(error?.message || error);
+        const exhausted = claim.attempt >= maxAttempts;
+        try {
+          await repository.failClaim({
+            id: candidate.id, attempt: claim.attempt, claimedAt: claim.claimedAt,
+            error: message, exhausted, at
+          });
+        } catch (persistError) {
+          log.error?.("AX_NOTIFICATION_FAIL_RECORD_FAILED", redact(persistError?.message || persistError));
+        }
+        if (exhausted) failed += 1;
+        continue;
+      }
+
+      const confirmed = receipt && receipt.ok === true || receipt && receipt.delivered === true;
+      if (!confirmed) {
+        const exhausted = claim.attempt >= maxAttempts;
+        const reason = receipt == null
+          ? "transport_result_missing"
+          : receipt.ok === false && receipt.code
+            ? "transport_refused:" + redact(receipt.code).slice(0, 80)
+            : "transport_result_ambiguous";
+        try {
+          await repository.failClaim({
+            id: candidate.id, attempt: claim.attempt, claimedAt: claim.claimedAt,
+            error: reason, exhausted, at
+          });
+        } catch (persistError) {
+          log.error?.("AX_NOTIFICATION_FAIL_RECORD_FAILED", redact(persistError?.message || persistError));
+        }
+        if (exhausted) failed += 1;
+        continue;
+      }
+
+      try {
+        const settled = await repository.completeClaim({ id: candidate.id, attempt: claim.attempt, claimedAt: claim.claimedAt, at });
+        if (!settled?.ok) {
+          // The transport may have delivered, but this dispatcher no longer owns the claim. The row is
+          // not reported as delivered; it will surface as an expired claim for an explicit decision.
+          uncertain += 1;
+          continue;
+        }
+        // Persisted state is the only proof of delivery.
+        const stored = await repository.get(candidate.id);
+        if (stored?.status === "delivered") delivered += 1;
+        else uncertain += 1;
+      } catch (error) {
+        // Success followed by a persistence failure is an uncertain delivery. It is left claimed so a
+        // blind retry does not silently send twice; recovery surfaces it after the lease expires.
+        uncertain += 1;
+        log.error?.("AX_NOTIFICATION_DELIVERY_PERSIST_FAILED", redact(error?.message || error));
+      }
+    }
+
+    return {
+      ok: true,
+      delivered,
+      failed,
+      uncertain,
+      reclaimed,
+      lost,
+      skipped: Math.max(0, due.length - delivered - failed - uncertain - lost)
+    };
   }
 
   async function stats() {

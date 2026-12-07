@@ -26,6 +26,7 @@ function harness({ failFirst = 0 } = {}) {
       : (statement.run(...params), []);
     return { ok: true, status: 200, json: async () => ({ success: true, result: [{ results: rows }] }) };
   };
+  let clock = Date.parse("2026-12-08T00:00:00.000Z");
   const repository = createD1AxNotificationRepository({
     accountId: "acct-notify",
     databaseId: "db-notify-0001",
@@ -40,7 +41,13 @@ function harness({ failFirst = 0 } = {}) {
     }
     return { delivered: true };
   };
-  return { db, repository, service: createNotificationService({ repository, project: "habitat", log: quiet }), deliver };
+  return {
+    db,
+    repository,
+    service: createNotificationService({ repository, project: "habitat", log: quiet, now: () => new Date(clock).toISOString() }),
+    deliver,
+    advance: (ms) => { clock += ms; }
+  };
 }
 
 test("recording is idempotent on the dedupe key", async () => {
@@ -83,7 +90,7 @@ test("inbox notifications are recorded, not reported as pushed", async () => {
 });
 
 test("external delivery retries safely and records each attempt", async () => {
-  const { repository, service, deliver } = harness({ failFirst: 1 });
+  const { repository, service, deliver, advance } = harness({ failFirst: 1 });
   await repository.initialize();
   await service.record({ type: "run.failed", runId: "run_3", channel: "external", title: "t", body: "b" });
 
@@ -93,6 +100,7 @@ test("external delivery retries safely and records each attempt", async () => {
   assert.equal(pending.attempts, 1);
   assert.match(pending.lastError, /refused/);
 
+  advance(61_000);
   const second = await service.deliverPending({ deliver });
   assert.equal(second.delivered, 1);
   const delivered = (await service.list({ status: "delivered" })).notifications[0];
@@ -101,7 +109,7 @@ test("external delivery retries safely and records each attempt", async () => {
 });
 
 test("a transport that reports failure without throwing is never recorded as delivered", async () => {
-  const { repository, service } = harness();
+  const { repository, service, advance } = harness();
   await repository.initialize();
   await service.record({ type: "run.failed", runId: "run_refused", channel: "external", title: "t", body: "b" });
 
@@ -109,9 +117,10 @@ test("a transport that reports failure without throwing is never recorded as del
   assert.equal(refused.delivered, 0);
   const pending = (await service.list({ status: "pending" })).notifications[0];
   assert.equal(pending.attempts, 1);
-  assert.match(pending.lastError, /provider_rejected/);
+  assert.match(pending.lastError, /transport_refused:provider_rejected/);
   assert.equal(pending.deliveredAt, null);
 
+  advance(61_000);
   const accepted = await service.deliverPending({ deliver: async () => ({ ok: true, receipt: "msg_1" }) });
   assert.equal(accepted.delivered, 1);
   const delivered = (await service.list({ status: "delivered" })).notifications[0];
@@ -120,12 +129,13 @@ test("a transport that reports failure without throwing is never recorded as del
 });
 
 test("delivery stops at maxAttempts instead of retrying forever", async () => {
-  const { repository, service } = harness({ failFirst: 10 });
+  const { repository, service, advance } = harness({ failFirst: 10 });
   await repository.initialize();
   await service.record({ type: "run.failed", runId: "run_4", channel: "external", title: "t", body: "b" });
 
   for (let attempt = 0; attempt < 3; attempt += 1) {
     await service.deliverPending({ deliver: async () => { throw new Error("down"); }, maxAttempts: 3 });
+    advance(130_000);
   }
   const failed = (await service.list({ status: "failed" })).notifications[0];
   assert.equal(failed.attempts, 3, "attempts stop at the configured ceiling");
