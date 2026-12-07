@@ -85,6 +85,15 @@ literal `true`, defaulting off.
 
 Steps 3, 5 and 7 are owner actions. This mission does not perform them.
 
+## Evidence recorded on 2026-12-07
+
+- **Manual tick** (`staging-scheduler-tick.yml`, run `47889610323`, branch head `4f17f1b0`): every step passed — staging target and credential gate, staging-D1 binding probe, read-only scheduler status, one tick, durable-record confirmation, duplicate-protection probe.
+- **Durable write/read**: the scheduler row moved from `2026-12-05T02:58:39.318Z` to `2026-12-07T18:22:00.100Z`, revision 6, read back from staging D1 by the workflow itself.
+- **Truthful refusal**: the tick returned `ok:true` with `executor_unavailable`, `agent_at_capacity`, `independent_verification_required` and `provider_unconfigured` inside. It did not report work it could not verify.
+- **Live classification after the tick**: 11 `VERIFIED_STAGING`, 2 `DEGRADED`, 6 `BLOCKED`, 0 `NOT_IMPLEMENTED`.
+- **Deployment**: the Render service `habitat-staging-e3ie` is free plan, branch `staging/integration`, auto-deploy off. It runs `8b9a0fd8` while the branch head is `70dd1617`, so the merged durable-artifact work is not deployed yet.
+- **Isolation**: the staging and production D1 identifiers are distinct UUIDs, the service reports `environment=staging` with `databaseGuardActive=true`, and the tick workflow refuses to run if the two identifiers match. No production host was contacted by any command in this mission.
+
 ## Residual risk
 
 Thirteen older push-triggered request-file workflows remain as the owner left them (listed in the
