@@ -70,7 +70,7 @@ app.use(express.json({
 const workforceRuntime = createWorkforceRuntime({ env: process.env });
 // Missions are attached with their own flag, also off by default. No mission store is created while
 // HABITAT_MISSIONS_ENABLED is unset.
-const missionRuntime = createMissionRuntime({ env: process.env });
+const missionRuntime = createMissionRuntime({ env: process.env, service: () => workforceRuntime.missionService() });
 const ownerVerifier = ownerVerifierFromEnv({ env: process.env });
 // Integration gateway storage. Built only when the gateway flag is on and the D1 binding is complete;
 // a missing 0012 schema leaves the repository null, so routes answer 503 instead of half-working.
@@ -2689,14 +2689,17 @@ if (secretVault) {
 } else {
   console.warn("TIKTOK_TOKEN_VAULT: unavailable — OAuth cannot be marked connected until D1 and HABITAT_TOKEN_ENCRYPTION_KEY are configured");
 }
-// Refuses safely when disabled, unconfigured, or when migration 0010 is absent. Never applies DDL.
-const missionInit = await missionRuntime.initialize();
-if (missionInit.state !== "disabled") {
-  console.log("MISSIONS_STATUS", JSON.stringify(missionInit));
-}
+// Initialise the durable workforce first: it verifies migration 0010/0018, hydrates agents and
+// leases, and builds the single shared mission service. The HTTP mission runtime then adopts that
+// exact engine; it must never construct a second engine without the workforce's adapters.
 const workforceInit = await workforceRuntime.initialize();
 if (workforceInit.state !== "disabled") {
   console.log("WORKFORCE_STATUS", JSON.stringify(workforceInit));
+}
+// Refuses safely when disabled, unconfigured, or when migration 0011 is absent. Never applies DDL.
+const missionInit = await missionRuntime.initialize();
+if (missionInit.state !== "disabled") {
+  console.log("MISSIONS_STATUS", JSON.stringify(missionInit));
 }
 const contentStorageInit = await contentEngine.initialize();
 const deviceCommandBridgeInit = await deviceCommandBridge.initialize();

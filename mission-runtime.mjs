@@ -51,8 +51,10 @@ export async function createMissionService({
   if (typeof query !== "function") throw new Error("createMissionService needs the D1 query function.");
 
   const store = createMissionRepository({ query, now });
-  const initialized = await store.initialize();
-  if (!initialized?.ok) throw new Error("The mission store could not be initialised.");
+  // Runtime startup is verification-only. Migration 0011 is applied by the guarded operator workflow;
+  // never create mission tables as a side effect of enabling the workforce.
+  const schema = await store.verifySchema();
+  if (!schema.ok) throw new Error("The mission store schema is incomplete: " + schema.missing.join(", "));
 
   const directory = artifactsDir || resolveArtifactsDir(env);
   // A directory existing is not persistence. Probe it: configured by the operator, and actually writable now.
@@ -127,6 +129,12 @@ export async function createMissionService({
   });
 
   return Object.freeze({
+    // Expose the exact durable engine/store used by this service so the legacy HTTP mission surface
+    // can project the same runtime instead of constructing a second, unconfigured engine.
+    engine: missions,
+    store,
+    workforce,
+    leases,
     submit: (spec) => pipeline.submit(spec),
     run: (missionId, options) => pipeline.run(missionId, options),
     approve: (spec) => missions.approve(spec),

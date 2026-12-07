@@ -329,6 +329,45 @@ test("an enabled mission runtime coordinates through the scheduler and reports i
   db.close();
 });
 
+test("mission runtime adopts the initialized shared workforce mission service", async () => {
+  const { db, query, missionStore, workforce } = await setup();
+  const sharedEngine = createMissionEngine({
+    store: missionStore,
+    workforce,
+    executors: EXECUTORS,
+    verifierAgentId: "verifier.one",
+    now,
+    log: quiet,
+    maxTasksPerRun: 3
+  });
+  const sharedService = { engine: sharedEngine, store: missionStore, workforce, leases: null };
+  let serviceReady = null;
+  const runtime = createMissionRuntime({
+    env: { HABITAT_MISSIONS_ENABLED: "true", HABITAT_WORKFORCE_ENABLED: "true", CLOUDFLARE_ACCOUNT_ID: "a", HABITAT_D1_DATABASE_ID: "d", HABITAT_D1_API_TOKEN: "t" },
+    query,
+    repository: missionStore,
+    service: () => serviceReady,
+    log: quiet
+  });
+
+  const waiting = await runtime.initialize();
+  assert.equal(waiting.state, "worker_unavailable");
+  serviceReady = sharedService;
+  const initialized = await runtime.initialize();
+  assert.equal(initialized.state, "initialized");
+  assert.equal(initialized.migration.ready, true);
+
+  const intake = await runtime.intake(spec());
+  assert.equal(intake.ok, true);
+  const ticked = await runtime.tick();
+  assert.equal(ticked.ok, true);
+  const after = await runtime.status();
+  assert.equal(after.state, "running");
+  assert.equal(after.verified, true);
+  assert.equal(after.counts.byStatus.completed, 1);
+  db.close();
+});
+
 test("a scheduler tick invokes mission coordination under the same lease", async () => {
   let calls = 0;
   const service = createSchedulerService({

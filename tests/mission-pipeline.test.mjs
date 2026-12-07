@@ -4,6 +4,7 @@ import { rm, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { buildMissionEnvironment } from "../mission-harness.mjs";
 import { missionJobFor } from "../mission-pipeline.mjs";
+import { createMissionService } from "../mission-runtime.mjs";
 
 const ROOT = process.cwd();
 const OBJECTIVE = "Assess the repository test tree and verify the priority policy suite passes";
@@ -24,6 +25,25 @@ async function failingProbe() {
 async function environment(options = {}) {
   return buildMissionEnvironment({ rootDir: ROOT, artifactsDir: ".scratch/mission-test-artifacts", ...options });
 }
+
+test("runtime mission service verifies migration 0011 and never creates DDL", async () => {
+  const statements = [];
+  await assert.rejects(
+    createMissionService({
+      workforce: { assign() {} },
+      query: async (sql) => {
+        statements.push(sql);
+        return [];
+      },
+      env: { HABITAT_WORKFORCE_ENABLED: "true" },
+      log: { log() {}, warn() {}, error() {} }
+    }),
+    /schema is incomplete/
+  );
+  assert.equal(statements.length, 1);
+  assert.match(statements[0], /^SELECT name FROM sqlite_master/);
+  assert.equal(statements.some(sql => /^CREATE TABLE/i.test(sql)), false);
+});
 
 test("route selection is deterministic and refuses tasks it cannot honestly run", () => {
   assert.deepEqual(missionJobFor({ task: { requires: ["testing"], title: "Run tests/x.test.mjs" }, mission: {} }), { kind: "tests", file: "tests/x.test.mjs" });
