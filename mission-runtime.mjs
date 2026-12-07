@@ -127,6 +127,12 @@ export async function createMissionService({
   });
 
   return Object.freeze({
+    // Expose the exact durable engine/store used by this service so the legacy HTTP mission surface
+    // can project the same runtime instead of constructing a second, unconfigured engine.
+    engine: missions,
+    store,
+    workforce,
+    leases,
     submit: (spec) => pipeline.submit(spec),
     run: (missionId, options) => pipeline.run(missionId, options),
     approve: (spec) => missions.approve(spec),
