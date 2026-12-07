@@ -232,3 +232,34 @@ test("an expired deadline is reported as deadline_exceeded before any lane start
   assert.equal(report.code, "deadline_exceeded");
   assert.deepEqual(calls, { missions: 0, scan: 0, graph: 0 });
 });
+
+test("a non-durable mission interruption event is an explicit blocking condition", async () => {
+  const controller = new AbortController();
+  const calls = { scan: 0, graph: 0 };
+  const loop = createAdvanceLoop({
+    missions: {
+      async advance() {
+        controller.abort();
+        return {
+          ok: false,
+          interrupted: true,
+          code: "advance_aborted",
+          interruptionEventDurable: false
+        };
+      }
+    },
+    workOrders: {
+      async scan() { calls.scan += 1; return { ok: true, findings: [], decisions: [] }; },
+      async recover() { return { ok: true }; }
+    },
+    graph: {
+      async advance() { calls.graph += 1; return { ok: true }; }
+    },
+    log: quiet
+  });
+  const report = await loop.advance({ signal: controller.signal, runId: "missing-interruption-evidence" });
+  assert.equal(report.ok, false);
+  assert.equal(report.status, ADVANCE_STATUS.BLOCKED);
+  assert.equal(report.blocked.includes("mission_interruption_event_not_durable"), true);
+  assert.deepEqual(calls, { scan: 0, graph: 0 });
+});
