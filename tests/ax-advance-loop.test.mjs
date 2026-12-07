@@ -191,3 +191,41 @@ test("a failed mission recovery is BLOCKED, while work-order escalation remains 
   assert.equal((await orders.history(created.workOrder.id)).filter((event) => event.type === "escalated").length, 1);
   db.close();
 });
+
+test("the unified loop delegates to engine.advance with the full bounded context", async () => {
+  const controller = new AbortController();
+  const deadlineMs = Date.now() + 30_000;
+  const calls = { advance: [], recover: 0 };
+  const loop = createAdvanceLoop({
+    missions: {
+      async advance(options) {
+        calls.advance.push(options);
+        return { ok: true, recovered: 0, results: [] };
+      },
+      async recover() {
+        calls.recover += 1;
+        throw new Error("compatibility alias must not be called");
+      }
+    },
+    workOrders: {
+      async scan() { return { ok: true, findings: [], decisions: [] }; },
+      async recover() { throw new Error("no work-order actions expected"); }
+    },
+    log: quiet
+  });
+
+  const report = await loop.advance({
+    limit: 3,
+    signal: controller.signal,
+    deadlineMs,
+    runId: "mission-047-context"
+  });
+
+  assert.equal(report.ok, true);
+  assert.equal(calls.advance.length, 1);
+  assert.equal(calls.recover, 0);
+  assert.equal(calls.advance[0].limit, 3);
+  assert.equal(calls.advance[0].signal, controller.signal);
+  assert.equal(calls.advance[0].deadlineMs, deadlineMs);
+  assert.equal(calls.advance[0].runId, "mission-047-context");
+});
