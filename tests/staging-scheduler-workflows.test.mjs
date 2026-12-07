@@ -8,6 +8,10 @@ const health = readFileSync(new URL("../.github/workflows/staging-scheduler-heal
 test("recurring scheduler remains owner-gated and staging-pinned", () => {
   assert.match(recurring, /schedule:\s*\n\s+- cron: "\*\/10 \* \* \* \*"/);
   assert.match(recurring, /SCHEDULER_ENABLED: \$\{\{ vars\.HABITAT_STAGING_SCHEDULER_ENABLED \}\}/);
+  assert.match(recurring, /EVENT_ACTOR: \$\{\{ github\.actor \}\}/);
+  assert.match(recurring, /REPOSITORY_OWNER: \$\{\{ github\.repository_owner \}\}/);
+  assert.match(recurring, /EVENT_ACTOR,,.*REPOSITORY_OWNER,,/);
+  assert.match(recurring, /Manual scheduler dispatch is restricted to the repository owner/);
   assert.match(recurring, /\$SCHEDULER_ENABLED" != "true"/);
   assert.match(recurring, /CONFIRM:-\}" != "tick"/);
   assert.match(recurring, /https:\/\/habitat-staging-e3ie\.onrender\.com/);
