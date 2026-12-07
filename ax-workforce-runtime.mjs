@@ -294,6 +294,10 @@ export function createWorkforceRuntime({
               now,
               log
             });
+            // The mission service registers its own workers on the workforce. Lease registration ran
+            // before that, so re-seed it now: otherwise a mission worker has an agent record but no
+            // lease identity, and every acquisition is refused as `worker_unknown`.
+            if (workforceV1) await registerWorkers(workforceV1, durable);
           }
           state.missionReady = true;
           log.log?.("MISSION_RUNTIME_READY", JSON.stringify({ ...(missionProvider.status?.() || {}), leases: workforceV1 !== null }));

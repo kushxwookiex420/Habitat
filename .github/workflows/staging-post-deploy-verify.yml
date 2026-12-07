@@ -3,12 +3,12 @@ name: Staging post-deploy verify (manual, read only)
 # Read-only verification of the deployed staging build. It never writes an opportunity, never changes a
 # status, never triggers a tick and never touches production.
 on:
-  push:
-    branches:
-      - staging/integration
-    paths:
-      - ".github/staging-verify.request"
   workflow_dispatch:
+    inputs:
+      confirm:
+        description: "Type run to execute this staging workflow"
+        required: true
+        type: string
 
 permissions:
   contents: read
@@ -19,10 +19,21 @@ concurrency:
 
 jobs:
   verify:
+    if: github.actor == github.repository_owner
     name: Staging post-deploy verification
     runs-on: ubuntu-latest
     timeout-minutes: 8
     steps:
+      - name: Require owner confirmation
+        shell: bash
+        env:
+          CONFIRM: ${{ inputs.confirm || '' }}
+        run: |
+          set -euo pipefail
+          if [ "${CONFIRM}" != "run" ]; then
+            echo "::error::confirmation must be exactly 'run'; nothing was sent"
+            exit 1
+          fi
       - name: Confirm the staging target
         env:
           HABITAT_BASE_URL: ${{ vars.HABITAT_BASE_URL }}
@@ -87,6 +98,26 @@ jobs:
               device: .components.device
             }'
           } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Autonomy status model (read only)
+        env:
+          HABITAT_BASE_URL: ${{ vars.HABITAT_BASE_URL }}
+        run: |
+          set -euo pipefail
+          base="${HABITAT_BASE_URL%/}"
+          body="$(curl -sS --max-time 180 "${base}/system/autonomy")"
+          printf '%s\n' "${body}" | jq -e '
+            .ok == true and
+            (.subsystems | length) == 13 and
+            (.loop.steps | length) == 13 and
+            (.overall != null) and
+            (.operational == false or .operational == true)
+          ' > /dev/null
+          printf '%s\n' "${body}" | jq '{
+            ok, overall, operational, verified, ownerActionRequired,
+            blockers: [.blockers[] | select(.state != "HEALTHY" and .state != "VERIFIED")],
+            core: [.subsystems[] | select(.id == "database" or .id == "artifact_store" or .id == "scheduler" or .id == "nexus_worker" or .id == "mission_runtime" or .id == "recovery") | {id, state, reason}]
+          }' >> "$GITHUB_STEP_SUMMARY"
 
       - name: Boundary refusals (no credential, must not change data)
         env:

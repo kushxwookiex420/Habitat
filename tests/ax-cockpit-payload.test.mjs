@@ -1,6 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { buildCockpitPayload, summarizeTaskCounts, missingCockpitInputs, COCKPIT_VERSION } from "../ax-cockpit.mjs";
+import { evaluateAutonomyStatus } from "../ax-autonomy-status.mjs";
 
 /**
  * The cockpit is a composition, not a source of truth. These tests pin that down: every field must be
@@ -114,6 +115,22 @@ test("workload readiness is a bounded copy and never relabelled as executable", 
   assert.equal(payload.workloads[0].executionReady, null, "an undeclared readiness stays unknown");
   payload.workloads.push({ kind: "mutated" });
   assert.equal(workloads.length, 30);
+});
+
+test("the cockpit copies the authoritative autonomy model without re-deriving it", () => {
+  const autonomy = evaluateAutonomyStatus({
+    observations: {
+      api: { configured: true, mounted: true, running: true, healthy: true, evidence: { status: 200 } },
+      scheduler: { configured: true, mounted: true, healthy: true, evidence: { lastRunAt: "2026-12-06T18:00:00.000Z" } }
+    },
+    now: "2026-12-06T18:01:00.000Z"
+  });
+  const payload = buildCockpitPayload({ status: statusFixture(), autonomy });
+  assert.equal(payload.autonomy.overall, autonomy.overall);
+  assert.equal(payload.autonomy.operational, false);
+  assert.equal(payload.autonomy.subsystems.find(item => item.id === "scheduler").state, "HEALTHY");
+  assert.equal(payload.autonomy.subsystems.find(item => item.id === "artifact_store").state, "UNKNOWN");
+  assert.equal(JSON.stringify(payload).includes("should-not-be-copied"), false);
 });
 
 test("the payload can never carry a credential", () => {

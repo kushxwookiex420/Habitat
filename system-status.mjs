@@ -251,6 +251,20 @@ function summarizeMissions(input) {
     verified: input.verified === true,
     migration: { version: input.migration?.version || "0011_ax_missions", ready: input.migration?.ready ?? null, appliedByRuntime: false },
     counts: { total: Number(input.counts?.total || 0), byStatus: { ...(input.counts?.byStatus || {}) } },
+    ...(input.artifactStorage && typeof input.artifactStorage === "object" ? {
+      artifactStorage: {
+        ready: input.artifactStorage.ready === true,
+        durable: input.artifactStorage.durable === true,
+        backend: String(input.artifactStorage.backend || "unknown"),
+        migration: String(input.artifactStorage.migration || "0032_ax_artifacts"),
+        schema: {
+          ok: input.artifactStorage.schema?.ok === true,
+          missing: Array.isArray(input.artifactStorage.schema?.missing) ? input.artifactStorage.schema.missing.map(value => String(value).slice(0, 100)).slice(0, 8) : [],
+          error: input.artifactStorage.schema?.error ? String(input.artifactStorage.schema.error).slice(0, 160) : null
+        },
+        appliedByRuntime: false
+      }
+    } : {}),
     detail: input.detail || "No detail reported."
   };
 }

@@ -41,6 +41,7 @@ import { createExecutionControls } from "./ax-execution-controls.mjs";
 import { createQueryControlRepository } from "./ax-control-repository.mjs";
 import { createBoundedScheduler, createQuerySchedulerStore } from "./ax-bounded-scheduler.mjs";
 import { buildCockpitPayload } from "./ax-cockpit.mjs";
+import { artifactObservationsFromProviderStatus, autonomyFromSystemStatus } from "./ax-autonomy-status.mjs";
 import { detectExceptions } from "./ax-exceptions.mjs";
 import { buildReadiness } from "./ax-readiness.mjs";
 import { createAcceptanceMode } from "./ax-acceptance-mode.mjs";
@@ -296,6 +297,9 @@ export function registerDeviceCommandBridge(app, {
     log
   }) : null;
   let schedulerRef = null;
+  // Assigned below, before any route or tick can call resolveScheduler(). Declaring it here lets the
+  // legacy scheduler omit its mission callback exactly when the bounded scheduler owns advancement.
+  let boundedScheduler = null;
   function resolveScheduler() {
     if (!schedulerStore) return null;
     if (schedulerRef) return schedulerRef;
@@ -321,7 +325,10 @@ export function registerDeviceCommandBridge(app, {
       workforceIntake,
       workforceRunner,
       missionProvider: () => (typeof missions === "function" ? missions() : missions),
-      mission: missionTick,
+      // When the bounded scheduler is mounted it calls the one advance contract after runOnce, so the
+      // legacy callback must stay off or the same tick would advance missions twice. Without the
+      // bounded scheduler, this remains the single fallback advancement path.
+      mission: boundedScheduler ? null : missionTick,
       // Approval-expiry monitoring rides this same tick and lease. It never decides an approval and
       // never starts work: it sweeps due expiries in the approval ledger and reports them.
       approvalExpiry: ({ withinMs } = {}) => (
@@ -397,7 +404,7 @@ export function registerDeviceCommandBridge(app, {
   // The bounded scheduler is the only recurring entry point, and it is disabled by default with no
   // timer installed. Its run callback is the existing scheduler tick, so maintenance still happens in
   // exactly one place and is recorded in the one durable tick ledger.
-  const boundedScheduler = controls && tickRunStore
+  boundedScheduler = controls && tickRunStore
     ? createBoundedScheduler({
         controls,
         tickRuns: tickRunStore,
@@ -407,6 +414,9 @@ export function registerDeviceCommandBridge(app, {
           if (!scheduler) return { ok: false, code: "scheduler_not_configured" };
           return scheduler.tick();
         },
+        // The only mission advancement call in a bounded tick. `missionTick` is the mission
+        // runtime's advance contract (limit, signal, deadlineMs, runId); it is not a second engine.
+        missions: missionTick ? { advance: (options) => missionTick(options) } : null,
         log
       })
     : null;
@@ -440,8 +450,14 @@ export function registerDeviceCommandBridge(app, {
     // Recovery comes from the tick ledger, the same record /system/status reads.
     const run = await latestTickRun();
     status.components.recovery = tickRunStore ? { ok: Boolean(run), latestRun: run || null } : null;
+    const autonomy = autonomyFromSystemStatus(status, {
+      queue,
+      ...artifactObservationsFromProviderStatus(providerRuntime ? providerRuntime.status() : {}),
+      cockpit: { configured: true, mounted: true, healthy: true, evidence: { route: "/ax/command/cockpit" } }
+    });
     return buildCockpitPayload({
       status,
+      autonomy,
       controls: snapshot,
       scheduler: boundedScheduler ? await boundedScheduler.status().catch(() => null) : null,
       queue,

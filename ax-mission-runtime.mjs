@@ -1,6 +1,7 @@
 import { createMissionEngine, MISSION_FLAG, MISSION_MIGRATION } from "./ax-mission-engine.mjs";
 import { createMissionRepository, createD1MissionRepository, MISSION_TABLE_NAMES } from "./d1-mission-repository.mjs";
 import { createD1RowQuery } from "./nexus-runtime.mjs";
+import { createAdvanceLoop, ADVANCE_STATUS } from "./ax-advance-loop.mjs";
 
 /**
  * Mission runtime attachment, disabled by default.
@@ -49,7 +50,11 @@ export function createMissionRuntime({
   query = null,
   now = () => new Date().toISOString(),
   log = console,
-  maxTasksPerRun = 2
+  maxTasksPerRun = 2,
+  // Optional mission-graph adapter. The graph and the mission engine are mutually exclusive owners
+  // of one mission (`mission_owned_by_engine`), so the contract advances whichever lane owns the
+  // mission without ever creating a second mission engine.
+  graphAdvancer = null
 } = {}) {
   const configuration = missionConfiguration({ env });
   const state = { status: configuration.enabled ? (configuration.configured ? "configured" : "unconfigured") : "disabled", initialized: false, schemaReady: null, running: false, lastError: null, steps: 0 };
@@ -149,13 +154,81 @@ export function createMissionRuntime({
     return result;
   }
 
-  async function tick() {
+  /**
+   * The one bounded advancement contract used by the bounded scheduler, `/ax/recover`, and any
+   * embedder. Disabled is a deliberate skip; missing schema, workers or bindings are BLOCKED. The
+   * scheduler must not report a healthy tick when a required dependency is absent.
+   */
+  async function advance({ limit = maxTasksPerRun, signal = null, deadlineMs = null, runId = null } = {}) {
     const allowed = guard();
-    if (!allowed.ok) return allowed;
+    if (!allowed.ok) {
+      const skipped = allowed.code === "missions_disabled";
+      return {
+        skipped,
+        status: skipped ? ADVANCE_STATUS.SKIPPED : ADVANCE_STATUS.BLOCKED,
+        ...allowed,
+        // `allowed` carries ok:false for every unguarded state. A deliberate skip is not a fault, so it
+        // is restored after the spread; otherwise every scheduler tick would fail while missions are
+        // intentionally disabled and the bounded scheduler would report a mission-pass failure.
+        ok: skipped === true,
+        limit: Math.max(1, Math.min(5, Number(limit) || Number(maxTasksPerRun) || 2)),
+        runId: runId ? String(runId).slice(0, 80) : null,
+        missions: null,
+        workOrders: { ready: false, code: allowed.code },
+        graph: graphAdvancer ? { ready: true, skipped: true, code: allowed.code } : { ready: false, code: "mission_graph_not_attached" },
+        escalations: [],
+        findings: [],
+        degraded: skipped ? [] : [allowed.code],
+        blocked: skipped ? [] : [allowed.code],
+        durationMs: 0
+      };
+    }
     state.steps += 1;
     state.running = true;
     state.status = "running";
-    return engine.recover({ limit: Math.max(1, Math.min(5, Number(maxTasksPerRun) || 2)) });
+    try {
+      const workOrders = typeof sharedService?.scanWorkOrders === "function" &&
+        typeof sharedService?.recoverWorkOrder === "function"
+        ? {
+            scan: () => sharedService.scanWorkOrders(),
+            recover: ({ workOrderId }) => sharedService.recoverWorkOrder({ workOrderId })
+          }
+        : null;
+      const loop = createAdvanceLoop({
+        missions: engine,
+        workOrders,
+        graph: graphAdvancer,
+        now,
+        log
+      });
+      const report = await loop.advance({
+        limit: Math.max(1, Math.min(5, Number(limit) || Number(maxTasksPerRun) || 2)),
+        signal,
+        deadlineMs,
+        runId
+      });
+      if (report.status === ADVANCE_STATUS.BLOCKED) {
+        state.lastError = report.code || "advance_blocked";
+        state.status = "blocked";
+      } else {
+        state.lastError = report.degraded?.[0] || null;
+        state.status = "running";
+      }
+      return report;
+    } finally {
+      state.running = false;
+    }
+  }
+
+  /**
+   * Legacy recovery endpoint shape. It delegates to the same `advance` contract, then translates a
+   * deliberate skip back to the historical `ok:false / missions_disabled` response so existing
+   * clients do not mistake a disabled runtime for a successful recovery.
+   */
+  async function tick(options = {}) {
+    const report = await advance(options);
+    if (report.skipped) return { ok: false, code: report.code, status: report.status };
+    return report;
   }
 
   async function approve(input) {
@@ -180,6 +253,9 @@ export function createMissionRuntime({
 
   async function status() {
     const counts = state.initialized ? await engine.status() : { total: 0, byStatus: {} };
+    const operations = state.initialized && typeof sharedService?.operationsStatus === "function"
+      ? await sharedService.operationsStatus()
+      : { ok: false, code: "operations_runtime_unavailable", migration: "0023_ax_work_orders" };
     return {
       flag: configuration.flag,
       state: state.status,
@@ -193,13 +269,66 @@ export function createMissionRuntime({
       workforceEnabled: configuration.workforceEnabled,
       nexusRuntimeEnabled: configuration.nexusRuntimeEnabled,
       counts: { total: counts.total || 0, byStatus: counts.byStatus || {} },
+      operations,
+      artifactStorage: state.initialized && typeof sharedService?.artifactStorage === "function"
+        ? sharedService.artifactStorage()
+        : { ready: false, durable: false, backend: "unavailable", migration: "0032_ax_artifacts", appliedByRuntime: false },
       steps: state.steps,
       lastError: state.lastError,
       detail: describe(state.status)
     };
   }
 
-  return Object.freeze({ status, initialize, intake, tick, approve, missions, mission, configuration: () => ({ ...configuration }) });
+  async function operationsStatus() {
+    const allowed = guard();
+    if (!allowed.ok) return { ...allowed, operations: null };
+    if (typeof sharedService?.operationsStatus !== "function") {
+      return { ok: false, code: "operations_runtime_unavailable", migration: "0023_ax_work_orders" };
+    }
+    return sharedService.operationsStatus();
+  }
+
+  async function intakeOperations(spec, options) {
+    const allowed = guard();
+    if (!allowed.ok) return allowed;
+    if (typeof sharedService?.intakeOperations !== "function") {
+      return { ok: false, code: "operations_runtime_unavailable", migration: "0023_ax_work_orders" };
+    }
+    return sharedService.intakeOperations(spec, options);
+  }
+
+  async function applyWorkOrderVerification(input) {
+    const allowed = guard();
+    if (!allowed.ok) return allowed;
+    if (typeof sharedService?.applyWorkOrderVerification !== "function") {
+      return { ok: false, code: "operations_runtime_unavailable", migration: "0023_ax_work_orders" };
+    }
+    return sharedService.applyWorkOrderVerification(input);
+  }
+
+  async function scanWorkOrders() {
+    const allowed = guard();
+    if (!allowed.ok) return allowed;
+    if (typeof sharedService?.scanWorkOrders !== "function") {
+      return { ok: false, code: "operations_runtime_unavailable", migration: "0023_ax_work_orders" };
+    }
+    return sharedService.scanWorkOrders();
+  }
+
+  async function recoverWorkOrder(input) {
+    const allowed = guard();
+    if (!allowed.ok) return allowed;
+    if (typeof sharedService?.recoverWorkOrder !== "function") {
+      return { ok: false, code: "operations_runtime_unavailable", migration: "0023_ax_work_orders" };
+    }
+    return sharedService.recoverWorkOrder(input);
+  }
+
+  return Object.freeze({
+    status, initialize, intake, advance, tick, approve, missions, mission,
+    operationsStatus, intakeOperations, applyWorkOrderVerification, scanWorkOrders, recoverWorkOrder,
+    configuration: () => ({ ...configuration })
+  });
 }
 
 function describe(status) {
@@ -209,6 +338,7 @@ function describe(status) {
     case "schema_missing": return "Migration " + MISSION_MIGRATION + " is missing; the runtime did not create tables and is not running.";
     case "worker_unavailable": return "No workforce is attached; a mission without workers would only produce plans.";
     case "initialization_failed": return "Mission storage could not be initialized; the runtime is not running.";
+    case "blocked": return "The last advancement pass was blocked; inspect lastError and the tick ledger.";
     case "running": return "Mission coordination is active.";
     default: return "Mission storage is initialized; no mission has run yet.";
   }

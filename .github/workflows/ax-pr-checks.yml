@@ -44,6 +44,9 @@ jobs:
         run: |
           node --check server.mjs
           node --check system-status.mjs
+          node --check ax-autonomy-status.mjs
+          node --check ax-cockpit.mjs
+          node --check control-center.mjs
           node --check command-auth.mjs
           node --check device-command-bridge.mjs
           node --check scripts/scheduler-health.mjs
@@ -63,7 +66,9 @@ jobs:
             tests/ax-provider-runtime.test.mjs \
             tests/durable-artifacts.test.mjs \
             tests/durable-artifacts-runtime.test.mjs \
-            tests/durable-artifacts-concurrency.test.mjs
+            tests/durable-artifacts-concurrency.test.mjs \
+            tests/ax-autonomy-status.test.mjs \
+            tests/ax-cockpit-payload.test.mjs
 
       # Mission graph, scheduler integration and agent providers. These run the acceptance suites
       # that prove dispatch, cancellation, idempotency, independent verification and scheduler

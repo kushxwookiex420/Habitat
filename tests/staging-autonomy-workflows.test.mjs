@@ -12,13 +12,13 @@ function read(name) {
 
 test("the 0031 migration is branch-pinned, confirmation-gated and cannot run on a schedule", () => {
   const text = read("staging-d1-0031-provider-executions.yml");
-  // A push is allowed only for the owner request file on the staging branch; there is no schedule
-  // and no child repository/branch path.
+  // Mission 056 removed the request-file push trigger: a commit can no longer start a migration.
+  // Only the owner may dispatch it, still pinned to the staging branch, with an explicit phrase.
   assert.equal(/^\s{2}schedule:/m.test(text), false);
-  assert.match(text, /^  push:\n    branches: \[staging\/integration\]\n    paths:\n      - '\.github\/staging-d1-0031\.request'/m);
+  assert.equal(/^\s{2}push:/m.test(text), false);
   assert.match(text, /workflow_dispatch:/);
   assert.match(text, /inputs:\n\s+confirm:/);
-  assert.match(text, /if: github\.ref == 'refs\/heads\/staging\/integration'/);
+  assert.match(text, /if: \(github\.actor == github\.repository_owner\) && \(github\.ref == 'refs\/heads\/staging\/integration'\)/);
   assert.match(text, /timeout-minutes: 15/);
   assert.match(text, /concurrency:\n\s+group: habitat-staging-d1-migration-0031/);
 });
@@ -119,6 +119,15 @@ test("the 0032 gate proves owner dispatch, staging identity and refuses producti
   assert.match(gate, /d1_api_token_missing/);
   assert.match(gate, /confirmation_required/);
   assert.doesNotMatch(gate, /fetch\(|https?:\/\//);
+});
+
+test("post-deploy verification reads the authoritative autonomy model", () => {
+  const text = read("staging-post-deploy-verify.yml");
+  assert.match(text, /\/system\/autonomy/);
+  assert.match(text, /\(\.subsystems \| length\) == 13/);
+  assert.match(text, /\(\.loop\.steps \| length\) == 13/);
+  assert.match(text, /artifact_store/);
+  assert.match(text, /ownerActionRequired/);
 });
 
 test("the 0032 migration applies exactly one file and probes artifact persistence", () => {

@@ -252,7 +252,31 @@ export function createWorkOrderSupervisor({ orders, now = () => new Date().toISO
     const decision = report.decisions.find(item => item.workOrderId === clean(workOrderId, 80));
     if (!decision) return { ok: false, code: "decision_not_found" };
     if (decision.action === "none") return { ok: true, action: "none", decision };
-    if (decision.action === "escalate") return { ok: true, action: "escalate", decision, escalated: true };
+    if (decision.action === "escalate") {
+      // The escalation must outlive this process before any notification is attempted. Re-reading
+      // history keeps repeated bounded ticks from appending the same escalation forever.
+      let durable = false;
+      let replay = false;
+      if (typeof orders.recordEvent === "function") {
+        try {
+          const existing = typeof orders.history === "function" ? await orders.history(decision.workOrderId) : [];
+          replay = (existing || []).some((entry) => entry.type === "escalated" && entry.detail?.reason === decision.reason);
+          if (!replay) {
+            const written = await orders.recordEvent(decision.workOrderId, "escalated", "ax-supervisor", {
+              reason: decision.reason,
+              status: decision.status,
+              fingerprint: decision.fingerprint || null
+            });
+            durable = written?.ok === true;
+          } else {
+            durable = true;
+          }
+        } catch (error) {
+          durable = false;
+        }
+      }
+      return { ok: true, action: "escalate", decision, escalated: true, durable, replay };
+    }
     const order = await orders.get(decision.workOrderId);
     if (!order) return { ok: false, code: "work_order_not_found" };
     // Re-check the safety condition at the moment of acting, not when the scan ran.
