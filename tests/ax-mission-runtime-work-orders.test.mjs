@@ -49,13 +49,15 @@ test("mission runtime exposes the attached operations coordinator without creati
   assert.equal(tick.workOrders.recoveries.length, 1);
   assert.deepEqual(tick.workOrders.recoveries[0], { ok: true, action: "reassign" });
 
-  assert.equal(calls[0], "status");
-  assert.deepEqual(calls[1], ["intake", { objective: "test" }, { by: "owner" }]);
-  assert.deepEqual(calls[2], ["verify", { orderId: "wo-1" }]);
-  assert.equal(calls[3], "scan");
-  assert.deepEqual(calls[4], ["recover", { workOrderId: "wo-1" }]);
-  assert.equal(calls[5], "scan");
-  assert.deepEqual(calls[6], ["recover", { workOrderId: "wo-safe" }]);
+  // initialize() returns the runtime status, then the explicit operationsStatus() call
+  // asks the attached coordinator for its own status.
+  assert.deepEqual(calls.slice(0, 2), ["status", "status"]);
+  assert.deepEqual(calls[2], ["intake", { objective: "test" }, { by: "owner" }]);
+  assert.deepEqual(calls[3], ["verify", { orderId: "wo-1" }]);
+  assert.equal(calls[4], "scan");
+  assert.deepEqual(calls[5], ["recover", { workOrderId: "wo-1" }]);
+  assert.equal(calls[6], "scan");
+  assert.deepEqual(calls[7], ["recover", { workOrderId: "wo-safe" }]);
 });
 
 test("mission runtime refuses operations while disabled", async () => {
