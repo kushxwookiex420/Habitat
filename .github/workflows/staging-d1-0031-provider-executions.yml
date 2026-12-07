@@ -10,10 +10,6 @@ name: Staging D1 migration 0031 only (owner dispatch)
 # After the schema check the workflow writes one probe row, reads it back and removes it again. That
 # proves persistence and the table's real shape against staging D1 without touching any other table.
 on:
-  push:
-    branches: [staging/integration]
-    paths:
-      - '.github/staging-d1-0031.request'
   workflow_dispatch:
     inputs:
       confirm:
@@ -30,7 +26,7 @@ concurrency:
 
 jobs:
   migrate:
-    if: github.ref == 'refs/heads/staging/integration'
+    if: (github.actor == github.repository_owner) && (github.ref == 'refs/heads/staging/integration')
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:

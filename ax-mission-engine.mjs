@@ -90,12 +90,19 @@ function detectCycle(tasks) {
  * Build and validate a plan. Explicit tasks are respected; otherwise a two-stage plan is derived:
  * assess the requirements, then implement and prove them.
  */
-export function buildMissionPlan({ objective, acceptanceCriteria, tasks = null } = {}) {
+export function buildMissionPlan({ objective, acceptanceCriteria, tasks = null, canExecute = () => false } = {}) {
   const criteria = criterionStatements(acceptanceCriteria);
   if (criteria.length === 0) return { ok: false, code: "acceptance_criteria_required" };
   if (!clean(objective)) return { ok: false, code: "objective_required" };
 
   const normalized = [];
+  // The default plan names only capabilities this engine can actually execute: the agent must exist
+  // and its adapter must be mounted. Prefer the read-only engineering worker; a deployment whose only
+  // executor is a code worker keeps the original capability, so a default plan never becomes
+  // unexecutable just because it was written for one workforce shape.
+  const engineering = canExecute("engineering");
+  const testing = canExecute("testing");
+  const defaultCapability = engineering ? "engineering" : "coding";
   if (Array.isArray(tasks) && tasks.length > 0) {
     for (const [index, raw] of tasks.entries()) {
       if (!raw || typeof raw !== "object") return { ok: false, code: "task_not_object", index };
@@ -105,7 +112,7 @@ export function buildMissionPlan({ objective, acceptanceCriteria, tasks = null }
       normalized.push({
         id,
         title: clean(raw.title, 160) || id,
-        requires: requires.length ? requires : ["coding"],
+        requires: requires.length ? requires : [defaultCapability],
         dependsOn: list(raw.dependsOn).map(item => clean(item, 60)).filter(Boolean),
         criteria: list(raw.criteria).map(Number).filter(value => Number.isInteger(value) && value >= 0 && value < criteria.length),
         approvalRequired: raw.approvalRequired === true,
@@ -126,8 +133,22 @@ export function buildMissionPlan({ objective, acceptanceCriteria, tasks = null }
   } else {
     const tail = criteria.map((_, index) => index).slice(1);
     normalized.push(
-      { id: "t1", title: "Assess the requirements and collect evidence", requires: ["coding"], dependsOn: [], criteria: [0], approvalRequired: false },
-      { id: "t2", title: "Implement and test the deliverable", requires: ["coding", "tests"], dependsOn: ["t1"], criteria: tail, approvalRequired: false }
+      {
+        id: "t1",
+        title: engineering ? "Analyse the repository tests tree" : "Assess the requirements and collect evidence",
+        requires: [defaultCapability],
+        dependsOn: [],
+        criteria: [0],
+        approvalRequired: false
+      },
+      {
+        id: "t2",
+        title: engineering && testing ? "Run the allowlisted test file tests/ax-priority-policy.test.mjs" : "Implement and test the deliverable",
+        requires: engineering && testing ? ["testing"] : (defaultCapability === "coding" ? ["coding", "tests"] : [defaultCapability]),
+        dependsOn: ["t1"],
+        criteria: tail,
+        approvalRequired: false
+      }
     );
   }
 
@@ -186,6 +207,26 @@ function acceptanceGaps(mission) {
   return gaps;
 }
 
+/**
+ * Choose a verifier that this engine can actually execute.
+ *
+ * A configured `verifierAgentId` is the deployment's preference, but a preference whose adapter is not
+ * in the mission executor map cannot verify anything: looking the executor up by that agent's adapter
+ * returned undefined, and every mission with such a preference failed `verification_unavailable` after
+ * the work had already been done. A mounted agent with the verification capability is used instead, and
+ * when none is mounted the caller gets null (a refusal), never a silent no-op.
+ */
+export function selectVerifier({ workforce, executors = {}, verifierAgentId = null, exclude = null } = {}) {
+  const executable = new Set(Object.keys(executors || {}));
+  const mountedVerification = (id) => {
+    const agent = workforce?.agent?.(id);
+    return agent && executable.has(agent.adapterId) && (agent.capabilities || []).includes("verification") ? agent : null;
+  };
+  if (verifierAgentId && verifierAgentId !== exclude && mountedVerification(verifierAgentId)) return verifierAgentId;
+  const candidates = typeof workforce?.agents === "function" ? workforce.agents({ capability: "verification" }) : [];
+  return candidates.filter((agent) => agent.id !== exclude && executable.has(agent.adapterId))[0]?.id || null;
+}
+
 export function createMissionEngine({
   store,
   workforce,
@@ -236,7 +277,12 @@ export function createMissionEngine({
     const criteria = criterionStatements(spec.acceptanceCriteria);
     if (criteria.length === 0) return { ok: false, code: "acceptance_criteria_required" };
 
-    const plan = buildMissionPlan({ objective, acceptanceCriteria: criteria, tasks: spec.tasks });
+    // A capability is only usable when an agent claiming it exists and this engine mounts its adapter.
+    // A workforce view that cannot enumerate agents answers false, which keeps the historical
+    // `coding` default instead of failing the plan.
+    const canExecute = (capability) => typeof workforce.agents === "function" &&
+      workforce.agents({ capability }).some((agent) => Object.prototype.hasOwnProperty.call(executors || {}, agent.adapterId));
+    const plan = buildMissionPlan({ objective, acceptanceCriteria: criteria, tasks: spec.tasks, canExecute });
     if (!plan.ok) return plan;
 
     const id = missionIdFor({ project, objective, idempotencyKey });
@@ -308,8 +354,13 @@ export function createMissionEngine({
   }
 
   function agentFor(requires = []) {
+    // Only an agent whose adapter this engine can execute may be chosen. Without this filter a stored
+    // agent from another lane (plan-only, external CLI) could win the sort and the task would fail later
+    // with executor_unavailable — a confusing error for a decision made here.
+    const executable = new Set(Object.keys(executors || {}));
     return workforce
       .agents({ capability: requires[0] })
+      .filter(agent => executable.has(agent.adapterId))
       .filter(agent => requires.every(capability => agent.capabilities.includes(capability)))
       .filter(agent => !["unavailable", "degraded"].includes(agent.health?.status))
       .filter(agent => agent.availability?.accepting !== false)
@@ -317,8 +368,7 @@ export function createMissionEngine({
   }
 
   function pickVerifier(exclude) {
-    if (verifierAgentId && verifierAgentId !== exclude && workforce.agent(verifierAgentId)?.capabilities.includes("verification")) return verifierAgentId;
-    return workforce.agents({ capability: "verification" }).filter(agent => agent.id !== exclude)[0]?.id || null;
+    return selectVerifier({ workforce, executors, verifierAgentId, exclude });
   }
 
   /** Reconcile a task whose assignment completed or vanished while the process was gone. */
@@ -657,6 +707,9 @@ export function createMissionEngine({
     if (!verification) {
       task.status = "failed";
       task.error = "verification_unavailable";
+      // A task that cannot be verified must say so in the durable event stream too. Failing only in
+      // the mission record left the last event at `task.lease_acquired`, which reads like a crash.
+      await emit(mission.id, "task.failed", { taskId: task.id, code: task.error, verifierAgentId: verifier });
       return;
     }
 

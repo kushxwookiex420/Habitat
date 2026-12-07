@@ -1,0 +1,76 @@
+name: Staging first verified mission (owner dispatch)
+
+# ONE bounded, read-only mission against the deployed staging service, followed to a terminal state.
+#
+# The mission asks the in-process worker to analyse the repository tests tree and the separate
+# recompute verifier to re-derive the same evidence. No network beyond the staging service itself,
+# no shell execution by the worker, no write, no deploy, no migration, no scheduler tick, no provider
+# activation, no notification, no spend.
+#
+# Advancing the mission needs a scheduler tick. That stays a separate owner dispatch
+# (staging-scheduler-tick.yml); this workflow never ticks on its own.
+#
+# Manual dispatch only, repository owner only, exact confirmation phrase. The staging database
+# identity is checked against production before any request; a match refuses.
+on:
+  workflow_dispatch:
+    inputs:
+      confirm:
+        description: "Type run-first-mission to submit one read-only mission to staging"
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: staging-first-mission
+  cancel-in-progress: false
+
+jobs:
+  mission:
+    name: One read-only staging mission
+    if: github.actor == github.repository_owner
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Gate the dispatch and the database identity
+        env:
+          CONFIRM: ${{ inputs.confirm || '' }}
+          STAGING_DB: ${{ vars.HABITAT_STAGING_D1_DATABASE_ID }}
+          PROD_DB: ${{ vars.HABITAT_D1_DATABASE_ID }}
+        run: |
+          set -euo pipefail
+          if [ "${CONFIRM}" != "run-first-mission" ]; then
+            echo "::error::confirmation must be exactly 'run-first-mission'; nothing was sent"
+            exit 1
+          fi
+          db="$(printf '%s' "${STAGING_DB}" | tr -d '[:space:]')"
+          prod="$(printf '%s' "${PROD_DB}" | tr -d '[:space:]')"
+          if [ -z "${db}" ] || [ "${db}" = "${prod}" ]; then
+            echo "::error::the staging database identity is missing or equals production; refusing"
+            exit 1
+          fi
+          echo "gate passed: staging target, owner dispatch, distinct database identity"
+
+      - name: Submit and follow one read-only mission
+        env:
+          HABITAT_AX_COMMAND_TOKEN: ${{ secrets.HABITAT_AX_COMMAND_TOKEN }}
+          STAGING_BASE_URL: https://habitat-staging-e3ie.onrender.com
+        run: |
+          set -euo pipefail
+          node scripts/staging-first-mission.mjs --all --timeout 240000
+
+      - name: Upload the mission evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: first-staging-mission
+          path: .scratch/mission-056/first-mission.json
+          if-no-files-found: warn
