@@ -56,6 +56,37 @@ export function resolveOrigin(raw) {
  * The mission body. `requires` names a capability the mission executor map actually mounts; an
  * unexecutable capability would only produce executor_unavailable later.
  */
+
+/** Validate the live process identity before any mission submission or scheduler-related action. */
+export function validateStagingIdentity(status, expectedCommit = null, { requireExpectedCommit = false } = {}) {
+  const env = status?.components?.environment || null;
+  if (!status || typeof status !== "object") return { ok: false, code: "system_status_unavailable" };
+  if (env?.name !== "staging" || env?.marked !== true || env?.databaseGuardActive !== true) {
+    return { ok: false, code: "staging_identity_not_confirmed", evidence: { name: env?.name ?? null, marked: env?.marked ?? null, databaseGuardActive: env?.databaseGuardActive ?? null } };
+  }
+  const commit = typeof status.commit === "string" ? status.commit.trim() : "";
+  if (!commit) return { ok: false, code: "deployed_commit_missing" };
+  if (requireExpectedCommit && !String(expectedCommit || "").trim()) return { ok: false, code: "expected_staging_commit_required", evidence: { commit } };
+  if (expectedCommit && commit !== String(expectedCommit).trim()) {
+    return { ok: false, code: "deployed_commit_mismatch", evidence: { commit, expectedCommit: String(expectedCommit).trim() } };
+  }
+  return { ok: true, commit, environment: { name: env.name, marked: env.marked, databaseGuardActive: env.databaseGuardActive } };
+}
+
+function stable(value) {
+  if (Array.isArray(value)) return value.map(stable);
+  if (value && typeof value === "object") {
+    return Object.fromEntries(Object.keys(value).sort().map((key) => [key, stable(value[key])]));
+  }
+  return value;
+}
+
+export function sameMissionReadback(first, second) {
+  if (!first?.mission || !second?.mission) return false;
+  return JSON.stringify(stable({ mission: first.mission, events: first.events || [] })) ===
+    JSON.stringify(stable({ mission: second.mission, events: second.events || [] }));
+}
+
 export function missionPayload() {
   return {
     objective: "Analyse the repository tests tree and report deterministic evidence for the first staging mission",
@@ -93,13 +124,14 @@ export function independentlyRecomputed(verificationEvidence) {
  * and no check failed.
  */
 export function classifyMission({ mission = null, events = [] } = {}) {
-  if (!mission) {
-    return { state: BLOCKED, code: "mission_not_returned", detail: "The service did not return a mission.", tasks: [], events: [] };
-  }
-  const tasks = (mission.tasks || []).map((task) => ({
+  const degraded = (code, detail, tasks = []) => ({ state: DEGRADED, code, detail, tasks, verifiedTaskIds: [] });
+  if (!mission) return { state: BLOCKED, code: "mission_not_returned", detail: "The service did not return a mission.", tasks: [], events: [] };
+  const sourceTasks = Array.isArray(mission.tasks) ? mission.tasks : [];
+  const tasks = sourceTasks.map((task) => ({
     id: task.id,
     status: task.status,
     agentId: task.agentId || null,
+    assignmentId: task.assignmentId || null,
     verifierAgentId: task.verifierAgentId || null,
     evidenceCount: Array.isArray(task.evidence) ? task.evidence.length : 0,
     verificationEvidenceCount: Array.isArray(task.verificationEvidence) ? task.verificationEvidence.length : 0,
@@ -107,43 +139,65 @@ export function classifyMission({ mission = null, events = [] } = {}) {
     tests: task.tests || null,
     error: task.error || null
   }));
-  const verified = tasks.filter((task) =>
-    task.status === "completed" &&
-    task.verifierAgentId &&
-    task.agentId &&
-    task.verifierAgentId !== task.agentId &&
-    task.evidenceCount > 0 &&
-    task.recomputed === true &&
-    Number(task.tests?.failed || 0) === 0
-  );
-  const verificationEvents = (events || []).filter((event) => event?.type === "task.verified");
-  const base = { tasks, verifiedTaskIds: verified.map((task) => task.id), eventCount: (events || []).length, verificationEvents: verificationEvents.length };
-
-  if (mission.status === "completed") {
-    if (tasks.length > 0 && verified.length === tasks.length) {
-      return { ...base, state: VERIFIED, code: null,       detail: "Every task completed and was verified by a different agent that re-derived the evidence." };
+  const base = { tasks, verifiedTaskIds: [], eventCount: Array.isArray(events) ? events.length : 0 };
+  if (mission.status !== "completed") {
+    if (TERMINAL.has(mission.status)) return { ...base, state: BLOCKED, code: "mission_" + mission.status, detail: "The mission reached " + mission.status + ": " + (tasks.filter((task) => task.error).map((task) => task.id + "=" + task.error).join(", ") || "no task error recorded") };
+    return { ...base, state: BLOCKED, code: "mission_not_terminal", detail: "The mission is still " + String(mission.status || "unknown") + "." };
+  }
+  if (!sourceTasks.length) return degraded("task_missing", "A completed mission contains no tasks.", tasks);
+  const ids = sourceTasks.map((task) => String(task?.id || ""));
+  if (ids.some((id) => !id) || new Set(ids).size !== ids.length) return degraded("task_identity_invalid", "Task identities are missing or duplicated.", tasks);
+  if (!Array.isArray(events) || !events.length) return degraded("events_missing", "The mission event stream is missing.", tasks);
+  const seqs = events.map((event) => Number(event?.seq));
+  if (seqs.some((seq) => !Number.isInteger(seq) || seq <= 0) || seqs.some((seq, i) => i > 0 && seq <= seqs[i - 1])) {
+    return degraded("event_order_invalid", "The event sequence is invalid or not strictly increasing.", tasks);
+  }
+  const payload = (event) => event?.payload && typeof event.payload === "object" ? event.payload : event;
+  const completed = events.filter((event) => event?.type === "mission.completed");
+  if (completed.length !== 1) return degraded("completion_event_invalid", "Exactly one mission.completed event is required.", tasks);
+  if (events.some((event) => event?.type === "task.failed")) return degraded("task_failure_event", "A task.failed event conflicts with mission completion.", tasks);
+  const completionSeq = Number(completed[0].seq);
+  const verifiedTaskIds = [];
+  for (const task of sourceTasks) {
+    const id = String(task.id);
+    if (task.status !== "completed" || task.error) return degraded("task_not_completed", "Task " + id + " is not cleanly completed.", tasks);
+    if (!task.agentId || !task.assignmentId || !task.verifierAgentId || task.agentId === task.verifierAgentId) {
+      return degraded("task_identity_invalid", "Task " + id + " lacks distinct worker, assignment and verifier identities.", tasks);
     }
-    return {
-      ...base,
-      state: DEGRADED,
-      code: "completed_without_independent_verification",
-      detail: "The mission reported completed, but not every task carries an independent verifier that recomputed the evidence."
-    };
+    if (!Array.isArray(task.evidence) || task.evidence.length === 0 || !Array.isArray(task.verificationEvidence) || task.verificationEvidence.length === 0) {
+      return degraded("task_evidence_missing", "Task " + id + " lacks worker or verifier evidence.", tasks);
+    }
+    if (!independentlyRecomputed(task.verificationEvidence)) return degraded("verification_not_independent", "Task " + id + " lacks successful independent recomputation.", tasks);
+    const testCounts = task.tests;
+    if (!testCounts || !["ran", "passed", "failed"].every((key) => Number.isInteger(testCounts[key]) && Number.isFinite(testCounts[key]) && testCounts[key] >= 0) ||
+        testCounts.passed + testCounts.failed > testCounts.ran || testCounts.failed !== 0) {
+      return degraded("verification_test_evidence_invalid", "Task " + id + " must carry explicit, consistent ran/passed/failed counters with zero failures.", tasks);
+    }
+    const assignments = events.filter((event) => event?.type === "task.assigned" && String(payload(event).taskId || "") === id);
+    const matchingAssignments = assignments.filter((event) =>
+      String(payload(event).agentId || "") === String(task.agentId) &&
+      String(payload(event).assignmentId || "") === String(task.assignmentId));
+    if (matchingAssignments.length !== 1) return degraded("assignment_event_identity_invalid", "Task " + id + " must have exactly one assignment event matching its durable identity.", tasks);
+    const verifications = events.filter((event) => event?.type === "task.verified" && String(payload(event).taskId || "") === id);
+    if (verifications.length !== 1) return degraded("verification_event_count_invalid", "Task " + id + " must have exactly one verification event.", tasks);
+    const verification = payload(verifications[0]);
+    if (String(verification.agentId || "") !== String(task.agentId) ||
+        String(verification.assignmentId || "") !== String(task.assignmentId) ||
+        String(verification.verifier || "") !== String(task.verifierAgentId)) {
+      return degraded("verification_event_identity_invalid", "Task " + id + " verification event does not match its worker, assignment and verifier.", tasks);
+    }
+    if (Number(matchingAssignments[0].seq) >= Number(verifications[0].seq) || Number(verifications[0].seq) >= completionSeq) {
+      return degraded("event_order_invalid", "Task " + id + " must be assigned before verification and verified before mission completion.", tasks);
+    }
+    const eventTests = verification.tests || {};
+    if (eventTests.ran !== testCounts.ran || eventTests.passed !== testCounts.passed || eventTests.failed !== testCounts.failed) {
+      return degraded("verification_event_test_evidence_mismatch", "Task " + id + " verification event counters do not match the task record.", tasks);
+    }
+    verifiedTaskIds.push(id);
   }
-  if (TERMINAL.has(mission.status)) {
-    return {
-      ...base,
-      state: BLOCKED,
-      code: "mission_" + mission.status,
-      detail: "The mission reached " + mission.status + ": " + (tasks.filter((task) => task.error).map((task) => task.id + "=" + task.error).join(", ") || "no task error recorded")
-    };
-  }
-  return {
-    ...base,
-    state: BLOCKED,
-    code: "mission_not_terminal",
-    detail: "The mission is still " + String(mission.status || "unknown") + " and no scheduler tick advanced it within the window."
-  };
+  const unknownTaskEvents = events.filter((event) => ["task.assigned", "task.verified"].includes(event?.type) && !ids.includes(String(payload(event).taskId || "")));
+  if (unknownTaskEvents.length) return degraded("event_task_unknown", "The event stream contains an assignment or verification for an unknown task.", tasks);
+  return { ...base, verifiedTaskIds, state: VERIFIED, code: null, detail: "Every task has matching durable assignment and verification events before mission completion, explicit passing counters, and independent recomputation." };
 }
 
 async function call(origin, pathname, { method = "GET", token = null, body = null, timeoutMs = 60_000 } = {}) {
@@ -213,10 +267,19 @@ export async function main(argv = process.argv.slice(2), env = process.env) {
     outcome: null
   };
 
-  const status = await call(target.origin, "/system/status", { timeoutMs: 120_000 });
+  const status = await call(target.origin, "/system/status", { token, timeoutMs: 120_000 });
+  const identity = status.ok ? validateStagingIdentity(status.json, env.HABITAT_EXPECTED_STAGING_COMMIT || null, {
+    requireExpectedCommit: args.phase === "all" || args.phase === "submit"
+  }) : { ok: false, code: status.error || "http_" + status.status };
   report.staging = status.ok
-    ? { reachable: true, commit: status.json?.commit || null, environment: status.json?.components?.environment || null }
-    : { reachable: false, code: status.error || "http_" + status.status };
+    ? { reachable: true, commit: status.json?.commit || null, environment: status.json?.components?.environment || null, identity }
+    : { reachable: false, code: identity.code };
+  if (!identity.ok) {
+    report.outcome = { state: BLOCKED, code: identity.code, detail: "Live staging identity preflight failed; no mission request was sent." };
+    await write(report, args.out);
+    console.error("refused before mission request: " + identity.code);
+    return 3;
+  }
 
   if (args.phase === "check") {
     await write(report, args.out);
@@ -272,12 +335,7 @@ export async function main(argv = process.argv.slice(2), env = process.env) {
   if (report.missionId) {
     const reread = await call(target.origin, "/ax/missions/" + encodeURIComponent(report.missionId), { token, timeoutMs: 60_000 });
     report.readback = reread.ok && reread.json?.mission
-      ? {
-          matched: reread.json.mission.status === report.mission?.status &&
-            JSON.stringify((reread.json.mission.tasks || []).map((task) => [task.id, task.status, task.verifierAgentId])) ===
-            JSON.stringify((report.mission?.tasks || []).map((task) => [task.id, task.status, task.verifierAgentId])),
-          status: reread.json.mission.status
-        }
+      ? { matched: sameMissionReadback({ mission: report.mission, events: report.events }, { mission: reread.json.mission, events: reread.json.events || [] }), status: reread.json.mission.status }
       : { matched: false, code: reread.json?.code || reread.error || "http_" + reread.status };
     if (report.readback.matched === false && report.outcome.state === VERIFIED) {
       report.outcome = { ...report.outcome, state: DEGRADED, code: "readback_mismatch", detail: "A second independent read did not return the same mission state." };
