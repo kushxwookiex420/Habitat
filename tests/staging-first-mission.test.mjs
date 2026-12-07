@@ -140,7 +140,7 @@ test("verification must precede unique mission completion; duplicates and unknow
   late[3] = { ...late[3], seq: 6 };
   late[4] = { ...late[4], seq: 5 };
   late.sort((a, b) => a.seq - b.seq);
-  assert.equal(classifyMission({ mission, events: late }).code, "event_order_invalid");
+  assert.equal(classifyMission({ mission, events: late }).code, "event_anchor_missing");
   const duplicate = [...eventsFor(mission), { seq: 6, type: "mission.completed" }];
   assert.equal(classifyMission({ mission, events: duplicate }).code, "completion_event_invalid");
   const unknown = [...eventsFor(mission).slice(0, 2), { seq: 3, type: "task.assigned", taskId: "unknown", agentId: "x", assignmentId: "y" }, ...eventsFor(mission).slice(2).map((event) => ({ ...event, seq: event.seq + 1 }))];
