@@ -161,7 +161,12 @@ export function createNotificationService({ repository = null, project = "habita
     }
     let candidates;
     try {
-      candidates = await repository.list({ project: projectId, channel: "external", limit });
+      const [pendingRows, deliveringRows] = await Promise.all([
+        repository.list({ project: projectId, status: "pending", channel: "external", limit }),
+        repository.list({ project: projectId, status: "delivering", channel: "external", limit })
+      ]);
+      candidates = [...pendingRows, ...deliveringRows].sort((left, right) =>
+        String(left.createdAt || "").localeCompare(String(right.createdAt || ""))).slice(0, Math.max(1, Math.min(100, Number(limit) || 20)));
     } catch (error) {
       log.error?.("AX_NOTIFICATION_DELIVER_READ_FAILED", redact(error?.message || error));
       return { ok: false, code: "notification_store_unavailable", delivered: 0, failed: 0, skipped: 0, uncertain: 0 };
@@ -192,7 +197,13 @@ export function createNotificationService({ repository = null, project = "habita
         continue;
       }
       if (attempts >= maxAttempts) {
-        skipped += 1;
+        if (status === "delivering") {
+          // A provider may have accepted the last attempt before the process lost its database write.
+          // Do not resend past the ceiling; surface the unresolved lease for owner reconciliation.
+          uncertain += 1;
+        } else {
+          skipped += 1;
+        }
         continue;
       }
       let claim;
