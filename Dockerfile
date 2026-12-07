@@ -12,4 +12,4 @@ RUN npm run check
 
 ENV NODE_ENV=production
 EXPOSE 8080
-CMD ["sh", "-c", "npm run check && exec node server.mjs"]
+CMD ["node", "server.mjs"]
