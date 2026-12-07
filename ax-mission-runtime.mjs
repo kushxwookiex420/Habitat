@@ -37,6 +37,9 @@ export function missionConfiguration({ env = process.env } = {}) {
 export function createMissionRuntime({
   env = process.env,
   repository = null,
+  // Prefer the already-initialised workforce mission service so this HTTP surface shares its
+  // durable engine, adapters, workforce and leases rather than constructing a second engine.
+  service = null,
   workforce = null,
   executors = null,
   verifierAgentId = null,
@@ -51,6 +54,7 @@ export function createMissionRuntime({
   const configuration = missionConfiguration({ env });
   const state = { status: configuration.enabled ? (configuration.configured ? "configured" : "unconfigured") : "disabled", initialized: false, schemaReady: null, running: false, lastError: null, steps: 0 };
   let engine = null;
+  let sharedService = null;
   let initializing = null;
 
   function resolveQuery() {
@@ -77,6 +81,25 @@ export function createMissionRuntime({
     if (initializing) { await initializing; return status(); }
     initializing = (async () => {
       try {
+        const attached = typeof service === "function" ? service() : service;
+        if (attached?.engine && attached?.store && attached?.workforce &&
+            typeof attached.engine.intake === "function" && typeof attached.engine.recover === "function") {
+          // createMissionService has already verified the D1 mission schema and built the engine
+          // with the same hydrated workforce, worker executors and durable lease layer.
+          sharedService = attached;
+          engine = attached.engine;
+          state.schemaReady = true;
+          state.initialized = true;
+          state.status = "initialized";
+          state.lastError = null;
+          log.log?.("MISSIONS_INITIALIZED", JSON.stringify({
+            migration: MISSION_MIGRATION,
+            sharedWorkforceService: true,
+            counts: await engine.status()
+          }));
+          return;
+        }
+
         const store = buildStore();
         const rows = await resolveQuery()(
           "SELECT name FROM sqlite_master WHERE type = 'table' AND name IN (" + MISSION_TABLE_NAMES.map(() => "?").join(", ") + ")",
@@ -166,7 +189,7 @@ export function createMissionRuntime({
       running: state.running,
       verified: Number(counts.byStatus?.completed || 0) > 0,
       migration: { version: MISSION_MIGRATION, ready: state.schemaReady, expectedTables: MISSION_TABLE_NAMES.length, appliedByRuntime: false },
-      leases: Boolean(leases),
+      leases: Boolean(sharedService?.leases || leases),
       workforceEnabled: configuration.workforceEnabled,
       nexusRuntimeEnabled: configuration.nexusRuntimeEnabled,
       counts: { total: counts.total || 0, byStatus: counts.byStatus || {} },
