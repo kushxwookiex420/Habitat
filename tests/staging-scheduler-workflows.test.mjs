@@ -21,6 +21,8 @@ test("recurring scheduler remains owner-gated and staging-pinned", () => {
 
 test("independent scheduler health is silent until the same owner gate is enabled", () => {
   assert.match(health, /workflow_run:\s*\n\s+workflows: \["Staging scheduler recurring tick"\]/);
+  assert.match(health, /uses: actions\/checkout@v4\s+with:\s+ref: staging\/integration/);
+  assert.match(health, /node scripts\/scheduler-health\.mjs/);
   assert.match(health, /if: vars\.HABITAT_STAGING_SCHEDULER_ENABLED == 'true'/);
   assert.match(health, /SCHEDULER_MAX_AGE_MS: "900000"/);
   assert.match(health, /SCHEDULER_SUCCESS_MAX_AGE_MS: "1500000"/);
