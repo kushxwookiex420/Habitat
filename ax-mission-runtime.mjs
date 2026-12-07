@@ -199,7 +199,56 @@ export function createMissionRuntime({
     };
   }
 
-  return Object.freeze({ status, initialize, intake, tick, approve, missions, mission, configuration: () => ({ ...configuration }) });
+  async function operationsStatus() {
+    const allowed = guard();
+    if (!allowed.ok) return { ...allowed, operations: null };
+    if (typeof sharedService?.operationsStatus !== "function") {
+      return { ok: false, code: "operations_runtime_unavailable", migration: "0023_ax_work_orders" };
+    }
+    return sharedService.operationsStatus();
+  }
+
+  async function intakeOperations(spec, options) {
+    const allowed = guard();
+    if (!allowed.ok) return allowed;
+    if (typeof sharedService?.intakeOperations !== "function") {
+      return { ok: false, code: "operations_runtime_unavailable", migration: "0023_ax_work_orders" };
+    }
+    return sharedService.intakeOperations(spec, options);
+  }
+
+  async function applyWorkOrderVerification(input) {
+    const allowed = guard();
+    if (!allowed.ok) return allowed;
+    if (typeof sharedService?.applyWorkOrderVerification !== "function") {
+      return { ok: false, code: "operations_runtime_unavailable", migration: "0023_ax_work_orders" };
+    }
+    return sharedService.applyWorkOrderVerification(input);
+  }
+
+  async function scanWorkOrders() {
+    const allowed = guard();
+    if (!allowed.ok) return allowed;
+    if (typeof sharedService?.scanWorkOrders !== "function") {
+      return { ok: false, code: "operations_runtime_unavailable", migration: "0023_ax_work_orders" };
+    }
+    return sharedService.scanWorkOrders();
+  }
+
+  async function recoverWorkOrder(input) {
+    const allowed = guard();
+    if (!allowed.ok) return allowed;
+    if (typeof sharedService?.recoverWorkOrder !== "function") {
+      return { ok: false, code: "operations_runtime_unavailable", migration: "0023_ax_work_orders" };
+    }
+    return sharedService.recoverWorkOrder(input);
+  }
+
+  return Object.freeze({
+    status, initialize, intake, tick, approve, missions, mission,
+    operationsStatus, intakeOperations, applyWorkOrderVerification, scanWorkOrders, recoverWorkOrder,
+    configuration: () => ({ ...configuration })
+  });
 }
 
 function describe(status) {
