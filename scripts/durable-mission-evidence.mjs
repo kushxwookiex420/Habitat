@@ -29,12 +29,17 @@ export const REQUIRED_EVENTS = Object.freeze(["mission.planned", "mission.run", 
 // Terminal evidence may be appended once. A repeated delivery of the same completion or verification
 // means the clock, not the work, advanced; accepting it would let a duplicate or a replayed event
 // stand in for a second independent verification.
-export const UNIQUE_EVENTS = Object.freeze(["task.verified", "task.failed", "mission.completed"]);
+export const UNIQUE_EVENTS = Object.freeze(["task.failed", "mission.completed"]);
 
 const fail = (code, detail = null) => ({ ok: false, code, detail });
 
 function evidenceLine(lines, prefix) {
   return (Array.isArray(lines) ? lines : []).map(String).find((line) => line.startsWith(prefix)) || null;
+}
+
+function eventPayload(event) {
+  // Repository.events() flattens payload_json onto the event; accept nested payloads too for direct callers.
+  return event?.payload && typeof event.payload === "object" ? event.payload : (event || {});
 }
 
 /**
@@ -73,7 +78,7 @@ export async function auditDurableMission({ mission = null, events = [], recompu
   const taskIds = new Set(tasks.map((task) => String(task?.id || "")));
   if (taskIds.size !== tasks.length || taskIds.has("")) return fail("task_identity_invalid");
   for (const event of events.filter((item) => ["task.assigned", "task.verified"].includes(String(item.type)))) {
-    const taskId = String(event?.payload?.taskId || "");
+    const taskId = String(eventPayload(event).taskId || "");
     if (!taskIds.has(taskId)) return fail("event_task_unknown", { event: event.type, taskId: taskId || null });
   }
   if (events.filter((event) => String(event.type) === "task.verified").length !== tasks.length) {
@@ -92,10 +97,10 @@ export async function auditDurableMission({ mission = null, events = [], recompu
     if (!task.verifierAgentId) return fail("verifier_identity_missing", { task: id });
     if (task.verifierAgentId === task.agentId) return fail("verifier_not_independent", { task: id, agentId: task.agentId });
     const assignments = events.filter((event) => String(event.type) === "task.assigned" &&
-      String(event.payload?.taskId || "") === String(id));
+      String(eventPayload(event).taskId || "") === String(id));
     const finalAssignments = assignments.filter((event) =>
-      String(event.payload?.assignmentId || "") === String(task.assignmentId) &&
-      String(event.payload?.agentId || "") === String(task.agentId));
+      String(eventPayload(event).assignmentId || "") === String(task.assignmentId) &&
+      String(eventPayload(event).agentId || "") === String(task.agentId));
     if (finalAssignments.length !== 1) {
       return fail("assignment_event_identity_invalid", { task: id, matching: finalAssignments.length });
     }
@@ -103,9 +108,10 @@ export async function auditDurableMission({ mission = null, events = [], recompu
       String(event.payload?.taskId || "") === String(id));
     if (verifications.length !== 1) return fail("verification_event_count_invalid", { task: id, count: verifications.length });
     const verification = verifications[0];
-    if (String(verification.payload?.agentId || "") !== String(task.agentId) ||
-        String(verification.payload?.assignmentId || "") !== String(task.assignmentId) ||
-        String(verification.payload?.verifier || "") !== String(task.verifierAgentId)) {
+    const verificationPayload = eventPayload(verification);
+    if (String(verificationPayload.agentId || "") !== String(task.agentId) ||
+        String(verificationPayload.assignmentId || "") !== String(task.assignmentId) ||
+        String(verificationPayload.verifier || "") !== String(task.verifierAgentId)) {
       return fail("verification_event_identity_invalid", { task: id });
     }
     if (Number(verification.seq) <= Number(finalAssignments[0].seq)) {
@@ -132,7 +138,7 @@ export async function auditDurableMission({ mission = null, events = [], recompu
       return fail("verification_test_evidence_invalid", { task: id });
     }
     if (failed > 0) return fail("verification_result_failed", { task: id, failed });
-    const eventTests = verification.payload?.tests;
+    const eventTests = verificationPayload.tests;
     if (!eventTests || eventTests.ran !== ran || eventTests.passed !== passed || eventTests.failed !== failed) {
       return fail("verification_event_test_evidence_mismatch", { task: id });
     }
