@@ -383,7 +383,7 @@ const deviceCommandBridge = registerDeviceCommandBridge(app, {
   workforceIntake: workforceRuntime.intake,
   workforceRunner: workforceRuntime.run,
   missions: workforceRuntime.missions,
-  missionTick: missionRuntime.tick
+  missionTick: missionRuntime.advance
 });
 const chatCommandAuthorizer = createChatCommandAuthorizer({ env: process.env, deviceBridge: deviceCommandBridge });
 
@@ -2037,7 +2037,8 @@ app.get("/system/status", async (_req, res) => {
 app.get("/system/autonomy", async (_req, res) => {
   try {
     const status = await collectSystemStatus();
-    const artifactObservations = artifactObservationsFromProviderStatus(providerRuntime.status());
+    const missionArtifacts = status?.components?.missions?.artifactStorage || status?.missions?.artifactStorage || null;
+    const artifactObservations = artifactObservationsFromProviderStatus(providerRuntime.status(), missionArtifacts);
     res.setHeader("cache-control", "no-store");
     return res.json(autonomyFromSystemStatus(status, artifactObservations));
   } catch (error) {

@@ -297,6 +297,9 @@ export function registerDeviceCommandBridge(app, {
     log
   }) : null;
   let schedulerRef = null;
+  // Assigned below, before any route or tick can call resolveScheduler(). Declaring it here lets the
+  // legacy scheduler omit its mission callback exactly when the bounded scheduler owns advancement.
+  let boundedScheduler = null;
   function resolveScheduler() {
     if (!schedulerStore) return null;
     if (schedulerRef) return schedulerRef;
@@ -322,7 +325,10 @@ export function registerDeviceCommandBridge(app, {
       workforceIntake,
       workforceRunner,
       missionProvider: () => (typeof missions === "function" ? missions() : missions),
-      mission: missionTick,
+      // When the bounded scheduler is mounted it calls the one advance contract after runOnce, so the
+      // legacy callback must stay off or the same tick would advance missions twice. Without the
+      // bounded scheduler, this remains the single fallback advancement path.
+      mission: boundedScheduler ? null : missionTick,
       // Approval-expiry monitoring rides this same tick and lease. It never decides an approval and
       // never starts work: it sweeps due expiries in the approval ledger and reports them.
       approvalExpiry: ({ withinMs } = {}) => (
@@ -398,7 +404,7 @@ export function registerDeviceCommandBridge(app, {
   // The bounded scheduler is the only recurring entry point, and it is disabled by default with no
   // timer installed. Its run callback is the existing scheduler tick, so maintenance still happens in
   // exactly one place and is recorded in the one durable tick ledger.
-  const boundedScheduler = controls && tickRunStore
+  boundedScheduler = controls && tickRunStore
     ? createBoundedScheduler({
         controls,
         tickRuns: tickRunStore,
@@ -408,6 +414,9 @@ export function registerDeviceCommandBridge(app, {
           if (!scheduler) return { ok: false, code: "scheduler_not_configured" };
           return scheduler.tick();
         },
+        // The only mission advancement call in a bounded tick. `missionTick` is the mission
+        // runtime's advance contract (limit, signal, deadlineMs, runId); it is not a second engine.
+        missions: missionTick ? { advance: (options) => missionTick(options) } : null,
         log
       })
     : null;

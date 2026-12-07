@@ -475,33 +475,58 @@ export function observationsFromSystemStatus(status = {}, extras = {}) {
  * Artifact and verifier observations from the provider runtime's redacted status. A verified schema
  * and readable counts prove the store is ready; neither is evidence that an artifact was verified.
  */
-export function artifactObservationsFromProviderStatus(provider = {}) {
+export function artifactObservationsFromProviderStatus(provider = {}, missionArtifacts = null) {
   const value = objectOrNull(provider) || {};
   const artifacts = objectOrNull(value.artifacts) || {};
   const verifier = objectOrNull(value.verifier) || {};
-  const artifactStore = artifacts.durable === "initialized"
+  const mission = objectOrNull(missionArtifacts) || {};
+  const missionReady = mission.ready === true && mission.durable === true;
+  const providerReady = artifacts.durable === "initialized" && artifacts.schema?.verified === true;
+  const artifactStore = providerReady
     ? {
       configured: true,
       mounted: true,
       running: true,
-      healthy: artifacts.schema?.verified === true ? true : undefined,
+      healthy: true,
       evidence: {
+        source: "provider-runtime",
         durable: artifacts.durable,
         schemaVerified: artifacts.schema?.verified === true,
         migration: artifacts.schema?.migration || null,
         counts: artifacts.counts || null
       }
     }
-    : { configured: false, reason: artifacts.schema?.missing?.length ? "artifact_schema_missing" : "artifact_store_not_initialized" };
+    : missionReady
+      ? {
+        configured: true,
+        mounted: true,
+        running: true,
+        healthy: true,
+        evidence: {
+          source: "mission-runtime",
+          backend: mission.backend || null,
+          durable: mission.durable === true,
+          migration: mission.migration || null
+        }
+      }
+      : { configured: false, reason: mission.schema?.missing?.length || artifacts.schema?.missing?.length ? "artifact_schema_missing" : "artifact_store_not_initialized" };
   const artifactVerifier = verifier.ready === true
     ? {
       configured: true,
       mounted: true,
       running: true,
       healthy: true,
-      evidence: { mode: verifier.mode || null, verifierId: verifier.verifierId || null }
+      evidence: { source: "provider-runtime", mode: verifier.mode || null, verifierId: verifier.verifierId || null }
     }
-    : { configured: false, reason: "verifier_unavailable" };
+    : missionReady
+      ? {
+        configured: true,
+        mounted: true,
+        running: true,
+        healthy: true,
+        evidence: { source: "mission-runtime", mode: "durable-artifacts", verifierId: "verifier:durable-artifacts", migration: mission.migration || null }
+      }
+      : { configured: false, reason: "verifier_unavailable" };
   return { artifactStore, artifactVerifier };
 }
 

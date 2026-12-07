@@ -333,3 +333,29 @@ test("environment reports whether the production-database guard is actually in f
   assert.equal(serialized.includes(STAGING), false);
   assert.equal(serialized.includes(PRODUCTION), false);
 });
+
+test("mission artifact storage readiness is projected without credentials", () => {
+  const status = buildSystemStatus({
+    env: { HABITAT_D1_API_TOKEN: "mission-046-secret-sentinel" },
+    now: NOW,
+    missions: {
+      state: "initialized",
+      enabled: true,
+      configured: true,
+      initialized: true,
+      artifactStorage: {
+        ready: true,
+        durable: true,
+        backend: "cloudflare-d1",
+        migration: "0032_ax_artifacts",
+        schema: { ok: true, missing: [], error: null },
+        appliedByRuntime: false
+      }
+    }
+  });
+  assert.equal(status.components.missions.artifactStorage.ready, true);
+  assert.equal(status.components.missions.artifactStorage.durable, true);
+  assert.equal(status.components.missions.artifactStorage.backend, "cloudflare-d1");
+  assert.equal(status.components.missions.artifactStorage.appliedByRuntime, false);
+  assert.equal(JSON.stringify(status).includes("mission-046-secret-sentinel"), false);
+});

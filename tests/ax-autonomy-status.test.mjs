@@ -264,3 +264,14 @@ test("the status payload never copies credentials", () => {
   assert.equal(JSON.stringify(model).includes("super-secret-token"), false);
   assert.equal(JSON.stringify(model).includes("Bearer"), false);
 });
+
+test("mission D1 artifact readiness can supply the autonomy artifact subsystems when provider runtime is unavailable", () => {
+  const observations = artifactObservationsFromProviderStatus(
+    { artifacts: { durable: "unavailable", schema: { verified: false, missing: ["provider_ledger_unavailable"] } }, verifier: { ready: false } },
+    { ready: true, durable: true, backend: "cloudflare-d1", migration: "0032_ax_artifacts", schema: { ok: true, missing: [] } }
+  );
+  assert.equal(evaluateSubsystem("artifact_store", observations.artifactStore).state, "HEALTHY");
+  assert.equal(evaluateSubsystem("artifact_verifier", observations.artifactVerifier).state, "HEALTHY");
+  assert.equal(observations.artifactStore.evidence.source, "mission-runtime");
+  assert.equal(observations.artifactVerifier.evidence.verifierId, "verifier:durable-artifacts");
+});
