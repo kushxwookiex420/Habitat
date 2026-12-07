@@ -213,6 +213,8 @@ test("one-shot scheduler workflow has exactly one scheduler tick POST and a live
   assert.ok(workflow.includes(".components.environment.databaseGuardActive == true"));
   assert.ok(workflow.includes(".components.environment.productionDatabaseRefused == false"));
   assert.ok(workflow.includes("revision advanced and updated_at is fresh within 15 minutes"));
+  assert.ok(workflow.includes('echo "BEFORE_ROW=${row}" >> "$GITHUB_ENV"'));
+  assert.equal(workflow.includes("BEFORE_ROW: ${{ env.BEFORE_ROW }}"), false, "GITHUB_ENV values must not be overwritten by an unevaluated env expression");
   assert.ok(workflow.includes("Number(after.revision)>Number(before.revision)"));
   assert.ok(workflow.includes("Confirm the tick advanced the staging D1 scheduler row"));
   assert.ok(workflow.indexOf("Prove live staging identity and inspect staging D1 row") < workflow.indexOf("One scheduler tick"));
