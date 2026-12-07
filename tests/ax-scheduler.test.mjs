@@ -131,3 +131,47 @@ test("scheduler status contains no fabricated health before its first tick", asy
   assert.equal(status.scheduler.healthy, false);
   assert.equal(status.scheduler.lastSuccessAt, null);
 });
+
+
+test("a tick cannot report success when its durable completion CAS fails", async () => {
+  const base = createMemorySchedulerRepository();
+  const ticks = {
+    ...base,
+    async complete() { return { ok: false, code: "lease_lost" }; }
+  };
+  const service = createSchedulerService({
+    ticks,
+    now: () => new Date(NOW).toISOString(),
+    nowMs: () => NOW,
+    tickIntervalMs: 60_000
+  });
+  const result = await service.tick({ trigger: "cas-conflict" });
+  assert.equal(result.ok, false);
+  assert.equal(result.code, "tick_completion_not_persisted");
+  assert.equal(result.statePersisted, false);
+  assert.equal(result.completionCode, "lease_lost");
+  assert.equal(result.workMayHaveRun, true);
+  const state = await base.status();
+  assert.ok(state.lease, "the failed completion must not be presented as a released lease");
+  assert.equal(state.lastSuccessAt, null);
+});
+
+test("a failed tick reports when its failure record could not be persisted", async () => {
+  const base = createMemorySchedulerRepository();
+  const ticks = {
+    ...base,
+    async fail() { return { ok: false, code: "lease_lost" }; }
+  };
+  const service = createSchedulerService({
+    ticks,
+    now: () => new Date(NOW).toISOString(),
+    nowMs: () => NOW,
+    recovery: { async scanAndRecord() { throw new Error("simulated recovery failure"); } }
+  });
+  const result = await service.tick({ trigger: "failure-record-conflict" });
+  assert.equal(result.ok, false);
+  assert.equal(result.code, "tick_failed");
+  assert.equal(result.failureRecordPersisted, false);
+  assert.equal(result.failureRecordCode, "lease_lost");
+  assert.ok((await base.status()).lease, "a lease not cleared by the failed CAS remains visible");
+});
