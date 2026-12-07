@@ -4,7 +4,7 @@ Mission 043 adds an owner-dispatched, read-only observation of the staging servi
 
 ## Safety boundary
 
-- Workflow runs only when manually dispatched on `staging/integration`.
+- Workflow runs only when manually dispatched by the repository owner on `staging/integration`.
 - The origin is pinned to `https://habitat-staging-e3ie.onrender.com`; there is no URL input that could point the watcher at production or an arbitrary host.
 - The only service requests are GETs to `/health` and `/system/status`.
 - Response bodies are reduced to a small set of booleans and state words. No response body, token, database ID, or device identifier is published.
