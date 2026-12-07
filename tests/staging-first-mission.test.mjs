@@ -128,6 +128,26 @@ test("verification must precede unique mission completion; duplicates and unknow
   assert.equal(classifyMission({ mission, events: unknown }).code, "event_task_unknown");
 });
 
+test("multi-task completion requires every verification before the unique completion event", () => {
+  const mission = completedMission();
+  const second = { ...mission.tasks[0], id: "t2", assignmentId: "asg_2", agentId: "worker-engineering-2", verifierAgentId: "worker-verifier-2", evidence: [...mission.tasks[0].evidence], verificationEvidence: [...mission.tasks[0].verificationEvidence], tests: { ran: 0, passed: 0, failed: 0 } };
+  mission.tasks.push(second);
+  const events = [
+    { seq: 1, type: "mission.planned" },
+    { seq: 2, type: "mission.run" },
+    { seq: 3, type: "task.assigned", taskId: "t1", agentId: "worker-engineering", assignmentId: "asg_1" },
+    { seq: 4, type: "task.verified", taskId: "t1", agentId: "worker-engineering", assignmentId: "asg_1", verifier: "worker-verifier", tests: { ran: 0, passed: 0, failed: 0 } },
+    { seq: 5, type: "task.assigned", taskId: "t2", agentId: "worker-engineering-2", assignmentId: "asg_2" },
+    { seq: 6, type: "task.verified", taskId: "t2", agentId: "worker-engineering-2", assignmentId: "asg_2", verifier: "worker-verifier-2", tests: { ran: 0, passed: 0, failed: 0 } },
+    { seq: 7, type: "mission.completed" }
+  ];
+  assert.equal(classifyMission({ mission, events }).state, VERIFIED);
+  const late = events.map((event) => ({ ...event }));
+  late.find((event) => event.type === "task.verified" && event.taskId === "t2").seq = 8;
+  late.sort((a, b) => a.seq - b.seq);
+  assert.equal(classifyMission({ mission, events: late }).code, "event_order_invalid");
+});
+
 test("full readback comparison detects evidence, identity and event-stream changes", () => {
   const mission = completedMission();
   const first = { mission, events: eventsFor(mission) };
