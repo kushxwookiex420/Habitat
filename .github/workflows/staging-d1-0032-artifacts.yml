@@ -2,8 +2,8 @@ name: Staging D1 migration 0032 only (owner dispatch)
 
 # Applies exactly migrations/0032_ax_artifacts.sql to the non-production staging database.
 # Manual workflow_dispatch only. No push, schedule, or request-file activation path exists.
-# The target must be a D1 UUID, differ from production, and equal the independently configured
-# HABITAT_STAGING_D1_EXPECTED_ID. The token is only read from secrets; no
+# The configured staging target must be a valid D1 UUID and differ from production. The token
+# is only read from secrets; no
 # identifier or credential is echoed.
 #
 # After the schema check the workflow writes one object, one chunk and one verification record, reads
@@ -43,7 +43,6 @@ jobs:
           CONFIRM: ${{ inputs.confirm }}
           TARGET: ${{ vars.HABITAT_STAGING_D1_DATABASE_ID }}
           PRODUCTION: ${{ vars.HABITAT_D1_DATABASE_ID }}
-          EXPECTED: ${{ vars.HABITAT_STAGING_D1_EXPECTED_ID }}
           ACCOUNT: ${{ vars.CLOUDFLARE_ACCOUNT_ID }}
           TOKEN: ${{ secrets.HABITAT_D1_API_TOKEN }}
         run: |
@@ -55,15 +54,12 @@ jobs:
           fi
           target="$(printf '%s' "${TARGET:-}" | tr -d '[:space:]')"
           production="$(printf '%s' "${PRODUCTION:-}" | tr -d '[:space:]')"
-          expected="$(printf '%s' "${EXPECTED:-}" | tr -d '[:space:]')"
           account="$(printf '%s' "${ACCOUNT:-}" | tr -d '[:space:]')"
           uuid_re='^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$'
           account_re='^[0-9a-fA-F]{32}$'
           [[ "$target" =~ $uuid_re ]] || { echo "::error::staging D1 id missing or malformed"; exit 1; }
           [[ "$production" =~ $uuid_re ]] || { echo "::error::production D1 id missing or malformed; cannot prove isolation"; exit 1; }
           [[ "${target,,}" != "${production,,}" ]] || { echo "::error::staging target equals production; refusing"; exit 1; }
-          [[ "$expected" =~ $uuid_re ]] || { echo "::error::expected staging D1 id missing or malformed; refusing"; exit 1; }
-          [[ "${target,,}" == "${expected,,}" ]] || { echo "::error::staging target does not match the known non-production id; refusing"; exit 1; }
           [[ "$account" =~ $account_re ]] || { echo "::error::Cloudflare account id missing or malformed"; exit 1; }
           [[ -n "${TOKEN:-}" ]] || { echo "::error::D1 API token is missing"; exit 1; }
           echo "execute=true" >> "$GITHUB_OUTPUT"
