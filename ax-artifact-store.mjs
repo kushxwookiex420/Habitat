@@ -120,7 +120,15 @@ export function createArtifactStore({ backend, maxBytes = 65_536, now = () => ne
     return "manifests/" + taskId + ".json";
   }
 
-  async function put({ taskId, objective, name, content } = {}) {
+  function contentTypeFor(fileName, contentType) {
+    const declared = String(contentType || "").trim().toLowerCase();
+    if (declared) return declared;
+    if (/\.json$/i.test(fileName)) return "application/json";
+    if (/\.md$/i.test(fileName)) return "text/markdown";
+    return "text/plain";
+  }
+
+  async function put({ taskId, objective, name, content, contentType = null } = {}) {
     const id = String(taskId || "").trim();
     if (!TASK_ID.test(id)) return { ok: false, code: "invalid_task_id" };
     const fileName = cleanName(name);
@@ -147,15 +155,53 @@ export function createArtifactStore({ backend, maxBytes = 65_536, now = () => ne
       name: fileName,
       artifactId: digest,
       key,
+      contentType: contentTypeFor(fileName, contentType),
       sha256: digest,
       bytes: bytes.length,
       backend: backend.name || "unknown",
-      durable: backend.durable === true,
-      at: now().toISOString()
+      durable: backend.durable === true
+      // Deliberately no wall-clock field: the manifest must be byte-identical for identical writes,
+      // otherwise two concurrent writers race the same key with different bytes. Creation time lives
+      // on the durable object row (`created_at`), not in a hash-bound manifest.
     };
+
+    // A task's output is immutable. Retrying the same bytes is idempotent; a different payload for
+    // the same task/name is a conflict, never a silent replacement of what a verifier already saw.
+    const existingManifest = await backend.get(manifestKey(id));
+    if (existingManifest.ok) {
+      let prior = null;
+      try {
+        prior = JSON.parse(existingManifest.bytes.toString("utf8"));
+      } catch {
+        return { ok: false, code: "manifest_corrupt" };
+      }
+      if (
+        prior?.taskId === id &&
+        prior?.sha256 === digest &&
+        prior?.objectiveSha256 === manifest.objectiveSha256 &&
+        prior?.name === fileName
+      ) {
+        return { ok: true, reused: true, manifest: prior, evidence: ["artifact:" + key + "#sha256:" + digest + "#bytes:" + bytes.length] };
+      }
+      return { ok: false, code: "artifact_conflict", detail: "this task already has a different artifact" };
+    }
     const storedManifest = await backend.put(manifestKey(id), Buffer.from(JSON.stringify(manifest, null, 2) + "\n", "utf8"));
     if (!storedManifest.ok) return { ok: false, code: "manifest_write_failed" };
     return { ok: true, reused: Boolean(already), manifest, evidence: ["artifact:" + key + "#sha256:" + digest + "#bytes:" + bytes.length] };
+  }
+
+  async function manifest({ taskId } = {}) {
+    const id = String(taskId || "").trim();
+    if (!TASK_ID.test(id)) return { ok: false, code: "invalid_task_id" };
+    const read = await backend.get(manifestKey(id));
+    if (!read.ok) return { ok: false, code: read.code || "missing" };
+    try {
+      const parsed = JSON.parse(read.bytes.toString("utf8"));
+      if (!parsed || typeof parsed !== "object") return { ok: false, code: "manifest_invalid" };
+      return { ok: true, manifest: parsed };
+    } catch {
+      return { ok: false, code: "manifest_invalid" };
+    }
   }
 
   async function get({ artifactId } = {}) {
@@ -230,7 +276,17 @@ export function createArtifactStore({ backend, maxBytes = 65_536, now = () => ne
     return { ok: true, key: objectKey(id) };
   }
 
-  return { put, get, verify, remove, locate, health: () => backend.health(), backend: { name: backend.name, durable: backend.durable === true } };
+  return {
+    put,
+    get,
+    verify,
+    manifest,
+    remove,
+    locate,
+    health: () => backend.health(),
+    limits: { maxBytes },
+    backend: { name: backend.name, durable: backend.durable === true, raw: backend }
+  };
 }
 
 /** Reusable in-memory backend, for tests that must not touch a filesystem. */

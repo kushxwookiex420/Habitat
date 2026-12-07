@@ -1,0 +1,195 @@
+name: Staging D1 migration 0032 only (owner dispatch)
+
+# Applies exactly migrations/0032_ax_artifacts.sql to the non-production staging database.
+# Accepts either manual dispatch with the confirmation phrase or a one-file staging request commit
+# containing that exact phrase. Push requests are path-filtered and branch-pinned; no schedule.
+# The target must be a D1 UUID, must differ from the production id and, when
+# HABITAT_STAGING_D1_EXPECTED_ID is set, must equal it. The token is only read from secrets; no
+# identifier or credential is echoed.
+#
+# After the schema check the workflow writes one object, one chunk and one verification record, reads
+# them back, and removes them again. That proves persistence and the real shape against staging D1
+# without touching any other table.
+on:
+  push:
+    branches: [staging/integration]
+    paths:
+      - '.github/staging-d1-0032.request'
+  workflow_dispatch:
+    inputs:
+      confirm:
+        description: "Type apply-0032-staging to apply durable artifact storage"
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: habitat-staging-d1-migration-0032
+  cancel-in-progress: false
+
+jobs:
+  migrate:
+    if: github.ref == 'refs/heads/staging/integration'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Require manual confirmation and a non-production target
+        id: gate
+        shell: bash
+        env:
+          CONFIRM: ${{ inputs.confirm }}
+          EVENT_NAME: ${{ github.event_name }}
+          TARGET: ${{ vars.HABITAT_STAGING_D1_DATABASE_ID }}
+          PRODUCTION: ${{ vars.HABITAT_D1_DATABASE_ID }}
+          EXPECTED: ${{ vars.HABITAT_STAGING_D1_EXPECTED_ID }}
+          ACCOUNT: ${{ vars.CLOUDFLARE_ACCOUNT_ID }}
+          TOKEN: ${{ secrets.HABITAT_D1_API_TOKEN }}
+        run: |
+          set -euo pipefail
+          if [[ "${EVENT_NAME:-}" == "push" ]]; then
+            [[ -f .github/staging-d1-0032.request ]] || { echo "::error::staging request file missing"; exit 1; }
+            CONFIRM="$(cat .github/staging-d1-0032.request)"
+          fi
+          if [[ "${CONFIRM:-}" != "apply-0032-staging" ]]; then
+            echo "execute=false" >> "$GITHUB_OUTPUT"
+            echo "Confirmation phrase did not match; no database access occurred." >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          target="$(printf '%s' "${TARGET:-}" | tr -d '[:space:]')"
+          production="$(printf '%s' "${PRODUCTION:-}" | tr -d '[:space:]')"
+          expected="$(printf '%s' "${EXPECTED:-}" | tr -d '[:space:]')"
+          account="$(printf '%s' "${ACCOUNT:-}" | tr -d '[:space:]')"
+          uuid_re='^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$'
+          account_re='^[0-9a-fA-F]{32}$'
+          [[ "$target" =~ $uuid_re ]] || { echo "::error::staging D1 id missing or malformed"; exit 1; }
+          [[ "$production" =~ $uuid_re ]] || { echo "::error::production D1 id missing or malformed; cannot prove isolation"; exit 1; }
+          [[ "${target,,}" != "${production,,}" ]] || { echo "::error::staging target equals production; refusing"; exit 1; }
+          if [[ -n "$expected" ]]; then
+            [[ "${target,,}" == "${expected,,}" ]] || { echo "::error::staging target does not match the known non-production id; refusing"; exit 1; }
+          fi
+          [[ "$account" =~ $account_re ]] || { echo "::error::Cloudflare account id missing or malformed"; exit 1; }
+          [[ -n "${TOKEN:-}" ]] || { echo "::error::D1 API token is missing"; exit 1; }
+          echo "execute=true" >> "$GITHUB_OUTPUT"
+          echo "Manual 0032 request accepted; staging identity differs from production and identifiers stay redacted." >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Run staging preflight (read only)
+        if: steps.gate.outputs.execute == 'true'
+        env:
+          CLOUDFLARE_ACCOUNT_ID: ${{ vars.CLOUDFLARE_ACCOUNT_ID }}
+          HABITAT_D1_API_TOKEN: ${{ secrets.HABITAT_D1_API_TOKEN }}
+          STAGING_D1_DATABASE_ID: ${{ vars.HABITAT_STAGING_D1_DATABASE_ID }}
+          PRODUCTION_D1_DATABASE_ID: ${{ vars.HABITAT_D1_DATABASE_ID }}
+          STAGING_D1_CONFIRM: provision
+          NEXUS_RUNTIME_ENABLED: ""
+        run: node scripts/staging-preflight.mjs
+
+      - name: Apply exactly 0032 and verify schema
+        if: steps.gate.outputs.execute == 'true'
+        shell: bash
+        env:
+          CLOUDFLARE_ACCOUNT_ID: ${{ vars.CLOUDFLARE_ACCOUNT_ID }}
+          HABITAT_D1_API_TOKEN: ${{ secrets.HABITAT_D1_API_TOKEN }}
+          STAGING_D1_DATABASE_ID: ${{ vars.HABITAT_STAGING_D1_DATABASE_ID }}
+          PRODUCTION_D1_DATABASE_ID: ${{ vars.HABITAT_D1_DATABASE_ID }}
+          STAGING_MIGRATE_FROM: "0032"
+          STAGING_MIGRATE_EXPECT: "0032_ax_artifacts.sql"
+        run: |
+          set -euo pipefail
+          set +e
+          node scripts/staging-migrate.mjs > staging-migration-evidence.raw.json 2> staging-migration-runner.log
+          runner_status=$?
+          set -e
+          if [[ "$runner_status" -ne 0 ]]; then
+            jq 'del(.databaseId)' staging-migration-evidence.raw.json > staging-migration-evidence.json || true
+            rm -f staging-migration-evidence.raw.json
+            echo "::error::0032 staging migration failed; inspect redacted evidence"
+            exit "$runner_status"
+          fi
+          target="$(printf '%s' "$STAGING_D1_DATABASE_ID" | tr -d '[:space:]')"
+          jq -e --arg target "$target" '
+            .ok == true and
+            .mode == "migrate" and
+            .fromMigration == "0032" and
+            .databaseId == $target and
+            .productionIdDiffers == true and
+            .applied == ["0032_ax_artifacts.sql"] and
+            (.after.tables | index("habitat_ax_artifact_objects")) != null and
+            (.after.tables | index("habitat_ax_artifact_chunks")) != null and
+            (.after.tables | index("habitat_ax_artifact_verifications")) != null and
+            (.after.indexes | index("habitat_ax_artifact_objects_created")) != null and
+            (.after.indexes | index("habitat_ax_artifact_verifications_state")) != null and
+            (.recovery.timestamp | type == "string") and
+            (.recovery.restore | type == "string")
+          ' staging-migration-evidence.raw.json > /dev/null
+          jq 'del(.databaseId)' staging-migration-evidence.raw.json > staging-migration-evidence.json
+          rm -f staging-migration-evidence.raw.json
+          echo "Exactly 0032_ax_artifacts.sql applied; three tables and two indexes verified."
+
+      - name: Prove artifact persistence against staging D1
+        if: steps.gate.outputs.execute == 'true'
+        shell: bash
+        env:
+          CF_ACCOUNT: ${{ vars.CLOUDFLARE_ACCOUNT_ID }}
+          CF_TOKEN: ${{ secrets.HABITAT_D1_API_TOKEN }}
+          STAGING_DB: ${{ vars.HABITAT_STAGING_D1_DATABASE_ID }}
+          PROD_DB: ${{ vars.HABITAT_D1_DATABASE_ID }}
+        run: |
+          set -euo pipefail
+          db="$(printf '%s' "${STAGING_DB:-}" | tr -d '[:space:]')"
+          prod="$(printf '%s' "${PROD_DB:-}" | tr -d '[:space:]')"
+          [[ -n "$db" && "$db" != "$prod" ]] || { echo "::error::staging database id missing or equals production; refusing probe"; exit 1; }
+          d1q() {
+            local sql="$1"
+            local payload out
+            payload="$(jq -n --arg s "$sql" '{sql:$s}')"
+            out="$(curl -sS --max-time 60 -X POST \
+              "https://api.cloudflare.com/client/v4/accounts/${CF_ACCOUNT}/d1/database/${db}/query" \
+              -H "Authorization: Bearer ${CF_TOKEN}" \
+              -H "Content-Type: application/json" \
+              --data "$payload")"
+            if [[ "$(printf '%s' "$out" | jq -r '.success // false')" != "true" ]]; then
+              printf '%s\n' "$out" | jq -c '.errors // .' >&2 || true
+              echo "::error::staging D1 probe query failed" >&2
+              return 1
+            fi
+            printf '%s' "$out" | jq -c '.result[0].results[0] // {}'
+          }
+          probe="probe-0032-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          now="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+          sha="$(printf '%s' "$probe" | sha256sum | cut -d' ' -f1)"
+          b64="$(printf '%s' 'probe' | base64 -w0)"
+          d1q "INSERT INTO habitat_ax_artifact_objects (object_key, sha256, bytes, content_type, created_at) VALUES ('${probe}', '${sha}', 5, 'text/plain', '${now}')" > /dev/null
+          d1q "INSERT INTO habitat_ax_artifact_chunks (object_key, seq, content_b64, bytes) VALUES ('${probe}', 0, '${b64}', 5)" > /dev/null
+          d1q "INSERT INTO habitat_ax_artifact_verifications (task_id, artifact_id, state, verifier_id, objective_sha256, checks_json, reason, created_at, updated_at) VALUES ('${probe}', '${sha}', 'pending', 'staging-probe', '${sha}', '[]', 'probe', '${now}', '${now}')" > /dev/null
+          row="$(d1q "SELECT o.bytes AS bytes, c.bytes AS chunk_bytes, v.state AS state FROM habitat_ax_artifact_objects o JOIN habitat_ax_artifact_chunks c ON c.object_key = o.object_key JOIN habitat_ax_artifact_verifications v ON v.task_id = o.object_key WHERE o.object_key = '${probe}'")"
+          printf '%s\n' "$row" | jq -e '.bytes == 5 and .chunk_bytes == 5 and .state == "pending"' > /dev/null
+          d1q "DELETE FROM habitat_ax_artifact_chunks WHERE object_key = '${probe}'" > /dev/null
+          d1q "DELETE FROM habitat_ax_artifact_objects WHERE object_key = '${probe}'" > /dev/null
+          d1q "DELETE FROM habitat_ax_artifact_verifications WHERE task_id = '${probe}'" > /dev/null
+          remaining="$(d1q "SELECT COUNT(*) AS n FROM habitat_ax_artifact_objects WHERE object_key = '${probe}'")"
+          printf '%s\n' "$remaining" | jq -e '.n == 0' > /dev/null
+          {
+            echo "## Staging artifact persistence probe: PASS"
+            echo ""
+            echo "One object, one chunk and one \`pending\` verification row were written and read back, then removed."
+            echo "Probe id \`${probe}\` was scoped to this run; no other table was touched."
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload redacted migration evidence
+        if: always() && steps.gate.outputs.execute == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: habitat-staging-migration-0032
+          path: |
+            staging-migration-evidence.json
+            staging-migration-runner.log
+          if-no-files-found: warn
+          retention-days: 30

@@ -85,3 +85,34 @@ test("the independent health check covers both the row and the tick history", ()
   assert.match(text, /Staging scheduler is stale or not recurring/);
   assert.match(text, /timeout-minutes: 5/);
 });
+
+test("the 0032 artifact migration is branch-pinned, confirmation-gated and cannot run on a schedule", () => {
+  const text = read("staging-d1-0032-artifacts.yml");
+  assert.doesNotMatch(text, /^\s{2}schedule:/m);
+  assert.match(text, /^  push:\n    branches: \[staging\/integration\]\n    paths:\n      - '\.github\/staging-d1-0032\.request'/m);
+  assert.match(text, /^  workflow_dispatch:/m);
+  assert.match(text, /apply-0032-staging/);
+  assert.match(text, /concurrency:\n\s+group: habitat-staging-d1-migration-0032/);
+  assert.match(text, /if: github\.ref == 'refs\/heads\/staging\/integration'/);
+});
+
+test("the 0032 migration proves staging identity and refuses production", () => {
+  const text = read("staging-d1-0032-artifacts.yml");
+  assert.match(text, /target.*!=.*production/s);
+  assert.match(text, /staging target equals production; refusing/);
+  assert.match(text, /HABITAT_STAGING_D1_EXPECTED_ID/);
+  assert.match(text, /production D1 id missing or malformed/);
+  assert.match(text, /staging-preflight\.mjs/);
+});
+
+test("the 0032 migration applies exactly one file and probes artifact persistence", () => {
+  const text = read("staging-d1-0032-artifacts.yml");
+  assert.match(text, /STAGING_MIGRATE_FROM: "0032"/);
+  assert.match(text, /STAGING_MIGRATE_EXPECT: "0032_ax_artifacts\.sql"/);
+  assert.match(text, /\.applied == \["0032_ax_artifacts\.sql"\]/);
+  assert.match(text, /habitat_ax_artifact_objects/);
+  assert.match(text, /habitat_ax_artifact_chunks/);
+  assert.match(text, /habitat_ax_artifact_verifications/);
+  assert.match(text, /DELETE FROM habitat_ax_artifact_verifications/);
+  assert.match(text, /actions\/upload-artifact@v4/);
+});

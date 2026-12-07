@@ -73,6 +73,28 @@ export function providerExecutionRollbackStatements() {
   ];
 }
 
+/**
+ * 0032 is additive durable artifact storage. It is removed after 0031 in the rollback harness so the
+ * pre-0008 schema comparison does not treat its tables or indexes as unexpected.
+ */
+export const ARTIFACT_TABLES = Object.freeze([
+  "habitat_ax_artifact_objects",
+  "habitat_ax_artifact_chunks",
+  "habitat_ax_artifact_verifications"
+]);
+
+export const ARTIFACT_INDEXES = Object.freeze([
+  "habitat_ax_artifact_objects_created",
+  "habitat_ax_artifact_verifications_state"
+]);
+
+export function artifactRollbackStatements() {
+  return [
+    ...ARTIFACT_INDEXES.map(name => "DROP INDEX IF EXISTS " + name),
+    ...ARTIFACT_TABLES.map(name => "DROP TABLE IF EXISTS " + name)
+  ];
+}
+
 export function rollbackStatements() {
   return P1_TABLES.map(name => "DROP TABLE IF EXISTS " + name);
 }
@@ -554,7 +576,11 @@ export async function runRollbackChecks() {
       BROWSER_INDEXES.every(name => objects(db).every(item => item !== "index:" + name)));
     check("0020 rollback leaves the P1 tables intact", tables(db).includes("habitat_ax_capabilities") && tables(db).includes("habitat_ax_payouts"));
     for (const statement of rollbackStatements()) db.exec(statement);
-    // 0029 and 0031 objects are not part of P1; the pre-0008 comparison must still account for them.
+    // 0029, 0031 and 0032 objects are not part of P1; the pre-0008 comparison must account for them.
+    for (const statement of artifactRollbackStatements()) db.exec(statement);
+    check("0032 rollback removes the artifact tables and their indexes",
+      ARTIFACT_TABLES.every(name => !tables(db).includes(name)) &&
+      ARTIFACT_INDEXES.every(name => objects(db).every(item => item !== "index:" + name)));
     for (const statement of providerExecutionRollbackStatements()) db.exec(statement);
     check("0031 rollback removes the provider execution ledger and its indexes",
       PROVIDER_EXECUTION_TABLES.every(name => !tables(db).includes(name)) &&
@@ -583,6 +609,9 @@ export async function runRollbackChecks() {
     check("provider execution records can be recreated after rollback",
       PROVIDER_EXECUTION_TABLES.every(name => tables(db).includes(name)) &&
       PROVIDER_EXECUTION_INDEXES.every(name => objects(db).includes("index:" + name)));
+    check("artifact tables can be recreated after rollback",
+      ARTIFACT_TABLES.every(name => tables(db).includes(name)) &&
+      ARTIFACT_INDEXES.every(name => objects(db).includes("index:" + name)));
     check("heartbeat tables can be recreated after rollback", HEARTBEAT_TABLES.every(name => tables(db).includes(name)));
     check("rate-limit table can be recreated after rollback", RATE_LIMIT_TABLES.every(name => tables(db).includes(name)));
     check("MCP events tables can be recreated after rollback", MCP_TABLES.every(name => tables(db).includes(name)));

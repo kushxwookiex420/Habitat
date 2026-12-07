@@ -10,14 +10,23 @@
  * is passed to the gateway, so the refusal happens at the gateway boundary even if a future route,
  * scheduler or mission calls submit(). The flag defaults off and this mission never sets it.
  *
- * The runtime deliberately does not create providers or a verifier out of nothing. Provider adapters
- * are injected; when none exist the gateway is still constructed (so diagnostics are truthful) but
- * `readyForDispatch` is false and the missing dependency is named. When no contained artifact
- * directory is configured, verification refuses every result instead of claiming a pass.
+ * The runtime deliberately does not create providers out of nothing. Provider adapters are injected;
+ * when none exist the gateway is still constructed (so diagnostics are truthful) but
+ * `readyForDispatch` is false and the missing dependency is named.
+ *
+ * Verification is durable when migration 0032 is present: artifacts live in D1, and an independent
+ * verifier re-derives the manifest, digest, type, size and structure from storage before recording a
+ * verdict. If that schema is absent the runtime refuses verification rather than silently falling
+ * back to the instance filesystem. A ready verifier does not authorize execution; the execution flag
+ * remains the separate, first-check gate.
  */
 import path from "node:path";
 import { createTaskVerifier, INDEPENDENT_VERIFIER_ID } from "./ax-task-verifier.mjs";
 import { createAgentProviderGateway } from "./ax-agent-provider.mjs";
+import { createArtifactStore } from "./ax-artifact-store.mjs";
+import { createD1ArtifactBackend, ARTIFACT_MIGRATION, ARTIFACT_OBJECT_TABLE } from "./d1-artifact-store.mjs";
+import { createDurableArtifactVerifier, DURABLE_VERIFIER_ID } from "./ax-durable-artifact-verifier.mjs";
+import { createD1RowQuery } from "./nexus-runtime.mjs";
 import {
   createD1ProviderExecutionStore,
   PROVIDER_EXECUTION_MIGRATION,
@@ -86,7 +95,8 @@ export function resolveProviderRuntimeConfig(env = process.env) {
     artifactsDir: artifactsDir && path.isAbsolute(artifactsDir) ? artifactsDir : null,
     artifactsDirRejected: Boolean(artifactsDir) && !path.isAbsolute(artifactsDir),
     executionEnabled: value(PROVIDER_EXECUTION_FLAG).toLowerCase() === "true",
-    maxConcurrent: Math.max(1, Math.min(4, Number(value("HABITAT_PROVIDER_MAX_CONCURRENT")) || 1))
+    maxConcurrent: Math.max(1, Math.min(4, Number(value("HABITAT_PROVIDER_MAX_CONCURRENT")) || 1)),
+    maxArtifactBytes: Math.max(1_024, Math.min(1_048_576, Number(value("HABITAT_MAX_ARTIFACT_BYTES")) || 262_144))
   };
 }
 
@@ -100,6 +110,12 @@ function emptyStatus(config, extra = {}) {
     schema: { verified: false, migration: PROVIDER_GATEWAY_MIGRATION, table: PROVIDER_GATEWAY_TABLE, missing: [] },
     providers: { count: 0, ids: [] },
     verifier: { mode: "unavailable", verifierId: null, ready: false },
+    artifacts: {
+      durable: "unavailable",
+      schema: { verified: false, migration: ARTIFACT_MIGRATION, table: ARTIFACT_OBJECT_TABLE, missing: [] },
+      maxBytes: config.maxArtifactBytes,
+      counts: null
+    },
     gateway: null,
     readyForDispatch: false,
     reasons: [],
@@ -114,6 +130,7 @@ function emptyStatus(config, extra = {}) {
  * @param {object} [options.store]            injected execution store (tests/embedders); live uses D1
  * @param {object[]} [options.providers]      approved provider adapters; none exist in this repository
  * @param {object} [options.verifier]         injected independent verifier
+ * @param {object} [options.artifactBackend]  injected D1 artifact backend (tests/embedders)
  * @param {Function} [options.fetchImpl]
  * @param {Function} [options.now]
  * @param {object} [options.log]
@@ -123,6 +140,7 @@ export function createDurableProviderRuntime({
   store = null,
   providers = [],
   verifier = null,
+  artifactBackend = null,
   fetchImpl = fetch,
   now = () => new Date().toISOString(),
   log = console
@@ -132,23 +150,41 @@ export function createDurableProviderRuntime({
   let current = emptyStatus(config, { reasons: ["not_initialized"] });
   let gateway = null;
   let executionStore = null;
+  let artifactStore = null;
+  let verifierMode = "refuse_all";
   let initializing = null;
 
   function status() {
-    return { ...current, schema: { ...current.schema }, providers: { ...current.providers, ids: [...current.providers.ids] }, verifier: { ...current.verifier } };
+    return {
+      ...current,
+      schema: { ...current.schema },
+      providers: { ...current.providers, ids: [...current.providers.ids] },
+      verifier: { ...current.verifier },
+      artifacts: {
+        ...current.artifacts,
+        schema: { ...current.artifacts.schema },
+        counts: current.artifacts.counts ? { ...current.artifacts.counts } : null
+      }
+    };
   }
 
-  function resolveVerifier() {
+  function resolveVerifier(durableStore) {
     if (verifier && typeof verifier.verify === "function") {
       return { verifier, info: { mode: "injected", verifierId: INDEPENDENT_VERIFIER_ID, ready: true } };
     }
     if (config.artifactsDir) {
       return {
         verifier: createTaskVerifier({ artifactsDir: config.artifactsDir, rootDir: process.cwd() }),
-        info: { mode: "independent-artifacts", verifierId: INDEPENDENT_VERIFIER_ID, ready: true }
+        info: { mode: "independent-artifacts", verifierId: INDEPENDENT_VERIFIER_ID, ready: true, durable: false }
       };
     }
-    return { verifier: createRefusingVerifier(), info: { mode: "refuse_all", verifierId: "verifier:unavailable", ready: false } };
+    if (durableStore) {
+      return {
+        verifier: createDurableArtifactVerifier({ store: durableStore, backend: durableStore.backend.raw, now }),
+        info: { mode: "durable-artifacts", verifierId: DURABLE_VERIFIER_ID, ready: true, durable: true }
+      };
+    }
+    return { verifier: createRefusingVerifier("No durable artifact schema or contained artifact directory is configured, so no provider result can be independently verified."), info: { mode: "refuse_all", verifierId: "verifier:unavailable", ready: false } };
   }
 
   async function initialize() {
@@ -193,7 +229,43 @@ export function createDurableProviderRuntime({
         const counts = await candidate.counts();
         const active = await candidate.countActive({});
 
-        const resolved = resolveVerifier();
+        // Durable artifacts use the same D1 database, but a separate, additive schema. A missing
+        // 0032 is reported precisely; it must never cause a fallback to the instance filesystem.
+        let artifactBackendCandidate = artifactBackend;
+        // An injected execution store marks an embedded/test runtime: it must not reach for a live
+        // D1 artifact backend it was not given. Live construction (store === null) uses D1.
+        if (!artifactBackendCandidate && !store) {
+          artifactBackendCandidate = createD1ArtifactBackend({
+            query: createD1RowQuery({
+              accountId: config.accountId,
+              databaseId: config.databaseId,
+              apiToken: config.apiToken,
+              fetchImpl
+            }),
+            maxBytes: config.maxArtifactBytes
+          });
+        }
+        let artifactSchema = { ok: false, migration: ARTIFACT_MIGRATION, missing: [ARTIFACT_OBJECT_TABLE] };
+        let artifactCounts = null;
+        if (artifactBackendCandidate) {
+          try {
+            artifactSchema = await artifactBackendCandidate.verifySchema();
+            if (artifactSchema?.ok === true) {
+              artifactStore = createArtifactStore({
+                backend: artifactBackendCandidate,
+                maxBytes: config.maxArtifactBytes
+              });
+              artifactCounts = await artifactBackendCandidate.counts();
+            }
+          } catch (error) {
+            artifactStore = null;
+            artifactSchema = { ok: false, migration: ARTIFACT_MIGRATION, missing: [ARTIFACT_OBJECT_TABLE] };
+            log.warn?.("ARTIFACT_STORE_UNAVAILABLE", String(error?.message || error).slice(0, 160));
+          }
+        }
+
+        const resolved = resolveVerifier(artifactStore);
+        verifierMode = resolved.info.mode;
         gateway = createAgentProviderGateway({
           providers: approvedProviders,
           verifier: resolved.verifier,
@@ -209,6 +281,7 @@ export function createDurableProviderRuntime({
 
         const reasons = [];
         if (approvedProviders.length === 0) reasons.push("provider_adapters_missing");
+        if (artifactSchema?.ok !== true) reasons.push("artifact_schema_missing");
         if (resolved.info.ready !== true) reasons.push("verifier_unavailable");
 
         current = {
@@ -220,6 +293,17 @@ export function createDurableProviderRuntime({
           schema: { verified: true, migration: PROVIDER_GATEWAY_MIGRATION, table: PROVIDER_GATEWAY_TABLE, missing: [] },
           providers: { count: approvedProviders.length, ids: approvedProviders.map(provider => String(provider?.id || "unknown")) },
           verifier: resolved.info,
+          artifacts: {
+            durable: artifactSchema?.ok === true ? "initialized" : "unavailable",
+            schema: {
+              verified: artifactSchema?.ok === true,
+              migration: ARTIFACT_MIGRATION,
+              table: ARTIFACT_OBJECT_TABLE,
+              missing: Array.isArray(artifactSchema?.missing) ? artifactSchema.missing : []
+            },
+            maxBytes: config.maxArtifactBytes,
+            counts: artifactCounts
+          },
           gateway: gateway.snapshot(),
           readyForDispatch: approvedProviders.length > 0 && resolved.info.ready === true && config.executionEnabled,
           activeExecutions: active,
@@ -248,12 +332,14 @@ export function createDurableProviderRuntime({
     status,
     gateway: () => gateway,
     store: () => executionStore,
+    artifacts: () => artifactStore,
     config: () => ({
       ok: config.ok,
       errors: [...config.errors],
       stagingTarget: config.stagingTarget,
       executionEnabled: config.executionEnabled,
-      verifierMode: config.artifactsDir ? "independent-artifacts" : "refuse_all"
+      verifierMode,
+      maxArtifactBytes: config.maxArtifactBytes
     })
   });
 }
