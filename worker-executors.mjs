@@ -312,7 +312,7 @@ async function contentBrief(job, { artifactsDir, rootDir, artifactStore = null }
   }
   const body = lines.join("\n").slice(0, EXECUTOR_LIMITS.maxArtifactBytes);
   const artifactTaskId = String(job?.artifactTaskId || job?.taskId || "");
-  const name = artifactTaskId.toLowerCase().replace(/[^a-z0-9_-]+/g, "-").slice(0, 60) || "brief";
+  const name = String(job?.taskId || title).toLowerCase().replace(/[^a-z0-9_-]+/g, "-").slice(0, 60) || "brief";
   if (artifactStore) {
     const saved = await artifactStore.put({
       taskId: artifactTaskId,
