@@ -128,10 +128,14 @@ export async function auditDurableMission({ mission = null, events = [], recompu
     const passed = task.tests?.passed;
     const failed = task.tests?.failed;
     if (![ran, passed, failed].every((value) => Number.isInteger(value) && Number.isFinite(value) && value >= 0) ||
-        ran < 1 || passed + failed > ran) {
+        passed + failed > ran) {
       return fail("verification_test_evidence_invalid", { task: id });
     }
     if (failed > 0) return fail("verification_result_failed", { task: id, failed });
+    const eventTests = verification.payload?.tests;
+    if (!eventTests || eventTests.ran !== ran || eventTests.passed !== passed || eventTests.failed !== failed) {
+      return fail("verification_event_test_evidence_mismatch", { task: id });
+    }
     if (flags.some((flag) => flag.startsWith("verifier:artifact_failures="))) return fail("verification_result_failed", { task: id });
 
     // 6. Digest: the worker's claim must equal a fresh recomputation from the same tree.
