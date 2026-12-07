@@ -81,8 +81,15 @@ export async function auditDurableMission({ mission = null, events = [], recompu
     const taskId = String(eventPayload(event).taskId || "");
     if (!taskIds.has(taskId)) return fail("event_task_unknown", { event: event.type, taskId: taskId || null });
   }
-  if (events.filter((event) => String(event.type) === "task.verified").length !== tasks.length) {
-    return fail("event_verification_count_invalid", { expected: tasks.length, found: events.filter((event) => String(event.type) === "task.verified").length });
+  const verificationEvents = events.filter((event) => String(event.type) === "task.verified");
+  const verifiedTaskIds = new Set();
+  for (const event of verificationEvents) {
+    const taskId = String(eventPayload(event).taskId || "");
+    if (verifiedTaskIds.has(taskId)) return fail("event_duplicate", { event: "task.verified", taskId });
+    verifiedTaskIds.add(taskId);
+  }
+  if (verificationEvents.length !== tasks.length) {
+    return fail("event_verification_count_invalid", { expected: tasks.length, found: verificationEvents.length });
   }
   if (typeof recompute !== "function") return fail("recompute_missing");
 
