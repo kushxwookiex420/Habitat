@@ -236,6 +236,14 @@ export async function main(argv = process.argv.slice(2), env = process.env) {
     }
     report.missionId = submitted.json.mission.missionId;
     report.mission = submitted.json.mission;
+    if (args.phase === "submit") {
+      // Queueing is the whole job here. Execution needs the owner's separate scheduler tick, so the
+      // submit phase succeeds as soon as one mission is durably queued and identifiable.
+      report.outcome = { state: "SUBMITTED", code: null, detail: "Mission queued; a scheduler tick is required before it can run.", tasks: [] };
+      await write(report, args.out);
+      console.log("mission: " + report.missionId + " submitted (status " + report.mission?.status + ") · report: " + args.out);
+      return 0;
+    }
   }
 
   if (args.phase === "all" || args.phase === "poll") {

@@ -27,6 +27,11 @@ on:
         description: "Type tick (or status) to run against staging"
         required: true
         type: string
+      first_mission:
+        description: "Optional. Type submit-first to queue ONE bounded read-only mission before the tick; leave empty to do nothing extra"
+        required: false
+        default: ""
+        type: string
 
 permissions:
   contents: read
@@ -40,13 +45,14 @@ jobs:
     name: Manual staging scheduler run
     if: github.actor == github.repository_owner
     runs-on: ubuntu-latest
-    timeout-minutes: 6
+    timeout-minutes: 12
     steps:
       - uses: actions/checkout@v4
 
       - name: Check staging target, mode and credential
         env:
           INPUT_CONFIRM: ${{ inputs.confirm || '' }}
+          INPUT_FIRST_MISSION: ${{ inputs.first_mission || '' }}
           HABITAT_BASE_URL: ${{ vars.HABITAT_BASE_URL }}
           AX_SCHEDULER_TOKEN: ${{ secrets.AX_SCHEDULER_TOKEN }}
           HABITAT_AX_COMMAND_TOKEN: ${{ secrets.HABITAT_AX_COMMAND_TOKEN }}
@@ -58,6 +64,16 @@ jobs:
           case "${mode}" in
             tick|status) echo "mode: ${mode}" ;;
             *) echo "::error::mode must be exactly 'tick' or 'status'; nothing was sent"; exit 1 ;;
+          esac
+          # An optional second, explicit input. Submitting work and executing it stay separate
+          # decisions: queueing requires the owner to have asked for a tick in the same dispatch.
+          first="${INPUT_FIRST_MISSION:-}"
+          case "${first}" in
+            "") ;;
+            submit-first)
+              [ "${mode}" = "tick" ] || { echo "::error::first_mission=submit-first requires confirm=tick"; exit 1 ;}
+              echo "optional step: submit one bounded read-only mission" ;;
+            *) echo "::error::first_mission must be empty or 'submit-first'; nothing was sent"; exit 1 ;;
           esac
           base="${HABITAT_BASE_URL%/}"
           case "${base}" in
@@ -143,6 +159,27 @@ jobs:
             echo "read-only mode '${mode}'; no tick was sent"
             echo "SKIP_TICK=1" >> "$GITHUB_ENV"
           fi
+
+      - name: Submit one bounded read-only mission (optional)
+        if: inputs.first_mission == 'submit-first'
+        id: submit_mission
+        env:
+          HABITAT_AX_COMMAND_TOKEN: ${{ secrets.HABITAT_AX_COMMAND_TOKEN }}
+          STAGING_BASE_URL: https://habitat-staging-e3ie.onrender.com
+        run: |
+          set -euo pipefail
+          node scripts/staging-first-mission.mjs --submit --out .scratch/mission-056/first-mission.json
+          mission_id="$(jq -r '.missionId // empty' .scratch/mission-056/first-mission.json)"
+          if [ -z "${mission_id}" ]; then
+            echo "::error::the submission returned no mission id"
+            exit 1
+          fi
+          echo "mission_id=${mission_id}" >> "$GITHUB_OUTPUT"
+          {
+            echo "## Bounded mission submitted (not yet executed)"
+            echo ""
+            echo "mission: `${mission_id}` — a scheduler tick is required before it can run."
+          } >> "$GITHUB_STEP_SUMMARY"
 
       - name: One scheduler tick
         if: env.SKIP_TICK != '1'
@@ -237,3 +274,20 @@ jobs:
             fi
           } >> "$GITHUB_STEP_SUMMARY"
           echo "a=${a_code}/${a_ok} b=${b_code}/${b_ok}"
+
+      - name: Read the mission result and its independent verification
+        if: inputs.first_mission == 'submit-first'
+        env:
+          HABITAT_AX_COMMAND_TOKEN: ${{ secrets.HABITAT_AX_COMMAND_TOKEN }}
+          STAGING_BASE_URL: https://habitat-staging-e3ie.onrender.com
+        run: |
+          set -euo pipefail
+          node scripts/staging-first-mission.mjs --poll --mission "${{ steps.submit_mission.outputs.mission_id }}" --timeout 180000
+
+      - name: Upload the mission evidence
+        if: always() && inputs.first_mission == 'submit-first'
+        uses: actions/upload-artifact@v4
+        with:
+          name: first-staging-mission
+          path: .scratch/mission-056/first-mission.json
+          if-no-files-found: warn
