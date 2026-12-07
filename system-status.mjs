@@ -286,7 +286,10 @@ export function buildSystemStatus({
   // Recovery and scheduler state are supplied by the caller that actually observes them. Absent
   // input is reported as "not mounted" / "not configured", never as a healthy component.
   recovery = null,
-  scheduler = null
+  scheduler = null,
+  // Durable provider execution. Supplied by the process that attached the runtime; absent means not
+  // mounted, never a healthy assumption. Never contains a credential or a database id.
+  providerGateway = null
 } = {}) {
   const items = classifyWorkers({ registry, tasks, now });
   const counts = summarizeWorkerCounts(items);
@@ -349,6 +352,15 @@ export function buildSystemStatus({
       // The scheduler's own verdict, bounded by the same clock this report is stamped with, so a
       // historic success cannot be reported as current health.
       scheduler: buildSchedulerStatus({ env, observed: scheduler, nowMs: now }),
+      // Durable provider execution, kept separate from provider inference and from the Ax gateway.
+      // `durable:"initialized"` is a schema fact; `executionEnabled` is the gateway-boundary flag.
+      providerGateway: providerGateway || {
+        ok: false,
+        stage: "not_configured",
+        durable: "unverified",
+        executionEnabled: false,
+        reasons: ["provider_gateway_not_attached"]
+      },
       storage: {
         state: storageDurable ? "ready" : "degraded",
         taskRepositoryReady: storageDurable,

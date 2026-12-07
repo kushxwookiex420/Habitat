@@ -1,5 +1,6 @@
 import { buildCapabilityStatus } from "./capability-status.mjs";
 import { registerDeviceCommandBridge } from "./device-command-bridge.mjs";
+import { createDurableProviderRuntime } from "./ax-provider-runtime.mjs";
 import { projectDevicePresence, DEVICE_BRIDGE_HEARTBEAT_TTL_MS } from "./device-presence.mjs";
 import { claimTaskDispatch } from "./task-dispatch-guard.mjs";
 import { createD1TaskRepository } from "./d1-task-repository.mjs";
@@ -366,8 +367,14 @@ registerAxGateway(app, {
   pipeline: pipelineService,
   log: console
 });
+// The durable provider gateway is attached here, before the bridge mounts its authenticated routes.
+// Initialization is deliberately asynchronous: a missing schema or credential must not stop the web
+// process from answering /health, it must make the gateway report itself unavailable.
+const providerRuntime = createDurableProviderRuntime({ env: process.env, log: console });
+providerRuntime.initialize().catch(error => console.error("PROVIDER_RUNTIME_INIT_FAILED", String(error?.message || error)));
 const deviceCommandBridge = registerDeviceCommandBridge(app, {
   ownerVerifier,
+  providerRuntime,
   ownerAttestationEnforce: String(process.env.HABITAT_OWNER_ATTESTATION_ENFORCE || "").toLowerCase() === "true",
   // The improvement engine reads the real status report this process assembles, so its findings are
   // about observed state rather than a guess. It runs inside the existing scheduler tick.
@@ -921,6 +928,9 @@ app.get("/health", (req, res) => {
     // mounted; `configured=true, started=false` means it is mounted but has not started. Neither
     // changes the health response, so Render readiness never depends on the worker.
     nexus: deviceBridge.nexus || null,
+    // Durable provider gateway facts only: no provider ids beyond construction, no credentials, no
+    // database id. `durable:initialized` means migration 0031 was verified, not that execution is on.
+    providerGateway: providerRuntime.status(),
     // Public, non-sensitive pointers. Full probe-based diagnostics require the Ax credential at
     // GET /ax/command/diagnostics; this endpoint never claims a subsystem is healthy.
     version: process.env.HABITAT_VERSION || "0.5.0",
@@ -1974,6 +1984,9 @@ async function collectSystemStatus() {
     // Observed scheduler verdict from the durable record; absence means the bridge did not report it.
     scheduler: schedulerStatus,
     recovery: recoveryStatus,
+    // Durable provider execution is reported separately from the Ax gateway and from provider
+    // inference. `executionEnabled` is the gateway-boundary flag and defaults to false.
+    providerGateway: providerRuntime.status(),
     // Mount facts only; the gateway refuses every request unless its own flag is on.
     gateway: { enabled: gatewayEnabled(), repository: gatewayRepository !== null, flag: GATEWAY_FLAG },
     ownerAuthentication: ownerVerifier ? {

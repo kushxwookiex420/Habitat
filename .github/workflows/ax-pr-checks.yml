@@ -47,6 +47,7 @@ jobs:
           node --check command-auth.mjs
           node --check device-command-bridge.mjs
           node --check scripts/scheduler-health.mjs
+          node --check ax-provider-runtime.mjs
 
       - name: Run the AX status, authorization and command tests
         run: |
@@ -68,6 +69,7 @@ jobs:
             tests/ax-agent-provider.test.mjs \
             tests/ax-provider-command-adapter.test.mjs \
             tests/provider-execution-durability.test.mjs \
+            tests/ax-provider-runtime.test.mjs \
             tests/scheduler-health.test.mjs \
             tests/staging-autonomy-workflows.test.mjs \
             tests/mission-graph-acceptance.test.mjs \

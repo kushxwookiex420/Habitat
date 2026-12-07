@@ -105,6 +105,10 @@ export function createAgentProviderGateway({
   // the dispatch intent durable before the provider is called. The store is never created here: a
   // deployment passes one only after its migration has been applied.
   executionStore = null,
+  // Enforced at the gateway boundary, not in a route or a UI. The live runtime sets this from
+  // HABITAT_PROVIDER_EXECUTION_ENABLED (default off); library callers that omit it keep the
+  // original behavior.
+  executionEnabled = true,
   now = () => new Date().toISOString(),
   timeoutMs = 15 * 60_000,
   maxConcurrent = 4,
@@ -123,6 +127,7 @@ export function createAgentProviderGateway({
     maxRetries: Math.max(0, Math.min(5, Number(maxRetries) || 0))
   });
   let killed = null;
+  const counters = { dispatchRefused: 0, providerSubmitCalls: 0 };
 
   function record(entry) {
     const event = {
@@ -342,6 +347,18 @@ export function createAgentProviderGateway({
   }
 
   async function submit({ provider, taskId, idempotencyKey = null, scope = [], task = null } = {}) {
+    // The execution gate is the first check, before adoption, capacity or any provider lookup. A
+    // disabled gateway must not call a provider for a new dispatch, a replay or a retry.
+    if (!executionEnabled) {
+      counters.dispatchRefused += 1;
+      record({
+        event: "execution.refused_disabled",
+        providerId: clean(typeof provider === "string" ? provider : provider?.id, 80),
+        outcome: "provider_execution_disabled",
+        detail: { flag: "HABITAT_PROVIDER_EXECUTION_ENABLED" }
+      });
+      return refusal("provider_execution_disabled", { executionEnabled: false });
+    }
     const providerId = clean(typeof provider === "string" ? provider : provider?.id, 80);
     const entry = providerId ? registry.get(providerId) : null;
     if (!entry) return refusal("provider_unknown", { providerId: providerId || null });
@@ -463,6 +480,7 @@ export function createAgentProviderGateway({
         }
       }
       try {
+        counters.providerSubmitCalls += 1;
         const submitted = await entry.provider.submit({
           task: { ...(task || {}), id }, scope: requested, executionId, attempt
         });
@@ -715,6 +733,19 @@ export function createAgentProviderGateway({
     return { ok: true, killed: false };
   }
 
+  /** Truthful, non-secret gateway facts for diagnostics. Counters are process-local on purpose. */
+  function snapshot() {
+    return {
+      ok: true,
+      executionEnabled,
+      killed: killed ? { ...killed } : null,
+      limits,
+      providers: list(),
+      executions: executions.size,
+      counters: { ...counters }
+    };
+  }
+
   function executionsSnapshot() {
     return [...executions.values()].map(execution => ({
       executionId: execution.executionId,
@@ -742,6 +773,7 @@ export function createAgentProviderGateway({
     kill,
     reset,
     executions: executionsSnapshot,
+    snapshot,
     events: () => events.map(event => ({ ...event })),
     killed: () => (killed ? { ...killed } : null),
     limits,
