@@ -38,7 +38,7 @@ function harness({ failFirst = 0 } = {}) {
       failures -= 1;
       throw new Error("push endpoint refused the request");
     }
-    return { delivered: true };
+    return { ok: true, receiptId: "test-receipt" };
   };
   return { db, repository, service: createNotificationService({ repository, project: "habitat", log: quiet }), deliver };
 }
@@ -93,7 +93,7 @@ test("external delivery retries safely and records each attempt", async () => {
   assert.equal(pending.attempts, 1);
   assert.match(pending.lastError, /refused/);
 
-  const second = await service.deliverPending({ deliver });
+  const second = await service.deliverPending({ deliver, now: new Date(Date.now() + 61_000).toISOString() });
   assert.equal(second.delivered, 1);
   const delivered = (await service.list({ status: "delivered" })).notifications[0];
   assert.equal(delivered.attempts, 2);
@@ -112,7 +112,7 @@ test("a transport that reports failure without throwing is never recorded as del
   assert.match(pending.lastError, /provider_rejected/);
   assert.equal(pending.deliveredAt, null);
 
-  const accepted = await service.deliverPending({ deliver: async () => ({ ok: true, receipt: "msg_1" }) });
+  const accepted = await service.deliverPending({ deliver: async () => ({ ok: true, receipt: "msg_1" }), now: new Date(Date.now() + 61_000).toISOString() });
   assert.equal(accepted.delivered, 1);
   const delivered = (await service.list({ status: "delivered" })).notifications[0];
   assert.equal(delivered.attempts, 2);
