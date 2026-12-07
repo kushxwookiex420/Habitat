@@ -21,6 +21,12 @@ export class MissionGraphAdmissionError extends Error {
 
 const MISSION_ID = /^msn_[A-Za-z0-9_-]{4,160}$/;
 
+/** The graph's own task vocabulary. It is not the command engine's status set: it records how far the
+ * mission task has progressed through admission, execution and independent verification. */
+export const GRAPH_TASK_STATES = Object.freeze([
+  "planned", "queued", "working", "awaiting_approval", "verified", "failed", "blocked", "cancelled"
+]);
+
 const GRAPH_COLUMNS = "mission_id, objective_digest, normalized_objective, admitted_at, updated_at";
 
 function mapGraph(row) {
@@ -111,6 +117,26 @@ export function createQueryMissionGraphRepository({ query, now = () => new Date(
       tasks: await tasks(graph.missionId),
       progress: await progress(graph.missionId)
     };
+  }
+
+  /**
+   * State compare-and-set on a graph task. The `from` state is part of the WHERE clause, so two runtimes
+   * reconciling the same command task cannot both apply a transition. `commandTaskId` is written only when
+   * supplied; COALESCE keeps an existing linkage otherwise.
+   */
+  async function transitionTask({ missionId, missionTaskId, from, to, commandTaskId = null } = {}) {
+    const id = String(missionId ?? "").trim();
+    const taskId = String(missionTaskId ?? "").trim();
+    if (!id || !taskId) throw new MissionGraphAdmissionError("task_id_required", "a mission id and mission task id are required");
+    if (!GRAPH_TASK_STATES.includes(String(to))) throw new MissionGraphAdmissionError("state_invalid", "unknown graph task state: " + to);
+    const changed = await rows(
+      "UPDATE habitat_ax_mission_graph_tasks SET state = ?, command_task_id = COALESCE(?, command_task_id), updated_at = ? " +
+      "WHERE mission_id = ? AND mission_task_id = ? AND state = ? RETURNING mission_task_id",
+      [String(to), commandTaskId === null ? null : String(commandTaskId), now(), id, taskId, String(from)]
+    );
+    if (changed.length === 0) return { ok: true, changed: false, task: null };
+    const found = await rows("SELECT * FROM habitat_ax_mission_graph_tasks WHERE mission_task_id = ?", [taskId]);
+    return { ok: true, changed: true, task: mapTask(found[0]) };
   }
 
   async function clear(missionId) {
@@ -210,6 +236,7 @@ export function createQueryMissionGraphRepository({ query, now = () => new Date(
     get,
     tasks,
     progress,
+    transitionTask,
     reconstruct,
     digest: objectiveDigest,
     normalize: normalizeObjective
