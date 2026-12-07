@@ -91,7 +91,8 @@ export function createAdvanceLoop({
   async function advance({ limit = 1, signal = null, deadlineMs = null, runId = null } = {}) {
     const startedAt = Date.now();
     const take = boundedLimit(limit);
-    const stopped = () => aborted(signal) || expired(deadlineMs);
+    const stopCode = () => aborted(signal) ? "advance_aborted" : expired(deadlineMs) ? "deadline_exceeded" : null;
+    const stopped = () => stopCode() !== null;
     const degraded = [];
     const blocked = [];
     const escalations = [];
@@ -115,10 +116,10 @@ export function createAdvanceLoop({
     // ── 1. Mission engine: lease recovery, resumption, dependency-gated execution ─────────────
     let missionReport = null;
     if (stopped()) {
-      blocked.push("deadline_exceeded");
+      blocked.push(stopCode());
     } else {
       try {
-        missionReport = await missionAdvance({ limit: take });
+        missionReport = await missionAdvance({ limit: take, signal, deadlineMs, runId: runId ? clean(runId, 80) : null });
       } catch (error) {
         blocked.push("mission_recovery_failed");
         missionReport = {
@@ -132,6 +133,12 @@ export function createAdvanceLoop({
         const code = clean(missionReport.code || "mission_recovery_failed", 80);
         if (!blocked.includes(code)) blocked.push(code);
       }
+      if (missionReport?.interruptionEventDurable === false) {
+        blocked.push("mission_interruption_event_not_durable");
+      }
+      if (missionReport?.blocked === true || missionReport?.statePersisted === false) {
+        blocked.push("mission_state_not_durable");
+      }
     }
 
     // ── 2. Work orders: scan, act only on provably safe recovery, persist escalations ────────
@@ -139,9 +146,11 @@ export function createAdvanceLoop({
     if (!workOrders) {
       workOrderReport = { ready: false, code: "work_order_runtime_unavailable" };
       degraded.push("work_order_runtime_unavailable");
-    } else if (stopped()) {
-      workOrderReport = { ready: true, skipped: true, code: "deadline_exceeded", recoveries: [], escalations: [] };
-      degraded.push("work_order_scan_skipped_deadline");
+    } else if (stopped() || missionReport?.blocked === true || missionReport?.statePersisted === false) {
+      const reason = stopCode() || clean(missionReport?.code || "mission_state_not_durable", 80);
+      workOrderReport = { ready: true, skipped: true, code: reason, recoveries: [], escalations: [] };
+      blocked.push(reason);
+      degraded.push("work_order_scan_skipped_" + reason);
     } else {
       try {
         const scan = await workOrders.scan();
@@ -158,7 +167,9 @@ export function createAdvanceLoop({
           const crashed = [];
           for (const decision of actions) {
             if (stopped()) {
-              crashed.push({ workOrderId: decision.workOrderId, code: "deadline_exceeded" });
+              const reason = stopCode();
+              crashed.push({ workOrderId: decision.workOrderId, code: reason });
+              blocked.push(reason);
               break;
             }
             try {
@@ -204,9 +215,11 @@ export function createAdvanceLoop({
     let graphReport = null;
     if (!graph) {
       graphReport = { ready: false, code: "mission_graph_not_attached" };
-    } else if (stopped()) {
-      graphReport = { ready: true, skipped: true, code: "deadline_exceeded" };
-      degraded.push("mission_graph_skipped_deadline");
+    } else if (stopped() || missionReport?.blocked === true || missionReport?.statePersisted === false) {
+      const reason = stopCode() || clean(missionReport?.code || "mission_state_not_durable", 80);
+      graphReport = { ready: true, skipped: true, code: reason };
+      blocked.push(reason);
+      degraded.push("mission_graph_skipped_" + reason);
     } else {
       try {
         graphReport = await graph.advance({
@@ -225,6 +238,9 @@ export function createAdvanceLoop({
         log.error?.("ADVANCE_MISSION_GRAPH_FAILED", clean(error?.message || error, 160));
       }
     }
+
+    const finalStop = stopCode();
+    if (finalStop && !blocked.includes(finalStop)) blocked.push(finalStop);
 
     const status = blocked.length
       ? ADVANCE_STATUS.BLOCKED

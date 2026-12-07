@@ -26,11 +26,18 @@ concurrency:
 
 jobs:
   health:
+    # Do not run checks or open false alarms while recurring execution is owner-disabled.
+    if: vars.HABITAT_STAGING_SCHEDULER_ENABLED == 'true'
     name: Check scheduler freshness
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
+      # This workflow lives on the default branch so GitHub can deliver schedule and workflow_run
+      # events. Its executable health checker is part of staging/integration, not main; pin checkout
+      # explicitly so the workflow never tries to run a file that is absent from its own branch.
       - uses: actions/checkout@v4
+        with:
+          ref: staging/integration
 
       - uses: actions/setup-node@v4
         with:
