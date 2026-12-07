@@ -156,7 +156,7 @@ export function createMissionRuntime({
     state.running = true;
     state.status = "running";
     const limit = Math.max(1, Math.min(5, Number(maxTasksPerRun) || 2));
-    const missionRecovery = await engine.recover({ limit });
+    const missionRecovery = await engine.advance({ limit });
 
     // The same bounded mission tick also reconciles external work orders. Scanning is read-only;
     // only the supervisor's explicit "reassign" decision is applied, and its recover() method
