@@ -10,6 +10,8 @@ on:
       - main
       - rc/ax-full-stack
       - integration/ax-stack
+      - staging/integration
+      - "mission/**"
   workflow_dispatch:
 
 permissions:
@@ -23,7 +25,7 @@ jobs:
   ax-tests:
     name: AX status, authorization and command tests
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 25
     steps:
       - name: Check out repository
         uses: actions/checkout@v4
@@ -55,5 +57,32 @@ jobs:
             tests/command-authorization.test.mjs \
             tests/chat-command-auth-http.test.mjs
 
+      # Mission graph, scheduler integration and agent providers. These run the acceptance suites
+      # that prove dispatch, cancellation, idempotency, independent verification and scheduler
+      # progression against a local sqlite shim. No Cloudflare account, host or credential is used.
+      - name: Mission, scheduler and provider tests
+        run: |
+          node --test \
+            tests/ax-scheduler-missions.test.mjs \
+            tests/ax-agent-provider.test.mjs \
+            tests/mission-graph-acceptance.test.mjs \
+            tests/scheduler-mission-acceptance.test.mjs
+
+      - name: Security contract tests
+        run: |
+          node --test \
+            tests/sandbox-security-contract.test.mjs \
+            tests/staging-guard.test.mjs
+
+      - name: Acceptance suites
+        run: |
+          node scripts/mission-graph-acceptance.mjs
+          node scripts/mission-graph-lifecycle-acceptance.mjs
+          node scripts/scheduler-mission-acceptance.mjs
+          node scripts/agent-provider-acceptance.mjs
+          node scripts/migration-rollback-check.mjs
+
       - name: Run the full syntax gate used by production startup
         run: npm run check
+
+      # This workflow only verifies. It never merges, deploys, publishes or spends.

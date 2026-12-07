@@ -369,11 +369,91 @@ export function createMissionGraphRuntime({
     return { ok: true, resumed: results.length, results };
   }
 
+  /**
+   * Cancel a mission: stop every task that is still open, and mark the aggregate terminal.
+   *
+   * Ownership is respected. A command task carrying a live worker fence is refused, because only the
+   * worker/lease path may stop work that may already have a side effect. Cancelling an already-cancelled
+   * mission is a replay; cancelling a completed one is a skipped no-op. The aggregate has no `cancelled`
+   * status, so the terminal status is `failed` with a `mission.graph.cancelled` audit event naming the
+   * actor and reason.
+   */
+  async function cancel(missionId, { reason = "cancelled by owner", by = "owner" } = {}) {
+    const id = String(missionId || "").trim();
+    if (!id) return refusal("mission_id_required");
+    const graphState = await graph.get(id);
+    if (!graphState) return refusal("graph_not_admitted", { missionId: id });
+    const loaded = await missions.get(id);
+    if (!loaded) return refusal("mission_missing", { missionId: id });
+    const record = loaded.record;
+    if (["completed", "rejected"].includes(record.status)) {
+      return { ok: true, skipped: true, replay: true, missionId: id, status: record.status, reason: "mission_terminal" };
+    }
+
+    const open = (await graph.tasks(id)).filter(task => !TERMINAL_GRAPH_STATES.includes(task.state));
+    const cancellable = [];
+    const refused = [];
+    for (const task of open) {
+      if (task.commandTaskId) {
+        const loadedCommand = await commands.get(task.commandTaskId);
+        if (loadedCommand.ok) {
+          const status = normalizeState(loadedCommand.task.status);
+          if (status === "working" && loadedCommand.task.fence) {
+            refused.push({ taskKey: task.taskKey, code: "command_claim_required" });
+            continue;
+          }
+          if (["queued", "working", "needs_approval"].includes(status)) {
+            const stopped = await commands.cancel({ taskId: task.commandTaskId, by, reason });
+            if (stopped.ok === false && stopped.code !== "invalid_transition") {
+              refused.push({ taskKey: task.taskKey, code: stopped.code || "command_cancel_failed" });
+              continue;
+            }
+          }
+        }
+      }
+      cancellable.push(task);
+    }
+    if (refused.length) {
+      return refusal("cancel_refused", {
+        missionId: id,
+        refused,
+        message: "live work is owned by a worker claim; let it finish or stop it through the lease path before cancelling the mission"
+      });
+    }
+    if (cancellable.length === 0) {
+      return { ok: true, replay: true, missionId: id, status: record.status, cancelled: 0, reason: "no_open_tasks" };
+    }
+
+    let cancelled = 0;
+    for (const task of cancellable) {
+      const moved = await graph.transitionTask({
+        missionId: id, missionTaskId: task.missionTaskId, from: task.state, to: "cancelled"
+      });
+      if (moved.changed) {
+        cancelled += 1;
+        await event(id, "mission.task.cancelled", { taskKey: task.taskKey, by, reason: String(reason).slice(0, 200) });
+      }
+    }
+    const terminal = "failed";
+    let version = loaded.version;
+    if (record.status !== terminal) {
+      const saved = await missions.save({ ...record, status: terminal }, loaded.version);
+      if (!saved.ok) return refusal(saved.code || "mission_version_conflict", { missionId: id, persisted: cancelled });
+      version = saved.version;
+    }
+    await event(id, "mission.graph.cancelled", {
+      by, reason: String(reason).slice(0, 200), cancelled, version
+    });
+    return { ok: true, replay: false, missionId: id, status: terminal, cancelled, version };
+  }
+
   return Object.freeze({
     advance,
     resume,
+    cancel,
     deriveStatus,
     commandKeyFor,
-    states: TERMINAL_GRAPH_STATES
+    states: TERMINAL_GRAPH_STATES,
+    graphTaskStates: Object.freeze(["planned", "queued", "working", "awaiting_approval", "verified", "failed", "blocked", "cancelled"])
   });
 }
