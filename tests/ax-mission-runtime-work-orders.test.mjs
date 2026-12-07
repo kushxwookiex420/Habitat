@@ -42,7 +42,7 @@ test("mission runtime exposes the attached operations coordinator without creati
   assert.deepEqual(await runtime.operationsStatus(), { ok: true, workOrders: { total: 2 } });
   assert.deepEqual(await runtime.intakeOperations({ objective: "test" }, { by: "owner" }), { ok: true, missionId: "mission-1" });
   assert.deepEqual(await runtime.applyWorkOrderVerification({ orderId: "wo-1" }), { ok: true, missionStatus: "completed" });
-  assert.deepEqual(await runtime.scanWorkOrders(), { ok: true, findings: [] });
+  assert.deepEqual(await runtime.scanWorkOrders(), { ok: true, findings: [], decisions: [{ workOrderId: "wo-safe", action: "reassign" }, { workOrderId: "wo-ambiguous", action: "escalate" }] });
   assert.deepEqual(await runtime.recoverWorkOrder({ workOrderId: "wo-1" }), { ok: true, action: "reassign" });
   const tick = await runtime.tick();
   assert.equal(tick.ok, true);
