@@ -93,7 +93,7 @@ jobs:
           fi
           echo "gate passed"
 
-      - name: Prove live staging identity and fresh staging D1 binding
+      - name: Prove live staging identity and inspect staging D1 row
         env:
           HABITAT_BASE_URL: ${{ vars.HABITAT_BASE_URL }}
           EXPECTED_STAGING_COMMIT: ${{ vars.HABITAT_EXPECTED_STAGING_COMMIT }}
@@ -131,7 +131,7 @@ jobs:
             echo "::error::staging D1 identity or Cloudflare credentials invalid; refusing"
             exit 1
           fi
-          sqlq="SELECT (SELECT MAX(last_seen_at) FROM habitat_ax_heartbeat_state) AS heartbeat_at, (SELECT updated_at FROM habitat_ax_scheduler WHERE id = 'primary') AS scheduler_row_at"
+          sqlq="SELECT updated_at AS scheduler_row_at, revision FROM habitat_ax_scheduler WHERE id = 'primary' LIMIT 1"
           payload="$(jq -n --arg s "${sqlq}" '{sql:$s}')"
           out="$(curl -sS --max-time 60 -X POST "https://api.cloudflare.com/client/v4/accounts/${CF_ACCOUNT}/d1/database/${db}/query" \
             -H "Authorization: Bearer ${CF_TOKEN}" -H "Content-Type: application/json" --data "${payload}")"
@@ -140,13 +140,11 @@ jobs:
             exit 1
           fi
           row="$(printf '%s' "${out}" | jq -c '.result[0].results[0] // {}')"
-          fresh="$(node -e 'const r=JSON.parse(process.argv[1]); const now=Date.now(); const ts=[r.heartbeat_at,r.scheduler_row_at].map(v=>Date.parse(v)).filter(Number.isFinite); process.stdout.write(ts.some(t=>t<=now && now-t<=900000) ? "true" : "false")' "${row}")"
-          if [ "${fresh}" != "true" ]; then
-            echo "::error::no staging heartbeat or scheduler row is fresh within 15 minutes; refusing before tick"
-            printf '%s\n' "${row}" | jq .
+          printf '%s\n' "\${row}" | jq -e '.revision != null and .scheduler_row_at != null' > /dev/null || {
+            echo "::error::the non-production D1 scheduler row is missing; refusing before tick"
             exit 1
-          fi
-          echo "Fresh staging D1 evidence: ${row}"
+          }
+          echo "Pre-tick staging D1 row: \${row}"
           echo "BEFORE_ROW=${row}" >> "$GITHUB_ENV"
           {
             echo "## Live staging identity and D1 binding"
@@ -245,29 +243,41 @@ jobs:
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
 
-      - name: Confirm the tick wrote a durable record
+      - name: Confirm the tick advanced the staging D1 scheduler row
         if: env.SKIP_TICK != '1'
         env:
-          CF_ACCOUNT: ${{ vars.CLOUDFLARE_ACCOUNT_ID }}
-          CF_TOKEN: ${{ secrets.HABITAT_D1_API_TOKEN }}
-          STAGING_DB: ${{ vars.HABITAT_STAGING_D1_DATABASE_ID }}
-          BEFORE_ROW: ${{ env.BEFORE_ROW }}
+          CF_ACCOUNT: \${{ vars.CLOUDFLARE_ACCOUNT_ID }}
+          CF_TOKEN: \${{ secrets.HABITAT_D1_API_TOKEN }}
+          STAGING_DB: \${{ vars.HABITAT_STAGING_D1_DATABASE_ID }}
+          BEFORE_ROW: \${{ env.BEFORE_ROW }}
         run: |
           set -euo pipefail
-          db="$(printf '%s' "${STAGING_DB}" | tr -d '[:space:]')"
-          sqlq="SELECT updated_at AS scheduler_row_at, lease_expires_at AS lease_until, revision FROM habitat_ax_scheduler WHERE id = 'primary'"
-          payload="$(jq -n --arg s "${sqlq}" '{sql:$s}')"
-          out="$(curl -sS --max-time 60 -X POST "https://api.cloudflare.com/client/v4/accounts/${CF_ACCOUNT}/d1/database/${db}/query" \
-            -H "Authorization: Bearer ${CF_TOKEN}" -H "Content-Type: application/json" --data "${payload}")"
-          row="$(printf '%s' "${out}" | jq -c '.result[0].results[0] // {}')"
-          echo "before: ${BEFORE_ROW}"
-          echo "after:  ${row}"
+          db="$(printf '%s' "\${STAGING_DB}" | tr -d '[:space:]')"
+          sqlq="SELECT updated_at AS scheduler_row_at, revision FROM habitat_ax_scheduler WHERE id = 'primary' LIMIT 1"
+          payload="$(jq -n --arg s "\${sqlq}" '{sql:$s}')"
+          out="$(curl -sS --max-time 60 -X POST "https://api.cloudflare.com/client/v4/accounts/\${CF_ACCOUNT}/d1/database/\${db}/query" -H "Authorization: Bearer \${CF_TOKEN}" -H "Content-Type: application/json" --data "\${payload}")"
+          if [ "$(printf '%s' "\${out}" | jq -r '.success // false')" != "true" ]; then
+            echo "::error::post-tick staging D1 read failed"
+            exit 1
+          fi
+          row="$(printf '%s' "\${out}" | jq -c '.result[0].results[0] // {}')"
+          advanced="$(node -e 'const before=JSON.parse(process.argv[1]); const after=JSON.parse(process.argv[2]); const t=Date.parse(after.scheduler_row_at || ""); const now=Date.now(); process.stdout.write(Number.isFinite(Number(after.revision)) && Number(after.revision)>Number(before.revision) && Number.isFinite(t) && t<=now && now-t<=900000 ? "true" : "false")' "\${BEFORE_ROW}" "\${row}")"
+          if [ "\${advanced}" != "true" ]; then
+            echo "::error::the live tick did not advance the staging D1 scheduler revision with a fresh timestamp"
+            echo "before: \${BEFORE_ROW}"
+            echo "after:  \${row}"
+            exit 1
+          fi
+          echo "before: \${BEFORE_ROW}"
+          echo "after:  \${row}"
           {
             echo "## Durable scheduler record in staging D1"
             echo ""
-            echo "before: \`${BEFORE_ROW}\`"
+            echo "Before: \${BEFORE_ROW}"
             echo ""
-            echo "after: \`$(printf '%s' "${row}" | jq -c .)\`"
+            echo "After: \${row}"
+            echo ""
+            echo "Verified: revision advanced and updated_at is fresh within 15 minutes."
           } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Read the mission result and its independent verification
