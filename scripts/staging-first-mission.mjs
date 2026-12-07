@@ -60,8 +60,8 @@ export function resolveOrigin(raw) {
 export function validateStagingIdentity(status, expectedCommit = null, { requireExpectedCommit = false } = {}) {
   const env = status?.components?.environment || null;
   if (!status || typeof status !== "object") return { ok: false, code: "system_status_unavailable" };
-  if (env?.name !== "staging" || env?.marked !== true || env?.databaseGuardActive !== true) {
-    return { ok: false, code: "staging_identity_not_confirmed", evidence: { name: env?.name ?? null, marked: env?.marked ?? null, databaseGuardActive: env?.databaseGuardActive ?? null } };
+  if (env?.name !== "staging" || env?.marked !== true || env?.databaseGuardActive !== true || env?.productionDatabaseRefused !== false) {
+    return { ok: false, code: "staging_identity_not_confirmed", evidence: { name: env?.name ?? null, marked: env?.marked ?? null, databaseGuardActive: env?.databaseGuardActive ?? null, productionDatabaseRefused: env?.productionDatabaseRefused ?? null } };
   }
   const commit = typeof status.commit === "string" ? status.commit.trim() : "";
   if (!commit) return { ok: false, code: "deployed_commit_missing" };
