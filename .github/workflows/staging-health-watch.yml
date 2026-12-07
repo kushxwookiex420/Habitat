@@ -1,0 +1,173 @@
+# Staging health watch — manual only, read-only, transition-only.
+#
+# Hard-pinned to the staging origin. There is no URL input, production target, credential,
+# POST request, schedule, or automatic trigger. An owner must manually dispatch on staging/integration.
+# The watcher records only booleans and state words; response bodies are never published.
+name: staging-health-watch
+
+on:
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "Report transitions in the job summary without opening an issue"
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+  issues: write
+
+concurrency:
+  group: staging-health-watch
+  cancel-in-progress: false
+
+jobs:
+  watch:
+    if: github.ref == 'refs/heads/staging/integration' && github.actor == github.repository_owner
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Read staging only (read-only, redacted)
+        id: read
+        env:
+          BASE_URL: https://habitat-staging-e3ie.onrender.com
+        run: |
+          set -uo pipefail
+          base="${BASE_URL%/}"
+          [[ "$base" == "https://habitat-staging-e3ie.onrender.com" ]] || {
+            echo "::error::health watch target is not the pinned staging origin"
+            exit 2
+          }
+
+          health_code=$(curl -sS -o /tmp/health.json -w '%{http_code}' --connect-timeout 10 --max-time 25 --max-filesize 1048576 "$base/health" 2>/dev/null || true)
+          status_code=$(curl -sS -o /tmp/status.json -w '%{http_code}' --connect-timeout 10 --max-time 25 --max-filesize 1048576 "$base/system/status" 2>/dev/null || true)
+          [[ "$health_code" =~ ^[0-9]{3}$ ]] || health_code=000
+          [[ "$status_code" =~ ^[0-9]{3}$ ]] || status_code=000
+          health_num=$((10#$health_code))
+          status_num=$((10#$status_code))
+          echo "health_http=$health_code" >> "$GITHUB_OUTPUT"
+          echo "status_http=$status_code" >> "$GITHUB_OUTPUT"
+
+          health_json=false
+          status_json=false
+          if jq -e 'type == "object"' /tmp/health.json >/dev/null 2>&1; then
+            health_json=true
+            cp /tmp/health.json /tmp/health.safe.json
+          else
+            printf '{}' > /tmp/health.safe.json
+          fi
+          if jq -e 'type == "object"' /tmp/status.json >/dev/null 2>&1; then
+            status_json=true
+            cp /tmp/status.json /tmp/status.safe.json
+          else
+            printf '{}' > /tmp/status.safe.json
+          fi
+
+          jq -n \
+            --argjson healthHttp "$health_num" \
+            --argjson statusHttp "$status_num" \
+            --argjson healthJson "$health_json" \
+            --argjson statusJson "$status_json" \
+            --slurpfile health /tmp/health.safe.json \
+            --slurpfile status /tmp/status.safe.json \
+            'def safe(f): (try f catch null);
+             {
+               at: (now | todate),
+               healthHttp: $healthHttp,
+               statusHttp: $statusHttp,
+               appUp: ($healthHttp == 200 and $healthJson),
+               statusUnavailable: ($statusHttp != 200 or ($statusHttp == 200 and ($statusJson|not))),
+               storageState: safe($status[0].components.storage.state),
+               deviceState: safe($status[0].components.device.state),
+               paired: safe($status[0].components.device.paired),
+               schedulerState: safe($status[0].components.scheduler.state),
+               schedulerLastStatus: safe($status[0].components.scheduler.lastStatus),
+               recoveryState: safe($status[0].components.recovery.state),
+               recoveryLastResult: safe($status[0].components.recovery.lastResult),
+               executorEnabled: safe($status[0].components.workers.execution.configured)
+             }' > /tmp/now.json
+
+      - name: Classify conditions
+        id: classify
+        run: |
+          set -uo pipefail
+          conditions=$(jq -c '
+            {
+              app_down: (.appUp == false),
+              status_unavailable: (.statusUnavailable == true),
+              d1_unavailable: (.storageState != null and .storageState != "ready"),
+              device_offline: (.paired != null and .paired > 0 and .deviceState == "paired_offline"),
+              scheduler_failing: (.schedulerState as $s | (["failing", "failed", "degraded", "stale", "unavailable"] | index($s) != null)),
+              recovery_degraded: (.recoveryState as $s | (["degraded", "failed", "stale", "unavailable"] | index($s) != null)),
+              executor_unexpectedly_enabled: (.executorEnabled == true)
+            }' /tmp/now.json)
+          echo "conditions=$conditions" >> "$GITHUB_OUTPUT"
+
+      - name: Restore the previous snapshot
+        uses: actions/cache@v4
+        with:
+          path: /tmp/watch-prev
+          key: staging-health-watch-${{ github.run_number }}-${{ github.run_attempt }}
+          restore-keys: |
+            staging-health-watch-
+
+      - name: Decide whether this is a transition
+        id: decide
+        env:
+          CONDITIONS: ${{ steps.classify.outputs.conditions }}
+        run: |
+          set -uo pipefail
+          mkdir -p /tmp/watch-prev
+          now=$(jq -c --argjson c "${CONDITIONS:-{}}" '.conditions = $c' /tmp/now.json 2>/dev/null || echo '{}')
+          prev_file=/tmp/watch-prev/state.json
+          if [ ! -s "$prev_file" ]; then
+            echo "no previous snapshot: recording a baseline, no alert"
+            echo "transition=false" >> "$GITHUB_OUTPUT"
+            echo "summary=Baseline recorded. No alert on a first observation." >> "$GITHUB_OUTPUT"
+          else
+            changed=$(jq -c --slurpfile prev "$prev_file" '
+              (.conditions // {}) as $a | ($prev[0].conditions // {}) as $b
+              | [ ($a | keys[]) as $k | select(($a[$k] // false) != ($b[$k] // false)) | { ($k): ($a[$k] // false) } ] | add // {}' <<<"$now")
+            count=$(jq 'length' <<<"${changed:-{}}")
+            echo "changed=${changed:-{}}" >> "$GITHUB_OUTPUT"
+            if [ "${count:-0}" -gt 0 ]; then
+              echo "transition=true" >> "$GITHUB_OUTPUT"
+            else
+              echo "transition=false" >> "$GITHUB_OUTPUT"
+              echo "summary=No condition changed." >> "$GITHUB_OUTPUT"
+            fi
+          fi
+          echo "$now" > "$prev_file"
+
+      - name: Report redacted observation
+        if: always()
+        run: |
+          {
+            echo "## Staging health watch"
+            echo ""
+            echo "- origin: staging (pinned)"
+            echo "- observed at: $(jq -r '.at // "unknown"' /tmp/now.json 2>/dev/null || echo unknown)"
+            echo "- /health: ${{ steps.read.outputs.health_http }} · /system/status: ${{ steps.read.outputs.status_http }}"
+            echo "- conditions: \`${{ steps.classify.outputs.conditions }}\`"
+            echo "- transition: ${{ steps.decide.outputs.transition }}"
+            [ -n "${{ steps.decide.outputs.changed }}" ] && echo "- changed: \`${{ steps.decide.outputs.changed }}\`"
+            echo ""
+            echo "Only booleans and state words are shown; no response body, token or database id is kept."
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Open or update one issue for a risen condition
+        if: ${{ steps.decide.outputs.transition == 'true' && inputs.dry_run == false }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CHANGED: ${{ steps.decide.outputs.changed }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -uo pipefail
+          title="staging health watch: condition changed"
+          existing=$(gh issue list --repo "$REPO" --state open --search 'in:title "staging health watch"' --json number --jq '.[0].number // empty')
+          body=$(printf 'A staging health condition changed at %s.\n\n```json\n%s\n```\n\nRead-only observation; the watcher never enables the executor, autonomy gate or device bridge.\n' "$(jq -r '.at // "unknown"' /tmp/now.json)" "$CHANGED")
+          if [ -n "$existing" ]; then
+            gh issue comment "$existing" --repo "$REPO" --body "$body"
+          else
+            gh issue create --repo "$REPO" --title "$title" --body "$body"
+          fi
