@@ -113,7 +113,7 @@ test("two tasks cannot claim the same workspace branch", () => {
 test("replaying the same active task adopts its assignment without a capacity or workspace conflict", () => {
   const w = build();
   const intent = {
-    taskId: "mission/msn-1/t1",
+    taskId: "msn_000000000000000000000001.t1",
     agentId: "coder.freebuff",
     requires: ["coding"],
     workspaceKey: "mission/msn-1/t1"
