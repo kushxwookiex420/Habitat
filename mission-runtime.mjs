@@ -154,7 +154,8 @@ export async function createMissionService({
 
   const thisWorkOrderReadiness = () => ({
     ready: Boolean(operations && workOrderSupervisor),
-    durableStore: true,
+    queryBacked: true,
+      durability: "depends_on_query_backend",
     migration: workOrderSchema.migration,
     missing: [...(workOrderSchema.missing || [])],
     error: workOrderSchema.error || null,
@@ -172,7 +173,8 @@ export async function createMissionService({
     operations,
     workOrderReadiness: () => ({
       ready: Boolean(operations && workOrderSupervisor),
-      durableStore: true,
+      queryBacked: true,
+      durability: "depends_on_query_backend",
       migration: workOrderSchema.migration,
       missing: [...(workOrderSchema.missing || [])],
       error: workOrderSchema.error || null,
