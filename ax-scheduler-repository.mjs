@@ -70,7 +70,8 @@ export function createMemorySchedulerRepository({ state = null } = {}) {
       return { ok: true };
     },
     async fail({ tickId, error, nowIso }) {
-      if (current.lease && current.lease.tickId === tickId) current.lease = null;
+      if (!current.lease || current.lease.tickId !== tickId) return { ok: false, code: "lease_lost" };
+      current.lease = null;
       current.lastStatus = "failed";
       current.lastDetail = String(error || "tick failed").slice(0, 500);
       current.failures += 1;
@@ -190,14 +191,12 @@ export function createSqliteSchedulerRepository({ filename = null } = {}) {
     async fail({ tickId, error, nowIso }) {
       return transact(() => {
         const row = readSync();
-        if (!row) return { ok: false };
-        const state = { ...emptyState(), ...row.state };
-        if (state.lease && state.lease.tickId === tickId) state.lease = null;
+        if (!row || !row.state.lease || row.state.lease.tickId !== tickId) return { ok: false, code: "lease_lost" };
+        const state = { ...emptyState(), ...row.state, lease: null };
         state.lastStatus = "failed";
         state.lastDetail = String(error || "tick failed").slice(0, 500);
         state.failures = Number(state.failures || 0) + 1;
-        writeSync(state, row.revision, null, nowIso);
-        return { ok: true };
+        return writeSync(state, row.revision, null, nowIso) ? { ok: true } : { ok: false, code: "lease_lost" };
       });
     },
     async status() {
@@ -303,17 +302,16 @@ export function createD1SchedulerRepository({ accountId, databaseId, apiToken, f
     async fail({ tickId, error, nowIso }) {
       await this.initialize();
       const row = await readRow();
-      if (!row) return { ok: false };
-      const state = { ...emptyState(), ...row.state };
-      if (state.lease && state.lease.tickId === tickId) state.lease = null;
+      if (!row || !row.state.lease || row.state.lease.tickId !== tickId) return { ok: false, code: "lease_lost" };
+      const state = { ...emptyState(), ...row.state, lease: null };
       state.lastStatus = "failed";
       state.lastDetail = String(error || "tick failed").slice(0, 500);
       state.failures = Number(state.failures || 0) + 1;
-      await query(
-        "UPDATE habitat_ax_scheduler SET record_json = ?, revision = revision + 1, lease_expires_at = NULL, updated_at = ? WHERE id = 'primary' AND revision = ?",
-        [JSON.stringify(state), nowIso, row.revision]
+      const result = await query(
+        "UPDATE habitat_ax_scheduler SET record_json = ?, revision = revision + 1, lease_expires_at = NULL, updated_at = ? WHERE id = 'primary' AND revision = ? AND lease_expires_at = ? RETURNING revision",
+        [JSON.stringify(state), nowIso, row.revision, row.state.lease.expiresAt]
       );
-      return { ok: true };
+      return (result[0]?.results || []).length === 1 ? { ok: true } : { ok: false, code: "lease_lost" };
     },
     async status() {
       await this.initialize();

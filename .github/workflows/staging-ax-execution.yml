@@ -7,11 +7,9 @@ name: Staging Ax execution acceptance (manual)
 #
 # No new engine, no runtime enable, no spend, no production target.
 on:
-  push:
-    branches:
-      - staging/integration
-    paths:
-      - ".github/ax-run.request"
+  # Manual dispatch only. This used to trigger on a push to .github/ax-run.request, so an ordinary
+  # commit could start an executed Ax run against the live service without a human decision. Running
+  # an objective is an execution path; only the repository owner may dispatch it.
   workflow_dispatch:
 
 permissions:
@@ -24,6 +22,7 @@ concurrency:
 jobs:
   run:
     name: Ax execution acceptance
+    if: github.actor == github.repository_owner
     runs-on: ubuntu-latest
     timeout-minutes: 8
     steps:
