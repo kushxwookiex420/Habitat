@@ -203,7 +203,6 @@ export function createWorkforce({ log = console, now = () => new Date().toISOStr
     if (!agent) return { ok: false, code: "unknown_agent" };
     if (agent.availability.accepting !== true) return { ok: false, code: "agent_not_accepting" };
     if (["unavailable", "degraded"].includes(agent.health.status)) return { ok: false, code: "agent_unavailable", health: agent.health };
-    if (activeFor(agent.id).length >= agent.availability.maxConcurrent) return { ok: false, code: "agent_at_capacity" };
 
     const requestedRequires = list(requires);
     const needed = requestedRequires.length ? requestedRequires : agent.capabilities;
@@ -214,6 +213,25 @@ export function createWorkforce({ log = console, now = () => new Date().toISOStr
 
     const key = text(workspaceKey, 200) || null;
     const requested = list(scopes);
+    // A task can be retried after a crash between the durable workforce assignment write and the
+    // mission-record CAS. Adopt the exact active assignment instead of conflicting with itself or
+    // creating a second assignment. A changed agent/workspace/scope is a different intent and fails closed.
+    const existing = [...assignments.values()].find(current => current.state === "active" && current.taskId === task.id);
+    if (existing) {
+      const sameSet = (left, right) => {
+        const a = list(left).map(value => text(value, 120)).sort();
+        const b = list(right).map(value => text(value, 120)).sort();
+        return a.length === b.length && a.every((value, index) => value === b[index]);
+      };
+      const sameIntent = existing.agentId === agent.id &&
+        existing.workspaceKey === key &&
+        sameSet(existing.requires, requestedRequires) &&
+        sameSet(existing.scopes, requested);
+      if (!sameIntent) return { ok: false, code: "assignment_intent_conflict", existingAssignmentId: existing.id };
+      return { ok: true, assignmentId: existing.id, assignment: existing, replay: true };
+    }
+
+    if (activeFor(agent.id).length >= agent.availability.maxConcurrent) return { ok: false, code: "agent_at_capacity" };
     for (const current of assignments.values()) {
       if (current.state !== "active") continue;
       if (key && current.workspaceKey && current.workspaceKey === key) {

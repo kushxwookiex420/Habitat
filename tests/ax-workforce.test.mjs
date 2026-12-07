@@ -110,6 +110,28 @@ test("two tasks cannot claim the same workspace branch", () => {
   assert.equal(w.assign({ taskId: "task-3", agentId: "coder.nexus", workspaceKey: "agent/task-3" }).ok, true, "separate branches run in parallel");
 });
 
+test("replaying the same active task adopts its assignment without a capacity or workspace conflict", () => {
+  const w = build();
+  const intent = {
+    taskId: "msn_000000000000000000000001.t1",
+    agentId: "coder.freebuff",
+    requires: ["coding"],
+    workspaceKey: "mission/msn-1/t1"
+  };
+  const first = w.assign(intent);
+  assert.equal(first.ok, true);
+  const replay = w.assign(intent);
+  assert.equal(replay.ok, true);
+  assert.equal(replay.replay, true);
+  assert.equal(replay.assignmentId, first.assignmentId);
+  assert.equal(w.assignments().filter(item => item.state === "active").length, 1);
+
+  const changed = w.assign({ ...intent, agentId: "coder.nexus" });
+  assert.equal(changed.ok, false);
+  assert.equal(changed.code, "assignment_intent_conflict");
+  assert.equal(w.assignments().filter(item => item.state === "active").length, 1);
+});
+
 test("overlapping file scopes are a conflict, separate ones are not", () => {
   const w = build();
   // No workspace key: the work shares one tree, so the file scopes are what must not overlap.

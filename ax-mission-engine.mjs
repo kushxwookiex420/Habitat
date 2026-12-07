@@ -416,7 +416,9 @@ export function createMissionEngine({
     let assignmentId = task.assignmentId;
     let agent = task.agentId ? workforce.agent(task.agentId) : null;
     if (!assignmentId) {
-      agent = agentFor(task.requires);
+      // Reuse the task's previously selected agent when recovering a partial assignment write.
+      // The workforce assignment API will adopt the same active task assignment idempotently.
+      agent = agent || agentFor(task.requires);
       if (!agent) {
         task.status = "blocked";
         task.error = "no_eligible_agent";
@@ -746,7 +748,7 @@ export function createMissionEngine({
       "no_eligible_agent", "agent_unavailable", "executor_unavailable",
       "lease_held", "lease_expired", "lease_abandoned", "lease_registry_unavailable",
       "worker_at_capacity", "worker_stalled", "worker_draining", "worker_not_accepting",
-      "workforce_storage_unavailable", "execution_in_flight"
+      "workforce_storage_unavailable", "execution_in_flight", "workspace_conflict"
     ];
     for (const task of mission.tasks) {
       if (task.status === "blocked" && retryable.includes(task.error)) {

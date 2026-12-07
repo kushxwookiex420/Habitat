@@ -192,6 +192,40 @@ test("a mission assigned before a restart recovers without a duplicate assignmen
   db.close();
 });
 
+test("mission execution adopts an active workforce assignment after a partial mission-record write", async () => {
+  const { engine, missionStore, workforce, db } = await setup();
+  const intake = await engine.intake(spec());
+  const taskKey = intake.missionId + ".t1";
+  const workspaceKey = "mission/" + intake.missionId + "/t1";
+  const assigned = await workforce.assign({
+    taskId: taskKey,
+    agentId: "coder.one",
+    requires: ["coding", "tests"],
+    workspaceKey
+  });
+  assert.equal(assigned.ok, true);
+
+  // Simulate the observed production state: the workforce reservation persisted, but the mission CAS
+  // did not persist its assignment ID and recorded a retryable workspace conflict.
+  const partial = (await missionStore.get(intake.missionId)).record;
+  partial.tasks[0].status = "blocked";
+  partial.tasks[0].error = "workspace_conflict";
+  partial.tasks[0].agentId = "coder.one";
+  partial.tasks[0].assignmentId = null;
+  partial.status = "blocked";
+  await missionStore.save(partial, partial.version);
+
+  const recoveryEngine = createMissionEngine({ store: missionStore, workforce, executors: EXECUTORS, verifierAgentId: "verifier.one", now, log: quiet, maxTasksPerRun: 3 });
+  const recovered = await recoveryEngine.execute(intake.missionId);
+  assert.equal(recovered.status, "completed");
+  const recoveredRecord = (await missionStore.get(intake.missionId)).record;
+  assert.equal(recoveredRecord.tasks[0].assignmentId, assigned.assignmentId);
+  const sameTaskAssignments = (await workforce.assignments()).filter(item => item.taskId === taskKey);
+  assert.equal(sameTaskAssignments.length, 1);
+  assert.equal(sameTaskAssignments[0].id, assigned.assignmentId);
+  db.close();
+});
+
 test("recover() finds running missions and finishes them", async () => {
   const { engine, missionStore, workforce, db } = await setup();
   const intake = await engine.intake(spec());
