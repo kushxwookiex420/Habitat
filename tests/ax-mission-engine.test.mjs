@@ -493,3 +493,43 @@ test("advance stops between tasks after an in-flight task finishes verification"
   assert.ok(events.some(event => event.type === "mission.interrupted" && event.runId === "stop-between-tasks"));
   db.close();
 });
+
+test("interruption reports when its durable event append fails", async () => {
+  const { engine, missionStore, workforce, db } = await setup();
+  const intake = await engine.intake(spec({
+    acceptanceCriteria: ["First task is verified.", "Second task is verified."],
+    tasks: [
+      { id: "t1", title: "First task", requires: ["coding", "tests"], criteria: [0] },
+      { id: "t2", title: "Second task", requires: ["coding", "tests"], dependsOn: ["t1"], criteria: [1] }
+    ]
+  }));
+  const controller = new AbortController();
+  const failingStore = {
+    ...missionStore,
+    async appendEvent(missionId, type, payload) {
+      if (type === "mission.interrupted") throw new Error("simulated event-store outage");
+      return missionStore.appendEvent(missionId, type, payload);
+    }
+  };
+  const executors = {
+    ...EXECUTORS,
+    "coder-adapter": async ({ task }) => {
+      if (task.id === "t1") controller.abort();
+      return EXECUTORS["coder-adapter"]({ task });
+    }
+  };
+  const engine2 = createMissionEngine({
+    store: failingStore, workforce, executors, verifierAgentId: "verifier.one",
+    now, log: quiet, maxTasksPerRun: 3
+  });
+  const result = await engine2.advance({ limit: 1, signal: controller.signal, runId: "event-store-outage" });
+  assert.equal(result.ok, false);
+  assert.equal(result.interrupted, true);
+  assert.equal(result.code, "advance_aborted");
+  assert.equal(result.interruptionEventDurable, false);
+  assert.equal(result.results[0].interruptionEventDurable, false);
+  assert.equal(result.results[0].interruptionEventCode, "mission_event_append_failed");
+  const events = await missionStore.events(intake.missionId);
+  assert.equal(events.some(event => event.type === "mission.interrupted"), false);
+  db.close();
+});
