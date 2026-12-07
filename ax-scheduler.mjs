@@ -257,6 +257,17 @@ export function createSchedulerService({
     try {
       if (recovery) {
         recoveryResult = await recovery.scanAndRecord();
+        if (recoveryResult?.ok === false) {
+          findings.push({
+            kind: "recovery.unavailable",
+            severity: "warning",
+            subject: "recovery",
+            title: "Recovery scan did not complete",
+            detail: String(recoveryResult.code || recoveryResult.reason || "unknown"),
+            recommendation: "Inspect recovery storage and evidence before allowing further autonomous work.",
+            safeAction: null
+          });
+        }
         const incidents = Array.isArray(recoveryResult?.recorded) ? recoveryResult.recorded : [];
         for (const incident of incidents.slice(0, SCHEDULER_LIMITS.maxFindings)) {
           findings.push({
@@ -314,6 +325,17 @@ export function createSchedulerService({
         } catch (error) {
           log.error?.("AX_SCHEDULER_MISSION_FAILED", clean(error?.message, 160));
           missionResult = { ok: false, code: "mission_failed" };
+        }
+        if (missionResult?.ok === false) {
+          findings.push({
+            kind: "mission.unavailable",
+            severity: "warning",
+            subject: "missions",
+            title: "Mission advancement did not run",
+            detail: String(missionResult.code || missionResult.reason || "unknown"),
+            recommendation: "Inspect the mission runtime and durable work-order state; no success is assumed.",
+            safeAction: null
+          });
         }
       }
       let autonomyResult = null;
@@ -383,12 +405,34 @@ export function createSchedulerService({
             log.error?.("AX_SCHEDULER_WORKFORCE_RUN_FAILED", clean(error?.message, 160));
             workforceRun = { ok: false, code: "runner_failed" };
           }
+          if (workforceRun?.ok === false) {
+            findings.push({
+              kind: "workforce.execution_failed",
+              severity: "warning",
+              subject: "workforce",
+              title: "Workforce execution did not complete",
+              detail: String(workforceRun.code || workforceRun.reason || "unknown"),
+              recommendation: "Inspect the assigned task and executor evidence before retrying.",
+              safeAction: null
+            });
+          }
+        }
+        if (workforceTasks.some(item => Boolean(item.code))) {
+          findings.push({
+            kind: "workforce.intake_failed",
+            severity: "warning",
+            subject: "workforce",
+            title: "One or more workforce assignments were not created",
+            detail: workforceTasks.filter(item => item.code).map(item => item.code).slice(0, 5).join(", "),
+            recommendation: "Inspect the rejected intake evidence; do not retry an ambiguous assignment blindly.",
+            safeAction: null
+          });
         }
       }
       const high = findings.filter(item => ["high", "critical"].includes(item.severity));
       const ownerAttention = findings.filter(item =>
         ["high", "critical"].includes(item.severity) ||
-        ["autonomy.unavailable", "mission.unavailable", "workforce.execution_failed"].includes(item.kind)
+        ["autonomy.unavailable", "mission.unavailable", "workforce.execution_failed", "workforce.intake_failed", "recovery.unavailable"].includes(item.kind)
       );
       const deadLetters = findings.filter(item => !item.safeAction);
       let notification = null;
