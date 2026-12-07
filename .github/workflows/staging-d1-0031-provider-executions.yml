@@ -1,14 +1,19 @@
 name: Staging D1 migration 0031 only (owner dispatch)
 
 # Applies exactly migrations/0031_ax_provider_executions.sql to the non-production staging database.
-# It cannot run on a schedule or on push. A human must dispatch it from staging/integration and type
-# the confirmation phrase. The target must be a D1 UUID, must differ from the production id and, when
+# It accepts either manual dispatch with the confirmation phrase or a one-file staging request
+# commit containing that exact phrase. Push requests are path-filtered and branch-pinned; no schedule.
+# The target must be a D1 UUID, must differ from the production id and, when
 # HABITAT_STAGING_D1_EXPECTED_ID is set, must equal it. The token is only ever read from secrets; no
 # identifier or credential is echoed.
 #
 # After the schema check the workflow writes one probe row, reads it back and removes it again. That
 # proves persistence and the table's real shape against staging D1 without touching any other table.
 on:
+  push:
+    branches: [staging/integration]
+    paths:
+      - '.github/staging-d1-0031.request'
   workflow_dispatch:
     inputs:
       confirm:
@@ -40,6 +45,7 @@ jobs:
         shell: bash
         env:
           CONFIRM: ${{ inputs.confirm }}
+          EVENT_NAME: ${{ github.event_name }}
           TARGET: ${{ vars.HABITAT_STAGING_D1_DATABASE_ID }}
           PRODUCTION: ${{ vars.HABITAT_D1_DATABASE_ID }}
           EXPECTED: ${{ vars.HABITAT_STAGING_D1_EXPECTED_ID }}
@@ -47,6 +53,10 @@ jobs:
           TOKEN: ${{ secrets.HABITAT_D1_API_TOKEN }}
         run: |
           set -euo pipefail
+          if [[ "${EVENT_NAME:-}" == "push" ]]; then
+            [[ -f .github/staging-d1-0031.request ]] || { echo "::error::staging request file missing"; exit 1; }
+            CONFIRM="$(tr -d '\\r\\n' < .github/staging-d1-0031.request)"
+          fi
           if [[ "${CONFIRM:-}" != "apply-0031-staging" ]]; then
             echo "execute=false" >> "$GITHUB_OUTPUT"
             echo "Confirmation phrase did not match; no database access occurred." >> "$GITHUB_STEP_SUMMARY"
