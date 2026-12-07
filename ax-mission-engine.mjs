@@ -205,9 +205,20 @@ export function createMissionEngine({
 
   const events = [];
   async function emit(missionId, type, payload = {}) {
-    events.push({ missionId, type, at: now(), ...payload });
-    if (typeof store.appendEvent === "function") {
-      try { await store.appendEvent(missionId, type, payload); } catch (error) { log.error?.("MISSION_EVENT_FAILED", String(error?.message || error)); }
+    const event = { missionId, type, at: now(), ...payload };
+    events.push(event);
+    if (typeof store.appendEvent !== "function") {
+      return { ok: false, durable: false, code: "mission_event_store_unavailable" };
+    }
+    try {
+      const result = await store.appendEvent(missionId, type, payload);
+      if (result?.ok === false) {
+        return { ok: false, durable: false, code: clean(result.code, 80) || "mission_event_append_failed" };
+      }
+      return { ok: true, durable: true, code: null };
+    } catch (error) {
+      log.error?.("MISSION_EVENT_FAILED", String(error?.message || error));
+      return { ok: false, durable: false, code: "mission_event_append_failed" };
     }
   }
 
@@ -759,11 +770,13 @@ export function createMissionEngine({
     if (afterReconcileStop) {
       mission.status = deriveStatus(mission);
       await persist(mission);
-      await emit(mission.id, "mission.interrupted", { code: afterReconcileStop, runId: contextRunId, processed: 0 });
+      const interruptionEvent = await emit(mission.id, "mission.interrupted", { code: afterReconcileStop, runId: contextRunId, processed: 0 });
       return {
         ok: false,
         interrupted: true,
         code: afterReconcileStop,
+        interruptionEventDurable: interruptionEvent.durable,
+        interruptionEventCode: interruptionEvent.code,
         missionId: mission.id,
         runId: contextRunId,
         status: mission.status,
@@ -827,7 +840,9 @@ export function createMissionEngine({
     if (mission.status === "approval_required") await emit(mission.id, "mission.approval_required", { approvals: mission.approvals.length });
     if (mission.status === "completed") await emit(mission.id, "mission.completed", { tasks: mission.tasks.length });
     if (mission.status === "blocked") await emit(mission.id, "mission.blocked", { code: mission.tasks.find(task => task.status === "blocked")?.error || null });
-    if (interrupted) await emit(mission.id, "mission.interrupted", { code: interrupted, runId: contextRunId, processed });
+    const interruptionEvent = interrupted
+      ? await emit(mission.id, "mission.interrupted", { code: interrupted, runId: contextRunId, processed })
+      : null;
     await persist(mission);
     return {
       ok: !interrupted,
@@ -836,6 +851,8 @@ export function createMissionEngine({
       processed,
       interrupted: Boolean(interrupted),
       code: interrupted,
+      interruptionEventDurable: interruptionEvent ? interruptionEvent.durable : null,
+      interruptionEventCode: interruptionEvent?.code || null,
       runId: contextRunId,
       tasks: mission.tasks.map(task => ({ id: task.id, status: task.status, error: task.error })),
       gaps
@@ -868,6 +885,7 @@ export function createMissionEngine({
       : (await Promise.all(activeStatuses.map(status => store.list({ status, limit })))).flat();
     const results = [];
     let interrupted = null;
+    let interruptionEventDurable = null;
     for (const mission of active.slice(0, limit)) {
       interrupted = stopReason(signal, deadlineMs);
       if (interrupted) break;
@@ -881,6 +899,7 @@ export function createMissionEngine({
       results.push(result);
       if (result?.interrupted) {
         interrupted = result.code || "advance_aborted";
+        interruptionEventDurable = result.interruptionEventDurable ?? null;
         break;
       }
     }
@@ -892,6 +911,7 @@ export function createMissionEngine({
       runId: contextRunId,
       recovered: results.length,
       leaseRecovery,
+      interruptionEventDurable,
       results
     };
   }
