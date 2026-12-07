@@ -10,27 +10,39 @@ import {
   VERIFIED,
   classifyMission,
   missionPayload,
-  resolveOrigin
+  resolveOrigin,
+  sameMissionReadback,
+  validateStagingIdentity
 } from "../scripts/staging-first-mission.mjs";
 
 function completedMission(overrides = {}) {
   return {
     missionId: "mis_1",
     status: "completed",
-    tasks: [
-      {
-        id: "t1",
-        status: "completed",
-        agentId: "worker-engineering",
-        verifierAgentId: "worker-verifier",
-        evidence: ["repo:tests=12", "repo:digest=abc"],
-        verificationEvidence: ["verifier:recomputed=true", "verifier:evidence_match=true"],
-        tests: { ran: 2, passed: 2, failed: 0 },
-        error: null
-      }
-    ],
+    tasks: [{
+      id: "t1",
+      status: "completed",
+      agentId: "worker-engineering",
+      assignmentId: "asg_1",
+      verifierAgentId: "worker-verifier",
+      evidence: ["repo:tests=12", "repo:digest=abc"],
+      verificationEvidence: ["verifier:recomputed=true", "verifier:evidence_match=true"],
+      tests: { ran: 0, passed: 0, failed: 0 },
+      error: null
+    }],
     ...overrides
   };
+}
+
+function eventsFor(mission = completedMission()) {
+  const task = mission.tasks[0];
+  return [
+    { seq: 1, type: "mission.planned" },
+    { seq: 2, type: "mission.run" },
+    { seq: 3, type: "task.assigned", taskId: task.id, agentId: task.agentId, assignmentId: task.assignmentId },
+    { seq: 4, type: "task.verified", taskId: task.id, agentId: task.agentId, assignmentId: task.assignmentId, verifier: task.verifierAgentId, tests: { ...task.tests } },
+    { seq: 5, type: "mission.completed" }
+  ];
 }
 
 test("staging origin is pinned and production is refused before any request", () => {
@@ -40,19 +52,28 @@ test("staging origin is pinned and production is refused before any request", ()
   assert.deepEqual(resolveOrigin("https://example.com"), { ok: false, code: "not_the_staging_host" });
 });
 
-test("the mission asks for a capability the executor map mounts, and is idempotent", () => {
+test("live identity requires staging marker, active database guard and exact expected commit", () => {
+  const status = { commit: "abc123", components: { environment: { name: "staging", marked: true, databaseGuardActive: true } } };
+  assert.equal(validateStagingIdentity(status, "abc123", { requireExpectedCommit: true }).ok, true);
+  assert.equal(validateStagingIdentity(status, null, { requireExpectedCommit: true }).code, "expected_staging_commit_required");
+  assert.equal(validateStagingIdentity({ ...status, components: { environment: { name: "production", marked: true, databaseGuardActive: true } } }, "abc123").code, "staging_identity_not_confirmed");
+  assert.equal(validateStagingIdentity({ ...status, components: { environment: { name: "staging", marked: true, databaseGuardActive: false } } }, "abc123").code, "staging_identity_not_confirmed");
+  assert.equal(validateStagingIdentity(status, "different").code, "deployed_commit_mismatch");
+});
+
+test("the mission asks for a mounted capability and is idempotent", () => {
   const body = missionPayload();
   assert.deepEqual(body.tasks.map((task) => task.requires), [["engineering"]]);
   assert.equal(body.tasks.some((task) => task.requires.includes("coding")), false);
   assert.equal(body.idempotencyKey, IDEMPOTENCY_KEY);
-  assert.deepEqual(body.constraints.includes("read-only"), true);
-  // Every criterion is assigned to a task, or the engine refuses the mission.
+  assert.equal(body.constraints.includes("read-only"), true);
   const covered = new Set(body.tasks.flatMap((task) => task.criteria));
   assert.equal(covered.size, body.acceptanceCriteria.length);
 });
 
-test("a completed mission with a different verifier and recomputed evidence is verified", () => {
-  const verdict = classifyMission({ mission: completedMission(), events: [{ type: "task.verified" }] });
+test("a completed mission is verified only with matching assignment and verification events before completion", () => {
+  const mission = completedMission();
+  const verdict = classifyMission({ mission, events: eventsFor(mission) });
   assert.equal(verdict.state, VERIFIED);
   assert.equal(verdict.code, null);
   assert.deepEqual(verdict.verifiedTaskIds, ["t1"]);
@@ -60,37 +81,72 @@ test("a completed mission with a different verifier and recomputed evidence is v
 
 test("a completed mission is not verified when the verifier is the implementer", () => {
   const mission = completedMission();
-  mission.tasks[0].verifierAgentId = "worker-engineering";
-  const verdict = classifyMission({ mission });
-  assert.equal(verdict.state, DEGRADED);
-  assert.equal(verdict.code, "completed_without_independent_verification");
+  mission.tasks[0].verifierAgentId = mission.tasks[0].agentId;
+  assert.equal(classifyMission({ mission, events: eventsFor(mission) }).state, DEGRADED);
 });
 
-test("a completed mission is not verified without the verifier's own recomputation", () => {
-  // A read-only analysis task runs no suite; zero executed tests is normal and must not fail it.
-  assert.equal(classifyMission({ mission: completedMission() }).state, VERIFIED);
+test("missing, malformed or failing test counters fail closed while explicit 0/0/0 is valid", () => {
+  const valid = completedMission();
+  assert.equal(classifyMission({ mission: valid, events: eventsFor(valid) }).state, VERIFIED);
+  for (const tests of [undefined, {}, { ran: 0, passed: 0 }, { ran: -1, passed: 0, failed: 0 }, { ran: 1, passed: 2, failed: 0 }, { ran: 1, passed: 0, failed: 1 }]) {
+    const mission = completedMission();
+    mission.tasks[0].tests = tests;
+    assert.equal(classifyMission({ mission, events: eventsFor(mission) }).code, "verification_test_evidence_invalid");
+  }
+});
 
+test("missing verifier recomputation or evidence is degraded", () => {
   const contradicted = completedMission();
   contradicted.tasks[0].verificationEvidence = ["verifier:recomputed=false", "verifier:evidence_match=false"];
-  assert.equal(classifyMission({ mission: contradicted }).state, DEGRADED);
-
+  assert.equal(classifyMission({ mission: contradicted, events: eventsFor(contradicted) }).code, "verification_not_independent");
   const noEvidence = completedMission();
-  noEvidence.tasks[0].verificationEvidence = [];
-  assert.equal(classifyMission({ mission: noEvidence }).state, DEGRADED);
-
-  const failing = completedMission();
-  failing.tasks[0].tests = { ran: 3, passed: 2, failed: 1 };
-  assert.equal(classifyMission({ mission: failing }).state, DEGRADED);
+  noEvidence.tasks[0].evidence = [];
+  assert.equal(classifyMission({ mission: noEvidence, events: eventsFor(noEvidence) }).code, "task_evidence_missing");
 });
 
-test("blocked and failed missions report the recorded task error", () => {
+test("assignment and verification event identities must match durable task identity", () => {
+  const mission = completedMission();
+  const mismatchedAssignment = eventsFor(mission);
+  mismatchedAssignment[2] = { ...mismatchedAssignment[2], assignmentId: "other" };
+  assert.equal(classifyMission({ mission, events: mismatchedAssignment }).code, "assignment_event_identity_invalid");
+  const mismatchedVerifier = eventsFor(mission);
+  mismatchedVerifier[3] = { ...mismatchedVerifier[3], verifier: "worker-engineering" };
+  assert.equal(classifyMission({ mission, events: mismatchedVerifier }).code, "verification_event_identity_invalid");
+});
+
+test("verification must precede unique mission completion; duplicates and unknown task events fail", () => {
+  const mission = completedMission();
+  const late = eventsFor(mission);
+  late[3] = { ...late[3], seq: 6 };
+  late[4] = { ...late[4], seq: 5 };
+  late.sort((a, b) => a.seq - b.seq);
+  assert.equal(classifyMission({ mission, events: late }).code, "event_order_invalid");
+  const duplicate = [...eventsFor(mission), { seq: 6, type: "mission.completed" }];
+  assert.equal(classifyMission({ mission, events: duplicate }).code, "completion_event_invalid");
+  const unknown = [...eventsFor(mission).slice(0, 2), { seq: 3, type: "task.assigned", taskId: "unknown", agentId: "x", assignmentId: "y" }, ...eventsFor(mission).slice(2).map((event) => ({ ...event, seq: event.seq + 1 }))];
+  assert.equal(classifyMission({ mission, events: unknown }).code, "event_task_unknown");
+});
+
+test("full readback comparison detects evidence, identity and event-stream changes", () => {
+  const mission = completedMission();
+  const first = { mission, events: eventsFor(mission) };
+  const reorderedKeys = { events: eventsFor(mission).map((event) => ({ ...event })), mission: JSON.parse(JSON.stringify(mission)) };
+  assert.equal(sameMissionReadback(first, reorderedKeys), true);
+  const changedEvidence = JSON.parse(JSON.stringify(mission));
+  changedEvidence.tasks[0].evidence.push("tampered");
+  assert.equal(sameMissionReadback(first, { mission: changedEvidence, events: eventsFor(mission) }), false);
+  const changedEvents = eventsFor(mission);
+  changedEvents[3].assignmentId = "tampered";
+  assert.equal(sameMissionReadback(first, { mission, events: changedEvents }), false);
+});
+
+test("blocked and failed missions report their recorded task error", () => {
   const blocked = completedMission({ status: "blocked" });
   blocked.tasks[0] = { ...blocked.tasks[0], status: "blocked", error: "agent_at_capacity" };
-  const verdict = classifyMission({ mission: blocked });
+  const verdict = classifyMission({ mission: blocked, events: [] });
   assert.equal(verdict.state, BLOCKED);
   assert.equal(verdict.code, "mission_blocked");
   assert.match(verdict.detail, /agent_at_capacity/);
-
   const running = completedMission({ status: "running" });
   assert.equal(classifyMission({ mission: running }).code, "mission_not_terminal");
   assert.equal(classifyMission({ mission: null }).code, "mission_not_returned");
