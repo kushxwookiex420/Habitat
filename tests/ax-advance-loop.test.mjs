@@ -229,3 +229,44 @@ test("the unified loop delegates to engine.advance with the full bounded context
   assert.equal(calls.advance[0].deadlineMs, deadlineMs);
   assert.equal(calls.advance[0].runId, "mission-047-context");
 });
+
+test("an abort between advancement lanes is reported as blocked and prevents later lane work", async () => {
+  const controller = new AbortController();
+  const calls = { scan: 0, recover: 0, graph: 0 };
+  const loop = createAdvanceLoop({
+    missions: {
+      async advance() {
+        controller.abort();
+        return { ok: true, recovered: 0, results: [] };
+      }
+    },
+    workOrders: {
+      async scan() { calls.scan += 1; return { ok: true, findings: [], decisions: [{ workOrderId: "wo-1", action: "reassign" }] }; },
+      async recover() { calls.recover += 1; return { ok: true, action: "reassign" }; }
+    },
+    graph: { async advance() { calls.graph += 1; return { ok: true }; } },
+    log: quiet
+  });
+  const report = await loop.advance({ signal: controller.signal, runId: "abort-between-lanes" });
+  assert.equal(report.ok, false);
+  assert.equal(report.status, ADVANCE_STATUS.BLOCKED);
+  assert.equal(report.code, "advance_aborted");
+  assert.deepEqual(calls, { scan: 0, recover: 0, graph: 0 });
+  assert.equal(report.workOrders.code, "advance_aborted");
+  assert.equal(report.graph.code, "advance_aborted");
+});
+
+test("an expired deadline is reported as deadline_exceeded before any lane starts", async () => {
+  const calls = { missions: 0, scan: 0, graph: 0 };
+  const loop = createAdvanceLoop({
+    missions: { async advance() { calls.missions += 1; return { ok: true }; } },
+    workOrders: { async scan() { calls.scan += 1; return { ok: true, findings: [], decisions: [] }; }, async recover() {} },
+    graph: { async advance() { calls.graph += 1; return { ok: true }; } },
+    log: quiet
+  });
+  const report = await loop.advance({ deadlineMs: Date.now() - 1 });
+  assert.equal(report.ok, false);
+  assert.equal(report.status, ADVANCE_STATUS.BLOCKED);
+  assert.equal(report.code, "deadline_exceeded");
+  assert.deepEqual(calls, { missions: 0, scan: 0, graph: 0 });
+});
