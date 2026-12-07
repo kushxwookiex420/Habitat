@@ -41,6 +41,15 @@ function list(value) {
   return Array.isArray(value) ? value : [];
 }
 
+function stopReason(signal, deadlineMs) {
+  if (signal?.aborted) return "advance_aborted";
+  if (deadlineMs !== null && deadlineMs !== undefined && deadlineMs !== "") {
+    const deadline = Number(deadlineMs);
+    if (Number.isFinite(deadline) && Date.now() >= deadline) return "deadline_exceeded";
+  }
+  return null;
+}
+
 export function missionIdFor({ project = "habitat", objective = "", idempotencyKey = null } = {}) {
   const material = idempotencyKey ? String(idempotencyKey) : String(project) + "\u0000" + clean(objective, 2000);
   return "msn_" + createHash("sha256").update(material).digest("hex").slice(0, 24);
@@ -733,14 +742,35 @@ export function createMissionEngine({
     return pending ? "approval_required" : "completed";
   }
 
-  async function execute(missionId, { maxTasks = maxTasksPerRun } = {}) {
+  async function execute(missionId, { maxTasks = maxTasksPerRun, signal = null, deadlineMs = null, runId = null } = {}) {
+    const contextRunId = clean(runId, 80) || null;
+    const initialStop = stopReason(signal, deadlineMs);
+    if (initialStop) return { ok: false, interrupted: true, code: initialStop, missionId, runId: contextRunId, processed: 0 };
     const loaded = await store.get(missionId);
     if (!loaded) return { ok: false, code: "mission_not_found" };
+    const afterLoadStop = stopReason(signal, deadlineMs);
+    if (afterLoadStop) return { ok: false, interrupted: true, code: afterLoadStop, missionId, runId: contextRunId, processed: 0 };
     const mission = loaded.record;
     if (["completed", "rejected"].includes(mission.status)) return { ok: true, skipped: true, mission };
     if (mission.status === "approval_required") return { ok: true, skipped: true, code: "approval_pending", mission };
 
     await reconcile(mission);
+    const afterReconcileStop = stopReason(signal, deadlineMs);
+    if (afterReconcileStop) {
+      mission.status = deriveStatus(mission);
+      await persist(mission);
+      await emit(mission.id, "mission.interrupted", { code: afterReconcileStop, runId: contextRunId, processed: 0 });
+      return {
+        ok: false,
+        interrupted: true,
+        code: afterReconcileStop,
+        missionId: mission.id,
+        runId: contextRunId,
+        status: mission.status,
+        processed: 0,
+        tasks: mission.tasks.map(task => ({ id: task.id, status: task.status, error: task.error }))
+      };
+    }
     // Refusals that only mean "not this worker, not this moment" are retryable on the next tick. Refusals
     // that mean "the operation may already have run" (`outcome_uncertain`, `execution_already_succeeded`)
     // are not in this list and never become runnable again without a new attempt by the owner.
@@ -758,11 +788,14 @@ export function createMissionEngine({
     }
     mission.status = deriveStatus(mission);
     await persist(mission);
-    await emit(mission.id, "mission.run", { status: mission.status });
+    await emit(mission.id, "mission.run", { status: mission.status, runId: contextRunId });
 
     const limits = Math.max(1, Math.min(5, Number(maxTasks) || 1));
     let processed = 0;
+    let interrupted = null;
     while (processed < limits) {
+      interrupted = stopReason(signal, deadlineMs);
+      if (interrupted) break;
       const ready = mission.tasks.find(task => ["pending", "running"].includes(task.status) &&
         task.dependsOn.every(dependency => mission.tasks.find(item => item.id === dependency)?.status === "completed"));
       if (!ready) break;
@@ -779,22 +812,31 @@ export function createMissionEngine({
       }
       processed += 1;
       await runTask(mission, ready);
+      // A started executor is allowed to finish its result/verification path. Cancellation is observed
+      // at this boundary; we never claim to cancel an external side effect that has already started.
       mission.status = deriveStatus(mission);
       await persist(mission);
       if (["blocked", "failed"].includes(mission.status)) break;
+      interrupted = stopReason(signal, deadlineMs);
+      if (interrupted) break;
     }
 
+    interrupted = interrupted || stopReason(signal, deadlineMs);
     mission.status = deriveStatus(mission);
     const gaps = mission.status === "verification_failed" ? acceptanceGaps(mission) : [];
     if (mission.status === "approval_required") await emit(mission.id, "mission.approval_required", { approvals: mission.approvals.length });
     if (mission.status === "completed") await emit(mission.id, "mission.completed", { tasks: mission.tasks.length });
     if (mission.status === "blocked") await emit(mission.id, "mission.blocked", { code: mission.tasks.find(task => task.status === "blocked")?.error || null });
+    if (interrupted) await emit(mission.id, "mission.interrupted", { code: interrupted, runId: contextRunId, processed });
     await persist(mission);
     return {
-      ok: true,
+      ok: !interrupted,
       missionId: mission.id,
       status: mission.status,
       processed,
+      interrupted: Boolean(interrupted),
+      code: interrupted,
+      runId: contextRunId,
       tasks: mission.tasks.map(task => ({ id: task.id, status: task.status, error: task.error })),
       gaps
     };
@@ -805,7 +847,10 @@ export function createMissionEngine({
    * whose owner died without an outcome is marked uncertain instead of being replayed. Then every mission
    * that was mid-flight is resumed through the same gate every other run uses.
    */
-  async function advance({ limit = 10, missionId = null } = {}) {
+  async function advance({ limit = 10, missionId = null, signal = null, deadlineMs = null, runId = null } = {}) {
+    const contextRunId = clean(runId, 80) || null;
+    const initialStop = stopReason(signal, deadlineMs);
+    if (initialStop) return { ok: false, code: initialStop, interrupted: true, runId: contextRunId, recovered: 0, leaseRecovery: null, results: [] };
     let leaseRecovery = null;
     if (leases && typeof leases.recover === "function") {
       try {
@@ -815,20 +860,40 @@ export function createMissionEngine({
         leaseRecovery = { ok: false, code: "lease_recovery_failed" };
       }
     }
+    const afterLeaseStop = stopReason(signal, deadlineMs);
+    if (afterLeaseStop) return { ok: false, code: afterLeaseStop, interrupted: true, runId: contextRunId, recovered: 0, leaseRecovery, results: [] };
     const activeStatuses = ["running", "planned", "blocked", "failed"];
     const active = missionId
       ? [await store.get(missionId)].filter(Boolean).map(item => item.record || item).filter(mission => activeStatuses.includes(mission.status))
       : (await Promise.all(activeStatuses.map(status => store.list({ status, limit })))).flat();
     const results = [];
+    let interrupted = null;
     for (const mission of active.slice(0, limit)) {
+      interrupted = stopReason(signal, deadlineMs);
+      if (interrupted) break;
       await emit(mission.id, "mission.resumed", {
         status: mission.status,
         inFlight: (mission.tasks || []).filter(task => task.status === "running").length,
-        leaseRecovery: leaseRecovery ? { expired: leaseRecovery.expired || 0, uncertain: leaseRecovery.uncertain || 0 } : null
+        leaseRecovery: leaseRecovery ? { expired: leaseRecovery.expired || 0, uncertain: leaseRecovery.uncertain || 0 } : null,
+        runId: contextRunId
       });
-      results.push(await execute(mission.id));
+      const result = await execute(mission.id, { signal, deadlineMs, runId: contextRunId });
+      results.push(result);
+      if (result?.interrupted) {
+        interrupted = result.code || "advance_aborted";
+        break;
+      }
     }
-    return { ok: true, recovered: results.length, leaseRecovery, results };
+    interrupted = interrupted || stopReason(signal, deadlineMs);
+    return {
+      ok: !interrupted,
+      code: interrupted,
+      interrupted: Boolean(interrupted),
+      runId: contextRunId,
+      recovered: results.length,
+      leaseRecovery,
+      results
+    };
   }
 
   async function approve({ missionId, decision = "approve", by = "owner", attestation = null, reason = null, taskId = null, approvalId = null } = {}) {
