@@ -258,3 +258,32 @@ test("a recent degraded tick is not reported healthy", async () => {
   assert.equal(status.scheduler.healthy, false);
   assert.equal(status.scheduler.status, "degraded");
 });
+
+
+test("approval expiry and improvement monitor failures reach owner notifications", async () => {
+  const sent = [];
+  const { service } = scheduler({
+    approvalExpiry: async () => ({
+      ok: true,
+      expired: [],
+      expiringSoon: [{
+        id: "approval-soon",
+        kind: "purchase",
+        vendor: "staging-only-test",
+        amountCents: 0,
+        currency: "USD",
+        expiresAt: new Date(NOW + 60_000).toISOString()
+      }],
+      failed: []
+    }),
+    improvement: async () => { throw new Error("improvement store unavailable"); },
+    notifications: {
+      async notify(payload) { sent.push(payload); return { ok: true }; }
+    }
+  });
+  const result = await service.tick({ trigger: "owner-attention-test" });
+  assert.equal(result.status, "degraded");
+  assert.equal(sent.length, 1);
+  assert.match(sent[0].body, /Approval expires soon/);
+  assert.match(sent[0].body, /improvement pass did not complete/);
+});
