@@ -250,7 +250,10 @@ export function createNotificationService({ repository = null, project = "habita
         if (persisted?.ok && persisted.notification?.status === "delivered") delivered += 1;
         else uncertain += 1;
       } catch (error) {
-        const exhausted = attempt >= maxAttempts;
+        const ambiguous = error?.code === "delivery_result_ambiguous";
+        // An ambiguous provider response may mean the message was accepted. Quarantine it for owner
+        // reconciliation instead of automatically retrying and risking a duplicate outbound action.
+        const exhausted = ambiguous || attempt >= maxAttempts;
         try {
           const persisted = await repository.markFailed({
             id: notification.id,
@@ -260,6 +263,8 @@ export function createNotificationService({ repository = null, project = "habita
             claimAt: claim.claimAt
           });
           if (!persisted?.ok) {
+            uncertain += 1;
+          } else if (ambiguous) {
             uncertain += 1;
           } else if (exhausted) {
             failed += 1;
