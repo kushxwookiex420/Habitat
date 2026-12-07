@@ -218,6 +218,9 @@ export function createMissionRuntime({
       nexusRuntimeEnabled: configuration.nexusRuntimeEnabled,
       counts: { total: counts.total || 0, byStatus: counts.byStatus || {} },
       operations,
+      artifactStorage: state.initialized && typeof sharedService?.artifactStorage === "function"
+        ? sharedService.artifactStorage()
+        : { ready: false, durable: false, backend: "unavailable", migration: "0032_ax_artifacts", appliedByRuntime: false },
       steps: state.steps,
       lastError: state.lastError,
       detail: describe(state.status)
