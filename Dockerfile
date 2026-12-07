@@ -8,6 +8,7 @@ WORKDIR /app
 COPY package*.json ./
 COPY . .
 RUN npm install --omit=dev
+RUN npm run check
 
 ENV NODE_ENV=production
 EXPOSE 8080
