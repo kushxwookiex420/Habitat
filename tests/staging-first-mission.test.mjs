@@ -118,11 +118,14 @@ test("assignment and verification event identities must match durable task ident
 test("the last assignment event must match the task's durable assignment", () => {
   const mission = completedMission();
   const events = eventsFor(mission);
-  events.splice(4, 0, { seq: 4.5, type: "task.assigned", taskId: "t1", agentId: "worker-other", assignmentId: "asg_other" });
-  assert.equal(classifyMission({ mission, events }).code, "event_order_invalid");
-  const reassigned = eventsFor(mission);
-  reassigned.splice(3, 0, { seq: 3.5, type: "task.assigned", taskId: "t1", agentId: "worker-other", assignmentId: "asg_other" });
-  assert.equal(classifyMission({ mission, events: reassigned }).code, "assignment_event_identity_invalid");
+  events[4].seq = 6;
+  events.splice(4, 0, { seq: 5, type: "task.assigned", taskId: "t1", agentId: "worker-other", assignmentId: "asg_other" });
+  assert.equal(classifyMission({ mission, events }).code, "assignment_event_identity_invalid");
+  const duplicate = eventsFor(mission);
+  duplicate[3].seq = 5;
+  duplicate[4].seq = 6;
+  duplicate.splice(3, 0, { seq: 4, type: "task.assigned", taskId: "t1", agentId: "worker-engineering", assignmentId: "asg_1" });
+  assert.equal(classifyMission({ mission, events: duplicate }).code, "assignment_event_identity_invalid");
 });
 
 test("verification must precede unique mission completion; duplicates and unknown task events fail", () => {
