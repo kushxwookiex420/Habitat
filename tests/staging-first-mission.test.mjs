@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { readFile } from "node:fs/promises";
 
 import {
   BLOCKED,
@@ -150,4 +151,25 @@ test("blocked and failed missions report their recorded task error", () => {
   const running = completedMission({ status: "running" });
   assert.equal(classifyMission({ mission: running }).code, "mission_not_terminal");
   assert.equal(classifyMission({ mission: null }).code, "mission_not_returned");
+});
+
+test("staging mission script authenticates and hard-gates identity before its first POST", async () => {
+  const source = await readFile(new URL("../scripts/staging-first-mission.mjs", import.meta.url), "utf8");
+  assert.match(source, /call\(target\.origin, "\/system\/status", \{ token, timeoutMs:/);
+  assert.match(source, /requireExpectedCommit: args\.phase === "all" \|\| args\.phase === "submit"/);
+  const identityCheck = source.indexOf("if (!identity.ok)");
+  const submit = source.indexOf('call(target.origin, "/ax/missions", { method: "POST"');
+  assert.ok(identityCheck >= 0 && submit > identityCheck, "identity refusal must execute before mission POST");
+});
+
+test("one-shot scheduler workflow has exactly one scheduler tick POST and a live staging preflight", async () => {
+  const workflow = await readFile(new URL("../.github/workflows/staging-scheduler-tick.yml", import.meta.url), "utf8");
+  const tickPosts = workflow.match(/-X POST "\$\{base\}\/ax\/command\/scheduler\/tick"/g) || [];
+  assert.equal(tickPosts.length, 1);
+  assert.equal(workflow.includes("Duplicate protection probe"), false);
+  assert.ok(workflow.includes("HABITAT_EXPECTED_STAGING_COMMIT"));
+  assert.ok(workflow.includes("/system/status"));
+  assert.ok(workflow.includes(".components.environment.databaseGuardActive == true"));
+  assert.ok(workflow.includes("no staging heartbeat or scheduler row is fresh within 15 minutes"));
+  assert.ok(workflow.indexOf("Prove live staging identity and fresh staging D1 binding") < workflow.indexOf("One scheduler tick"));
 });
