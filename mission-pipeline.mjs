@@ -257,7 +257,10 @@ export function createMissionPipeline({
       if (["paused", "cancelled", "rejected", "completed"].includes(status)) { stopReason = status; break; }
       const budget = budgetState({ startedAt, maxRounds: Math.max(1, maxRounds), roundsUsed: round - 1, maxRepairs, repairsUsed: repairs, maxDurationMs });
       if (budget.exhausted) { stopReason = budget.reason; break; }
-      last = await missions.execute(missionId);
+      // Explicit runs enter the same authoritative advancement contract as scheduler ticks.
+      // The engine scopes the bounded recovery/execute pass to this mission and returns its result.
+      const advanced = await missions.advance({ limit: 1, missionId });
+      last = advanced?.results?.[0] || { ok: false, code: advanced?.code || "mission_advance_failed" };
       rounds.push({ round, status: last.status, processed: last.processed, tasks: last.tasks });
       if (!last.ok || ["completed", "rejected", "approval_required"].includes(last.status)) break;
 
