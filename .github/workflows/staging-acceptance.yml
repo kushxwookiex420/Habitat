@@ -1,5 +1,6 @@
 name: Staging acceptance (real D1)
 
+# Owner-directed staging-only acceptance: one bounded internal mission, no paid provider or production calls.
 # One-shot, guarded acceptance against the verified non-production D1 database. Runs only for a push
 # whose commit message contains [staging-acceptance]. This is NOT a ChatGPT connection: no external
 # client is registered, and the report says so explicitly. The real-D1 adapter is exercised here
