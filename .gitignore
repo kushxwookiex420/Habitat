@@ -1,0 +1,21 @@
+# Dependencies and installed tooling.
+node_modules/
+package-lock.json
+
+# Build output.
+.next/
+dist/
+build/
+out/
+target/
+
+# Local scratch evidence and test artifacts.
+.scratch/
+tmp/
+
+# Local environment and credential files. Never commit these.
+.env
+.env.*
+!.env.example
+.habitat-render-env.local
+.habitat-render-env.*
