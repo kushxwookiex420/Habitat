@@ -105,7 +105,7 @@ export function buildMissionPlan({ objective, acceptanceCriteria, tasks = null }
       normalized.push({
         id,
         title: clean(raw.title, 160) || id,
-        requires: requires.length ? requires : ["coding"],
+        requires: requires.length ? requires : ["engineering"],
         dependsOn: list(raw.dependsOn).map(item => clean(item, 60)).filter(Boolean),
         criteria: list(raw.criteria).map(Number).filter(value => Number.isInteger(value) && value >= 0 && value < criteria.length),
         approvalRequired: raw.approvalRequired === true,
@@ -125,9 +125,12 @@ export function buildMissionPlan({ objective, acceptanceCriteria, tasks = null }
     if (cycle) return { ok: false, code: "dependency_cycle", path: cycle };
   } else {
     const tail = criteria.map((_, index) => index).slice(1);
+    // The default plan must name capabilities this engine can actually execute. "coding" is not a
+    // mission capability: only the plan-only workforce agent claims it, and the mission executor map
+    // has no executor for its adapter, so every default task used to end in executor_unavailable.
     normalized.push(
-      { id: "t1", title: "Assess the requirements and collect evidence", requires: ["coding"], dependsOn: [], criteria: [0], approvalRequired: false },
-      { id: "t2", title: "Implement and test the deliverable", requires: ["coding", "tests"], dependsOn: ["t1"], criteria: tail, approvalRequired: false }
+      { id: "t1", title: "Analyse the repository tests tree", requires: ["engineering"], dependsOn: [], criteria: [0], approvalRequired: false },
+      { id: "t2", title: "Run the allowlisted test file tests/ax-priority-policy.test.mjs", requires: ["testing"], dependsOn: ["t1"], criteria: tail, approvalRequired: false }
     );
   }
 
@@ -308,8 +311,13 @@ export function createMissionEngine({
   }
 
   function agentFor(requires = []) {
+    // Only an agent whose adapter this engine can execute may be chosen. Without this filter a stored
+    // agent from another lane (plan-only, external CLI) could win the sort and the task would fail later
+    // with executor_unavailable — a confusing error for a decision made here.
+    const executable = new Set(Object.keys(executors || {}));
     return workforce
       .agents({ capability: requires[0] })
+      .filter(agent => executable.has(agent.adapterId))
       .filter(agent => requires.every(capability => agent.capabilities.includes(capability)))
       .filter(agent => !["unavailable", "degraded"].includes(agent.health?.status))
       .filter(agent => agent.availability?.accepting !== false)

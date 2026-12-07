@@ -30,7 +30,8 @@ const EXECUTION_WORKFLOWS = [
   "staging-scheduler-tick.yml",
   "staging-ax-execution.yml",
   "staging-migrate.yml",
-  "staging-d1-0032-artifacts.yml"
+  "staging-d1-0032-artifacts.yml",
+  "staging-first-mission.yml"
 ];
 
 test("execution workflows are owner-dispatched only", () => {
@@ -64,26 +65,13 @@ test("recurring staging execution stays behind a repository variable the owner c
 });
 
 /**
- * Older request-file push workflows are the owner's existing decision and stay untouched. Recording
- * them here is the point: a new automatic execution path cannot be added without failing this test.
+ * Mission 056 converted every request-file push trigger to an owner dispatch. The set must stay empty:
+ * a commit can no longer start staging work, and a new automatic path fails this test instead of
+ * appearing silently.
  */
-const KNOWN_PUSH_REQUEST_WORKFLOWS = new Set([
-  "land-free-policy.yml",
-  "staging-ax-command-roundtrip.yml",
-  "staging-content-auth-acceptance.yml",
-  "staging-d1-0020-0021.yml",
-  "staging-d1-0029-supervisor.yml",
-  "staging-d1-0031-provider-executions.yml",
-  "staging-d1-migrate-0023-0027.yml",
-  "staging-d1-migrate-0030.yml",
-  "staging-gateway-read-verify.yml",
-  "staging-ingest-opportunities.yml",
-  "staging-post-deploy-verify.yml",
-  "staging-provider-acceptance.yml",
-  "staging-supervisor-observe.yml"
-]);
+const KNOWN_PUSH_REQUEST_WORKFLOWS = new Set([]);
 
-test("no new push-triggered request-file workflow appears silently", () => {
+test("no push-triggered request-file workflow exists at all", () => {
   const found = new Set();
   for (const name of readdirSync(DIR).filter((file) => file.endsWith(".yml"))) {
     const block = triggerBlock(name);

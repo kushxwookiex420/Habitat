@@ -4,11 +4,15 @@ name: Staging D1 migration 0029 only (owner request, mission 041)
 # and the commit marker must both match, exactly as the 0028 run required. This workflow can apply
 # 0029_ax_supervisor.sql and nothing else, and it never touches production.
 on:
-  push:
-    branches: [staging/integration]
-    paths:
-      - ".github/staging-migration.request"
-
+  # Manual dispatch only. This used to trigger on a push to a request file, so an ordinary
+  # commit could start a staging write or execution with no human decision. Nothing in a
+  # commit can reach this workflow now; only the repository owner may dispatch it.
+  workflow_dispatch:
+    inputs:
+      confirm:
+        description: "Type run to execute this staging workflow"
+        required: true
+        type: string
 permissions:
   contents: read
 
@@ -18,10 +22,20 @@ concurrency:
 
 jobs:
   migrate:
-    if: github.ref == 'refs/heads/staging/integration'
+    if: (github.actor == github.repository_owner) && (github.ref == 'refs/heads/staging/integration')
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
+      - name: Require owner confirmation
+        shell: bash
+        env:
+          CONFIRM: ${{ inputs.confirm || '' }}
+        run: |
+          set -euo pipefail
+          if [ "${CONFIRM}" != "run" ]; then
+            echo "::error::confirmation must be exactly 'run'; nothing was sent"
+            exit 1
+          fi
       - uses: actions/checkout@v4
 
       - uses: actions/setup-node@v4

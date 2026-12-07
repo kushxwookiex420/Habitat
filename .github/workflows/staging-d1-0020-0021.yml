@@ -25,12 +25,6 @@ on:
         description: "Type nonprod to confirm the target is not production"
         required: true
         type: string
-  push:
-    branches:
-      - staging/integration
-    paths:
-      - ".github/staging-apply-0020-0021.request"
-
 permissions:
   contents: read
 
@@ -40,6 +34,7 @@ concurrency:
 
 jobs:
   apply:
+    if: github.actor == github.repository_owner
     name: Apply 0020 and 0021 to staging
     runs-on: ubuntu-latest
     timeout-minutes: 10

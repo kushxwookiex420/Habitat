@@ -101,6 +101,15 @@ const STAGES = [
     evidence: ".scratch/mission-049/activation-guards.json"
   },
   {
+    id: "mission-056",
+    label: "Mission 056 bounded worker path for the first verified staging mission",
+    kind: "acceptance",
+    infrastructure: "simulated",
+    command: ["node", ["scripts/mission-056-first-mission-acceptance.mjs"]],
+    timeout: 300_000,
+    evidence: ".scratch/mission-056/acceptance.json"
+  },
+  {
     id: "migrations",
     label: "Database migration graph integrity",
     kind: "contract",
