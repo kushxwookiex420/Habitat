@@ -181,7 +181,7 @@ export async function createMissionService({
       appliedByRuntime: false
     }),
     operationsStatus: async () => operations
-      ? { ok: true, ...(await operations.status()), storage: { adapter: "query", durable: true } }
+      ? { ok: true, ...(await operations.status()), storage: { adapter: "query", queryBacked: true, durability: "depends_on_query_backend" } }
       : { ok: false, code: "work_order_schema_unavailable", ...thisWorkOrderReadiness() },
     intakeOperations: (spec, options) => operations
       ? operations.intake(spec, options)
