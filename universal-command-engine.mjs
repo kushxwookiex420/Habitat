@@ -1,6 +1,7 @@
 import { createHash, randomUUID } from "node:crypto";
 import { getRole } from "./agent-roles.mjs";
 import { derivePriority } from "./ax-priority-policy.mjs";
+import { AGENT_PROVIDER_ADAPTER } from "./ax-provider-command-adapter.mjs";
 
 /**
  * The universal command engine.
@@ -15,6 +16,19 @@ import { derivePriority } from "./ax-priority-policy.mjs";
  */
 export const TASK_STATES = Object.freeze(["queued", "working", "needs_approval", "done", "failed", "cancelled"]);
 export const TERMINAL_STATES = Object.freeze(["done", "failed", "cancelled"]);
+
+/**
+ * Adapters a submission may name. `agent.provider` is the one execution adapter: its work happens
+ * through the provider gateway, but identity, claiming, fencing and completion remain the engine's.
+ * The read-only names stay first: existing callers cannot silently acquire execution rights.
+ */
+export const SUBMIT_ADAPTER_NAMES = Object.freeze([
+  "repo.inspect",
+  "task.inspect",
+  "runtime.health",
+  "contained.artifact",
+  AGENT_PROVIDER_ADAPTER
+]);
 
 /**
  * The id a submission with this idempotency key will receive. Exported so a caller can persist the
@@ -165,7 +179,7 @@ export function createUniversalCommandEngine({
     return null;
   }
 
-  const SUBMIT_ADAPTERS = Object.freeze(["repo.inspect", "task.inspect", "runtime.health", "contained.artifact"]);
+  const SUBMIT_ADAPTERS = SUBMIT_ADAPTER_NAMES;
 
 function validateAdapter(adapter) {
   if (adapter === null || adapter === undefined) return { ok: true, adapter: null };
@@ -177,7 +191,7 @@ function validateAdapter(adapter) {
   return { ok: true, adapter: name };
 }
 
-/** Adapter input is data, not authority. Each read-only adapter gets a tiny strict schema. */
+/** Adapter input is data, not authority. Each adapter gets a tiny strict schema. */
 function validateAdapterInput(adapter, input) {
   if (input === undefined || input === null) return { ok: true, input: null };
   if (!adapter) return { ok: false, error: "input requires an explicit read-only adapter." };
@@ -190,7 +204,10 @@ function validateAdapterInput(adapter, input) {
     "runtime.health": [],
     // The contained artifact capability takes its content from the admitted task, so the whole
     // request is bound to the objective and digestible by an independent verifier afterwards.
-    "contained.artifact": ["name", "content"]
+    "contained.artifact": ["name", "content"],
+    // A provider task carries the minimum needed to dispatch and scope one execution. The provider
+    // id and every scope are validated again by the gateway, which owns the grant.
+    [AGENT_PROVIDER_ADAPTER]: ["provider", "prompt", "scope", "model", "artifactName"]
   };
   const allowed = schemas[adapter] || [];
   const keys = Object.keys(input);
@@ -217,8 +234,33 @@ function validateAdapterInput(adapter, input) {
       return { ok: false, error: "contained.artifact name must match [A-Za-z0-9._-]{1,64} without '..'." };
     }
   }
-  if (Buffer.byteLength(JSON.stringify(input), "utf8") > 1024) {
-    return { ok: false, error: "input exceeds the 1024-byte limit." };
+  if (adapter === AGENT_PROVIDER_ADAPTER) {
+    if (typeof input.provider !== "string" || !/^[a-z][a-z0-9._-]{0,60}$/.test(input.provider)) {
+      return { ok: false, error: "agent.provider provider must match [a-z][a-z0-9._-]{0,60}." };
+    }
+    if (typeof input.prompt !== "string" || input.prompt.trim().length < 3 || input.prompt.length > 4000) {
+      return { ok: false, error: "agent.provider prompt must be a string of 3 to 4000 characters." };
+    }
+    if (input.scope !== undefined) {
+      if (!Array.isArray(input.scope) || input.scope.length > 8) {
+        return { ok: false, error: "agent.provider scope must be an array of at most 8 capability names." };
+      }
+      if (input.scope.some(name => typeof name !== "string" || !/^[a-z][a-z0-9._-]{0,40}$/.test(name))) {
+        return { ok: false, error: "agent.provider scope entries must be capability names." };
+      }
+    }
+    if (input.model !== undefined && (typeof input.model !== "string" || !/^[A-Za-z0-9._:/@-]{1,120}$/.test(input.model))) {
+      return { ok: false, error: "agent.provider model must be a provider model identifier of at most 120 characters." };
+    }
+    if (input.artifactName !== undefined && (typeof input.artifactName !== "string" || !/^[A-Za-z0-9._-]{1,64}$/.test(input.artifactName) || input.artifactName.includes(".."))) {
+      return { ok: false, error: "agent.provider artifactName must match [A-Za-z0-9._-]{1,64} without '..'." };
+    }
+  }
+  // A provider prompt is naturally larger than a read-only query; the ceiling is raised for that one
+  // adapter, never removed.
+  const byteLimit = adapter === AGENT_PROVIDER_ADAPTER ? 8192 : 1024;
+  if (Buffer.byteLength(JSON.stringify(input), "utf8") > byteLimit) {
+    return { ok: false, error: "input exceeds the " + byteLimit + "-byte limit." };
   }
   return { ok: true, input: structuredClone(input) };
 }
