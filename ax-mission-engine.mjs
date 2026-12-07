@@ -264,8 +264,13 @@ export function createMissionEngine({
   }
 
   async function persist(mission) {
-    const result = await store.save(mission, mission.version);
-    if (!result.ok) return result;
+    let result;
+    try {
+      result = await store.save(mission, mission.version);
+    } catch (error) {
+      return { ok: false, code: "mission_save_failed", error: String(error?.message || error).slice(0, 160) };
+    }
+    if (!result?.ok) return result || { ok: false, code: "mission_save_failed" };
     Object.assign(mission, result.record);
     return result;
   }
@@ -438,17 +443,58 @@ export function createMissionEngine({
   }
 
   /**
-   * A task that fails after `workforce.assign` must not keep its worker slot forever. The durable
-   * assignment is the capacity ledger; leaving it active on a failed task starves that worker for
-   * every later mission. Release is bounded to the exact assignment the task owns.
+   * Release exactly the assignment the failed task owns. Capacity is a durable workforce fact, so a
+   * release failure is persisted on the task as a reconciliation state and emitted; it is never a
+   * silent warning. `assignment_not_active`/`unknown_assignment` are success: there is no live slot.
    */
-  async function releaseAssignment(assignmentId, reason) {
-    if (!assignmentId || typeof workforce.release !== "function") return;
-    try {
-      await workforce.release({ assignmentId, state: "released", reason: clean(reason || "task_failed", 120) });
-    } catch (error) {
-      log.warn?.("MISSION_ASSIGNMENT_RELEASE_FAILED", JSON.stringify({ assignmentId, error: String(error?.message || error).slice(0, 120) }));
+  async function releaseAssignment(mission, task, assignmentId, reason) {
+    const id = clean(assignmentId, 80);
+    if (!task || !id) return { ok: true, skipped: true, assignmentId: id || null };
+    const owned = typeof workforce.assignments === "function"
+      ? workforce.assignments().find(item => item.id === id)
+      : null;
+    if (owned && owned.taskId !== missionTaskKey(mission.id, task.id)) {
+      // A corrupted task pointer must never release another task's live slot.
+      task.assignmentReleasePending = { assignmentId: id, code: "assignment_ownership_mismatch", at: now() };
+      await emit(mission.id, "task.assignment_release_failed", { taskId: task.id, assignmentId: id, code: "assignment_ownership_mismatch" });
+      log.error?.("MISSION_ASSIGNMENT_OWNERSHIP_MISMATCH", JSON.stringify({ taskId: task.id, assignmentId: id, owner: owned.taskId }));
+      return { ok: false, code: "assignment_ownership_mismatch", assignmentId: id };
     }
+    if (typeof workforce.release !== "function") {
+      task.assignmentReleasePending = { assignmentId: id, code: "release_unsupported", at: now() };
+      return { ok: false, code: "release_unsupported", assignmentId: id };
+    }
+    let released = null;
+    try {
+      released = await workforce.release({ assignmentId: id, state: "released", reason: clean(reason || "task_failed", 120) });
+    } catch (error) {
+      released = { ok: false, code: "release_exception", error: String(error?.message || error).slice(0, 120) };
+    }
+    if (released?.ok || ["assignment_not_active", "unknown_assignment"].includes(released?.code)) {
+      delete task.assignmentReleasePending;
+      return { ok: true, code: released?.code || null, assignmentId: id };
+    }
+    const code = clean(released?.code || "assignment_release_failed", 80);
+    task.assignmentReleasePending = { assignmentId: id, code, at: now() };
+    task.evidence = [...new Set([...(task.evidence || []), "release:pending:" + code + "@" + id])].slice(0, 50);
+    await emit(mission.id, "task.assignment_release_failed", { taskId: task.id, assignmentId: id, code });
+    log.error?.("MISSION_ASSIGNMENT_RELEASE_FAILED", JSON.stringify({ taskId: task.id, assignmentId: id, code }));
+    return { ok: false, code, assignmentId: id };
+  }
+
+  /** Retry persisted release failures before any new work starts. Bounded to each task's own id. */
+  async function retryPendingReleases(mission) {
+    let attempted = false;
+    for (const task of mission.tasks || []) {
+      const pending = task.assignmentReleasePending;
+      if (!pending?.assignmentId) continue;
+      attempted = true;
+      const outcome = await releaseAssignment(mission, task, pending.assignmentId, pending.code || "reconciliation_retry");
+      if (outcome.ok) {
+        await emit(mission.id, "task.assignment_released", { taskId: task.id, assignmentId: pending.assignmentId, reason: "reconciliation_retry" });
+      }
+    }
+    return attempted;
   }
 
   async function runTask(mission, task) {
@@ -508,15 +554,37 @@ export function createMissionEngine({
         task.error = "no_eligible_agent";
         return;
       }
-      const assigned = await workforce.assign({
-        taskId: missionTaskKey(mission.id, task.id),
-        agentId: agent.id,
-        requires: task.requires,
-        workspaceKey: "mission/" + mission.id + "/" + task.id
-      });
+      const taskKey = missionTaskKey(mission.id, task.id);
+      let assigned;
+      try {
+        assigned = await workforce.assign({
+          taskId: taskKey,
+          agentId: agent.id,
+          requires: task.requires,
+          workspaceKey: "mission/" + mission.id + "/" + task.id
+        });
+      } catch (error) {
+        // The durable assignment may have been written before the call threw. Recover its exact id.
+        const recovered = typeof workforce.assignments === "function"
+          ? workforce.assignments().find(item => item.taskId === taskKey && item.state === "active")
+          : null;
+        if (recovered) await releaseAssignment(mission, task, recovered.id, "assignment_write_exception");
+        task.status = "blocked";
+        task.error = "assignment_write_failed";
+        return;
+      }
       if (!assigned.ok) {
         task.status = "blocked";
         task.error = assigned.code;
+        return;
+      }
+      if (!assigned.assignmentId) {
+        const recovered = typeof workforce.assignments === "function"
+          ? workforce.assignments().find(item => item.taskId === taskKey && item.state === "active")
+          : null;
+        if (recovered) await releaseAssignment(mission, task, recovered.id, "assignment_id_missing");
+        task.status = "blocked";
+        task.error = "assignment_id_missing";
         return;
       }
       assignmentId = assigned.assignmentId;
@@ -527,6 +595,7 @@ export function createMissionEngine({
       await emit(mission.id, "task.assigned", { taskId: task.id, agentId: agent.id, assignmentId });
       const assignmentSaved = await persist(mission);
       if (!assignmentSaved.ok) {
+        await releaseAssignment(mission, task, assignmentId, "mission_state_persist_failed");
         return {
           ok: false,
           code: "mission_state_persist_failed",
@@ -539,6 +608,7 @@ export function createMissionEngine({
       if (!agent || ["unavailable", "degraded"].includes(agent.health?.status)) {
         task.status = "blocked";
         task.error = "agent_unavailable";
+        await releaseAssignment(mission, task, assignmentId, task.error);
         return;
       }
     }
@@ -547,7 +617,7 @@ export function createMissionEngine({
     if (typeof execute !== "function") {
       task.status = "blocked";
       task.error = "executor_unavailable";
-      await releaseAssignment(assignmentId, task.error);
+      await releaseAssignment(mission, task, assignmentId, task.error);
       return;
     }
 
@@ -576,7 +646,7 @@ export function createMissionEngine({
         await emit(mission.id, "task.lease_refused", {
           taskId: task.id, code: claimed.code, holder: claimed.holder || null, missing: claimed.missing || null
         });
-        await releaseAssignment(assignmentId, claimed.code);
+        await releaseAssignment(mission, task, assignmentId, claimed.code);
         return;
       }
       lease = claimed.lease;
@@ -592,13 +662,18 @@ export function createMissionEngine({
     // is refused here. This is what stops a retry from repeating a consequential external operation.
     let execution = null;
     if (leases && typeof leases.executionBegin === "function") {
-      const begun = await leases.executionBegin({
-        missionId: mission.id,
-        taskId: missionTaskKey(mission.id, task.id),
-        workerId: agent.id,
-        attempt: Math.max(1, task.attempts),
-        leaseId: lease?.leaseId || null
-      });
+      let begun;
+      try {
+        begun = await leases.executionBegin({
+          missionId: mission.id,
+          taskId: missionTaskKey(mission.id, task.id),
+          workerId: agent.id,
+          attempt: Math.max(1, task.attempts),
+          leaseId: lease?.leaseId || null
+        });
+      } catch (error) {
+        begun = { ok: false, code: "execution_begin_failed" };
+      }
       if (!begun.ok) {
         const terminal = ["outcome_uncertain", "execution_already_succeeded"].includes(begun.code);
         task.status = terminal ? "failed" : "blocked";
@@ -613,6 +688,7 @@ export function createMissionEngine({
             reason: begun.code
           });
         }
+        await releaseAssignment(mission, task, assignmentId, begun.code);
         return;
       }
       execution = begun.execution;
@@ -653,6 +729,7 @@ export function createMissionEngine({
         task.assignmentId = null;
         if (lease) await leases.release({ leaseId: lease.leaseId, workerId: agent.id, state: "uncertain", reason: "outcome_uncertain" });
         await emit(mission.id, "task.outcome_uncertain", { taskId: task.id, code: "outcome_uncertain" });
+        await releaseAssignment(mission, task, assignmentId, "outcome_uncertain");
         return;
       }
       const retried = await workforce.retry({ assignmentId, maxAttempts, reason: clean(error?.message, 120) || "executor_failed" });
@@ -670,6 +747,7 @@ export function createMissionEngine({
       task.assignmentId = null;
       if (lease) await leases.release({ leaseId: lease.leaseId, workerId: agent.id, state: "released", reason: "attempts_exhausted" });
       await emit(mission.id, "task.failed", { taskId: task.id, code: task.error });
+      await releaseAssignment(mission, task, assignmentId, task.error);
       return;
     }
 
@@ -709,7 +787,7 @@ export function createMissionEngine({
       task.status = "failed";
       task.error = "no_independent_verifier";
       await emit(mission.id, "task.failed", { taskId: task.id, code: task.error });
-      await releaseAssignment(assignmentId, task.error);
+      await releaseAssignment(mission, task, assignmentId, task.error);
       return;
     }
     const verify = executors[workforce.agent(verifier)?.adapterId];
@@ -727,27 +805,38 @@ export function createMissionEngine({
       // A task that cannot be verified must say so in the durable event stream too. Failing only in
       // the mission record left the last event at `task.lease_acquired`, which reads like a crash.
       await emit(mission.id, "task.failed", { taskId: task.id, code: task.error, verifierAgentId: verifier });
-      await releaseAssignment(assignmentId, task.error);
+      await releaseAssignment(mission, task, assignmentId, task.error);
       return;
     }
 
     const result = implementation?.result || implementation || {};
-    const finalized = await workforce.finalize({
-      assignmentId,
-      result: {
-        status: result.status || "completed",
-        evidence: result.evidence || [],
-        changedFiles: result.changedFiles || [],
-        tests: result.tests || { ran: 0, passed: 0, failed: 0 },
-        costCents: result.costCents === undefined ? null : result.costCents
-      },
-      verifierAgentId: verifier,
-      verification: {
-        ok: verification.ok === true,
-        evidence: verification.evidence || [],
-        tests: verification.tests || { ran: 0, passed: 0, failed: 0 }
-      }
-    });
+    let finalized;
+    try {
+      finalized = await workforce.finalize({
+        assignmentId,
+        result: {
+          status: result.status || "completed",
+          evidence: result.evidence || [],
+          changedFiles: result.changedFiles || [],
+          tests: result.tests || { ran: 0, passed: 0, failed: 0 },
+          costCents: result.costCents === undefined ? null : result.costCents
+        },
+        verifierAgentId: verifier,
+        verification: {
+          ok: verification.ok === true,
+          evidence: verification.evidence || [],
+          tests: verification.tests || { ran: 0, passed: 0, failed: 0 }
+        }
+      });
+    } catch (error) {
+      task.status = "failed";
+      task.error = "assignment_finalize_failed";
+      task.evidence = [...(task.evidence || []), "finalize:exception@" + clean(error?.message, 120)];
+      await emit(mission.id, "task.failed", { taskId: task.id, code: task.error });
+      if (lease) await leases.release({ leaseId: lease.leaseId, workerId: agent.id, state: "released", reason: task.error });
+      await releaseAssignment(mission, task, assignmentId, task.error);
+      return;
+    }
 
     const record = finalized.result || null;
     task.verifierAgentId = verifier;
@@ -766,7 +855,7 @@ export function createMissionEngine({
       // success so a repair attempt cannot silently repeat the external call.
       if (lease) await leases.release({ leaseId: lease.leaseId, workerId: agent.id, state: "released", reason: task.error });
       await emit(mission.id, "task.failed", { taskId: task.id, code: task.error });
-      await releaseAssignment(assignmentId, task.error);
+      await releaseAssignment(mission, task, assignmentId, task.error);
     }
   }
 
@@ -825,6 +914,7 @@ export function createMissionEngine({
   }
 
   function deriveStatus(mission) {
+    if (mission.tasks.some(task => task.assignmentReleasePending?.assignmentId)) return "blocked";
     const blocked = mission.tasks.filter(task => task.status === "blocked");
     if (blocked.length) return "blocked";
     const failed = mission.tasks.filter(task => task.status === "failed");
@@ -852,6 +942,24 @@ export function createMissionEngine({
     const afterLoadStop = stopReason(signal, deadlineMs);
     if (afterLoadStop) return { ok: false, interrupted: true, code: afterLoadStop, missionId, runId: contextRunId, processed: 0 };
     const mission = loaded.record;
+    const retriedReleases = await retryPendingReleases(mission);
+    if (retriedReleases) {
+      mission.status = deriveStatus(mission);
+      const releaseSaved = await persist(mission);
+      if (!releaseSaved.ok) {
+        return {
+          ok: false,
+          blocked: true,
+          code: "mission_state_persist_failed",
+          persistenceCode: clean(releaseSaved.code || "mission_save_failed", 80),
+          statePersisted: false,
+          missionId: mission.id,
+          runId: contextRunId,
+          status: mission.status,
+          processed: 0
+        };
+      }
+    }
     if (["completed", "rejected"].includes(mission.status)) return { ok: true, skipped: true, mission };
     if (mission.status === "approval_required") return { ok: true, skipped: true, code: "approval_pending", mission };
 
@@ -946,7 +1054,40 @@ export function createMissionEngine({
         break;
       }
       processed += 1;
-      const taskResult = await runTask(mission, ready);
+      let taskResult;
+      try {
+        taskResult = await runTask(mission, ready);
+      } catch (error) {
+        // An event failure after verified finalize must not turn completed work into a failed task.
+        if (ready.status === "completed") {
+          mission.status = deriveStatus(mission);
+          await persist(mission);
+          return {
+            ok: false,
+            code: "task_post_completion_exception",
+            missionId: mission.id,
+            status: mission.status,
+            processed,
+            tasks: mission.tasks.map(task => ({ id: task.id, status: task.status, error: task.error }))
+          };
+        }
+        // Any thrown cleanup, event, lease or finalize call still leaves this task's slot releasable.
+        ready.status = "failed";
+        ready.error = "task_exception";
+        ready.evidence = [...(ready.evidence || []), "exception:" + clean(error?.message || error, 120)].slice(0, 50);
+        await releaseAssignment(mission, ready, ready.assignmentId, "task_exception");
+        await emit(mission.id, "task.failed", { taskId: ready.id, code: "task_exception" });
+        mission.status = deriveStatus(mission);
+        await persist(mission);
+        return {
+          ok: false,
+          code: "task_exception",
+          missionId: mission.id,
+          status: mission.status,
+          processed,
+          tasks: mission.tasks.map(task => ({ id: task.id, status: task.status, error: task.error }))
+        };
+      }
       if (taskResult?.statePersisted === false) {
         return {
           ok: false,
