@@ -286,6 +286,9 @@ test("a workforce with no mounted verifier fails the task instead of completing 
     assert.equal(mission.tasks[0].error, "no_independent_verifier");
     const events = await engine.events(intake.missionId);
     assert.ok(events.some((event) => event.type === "task.failed" && event.code === "no_independent_verifier"));
+    // A failed task must not hold its worker slot for every later mission.
+    const leaked = workforce.assignments().filter((item) => item.state === "active" && item.taskId.endsWith(".t1"));
+    assert.deepEqual(leaked, []);
   } finally {
     db.close();
   }

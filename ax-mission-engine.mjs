@@ -437,6 +437,20 @@ export function createMissionEngine({
     }
   }
 
+  /**
+   * A task that fails after `workforce.assign` must not keep its worker slot forever. The durable
+   * assignment is the capacity ledger; leaving it active on a failed task starves that worker for
+   * every later mission. Release is bounded to the exact assignment the task owns.
+   */
+  async function releaseAssignment(assignmentId, reason) {
+    if (!assignmentId || typeof workforce.release !== "function") return;
+    try {
+      await workforce.release({ assignmentId, state: "released", reason: clean(reason || "task_failed", 120) });
+    } catch (error) {
+      log.warn?.("MISSION_ASSIGNMENT_RELEASE_FAILED", JSON.stringify({ assignmentId, error: String(error?.message || error).slice(0, 120) }));
+    }
+  }
+
   async function runTask(mission, task) {
     // Mandatory security gate: the persisted task is re-validated immediately before any executor can run.
     // A refusal is durable evidence and an audit event; nothing below this point executes.
@@ -533,6 +547,7 @@ export function createMissionEngine({
     if (typeof execute !== "function") {
       task.status = "blocked";
       task.error = "executor_unavailable";
+      await releaseAssignment(assignmentId, task.error);
       return;
     }
 
@@ -561,6 +576,7 @@ export function createMissionEngine({
         await emit(mission.id, "task.lease_refused", {
           taskId: task.id, code: claimed.code, holder: claimed.holder || null, missing: claimed.missing || null
         });
+        await releaseAssignment(assignmentId, claimed.code);
         return;
       }
       lease = claimed.lease;
@@ -693,6 +709,7 @@ export function createMissionEngine({
       task.status = "failed";
       task.error = "no_independent_verifier";
       await emit(mission.id, "task.failed", { taskId: task.id, code: task.error });
+      await releaseAssignment(assignmentId, task.error);
       return;
     }
     const verify = executors[workforce.agent(verifier)?.adapterId];
@@ -710,6 +727,7 @@ export function createMissionEngine({
       // A task that cannot be verified must say so in the durable event stream too. Failing only in
       // the mission record left the last event at `task.lease_acquired`, which reads like a crash.
       await emit(mission.id, "task.failed", { taskId: task.id, code: task.error, verifierAgentId: verifier });
+      await releaseAssignment(assignmentId, task.error);
       return;
     }
 
@@ -748,6 +766,7 @@ export function createMissionEngine({
       // success so a repair attempt cannot silently repeat the external call.
       if (lease) await leases.release({ leaseId: lease.leaseId, workerId: agent.id, state: "released", reason: task.error });
       await emit(mission.id, "task.failed", { taskId: task.id, code: task.error });
+      await releaseAssignment(assignmentId, task.error);
     }
   }
 
