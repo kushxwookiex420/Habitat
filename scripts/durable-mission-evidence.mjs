@@ -105,7 +105,7 @@ export async function auditDurableMission({ mission = null, events = [], recompu
       return fail("assignment_event_identity_invalid", { task: id, matching: finalAssignments.length });
     }
     const verifications = events.filter((event) => String(event.type) === "task.verified" &&
-      String(event.payload?.taskId || "") === String(id));
+      String(eventPayload(event).taskId || "") === String(id));
     if (verifications.length !== 1) return fail("verification_event_count_invalid", { task: id, count: verifications.length });
     const verification = verifications[0];
     const verificationPayload = eventPayload(verification);
