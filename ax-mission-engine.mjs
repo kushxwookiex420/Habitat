@@ -90,12 +90,19 @@ function detectCycle(tasks) {
  * Build and validate a plan. Explicit tasks are respected; otherwise a two-stage plan is derived:
  * assess the requirements, then implement and prove them.
  */
-export function buildMissionPlan({ objective, acceptanceCriteria, tasks = null } = {}) {
+export function buildMissionPlan({ objective, acceptanceCriteria, tasks = null, canExecute = () => false } = {}) {
   const criteria = criterionStatements(acceptanceCriteria);
   if (criteria.length === 0) return { ok: false, code: "acceptance_criteria_required" };
   if (!clean(objective)) return { ok: false, code: "objective_required" };
 
   const normalized = [];
+  // The default plan names only capabilities this engine can actually execute: the agent must exist
+  // and its adapter must be mounted. Prefer the read-only engineering worker; a deployment whose only
+  // executor is a code worker keeps the original capability, so a default plan never becomes
+  // unexecutable just because it was written for one workforce shape.
+  const engineering = canExecute("engineering");
+  const testing = canExecute("testing");
+  const defaultCapability = engineering ? "engineering" : "coding";
   if (Array.isArray(tasks) && tasks.length > 0) {
     for (const [index, raw] of tasks.entries()) {
       if (!raw || typeof raw !== "object") return { ok: false, code: "task_not_object", index };
@@ -105,7 +112,7 @@ export function buildMissionPlan({ objective, acceptanceCriteria, tasks = null }
       normalized.push({
         id,
         title: clean(raw.title, 160) || id,
-        requires: requires.length ? requires : ["engineering"],
+        requires: requires.length ? requires : [defaultCapability],
         dependsOn: list(raw.dependsOn).map(item => clean(item, 60)).filter(Boolean),
         criteria: list(raw.criteria).map(Number).filter(value => Number.isInteger(value) && value >= 0 && value < criteria.length),
         approvalRequired: raw.approvalRequired === true,
@@ -125,12 +132,23 @@ export function buildMissionPlan({ objective, acceptanceCriteria, tasks = null }
     if (cycle) return { ok: false, code: "dependency_cycle", path: cycle };
   } else {
     const tail = criteria.map((_, index) => index).slice(1);
-    // The default plan must name capabilities this engine can actually execute. "coding" is not a
-    // mission capability: only the plan-only workforce agent claims it, and the mission executor map
-    // has no executor for its adapter, so every default task used to end in executor_unavailable.
     normalized.push(
-      { id: "t1", title: "Analyse the repository tests tree", requires: ["engineering"], dependsOn: [], criteria: [0], approvalRequired: false },
-      { id: "t2", title: "Run the allowlisted test file tests/ax-priority-policy.test.mjs", requires: ["testing"], dependsOn: ["t1"], criteria: tail, approvalRequired: false }
+      {
+        id: "t1",
+        title: engineering ? "Analyse the repository tests tree" : "Assess the requirements and collect evidence",
+        requires: [defaultCapability],
+        dependsOn: [],
+        criteria: [0],
+        approvalRequired: false
+      },
+      {
+        id: "t2",
+        title: engineering && testing ? "Run the allowlisted test file tests/ax-priority-policy.test.mjs" : "Implement and test the deliverable",
+        requires: engineering && testing ? ["testing"] : (defaultCapability === "coding" ? ["coding", "tests"] : [defaultCapability]),
+        dependsOn: ["t1"],
+        criteria: tail,
+        approvalRequired: false
+      }
     );
   }
 
@@ -259,7 +277,12 @@ export function createMissionEngine({
     const criteria = criterionStatements(spec.acceptanceCriteria);
     if (criteria.length === 0) return { ok: false, code: "acceptance_criteria_required" };
 
-    const plan = buildMissionPlan({ objective, acceptanceCriteria: criteria, tasks: spec.tasks });
+    // A capability is only usable when an agent claiming it exists and this engine mounts its adapter.
+    // A workforce view that cannot enumerate agents answers false, which keeps the historical
+    // `coding` default instead of failing the plan.
+    const canExecute = (capability) => typeof workforce.agents === "function" &&
+      workforce.agents({ capability }).some((agent) => Object.prototype.hasOwnProperty.call(executors || {}, agent.adapterId));
+    const plan = buildMissionPlan({ objective, acceptanceCriteria: criteria, tasks: spec.tasks, canExecute });
     if (!plan.ok) return plan;
 
     const id = missionIdFor({ project, objective, idempotencyKey });
