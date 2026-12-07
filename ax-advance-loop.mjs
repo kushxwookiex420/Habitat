@@ -118,7 +118,7 @@ export function createAdvanceLoop({
       blocked.push("deadline_exceeded");
     } else {
       try {
-        missionReport = await missionAdvance({ limit: take });
+        missionReport = await missionAdvance({ limit: take, signal, deadlineMs, runId: runId ? clean(runId, 80) : null });
       } catch (error) {
         blocked.push("mission_recovery_failed");
         missionReport = {
