@@ -205,7 +205,16 @@ test("mission execution adopts an active workforce assignment after a partial mi
   });
   assert.equal(assigned.ok, true);
 
-  // Simulate a crash after the workforce assignment persisted but before assignmentId reached the mission CAS.
+  // Simulate the observed production state: the workforce reservation persisted, but the mission CAS
+  // did not persist its assignment ID and recorded a retryable workspace conflict.
+  const partial = (await missionStore.get(intake.missionId)).record;
+  partial.tasks[0].status = "blocked";
+  partial.tasks[0].error = "workspace_conflict";
+  partial.tasks[0].agentId = "coder.one";
+  partial.tasks[0].assignmentId = null;
+  partial.status = "blocked";
+  await missionStore.save(partial, partial.version);
+
   const recovered = await engine.execute(intake.missionId);
   assert.equal(recovered.status, "completed");
   assert.equal(recovered.tasks[0].assignmentId, assigned.assignmentId);
