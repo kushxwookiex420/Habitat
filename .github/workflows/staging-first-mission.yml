@@ -40,11 +40,12 @@ jobs:
         with:
           node-version: "22"
 
-      - name: Gate the dispatch and the database identity
+      - name: Gate the dispatch, database identity and expected deployed commit
         env:
           CONFIRM: ${{ inputs.confirm || '' }}
           STAGING_DB: ${{ vars.HABITAT_STAGING_D1_DATABASE_ID }}
           PROD_DB: ${{ vars.HABITAT_D1_DATABASE_ID }}
+          EXPECTED_STAGING_COMMIT: ${{ vars.HABITAT_EXPECTED_STAGING_COMMIT }}
         run: |
           set -euo pipefail
           if [ "${CONFIRM}" != "run-first-mission" ]; then
@@ -53,15 +54,21 @@ jobs:
           fi
           db="$(printf '%s' "${STAGING_DB}" | tr -d '[:space:]')"
           prod="$(printf '%s' "${PROD_DB}" | tr -d '[:space:]')"
+          expected="$(printf '%s' "${EXPECTED_STAGING_COMMIT}" | tr -d '[:space:]')"
           if [ -z "${db}" ] || [ "${db}" = "${prod}" ]; then
             echo "::error::the staging database identity is missing or equals production; refusing"
             exit 1
           fi
-          echo "gate passed: staging target, owner dispatch, distinct database identity"
+          if [ -z "${expected}" ]; then
+            echo "::error::HABITAT_EXPECTED_STAGING_COMMIT is required; refusing before any mission request"
+            exit 1
+          fi
+          echo "gate passed: owner dispatch, distinct nonproduction database, expected staging commit configured"
 
       - name: Submit and follow one read-only mission
         env:
           HABITAT_AX_COMMAND_TOKEN: ${{ secrets.HABITAT_AX_COMMAND_TOKEN }}
+          HABITAT_EXPECTED_STAGING_COMMIT: ${{ vars.HABITAT_EXPECTED_STAGING_COMMIT }}
           STAGING_BASE_URL: https://habitat-staging-e3ie.onrender.com
         run: |
           set -euo pipefail
