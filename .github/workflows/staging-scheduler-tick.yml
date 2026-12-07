@@ -178,7 +178,7 @@ jobs:
           {
             echo "## Bounded mission submitted (not yet executed)"
             echo ""
-            echo "mission: `${mission_id}` — a scheduler tick is required before it can run."
+            echo "mission ${mission_id} — a scheduler tick is required before it can run."
           } >> "$GITHUB_STEP_SUMMARY"
 
       - name: One scheduler tick

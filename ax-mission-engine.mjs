@@ -189,6 +189,26 @@ function acceptanceGaps(mission) {
   return gaps;
 }
 
+/**
+ * Choose a verifier that this engine can actually execute.
+ *
+ * A configured `verifierAgentId` is the deployment's preference, but a preference whose adapter is not
+ * in the mission executor map cannot verify anything: looking the executor up by that agent's adapter
+ * returned undefined, and every mission with such a preference failed `verification_unavailable` after
+ * the work had already been done. A mounted agent with the verification capability is used instead, and
+ * when none is mounted the caller gets null (a refusal), never a silent no-op.
+ */
+export function selectVerifier({ workforce, executors = {}, verifierAgentId = null, exclude = null } = {}) {
+  const executable = new Set(Object.keys(executors || {}));
+  const mountedVerification = (id) => {
+    const agent = workforce?.agent?.(id);
+    return agent && executable.has(agent.adapterId) && (agent.capabilities || []).includes("verification") ? agent : null;
+  };
+  if (verifierAgentId && verifierAgentId !== exclude && mountedVerification(verifierAgentId)) return verifierAgentId;
+  const candidates = typeof workforce?.agents === "function" ? workforce.agents({ capability: "verification" }) : [];
+  return candidates.filter((agent) => agent.id !== exclude && executable.has(agent.adapterId))[0]?.id || null;
+}
+
 export function createMissionEngine({
   store,
   workforce,
@@ -325,8 +345,7 @@ export function createMissionEngine({
   }
 
   function pickVerifier(exclude) {
-    if (verifierAgentId && verifierAgentId !== exclude && workforce.agent(verifierAgentId)?.capabilities.includes("verification")) return verifierAgentId;
-    return workforce.agents({ capability: "verification" }).filter(agent => agent.id !== exclude)[0]?.id || null;
+    return selectVerifier({ workforce, executors, verifierAgentId, exclude });
   }
 
   /** Reconcile a task whose assignment completed or vanished while the process was gone. */
@@ -665,6 +684,9 @@ export function createMissionEngine({
     if (!verification) {
       task.status = "failed";
       task.error = "verification_unavailable";
+      // A task that cannot be verified must say so in the durable event stream too. Failing only in
+      // the mission record left the last event at `task.lease_acquired`, which reads like a crash.
+      await emit(mission.id, "task.failed", { taskId: task.id, code: task.error, verifierAgentId: verifier });
       return;
     }
 
