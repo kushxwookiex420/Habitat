@@ -19,7 +19,7 @@ import { createHash } from "node:crypto";
 
 export const NOTIFICATION_CHANNELS = Object.freeze(["inbox", "external"]);
 
-export const NOTIFICATION_STATUSES = Object.freeze(["pending", "recorded", "delivered", "failed", "acknowledged"]);
+export const NOTIFICATION_STATUSES = Object.freeze(["pending", "delivering", "recorded", "delivered", "failed", "acknowledged"]);
 
 export const NOTIFICATION_TYPES = Object.freeze([
   "run.completed",
@@ -149,46 +149,117 @@ export function createNotificationService({ repository = null, project = "habita
     deliver = null,
     limit = 20,
     maxAttempts = NOTIFICATION_LIMITS.maxAttempts,
-    now: at = now()
+    now: at = now(),
+    leaseMs = 5 * 60_000
   } = {}) {
-    if (!repository) return { ok: false, code: "notifications_not_configured", delivered: 0, failed: 0, skipped: 0 };
+    if (!repository) return { ok: false, code: "notifications_not_configured", delivered: 0, failed: 0, skipped: 0, uncertain: 0 };
     if (typeof deliver !== "function") {
-      return { ok: true, delivered: 0, failed: 0, skipped: 0, reason: "no_external_transport_configured" };
+      return { ok: true, delivered: 0, failed: 0, skipped: 0, uncertain: 0, reason: "no_external_transport_configured" };
     }
-    let pending;
+    if (typeof repository.claim !== "function") {
+      return { ok: false, code: "notification_atomic_claim_unavailable", delivered: 0, failed: 0, skipped: 0, uncertain: 0 };
+    }
+    let candidates;
     try {
-      pending = await repository.list({ project: projectId, status: "pending", channel: "external", limit });
+      candidates = await repository.list({ project: projectId, channel: "external", limit });
     } catch (error) {
       log.error?.("AX_NOTIFICATION_DELIVER_READ_FAILED", redact(error?.message || error));
-      return { ok: false, code: "notification_store_unavailable", delivered: 0, failed: 0, skipped: 0 };
+      return { ok: false, code: "notification_store_unavailable", delivered: 0, failed: 0, skipped: 0, uncertain: 0 };
     }
+    const nowMs = Date.parse(at);
+    const staleBefore = new Date(nowMs - Math.max(1_000, Number(leaseMs) || 5 * 60_000)).toISOString();
     let delivered = 0;
     let failed = 0;
-    for (const notification of pending) {
-      const attempt = Number(notification.attempts || 0) + 1;
-      try {
-        // A transport may report failure without throwing. Only an explicit success (or no result at
-        // all, for a transport that throws on failure) counts as delivery; a refusal is retried like
-        // any other failure and never becomes a delivered row.
-        const receipt = await deliver(notification);
-        if (receipt && typeof receipt === "object" && receipt.ok === false) {
-          throw Object.assign(new Error(receipt.code || receipt.error || "delivery_refused"), { code: receipt.code || "delivery_refused" });
+    let skipped = 0;
+    let uncertain = 0;
+    for (const candidate of candidates) {
+      const status = candidate.status;
+      const attempts = Number(candidate.attempts || 0);
+      if (status === "pending") {
+        const delay = Math.min(15 * 60_000, NOTIFICATION_LIMITS.retryBackoffMs * (2 ** Math.max(0, attempts - 1)));
+        const updatedMs = Date.parse(candidate.updatedAt);
+        if (!Number.isFinite(updatedMs) || nowMs < updatedMs + (attempts === 0 ? 0 : delay)) {
+          skipped += 1;
+          continue;
         }
-        await repository.markDelivered({ id: notification.id, attempts: attempt, at: at });
-        delivered += 1;
+      } else if (status === "delivering") {
+        if (!candidate.updatedAt || candidate.updatedAt > staleBefore) {
+          skipped += 1;
+          continue;
+        }
+      } else {
+        skipped += 1;
+        continue;
+      }
+      if (attempts >= maxAttempts) {
+        skipped += 1;
+        continue;
+      }
+      let claim;
+      try {
+        claim = await repository.claim({
+          id: candidate.id,
+          now: at,
+          expectedStatus: status,
+          expectedAttempts: attempts,
+          expectedUpdatedAt: candidate.updatedAt,
+          staleBefore
+        });
+      } catch (error) {
+        log.error?.("AX_NOTIFICATION_CLAIM_FAILED", redact(error?.message || error));
+        uncertain += 1;
+        continue;
+      }
+      if (!claim?.ok || !claim.notification) {
+        skipped += 1;
+        continue;
+      }
+      const notification = claim.notification;
+      const attempt = Number(notification.attempts || attempts + 1);
+      try {
+        // Stable idempotency key is essential when reclaiming after a crash between provider success
+        // and durable acknowledgement. A transport must explicitly acknowledge success.
+        const receipt = await deliver(notification, { idempotencyKey: notification.id });
+        if (receipt?.ok !== true) {
+          const ambiguous = receipt === undefined || receipt === null || typeof receipt !== "object" || !("ok" in receipt);
+          throw Object.assign(new Error(ambiguous ? "delivery_result_ambiguous" : (receipt.code || receipt.error || "delivery_refused")), {
+            code: ambiguous ? "delivery_result_ambiguous" : (receipt.code || "delivery_refused")
+          });
+        }
+        let persisted;
+        try {
+          persisted = await repository.markDelivered({ id: notification.id, at, claimAt: claim.claimAt });
+        } catch (error) {
+          // The provider may have accepted the message. Keep the claim leased and report uncertainty;
+          // do not convert it to pending and blindly retry. Expiry recovery reuses the same idempotency key.
+          log.error?.("AX_NOTIFICATION_DELIVERY_UNCERTAIN", redact(error?.message || error));
+          uncertain += 1;
+          continue;
+        }
+        if (persisted?.ok && persisted.notification?.status === "delivered") delivered += 1;
+        else uncertain += 1;
       } catch (error) {
         const exhausted = attempt >= maxAttempts;
-        await repository.markFailed({
-          id: notification.id,
-          attempts: attempt,
-          error: redact(error?.message || error),
-          exhausted,
-          at: at
-        });
-        if (exhausted) failed += 1;
+        try {
+          const persisted = await repository.markFailed({
+            id: notification.id,
+            error: redact(error?.message || error),
+            exhausted,
+            at,
+            claimAt: claim.claimAt
+          });
+          if (!persisted?.ok) {
+            uncertain += 1;
+          } else if (exhausted) {
+            failed += 1;
+          }
+        } catch (persistError) {
+          log.error?.("AX_NOTIFICATION_FAILURE_STATE_UNCERTAIN", redact(persistError?.message || persistError));
+          uncertain += 1;
+        }
       }
     }
-    return { ok: true, delivered, failed, skipped: pending.length - delivered - failed };
+    return { ok: uncertain === 0, delivered, failed, skipped, uncertain };
   }
 
   async function stats() {
