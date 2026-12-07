@@ -23,6 +23,8 @@ concurrency:
 jobs:
   scheduler:
     name: One bounded staging scheduler tick
+    # Skip runner allocation while recurring execution is disabled; the in-job gate remains defense in depth.
+    if: ${{ github.event_name != 'schedule' || vars.HABITAT_STAGING_AUTONOMY_TICK_ENABLED == 'true' }}
     runs-on: ubuntu-latest
     timeout-minutes: 4
     steps:
