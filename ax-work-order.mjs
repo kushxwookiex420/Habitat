@@ -223,6 +223,20 @@ export function createWorkOrderStore({ query, now = () => new Date().toISOString
   }
 
   return Object.freeze({
+    /**
+     * Append one durable event. Used by the supervisor to record an escalation before it is
+     * notified, so a failed notification cannot erase the fact that owner attention is required.
+     * Callers own idempotency; `createWorkOrderSupervisor` checks history first.
+     */
+    async recordEvent(id, type, actor, detail = {}) {
+      const record = await get(id);
+      if (!record) return { ok: false, code: "work_order_not_found" };
+      const eventType = clean(type, 80);
+      if (!eventType) return { ok: false, code: "event_type_required" };
+      await event(record.id, eventType, actor, detail);
+      return { ok: true, workOrderId: record.id, type: eventType };
+    },
+
     async verifySchema() {
       const names = ["habitat_ax_work_orders", "habitat_ax_work_order_events"];
       const rows = await query("SELECT name FROM sqlite_master WHERE type = 'table' AND name IN (?, ?)", names);
