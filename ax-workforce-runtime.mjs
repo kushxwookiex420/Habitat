@@ -470,6 +470,10 @@ export function createWorkforceRuntime({
     hasIntake: () => typeof intake === "function",
     hasRunner: () => typeof runner === "function",
     missions: () => missionProvider,
+    // Shared durable workforce state and the already-initialised mission service are exposed read-only
+    // for the Ax mission HTTP/runtime adapter; callers must initialise this runtime first.
+    workforce: () => durable,
+    missionService: () => missionProvider,
     workforceV1: () => workforceV1,
     missionStatus: () => ({
       ready: state.missionReady,
