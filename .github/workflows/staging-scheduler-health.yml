@@ -1,0 +1,80 @@
+name: Staging scheduler health
+
+# Independent of the tick's own success report: reads the durable scheduler row in staging D1 and the
+# last successful tick workflow run, then fails when either is older than its budget. It runs after
+# every recurring tick attempt, on its own schedule as a backstop, and manually.
+#
+# Residual dependency: like every GitHub workflow, this cannot run if GitHub delivers no schedule
+# event and no workflow_run event. It still detects a tick that ran and failed or wrote nothing,
+# which is the failure mode a scheduler self-report cannot be trusted to surface.
+on:
+  workflow_run:
+    workflows: ["Staging scheduler recurring tick"]
+    types: [completed]
+  schedule:
+    - cron: "*/30 * * * *"
+  workflow_dispatch: {}
+
+permissions:
+  contents: read
+  actions: read
+  issues: write
+
+concurrency:
+  group: staging-scheduler-health
+  cancel-in-progress: false
+
+jobs:
+  health:
+    # Do not run checks or open false alarms while recurring execution is owner-disabled.
+    if: vars.HABITAT_STAGING_SCHEDULER_ENABLED == 'true'
+    name: Check scheduler freshness
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Assess staging scheduler health
+        env:
+          CLOUDFLARE_ACCOUNT_ID: ${{ vars.CLOUDFLARE_ACCOUNT_ID }}
+          HABITAT_D1_API_TOKEN: ${{ secrets.HABITAT_D1_API_TOKEN }}
+          STAGING_D1_DATABASE_ID: ${{ vars.HABITAT_STAGING_D1_DATABASE_ID }}
+          PRODUCTION_D1_DATABASE_ID: ${{ vars.HABITAT_D1_DATABASE_ID }}
+          GITHUB_TOKEN: ${{ github.token }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          SCHEDULER_WORKFLOW_FILE: staging-scheduler-recurring.yml
+          SCHEDULER_INTERVAL_MS: "600000"
+          SCHEDULER_MAX_AGE_MS: "900000"
+          SCHEDULER_SUCCESS_MAX_AGE_MS: "1500000"
+          HEALTH_REPORT_PATH: scheduler-health.json
+        run: node scripts/scheduler-health.mjs
+
+      - name: Upload the health report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: staging-scheduler-health
+          path: scheduler-health.json
+          if-no-files-found: warn
+          retention-days: 30
+
+      - name: Open or update an actionable failure issue
+        if: failure()
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          title="Staging scheduler is stale or not recurring"
+          body="$(printf 'The independent staging scheduler health check failed on %s.\n\nRun: %s\n\nThis checks the D1 scheduler row and the last successful tick run; GitHub cron delivery is not guaranteed, so a green tick history plus a stale row points at execution, while no recent tick run points at delivery.' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$RUN_URL")"
+          existing="$(gh issue list --state open --search "${title} in:title" --json number --jq '.[0].number // empty')"
+          if [[ -n "$existing" ]]; then
+            gh issue comment "$existing" --body "$body"
+          else
+            gh issue create --title "$title" --body "$body"
+          fi
