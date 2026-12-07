@@ -46,6 +46,13 @@ test("execution workflows are owner-dispatched only", () => {
   }
 });
 
+test("the manual tick takes its mode from the dispatch input only", () => {
+  // Regression: a second gate step read .github/staging-tick.request and let the committed file
+  // override the owner's confirm=tick, so the tick silently ran as a read-only status.
+  const source = readFileSync(path.join(DIR, "staging-scheduler-tick.yml"), "utf8");
+  assert.equal(/REQUEST_FILE/.test(source), false, "the tick must not read a committed request file");
+});
+
 test("recurring staging execution stays behind a repository variable the owner controls", () => {
   const source = readFileSync(path.join(DIR, "staging-scheduler-recurring.yml"), "utf8");
   assert.deepEqual(triggers("staging-scheduler-recurring.yml").sort(), ["schedule", "workflow_dispatch"]);
