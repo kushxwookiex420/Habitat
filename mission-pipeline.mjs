@@ -68,6 +68,8 @@ export function missionJobFor({ task, mission } = {}) {
     return {
       kind: "brief",
       title: task.title || "Mission brief",
+      objective: mission?.objective || "",
+      artifactTaskId: "m_" + createHash("sha256").update(String(mission?.id || "unknown") + "|" + String(task.id)).digest("hex").slice(0, 40),
       sections: [{
         heading: "Objective",
         bullets: [mission?.objective || "", "Evidence comes from the tasks that ran before this one."]
