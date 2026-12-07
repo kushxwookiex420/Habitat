@@ -53,6 +53,26 @@ export const SUPERVISOR_INDEXES = Object.freeze([
   "habitat_ax_supervisor_cycles_started"
 ]);
 
+/**
+ * 0031 is the provider execution ledger. It is the newest group, so its rollback runs before the
+ * pre-0008 comparison, which must otherwise report the table and its indexes as `extra`.
+ */
+export const PROVIDER_EXECUTION_TABLES = Object.freeze([
+  "habitat_ax_provider_executions"
+]);
+
+export const PROVIDER_EXECUTION_INDEXES = Object.freeze([
+  "habitat_ax_provider_executions_provider_state",
+  "habitat_ax_provider_executions_task"
+]);
+
+export function providerExecutionRollbackStatements() {
+  return [
+    ...PROVIDER_EXECUTION_INDEXES.map(name => "DROP INDEX IF EXISTS " + name),
+    ...PROVIDER_EXECUTION_TABLES.map(name => "DROP TABLE IF EXISTS " + name)
+  ];
+}
+
 export function rollbackStatements() {
   return P1_TABLES.map(name => "DROP TABLE IF EXISTS " + name);
 }
@@ -534,7 +554,11 @@ export async function runRollbackChecks() {
       BROWSER_INDEXES.every(name => objects(db).every(item => item !== "index:" + name)));
     check("0020 rollback leaves the P1 tables intact", tables(db).includes("habitat_ax_capabilities") && tables(db).includes("habitat_ax_payouts"));
     for (const statement of rollbackStatements()) db.exec(statement);
-    // 0029 objects are not part of P1; the pre-0008 comparison must still account for them.
+    // 0029 and 0031 objects are not part of P1; the pre-0008 comparison must still account for them.
+    for (const statement of providerExecutionRollbackStatements()) db.exec(statement);
+    check("0031 rollback removes the provider execution ledger and its indexes",
+      PROVIDER_EXECUTION_TABLES.every(name => !tables(db).includes(name)) &&
+      PROVIDER_EXECUTION_INDEXES.every(name => objects(db).every(item => item !== "index:" + name)));
     for (const statement of SUPERVISOR_INDEXES.map(name => "DROP INDEX IF EXISTS " + name)) db.exec(statement);
     for (const statement of SUPERVISOR_TABLES.map(name => "DROP TABLE IF EXISTS " + name)) db.exec(statement);
 
@@ -556,6 +580,9 @@ export async function runRollbackChecks() {
     check("mission tables can be recreated after rollback", MISSION_TABLES.every(name => tables(db).includes(name)));
     check("mission graph tables can be recreated after rollback", MISSION_GRAPH_TABLES.every(name => tables(db).includes(name)) && MISSION_GRAPH_INDEXES.every(name => objects(db).includes("index:" + name)));
     check("gateway tables can be recreated after rollback", GATEWAY_TABLES.every(name => tables(db).includes(name)));
+    check("provider execution records can be recreated after rollback",
+      PROVIDER_EXECUTION_TABLES.every(name => tables(db).includes(name)) &&
+      PROVIDER_EXECUTION_INDEXES.every(name => objects(db).includes("index:" + name)));
     check("heartbeat tables can be recreated after rollback", HEARTBEAT_TABLES.every(name => tables(db).includes(name)));
     check("rate-limit table can be recreated after rollback", RATE_LIMIT_TABLES.every(name => tables(db).includes(name)));
     check("MCP events tables can be recreated after rollback", MCP_TABLES.every(name => tables(db).includes(name)));

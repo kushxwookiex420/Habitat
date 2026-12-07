@@ -44,7 +44,8 @@ test("a fresh database installs every migration with the expected tables and lea
     "habitat_ax_workforce_workers", "habitat_ax_workforce_leases",
     "habitat_ax_workforce_executions", "habitat_ax_workforce_recovery",
     "habitat_ax_workforce_credentials", "habitat_ax_workforce_auth_nonces",
-    "habitat_ax_workforce_operations", "habitat_ax_workforce_reassignments"
+    "habitat_ax_workforce_operations", "habitat_ax_workforce_reassignments",
+    "habitat_ax_provider_executions"
   ]) {
     assert.ok(present.includes(table), "missing table " + table);
   }
