@@ -416,7 +416,9 @@ export function createMissionEngine({
     let assignmentId = task.assignmentId;
     let agent = task.agentId ? workforce.agent(task.agentId) : null;
     if (!assignmentId) {
-      agent = agentFor(task.requires);
+      // Reuse the task's previously selected agent when recovering a partial assignment write.
+      // The workforce assignment API will adopt the same active task assignment idempotently.
+      agent = agent || agentFor(task.requires);
       if (!agent) {
         task.status = "blocked";
         task.error = "no_eligible_agent";
