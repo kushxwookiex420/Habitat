@@ -1,0 +1,68 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import { createMissionRuntime } from "../ax-mission-runtime.mjs";
+
+const quiet = { log() {}, warn() {}, error() {} };
+const env = {
+  HABITAT_MISSIONS_ENABLED: "true",
+  HABITAT_WORKFORCE_ENABLED: "true",
+  CLOUDFLARE_ACCOUNT_ID: "test-account",
+  HABITAT_D1_DATABASE_ID: "test-database",
+  HABITAT_D1_API_TOKEN: "test-token"
+};
+
+function serviceHarness() {
+  const calls = [];
+  const service = {
+    engine: {
+      async intake(spec) { return { ok: true, mission: { id: "mission-1", spec } }; },
+      async recover() { return { ok: true }; },
+      async status() { return { total: 0, byStatus: {} }; },
+      async list() { return []; },
+      async get() { return null; },
+      async approve() { return { ok: true }; }
+    },
+    store: {},
+    workforce: {},
+    async operationsStatus() { calls.push("status"); return { ok: true, workOrders: { total: 2 } }; },
+    async intakeOperations(spec, options) { calls.push(["intake", spec, options]); return { ok: true, missionId: "mission-1" }; },
+    async applyWorkOrderVerification(input) { calls.push(["verify", input]); return { ok: true, missionStatus: "completed" }; },
+    async scanWorkOrders() { calls.push("scan"); return { ok: true, findings: [], decisions: [{ workOrderId: "wo-safe", action: "reassign" }, { workOrderId: "wo-ambiguous", action: "escalate" }] }; },
+    async recoverWorkOrder(input) { calls.push(["recover", input]); return { ok: true, action: "reassign" }; }
+  };
+  return { service, calls };
+}
+
+test("mission runtime exposes the attached operations coordinator without creating a second engine", async () => {
+  const { service, calls } = serviceHarness();
+  const runtime = createMissionRuntime({ env, service, log: quiet });
+  const initialized = await runtime.initialize();
+  assert.equal(initialized.initialized, true);
+
+  assert.deepEqual(await runtime.operationsStatus(), { ok: true, workOrders: { total: 2 } });
+  assert.deepEqual(await runtime.intakeOperations({ objective: "test" }, { by: "owner" }), { ok: true, missionId: "mission-1" });
+  assert.deepEqual(await runtime.applyWorkOrderVerification({ orderId: "wo-1" }), { ok: true, missionStatus: "completed" });
+  assert.deepEqual(await runtime.scanWorkOrders(), { ok: true, findings: [], decisions: [{ workOrderId: "wo-safe", action: "reassign" }, { workOrderId: "wo-ambiguous", action: "escalate" }] });
+  assert.deepEqual(await runtime.recoverWorkOrder({ workOrderId: "wo-1" }), { ok: true, action: "reassign" });
+  const tick = await runtime.tick();
+  assert.equal(tick.ok, true);
+  assert.equal(tick.workOrders.recoveries.length, 1);
+  assert.deepEqual(tick.workOrders.recoveries[0], { ok: true, action: "reassign" });
+
+  // initialize() returns the runtime status, then the explicit operationsStatus() call
+  // asks the attached coordinator for its own status.
+  assert.deepEqual(calls.slice(0, 2), ["status", "status"]);
+  assert.deepEqual(calls[2], ["intake", { objective: "test" }, { by: "owner" }]);
+  assert.deepEqual(calls[3], ["verify", { orderId: "wo-1" }]);
+  assert.equal(calls[4], "scan");
+  assert.deepEqual(calls[5], ["recover", { workOrderId: "wo-1" }]);
+  assert.equal(calls[6], "scan");
+  assert.deepEqual(calls[7], ["recover", { workOrderId: "wo-safe" }]);
+});
+
+test("mission runtime refuses operations while disabled", async () => {
+  const runtime = createMissionRuntime({ env: { ...env, HABITAT_MISSIONS_ENABLED: "false" }, service: serviceHarness().service, log: quiet });
+  const result = await runtime.operationsStatus();
+  assert.equal(result.ok, false);
+  assert.equal(result.code, "missions_disabled");
+});

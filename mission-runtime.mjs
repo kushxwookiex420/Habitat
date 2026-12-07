@@ -5,6 +5,8 @@ import { createMissionRepository } from "./d1-mission-repository.mjs";
 import { createMissionEngine } from "./ax-mission-engine.mjs";
 import { createWorkerExecutors, EXECUTOR_ADAPTERS, WORKER_ADAPTER_KINDS, WORKER_SPECS } from "./worker-executors.mjs";
 import { createMissionExecutors, createMissionPipeline } from "./mission-pipeline.mjs";
+import { createWorkOrderStore, WORK_ORDER_MIGRATION } from "./ax-work-order.mjs";
+import { createOperationsCoordinator, createWorkOrderSupervisor } from "./ax-operations.mjs";
 
 /**
  * The mission service: the pipeline from `mission-pipeline.mjs` bound to the durable mission store and the
@@ -113,6 +115,28 @@ export async function createMissionService({
     log
   });
 
+  // Work orders are an optional, separately-migrated external execution lane. The mission
+  // service must remain available when 0023 is absent, but it must report the blocker honestly.
+  // Startup only inspects the schema; migrations are always an operator action.
+  const orders = createWorkOrderStore({ query, now, log });
+  let workOrderSchema = { ok: false, missing: [], migration: WORK_ORDER_MIGRATION };
+  let operations = null;
+  let workOrderSupervisor = null;
+  try {
+    workOrderSchema = await orders.verifySchema();
+    if (workOrderSchema.ok) {
+      operations = createOperationsCoordinator({ missions, orders, now });
+      workOrderSupervisor = createWorkOrderSupervisor({ orders, now });
+    }
+  } catch (error) {
+    workOrderSchema = {
+      ok: false,
+      missing: ["schema_inspection_failed"],
+      migration: WORK_ORDER_MIGRATION,
+      error: String(error?.message || error).replace(/\\s+/g, " ").slice(0, 160)
+    };
+  }
+
   const escalations = [];
   const pipeline = createMissionPipeline({
     missions,
@@ -128,6 +152,16 @@ export async function createMissionService({
     log
   });
 
+  const thisWorkOrderReadiness = () => ({
+    ready: Boolean(operations && workOrderSupervisor),
+    queryBacked: true,
+      durability: "depends_on_query_backend",
+    migration: workOrderSchema.migration,
+    missing: [...(workOrderSchema.missing || [])],
+    error: workOrderSchema.error || null,
+    appliedByRuntime: false
+  });
+
   return Object.freeze({
     // Expose the exact durable engine/store used by this service so the legacy HTTP mission surface
     // can project the same runtime instead of constructing a second, unconfigured engine.
@@ -135,6 +169,32 @@ export async function createMissionService({
     store,
     workforce,
     leases,
+    // One coordinator over this exact mission engine and D1-backed work-order store.
+    operations,
+    workOrderReadiness: () => ({
+      ready: Boolean(operations && workOrderSupervisor),
+      queryBacked: true,
+      durability: "depends_on_query_backend",
+      migration: workOrderSchema.migration,
+      missing: [...(workOrderSchema.missing || [])],
+      error: workOrderSchema.error || null,
+      appliedByRuntime: false
+    }),
+    operationsStatus: async () => operations
+      ? { ok: true, ...(await operations.status()), storage: { adapter: "query", queryBacked: true, durability: "depends_on_query_backend" } }
+      : { ok: false, code: "work_order_schema_unavailable", ...thisWorkOrderReadiness() },
+    intakeOperations: (spec, options) => operations
+      ? operations.intake(spec, options)
+      : Promise.resolve({ ok: false, code: "work_order_schema_unavailable", migration: workOrderSchema.migration, missing: workOrderSchema.missing || [] }),
+    applyWorkOrderVerification: (input) => operations
+      ? operations.applyVerification(input)
+      : Promise.resolve({ ok: false, code: "work_order_schema_unavailable", migration: workOrderSchema.migration, missing: workOrderSchema.missing || [] }),
+    scanWorkOrders: () => workOrderSupervisor
+      ? workOrderSupervisor.scan()
+      : Promise.resolve({ ok: false, code: "work_order_schema_unavailable", migration: workOrderSchema.migration, missing: workOrderSchema.missing || [] }),
+    recoverWorkOrder: (input) => workOrderSupervisor
+      ? workOrderSupervisor.recover(input)
+      : Promise.resolve({ ok: false, code: "work_order_schema_unavailable", migration: workOrderSchema.migration, missing: workOrderSchema.missing || [] }),
     submit: (spec) => pipeline.submit(spec),
     run: (missionId, options) => pipeline.run(missionId, options),
     approve: (spec) => missions.approve(spec),

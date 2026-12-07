@@ -155,7 +155,28 @@ export function createMissionRuntime({
     state.steps += 1;
     state.running = true;
     state.status = "running";
-    return engine.recover({ limit: Math.max(1, Math.min(5, Number(maxTasksPerRun) || 2)) });
+    const limit = Math.max(1, Math.min(5, Number(maxTasksPerRun) || 2));
+    const missionRecovery = await engine.recover({ limit });
+
+    // The same bounded mission tick also reconciles external work orders. Scanning is read-only;
+    // only the supervisor's explicit "reassign" decision is applied, and its recover() method
+    // re-reads the order and refuses if evidence appeared after the scan. Ambiguous side effects
+    // are escalated by the supervisor and are never replayed here.
+    let workOrders = { ready: false, code: "operations_runtime_unavailable" };
+    if (typeof sharedService?.scanWorkOrders === "function" &&
+        typeof sharedService?.recoverWorkOrder === "function") {
+      const scan = await sharedService.scanWorkOrders();
+      if (scan?.ok) {
+        const recoveries = [];
+        for (const decision of (scan.decisions || []).filter(item => item.action === "reassign").slice(0, limit)) {
+          recoveries.push(await sharedService.recoverWorkOrder({ workOrderId: decision.workOrderId }));
+        }
+        workOrders = { ready: true, scan, recoveries };
+      } else {
+        workOrders = { ready: true, scan, recoveries: [], error: scan?.code || "work_order_scan_failed" };
+      }
+    }
+    return { ...missionRecovery, workOrders };
   }
 
   async function approve(input) {
@@ -180,6 +201,9 @@ export function createMissionRuntime({
 
   async function status() {
     const counts = state.initialized ? await engine.status() : { total: 0, byStatus: {} };
+    const operations = state.initialized && typeof sharedService?.operationsStatus === "function"
+      ? await sharedService.operationsStatus()
+      : { ok: false, code: "operations_runtime_unavailable", migration: "0023_ax_work_orders" };
     return {
       flag: configuration.flag,
       state: state.status,
@@ -193,13 +217,63 @@ export function createMissionRuntime({
       workforceEnabled: configuration.workforceEnabled,
       nexusRuntimeEnabled: configuration.nexusRuntimeEnabled,
       counts: { total: counts.total || 0, byStatus: counts.byStatus || {} },
+      operations,
       steps: state.steps,
       lastError: state.lastError,
       detail: describe(state.status)
     };
   }
 
-  return Object.freeze({ status, initialize, intake, tick, approve, missions, mission, configuration: () => ({ ...configuration }) });
+  async function operationsStatus() {
+    const allowed = guard();
+    if (!allowed.ok) return { ...allowed, operations: null };
+    if (typeof sharedService?.operationsStatus !== "function") {
+      return { ok: false, code: "operations_runtime_unavailable", migration: "0023_ax_work_orders" };
+    }
+    return sharedService.operationsStatus();
+  }
+
+  async function intakeOperations(spec, options) {
+    const allowed = guard();
+    if (!allowed.ok) return allowed;
+    if (typeof sharedService?.intakeOperations !== "function") {
+      return { ok: false, code: "operations_runtime_unavailable", migration: "0023_ax_work_orders" };
+    }
+    return sharedService.intakeOperations(spec, options);
+  }
+
+  async function applyWorkOrderVerification(input) {
+    const allowed = guard();
+    if (!allowed.ok) return allowed;
+    if (typeof sharedService?.applyWorkOrderVerification !== "function") {
+      return { ok: false, code: "operations_runtime_unavailable", migration: "0023_ax_work_orders" };
+    }
+    return sharedService.applyWorkOrderVerification(input);
+  }
+
+  async function scanWorkOrders() {
+    const allowed = guard();
+    if (!allowed.ok) return allowed;
+    if (typeof sharedService?.scanWorkOrders !== "function") {
+      return { ok: false, code: "operations_runtime_unavailable", migration: "0023_ax_work_orders" };
+    }
+    return sharedService.scanWorkOrders();
+  }
+
+  async function recoverWorkOrder(input) {
+    const allowed = guard();
+    if (!allowed.ok) return allowed;
+    if (typeof sharedService?.recoverWorkOrder !== "function") {
+      return { ok: false, code: "operations_runtime_unavailable", migration: "0023_ax_work_orders" };
+    }
+    return sharedService.recoverWorkOrder(input);
+  }
+
+  return Object.freeze({
+    status, initialize, intake, tick, approve, missions, mission,
+    operationsStatus, intakeOperations, applyWorkOrderVerification, scanWorkOrders, recoverWorkOrder,
+    configuration: () => ({ ...configuration })
+  });
 }
 
 function describe(status) {
