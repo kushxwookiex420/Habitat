@@ -197,3 +197,64 @@ test("a stale scheduler owner cannot record failure over a newer lease", async (
   assert.equal(state.lastStatus, null);
   assert.equal(state.failures, 0);
 });
+
+
+test("autonomy lane failure is degraded, unhealthy and sent as an owner warning", async () => {
+  const sent = [];
+  const { service, ticks } = scheduler({
+    autonomy: async () => ({ ok: false, code: "adapter_unavailable" }),
+    notifications: {
+      async notify(payload) { sent.push(payload); return { ok: true }; }
+    }
+  });
+  const result = await service.tick({ trigger: "autonomy-failure" });
+  assert.equal(result.ok, true, "the scheduler pass completed even though its autonomy lane did not");
+  assert.equal(result.status, "degraded");
+  assert.equal(result.findings.some(item => item.kind === "autonomy.unavailable"), true);
+  assert.equal(sent.length, 1);
+  assert.equal(sent[0].severity, "warning");
+  assert.match(sent[0].body, /Autonomous execution did not run/);
+  const state = await ticks.status();
+  assert.equal(state.lastStatus, "degraded");
+  const status = await service.status();
+  assert.equal(status.scheduler.healthy, false);
+  assert.equal(status.scheduler.status, "degraded");
+});
+
+test("mission and recovery lane failures are surfaced as owner-attention findings", async () => {
+  const sent = [];
+  const { service } = scheduler({
+    mission: async () => ({ ok: false, code: "mission_schema_missing" }),
+    recovery: { async scanAndRecord() { return { ok: false, code: "recovery_store_unavailable" }; } },
+    notifications: {
+      async notify(payload) { sent.push(payload); return { ok: true }; }
+    }
+  });
+  const result = await service.tick({ trigger: "mission-recovery-failure" });
+  assert.equal(result.status, "degraded");
+  assert.equal(result.findings.some(item => item.kind === "mission.unavailable"), true);
+  assert.equal(result.findings.some(item => item.kind === "recovery.unavailable"), true);
+  assert.equal(sent.length, 1);
+  assert.match(sent[0].body, /Mission advancement did not run/);
+  assert.match(sent[0].body, /Recovery scan did not complete/);
+});
+
+test("a recent degraded tick is not reported healthy", async () => {
+  const ticks = createMemorySchedulerRepository({
+    state: {
+      lastStartAt: new Date(NOW).toISOString(),
+      lastSuccessAt: new Date(NOW).toISOString(),
+      lastStatus: "degraded",
+      tickCount: 1
+    }
+  });
+  const service = createSchedulerService({
+    ticks,
+    now: () => new Date(NOW).toISOString(),
+    nowMs: () => NOW,
+    tickIntervalMs: 60_000
+  });
+  const status = await service.status();
+  assert.equal(status.scheduler.healthy, false);
+  assert.equal(status.scheduler.status, "degraded");
+});
