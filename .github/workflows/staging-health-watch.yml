@@ -54,16 +54,29 @@ jobs:
             *) echo "base_url must be https" >&2; exit 2 ;;
           esac
 
-          health_code=$(curl -sS -o /tmp/health.json -w '%{http_code}' --max-time 25 "$base/health" || echo "000")
-          status_code=$(curl -sS -o /tmp/status.json -w '%{http_code}' --max-time 25 "$base/system/status" || echo "000")
+          # curl prints one HTTP status even when the request fails. Never append a second
+          # "000": that would make jq's numeric argument invalid (000 is not JSON).
+          health_code=$(curl -sS -o /tmp/health.json -w '%{http_code}' --max-time 25 "$base/health" 2>/dev/null || true)
+          status_code=$(curl -sS -o /tmp/status.json -w '%{http_code}' --max-time 25 "$base/system/status" 2>/dev/null || true)
+          [[ "$health_code" =~ ^[0-9]{3}$ ]] || health_code=000
+          [[ "$status_code" =~ ^[0-9]{3}$ ]] || status_code=000
+          health_num=$((10#$health_code))
+          status_num=$((10#$status_code))
           echo "health_http=$health_code" >> "$GITHUB_OUTPUT"
           echo "status_http=$status_code" >> "$GITHUB_OUTPUT"
+
+          health_json=false
+          status_json=false
+          jq -e 'type == "object"' /tmp/health.json >/dev/null 2>&1 && health_json=true
+          jq -e 'type == "object"' /tmp/status.json >/dev/null 2>&1 && status_json=true
 
           # Extract only the booleans and state words the status contract defines. A body can carry
           # device identifiers or queue details the watcher has no reason to publish.
           jq -n \
-            --argjson healthHttp "${health_code:-0}" \
-            --argjson statusHttp "${status_code:-0}" \
+            --argjson healthHttp "$health_num" \
+            --argjson statusHttp "$status_num" \
+            --argjson healthJson "$health_json" \
+            --argjson statusJson "$status_json" \
             --slurpfile health /tmp/health.json \
             --slurpfile status /tmp/status.json \
             'def safe(f): (try f catch null);
@@ -71,7 +84,8 @@ jobs:
                at: (now | todate),
                healthHttp: $healthHttp,
                statusHttp: $statusHttp,
-               appUp: ($healthHttp == 200),
+               appUp: ($healthHttp == 200 and $healthJson),
+               statusUnavailable: ($statusHttp != 200 or ($statusHttp == 200 and ($statusJson|not))),
                storageState: safe($status[0].components.storage.state),
                deviceState: safe($status[0].components.device.state),
                paired: safe($status[0].components.device.paired),
@@ -80,13 +94,7 @@ jobs:
                recoveryState: safe($status[0].components.recovery.state),
                recoveryLastResult: safe($status[0].components.recovery.lastResult),
                executorEnabled: safe($status[0].components.workers.execution.configured)
-             }' > /tmp/now.json 2>/tmp/jq.err || true
-
-          if [ ! -s /tmp/now.json ]; then
-            jq -n --argjson h "${health_code:-0}" --argjson s "${status_code:-0}" \
-              '{at: (now|todate), healthHttp: $h, statusHttp: $s, appUp: ($h == 200)}' > /tmp/now.json
-          fi
-          cat /tmp/now.json
+             }' > /tmp/now.json
 
       - name: Classify conditions
         id: classify
@@ -95,6 +103,7 @@ jobs:
           conditions=$(jq -c '
             {
               app_down: (.appUp == false),
+              status_unavailable: (.statusUnavailable == true),
               d1_unavailable: (.storageState != null and .storageState != "ready"),
               device_offline: (.paired != null and .paired > 0 and .deviceState == "paired_offline"),
               scheduler_failing: (.schedulerState == "failing"),
