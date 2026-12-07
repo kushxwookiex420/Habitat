@@ -164,6 +164,8 @@ export function registerAxGateway(app, {
   cockpit = null,
   // Durable opportunity pipeline. Absent means every pipeline route answers 503.
   pipeline = null,
+  // Authenticated, read-only provider execution readiness. This never submits work.
+  providerStatus = null,
   // Optional universal-command engine (or a provider for one). When present, an accepted GitHub
   // delivery whose directive is the explicit `command adapter=… -- objective` form is queued as a
   // typed command task. Absent keeps intake exactly as before: a delivery row and nothing else.
@@ -373,6 +375,12 @@ export function registerAxGateway(app, {
       execution: components.workers?.execution || null,
       delivery: { received: true, executed: true, verified: components.identity?.persisted === true }
     });
+  });
+
+  route("get", "/ax/v1/providers/readiness", "status:read", async (req, res) => {
+    if (typeof providerStatus !== "function") return fail(res, req, 503, "provider_readiness_unavailable");
+    const readiness = await providerStatus();
+    return ok(res, req, { providers: readiness });
   });
 
   route("get", "/ax/v1/heartbeat", "status:read", async (req, res) => {
