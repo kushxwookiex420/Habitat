@@ -2,6 +2,7 @@
 /**
  * Staging acceptance for the mission pipeline.
  * Re-run after staging workforce and mission services were enabled and their D1 schemas verified.
+ * Validate the newly mounted workforce mission provider against the live staging service.
  *
  * Runs the complete lifecycle over real HTTPS against the staging service: unauthenticated request refused,
  * authenticated objective submitted, mission run, mission retrieved with verified tasks and evidence.
