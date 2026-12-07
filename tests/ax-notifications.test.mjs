@@ -283,3 +283,49 @@ test("a lost delivery claim cannot mark a notification delivered", async () => {
   assert.equal(lost.ok, false);
   assert.equal((await repository.get(created.notification.id)).status, "delivering");
 });
+
+
+test("provider success followed by a database acknowledgement failure is reported as uncertain", async () => {
+  const { repository } = harness();
+  await repository.initialize();
+  const created = await repository.create(normalizeNotification({
+    type: "run.failed", project: "habitat", runId: "run_db_after_provider",
+    channel: "external", title: "t", body: "b"
+  }).notification);
+  let calls = 0;
+  const failingRepository = {
+    ...repository,
+    async markDelivered() { throw new Error("database acknowledgement unavailable"); }
+  };
+  const service = createNotificationService({ repository: failingRepository, project: "habitat", log: quiet });
+  const result = await service.deliverPending({
+    deliver: async (_notification, options) => {
+      calls += 1;
+      assert.equal(options.idempotencyKey, created.notification.id);
+      return { ok: true, receiptId: "provider-accepted" };
+    }
+  });
+  assert.equal(calls, 1);
+  assert.equal(result.delivered, 0);
+  assert.equal(result.uncertain, 1);
+  assert.equal((await repository.get(created.notification.id)).status, "delivering");
+});
+
+test("failure-state persistence errors are contained and reported as uncertain", async () => {
+  const { repository } = harness();
+  await repository.initialize();
+  const normalized = normalizeNotification({
+    type: "run.failed", project: "habitat", runId: "run_failure_state_db",
+    channel: "external", title: "t", body: "b"
+  });
+  await repository.create(normalized.notification);
+  const failingRepository = {
+    ...repository,
+    async markFailed() { throw new Error("database failure-state write unavailable"); }
+  };
+  const service = createNotificationService({ repository: failingRepository, project: "habitat", log: quiet });
+  const result = await service.deliverPending({ deliver: async () => { throw new Error("provider refused"); } });
+  assert.equal(result.ok, false);
+  assert.equal(result.uncertain, 1);
+  assert.equal((await repository.get(normalized.notification.id)).status, "delivering");
+});
