@@ -487,6 +487,9 @@ export function registerUniversalCommandRoutes(app, {
       dependsOn: task.dependsOn,
       status: task.status,
       agentId: task.agentId,
+      // The durable assignment id is the link between the task record and its task.assigned event. It was
+      // missing from this projection, so a completed mission could not be audited against its assignments.
+      assignmentId: task.assignmentId || null,
       verifierAgentId: task.verifierAgentId,
       evidence: task.evidence,
       verificationEvidence: task.verificationEvidence,
