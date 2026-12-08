@@ -245,7 +245,7 @@ jobs:
           jq . "${tick_file}"
           # Require explicit proof that the same bounded tick completed its observe-mode
           # supervision pass. The compatibility adapter exposes this as bounded.supervision.
-          jq -e '.ok == true and .ran == true and .tickId != null and .bounded.supervision.ok == true' "${tick_file}" > /dev/null || {
+          jq -e '.ok == true and .ran == true and .tickId != null and .bounded.oneShot == true and .bounded.configuredOnDemand == false and .bounded.supervision.ok == true and .bounded.supervision.cycleId != null and .bounded.supervision.autonomyLevel == 0' "${tick_file}" > /dev/null || {
             echo "::error::tick or same-tick supervisor evidence missing/failed; do not retry"
             exit 1
           }
