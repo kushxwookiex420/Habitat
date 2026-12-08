@@ -251,6 +251,13 @@ export function createMissionRuntime({
     return { ok: true, mission: found.record };
   }
 
+  function shutdown() {
+    const service = sharedService;
+    if (service && typeof service.shutdown === "function") return service.shutdown();
+    if (engine && typeof engine.shutdown === "function") return engine.shutdown();
+    return { ok: true, skipped: true };
+  }
+
   async function status() {
     const counts = state.initialized ? await engine.status() : { total: 0, byStatus: {} };
     const operations = state.initialized && typeof sharedService?.operationsStatus === "function"
@@ -325,7 +332,7 @@ export function createMissionRuntime({
   }
 
   return Object.freeze({
-    status, initialize, intake, advance, tick, approve, missions, mission,
+    status, shutdown, initialize, intake, advance, tick, approve, missions, mission,
     operationsStatus, intakeOperations, applyWorkOrderVerification, scanWorkOrders, recoverWorkOrder,
     configuration: () => ({ ...configuration })
   });

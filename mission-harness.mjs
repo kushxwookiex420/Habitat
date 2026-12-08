@@ -33,6 +33,10 @@ export async function buildMissionEnvironment({
   ownerVerifier = null,
   dbPath = ":memory:",
   leases = null,
+  leaseTtlMs = null,
+  leaseRenewIntervalMs = null,
+  leaseScheduler = null,
+  wrapWorkforce = null,
   env = {}
 } = {}) {
   const db = new DatabaseSync(dbPath);
@@ -54,7 +58,8 @@ export async function buildMissionEnvironment({
   const workforceRepo = createWorkforceRepository({ query, now });
   await workforceRepo.initialize();
 
-  const workforce = createDurableWorkforce({ repository: workforceRepo, adapters: EXECUTOR_ADAPTERS, now, log });
+  const workforceBase = createDurableWorkforce({ repository: workforceRepo, adapters: EXECUTOR_ADAPTERS, now, log });
+  const workforce = wrapWorkforce ? wrapWorkforce(workforceBase) : workforceBase;
   const registeredAdapters = [];
   for (const adapter of EXECUTOR_ADAPTERS) {
     const outcome = await workforce.registerAdapter({
@@ -87,6 +92,9 @@ export async function buildMissionEnvironment({
     maxTasksPerRun: 5,
     ownerVerifier,
     leases: leaseLayer,
+    leaseTtlMs: leaseTtlMs ?? undefined,
+    leaseRenewIntervalMs: leaseRenewIntervalMs ?? undefined,
+    leaseScheduler: leaseScheduler ?? undefined,
     now,
     log
   });
