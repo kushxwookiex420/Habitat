@@ -160,70 +160,34 @@ Failure conditions: no workers, stale heartbeat, `unavailable`, `draining`, non-
 
 Stop condition: stop before submission. Do not restart the service or register a worker in this run.
 
-## Step 4 — Submit exactly one bounded, idempotent engineering mission
+## Step 4 — Queue exactly one bounded mission and execute exactly one owner-dispatched tick
 
-**Side effect:** this authenticated POST creates a durable mission/task record in the staging database. It is not a read-only request. The idempotency key is mandatory; do not retry with a new key.
+**Side effects:** this single owner-dispatched GitHub Actions workflow run submits one durable staging mission, sends exactly one scheduler tick, and polls the mission. Mission submission and tick are authenticated staging API writes. The workflow performs the staging identity and non-production D1 checks before sending either request, and it refuses to pass unless the same tick returns explicit successful observe-mode supervisor evidence.
 
-Use the existing staging mission script, which submits one read-only repository-analysis task with an independent recompute verifier. Generate one idempotency key for this run and keep it for readback.
+Before dispatch:
+- Complete Steps 1–3 and verify the existing staging Render setting `HABITAT_SUPERVISOR_AUTOMATIC_ENABLED=true` through read-only dashboard inspection. Do not change it or restart Render.
+- Confirm CI is green on the exact PR head and the staging deployment is that exact commit.
+- Confirm no prior first-mission or scheduler-tick dispatch has been run for this acceptance. If uncertain, STOP; do not create another mission or tick.
 
-```bash
-MISSION_KEY="staging-autonomy-acceptance-$(date -u +%Y%m%dT%H%M%SZ)"
-export HABITAT_MISSION_IDEMPOTENCY_KEY="$MISSION_KEY"
-export HABITAT_EXPECTED_STAGING_COMMIT="$EXPECTED_COMMIT"
-export STAGING_BASE_URL="$STAGING_BASE"
+Use **only** the existing owner-only workflow `.github/workflows/staging-scheduler-tick.yml` on the exact approved staging branch. Dispatch it once with:
+- `confirm=tick`
+- `first_mission=submit-first`
 
-node scripts/staging-first-mission.mjs --submit --out "$EVIDENCE_DIR/mission.json" \
-  | tee "$EVIDENCE_DIR/submit.log"
+This one dispatch is the complete owner decision for one mission plus one tick. Do **not** separately dispatch `staging-first-mission.yml`, do not run the mission script manually, and do not send a direct API POST. The workflow must pass its exact staging-host, expected-commit, staging-vs-production D1 identity, live `/system/status`, and fresh scheduler-row preflight before it submits the mission.
 
-MISSION_ID="$(jq -r '.missionId // empty' "$EVIDENCE_DIR/mission.json")"
-test -n "$MISSION_ID"
-jq -e --arg key "$MISSION_KEY" '
-  .outcome.state == "SUBMITTED" and
-  .missionId != null and
-  .mission.idempotencyKey == $key
-' "$EVIDENCE_DIR/mission.json" >/dev/null
-```
+The workflow's mission submission uses one run-specific idempotency key. It then sends one scheduler tick only once; it archives `tick.json`, requires `.ok == true`, `.ran == true`, a non-null `.tickId`, and `.bounded.supervision.ok == true`, verifies the staging D1 scheduler revision advanced, and polls the same mission. The workflow must not be rerun or retried if any step fails or times out.
 
-Expected evidence:
+Expected evidence from that one workflow run:
+- Exactly one mission id and one idempotency key.
+- Exactly one scheduler tick id.
+- Archived tick response with explicit `bounded.supervision.ok == true`.
+- Fresh staging D1 scheduler revision after the tick.
+- Mission poll artifact for the same mission id, reaching terminal state.
+- No second dispatch, tick, mission, deployment, migration, or external action.
 
-- Submission HTTP 2xx and exactly one `missionId`.
-- The mission is durably queued, not executed.
-- The idempotency key is present in the mission record.
+Failure conditions: any preflight failure; missing/false supervisor evidence; HTTP failure; absent mission/tick identity; D1 revision not advanced; mission poll failure/timeout; or uncertain workflow completion.
 
-Failure conditions: replay with a different mission identity, more than one mission, missing mission id, rejection, or a submission that claims execution before a tick.
-
-Stop condition: stop before the tick. Do not resubmit with a new key to paper over a failure.
-
-## Step 5 — Execute one bounded tick
-
-**Side effect:** this authenticated POST executes one bounded scheduler pass and writes durable tick/lease/task state in staging D1. Submit-then-tick is a separate owner decision. Run exactly one tick, with no automatic retry. The conditional owner approval for this first acceptance covers only this one tick after all preflight gates pass.
-
-```bash
-if [ -n "${AX_SCHEDULER_TOKEN:-}" ]; then
-  TICK_AUTH=(-H "X-Scheduler-Token: ${AX_SCHEDULER_TOKEN}")
-else
-  TICK_AUTH=("${AUTH[@]}")
-fi
-
-curl -fsS --max-time 180 -X POST "$STAGING_BASE/ax/command/scheduler/tick" \
-  "${TICK_AUTH[@]}" \
-  -H "content-type: application/json" \
-  --data '{"trigger":"mission-072-acceptance-once"}' \
-  -o "$EVIDENCE_DIR/tick.json"
-
-jq -e '.ok == true' "$EVIDENCE_DIR/tick.json" >/dev/null
-jq . "$EVIDENCE_DIR/tick.json"
-```
-
-Expected evidence:
-
-- HTTP 200 and `ok === true`.
-- One tick, with a durable tick/run identity in the response or D1.
-- No second tick is sent from this runbook.
-
-Failure conditions: HTTP 409 `tick_overlap`, HTTP 5xx, `ok !== true`, or a response that shows no durable tick record.
-
-Stop condition: stop and inspect the overlap/error. Never retry a tick automatically. A tick may claim work; a retry can execute it twice.
+Stop condition: do not rerun the workflow, do not submit a replacement mission, and do not retry a tick. Preserve the workflow run and artifacts for owner review. A failed or uncertain dispatch is not permission to repeat it.
 
 ## Step 6 — Confirm task execution
 
@@ -355,12 +319,12 @@ Stop condition: if local acceptance is missing or fails, do not begin the live s
 
 ## Step 11 — Confirm observe-mode supervision within the single tick
 
-The bounded scheduler runs its supervisor callback inside the same tick lease/deadline only when the process was started with HABITAT_SUPERVISOR_AUTOMATIC_ENABLED=true. Before this run, verify that exact existing staging setting through a read-only Render dashboard inspection; do not add/change it or restart the service. If it is not already true, the supervisor callback is not attached and this first run is BLOCKED. Do not proceed with a mission-only tick. Do not call the separate `/ax/command/supervisor/cycle` endpoint during this first acceptance; that would be an additional live operation outside the one-tick scope.
+The bounded scheduler runs its supervisor callback inside the same tick lease/deadline only when the process was started with HABITAT_SUPERVISOR_AUTOMATIC_ENABLED=true. The scheduler compatibility response now exposes this evidence as `bounded.supervision`. Before this run, verify that exact existing staging setting through a read-only Render dashboard inspection; do not add/change it or restart the service. If it is not already true, the supervisor callback is not attached and this first run is BLOCKED. Do not proceed with a mission-only tick. Do not call the separate `/ax/command/supervisor/cycle` endpoint during this first acceptance; that would be an additional live operation outside the one-tick scope.
 
 Inspect the response saved in `tick.json` and the read-only supervisor ledger/status after the tick. Required evidence:
 
 - Autonomy remains level `0` / `OBSERVE`.
-- The tick contains a successful supervision report, or the supervisor's durable cycle/event ledger advances for the same tick run ID.
+- The archived `tick.json` contains `.bounded.supervision.ok == true` and the same tick ID that advanced the scheduler ledger.
 - No recovery decision is applied; no lease or execution is recovered.
 - Missing, unavailable, or failed supervisor evidence is **BLOCKED**, not healthy.
 
@@ -410,14 +374,14 @@ Record one line per step in the evidence bundle:
 | 1. Deployment and health | | `health.json` | |
 | 2. Identity and production refusal | | `system-status.json` | |
 | 3. Worker freshness and eligibility | | `workers.json` | |
-| 4. One mission submitted | | `mission.json`, `submit.log` | |
-| 5. One tick | | `tick.json` | |
+| 4. One mission submitted | | owner-dispatched workflow run and mission artifact | |
+| 5. One tick and same-tick supervision | | `tick.json`, scheduler-tick workflow artifact | |
 | 6. Task executed | | `mission.json` | |
 | 7. Independent verification | | `mission.json` | |
 | 8. Durable finalization | | `mission-readback.json` | |
 | 9. Lease and assignment release | | `leases.json`, `assignments.json` | |
 | 10. Controlled safe failure (local CI) | | CI run and Mission 048 acceptance artifact | |
-| 11. Supervisor evidence, no recovery | | `supervisor-cycle.json`, `supervisor-after.json` | |
+| 11. Supervisor evidence, no recovery | | `tick.json` (`bounded.supervision`), read-only supervisor status/ledger | |
 | 12. Restart durability (deferred) | DEFERRED — separate owner approval required | none | Not part of first acceptance |
 | 13. Uncertain execution not replayed | | `executions.json`, `uncertain-events.json` | |
 
