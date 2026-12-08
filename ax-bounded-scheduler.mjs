@@ -266,6 +266,11 @@ export function createBoundedScheduler({
   // same tick, after the bounded work and before the tick is closed, so it inherits the deadline, the
   // control-plane state and the overlap lock. The scheduler owns no mission state of its own.
   missions = null,
+  // Mission 071: one supervision cycle per eligible bounded tick. The callback defaults to null, so
+  // the feature is dormant unless the process explicitly attaches it. It runs after mission
+  // advancement, inside the same tick lease and deadline; its failure degrades this tick but cannot
+  // rewrite mission results that were already durably recorded.
+  supervisor = null,
   store = null,
   now = () => new Date().toISOString(),
   nowMs = () => Date.now(),
@@ -282,6 +287,9 @@ export function createBoundedScheduler({
   }
   if (missions !== null && (typeof missions !== "object" || typeof missions.advance !== "function")) {
     throw new Error("The bounded scheduler accepts mission advancement only as an object with an advance() function.");
+  }
+  if (supervisor !== null && typeof supervisor !== "function") {
+    throw new Error("The bounded scheduler accepts supervision only as a function.");
   }
   const schedulerStore = store || createMemorySchedulerStore();
 
@@ -482,6 +490,7 @@ export function createBoundedScheduler({
     let failureCode = null;
     let result = null;
     let missionReport = null;
+    let supervisionReport = null;
     let counters = {};
 
     try {
@@ -553,7 +562,24 @@ export function createBoundedScheduler({
             if (missionReport && missionReport.ok === false) {
               return { ...report, ok: false, code: missionReport.code || "mission_pass_failed", missions: missionReport };
             }
-            return { ...report, missions: missionReport };
+            if (typeof supervisor === "function") {
+              try {
+                supervisionReport = await supervisor({
+                  runId: id,
+                  signal: controller.signal,
+                  deadlineMs: nowMs() + facts.limits.maxTickDurationMs,
+                  trigger
+                });
+              } catch (error) {
+                supervisionReport = { ok: false, code: "supervision_pass_failed", error: clean(error?.message, 200) };
+              }
+              if (supervisionReport && supervisionReport.ok === false) {
+                // Mission work has already completed and was recorded. The tick is failed because
+                // supervision did not complete, not because the mission result is being rewritten.
+                return { ...report, ok: false, code: supervisionReport.code || "supervision_pass_failed", missions: missionReport, supervision: supervisionReport };
+              }
+            }
+            return { ...report, missions: missionReport, supervision: supervisionReport };
           }),
           deadline
         ]);
@@ -639,6 +665,7 @@ export function createBoundedScheduler({
       outcome,
       result,
       missions: missionReport,
+      supervision: supervisionReport,
       counters,
       consecutiveFailures: failures,
       emergencyStop: emergency,

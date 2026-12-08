@@ -58,12 +58,29 @@ async function invoke(app, key, req) {
 function d1Stub() {
   const calls = [];
   const fetchImpl = async (url, options = {}) => {
-    calls.push({ url: String(url), body: String(options.body || "") });
+    const body = String(options.body || "");
+    calls.push({ url: String(url), body });
+    // The supervisor now reads a cycle back after closing it, so the stub models the row that a
+    // real D1 UPDATE/SELECT would return. Every other statement still reports an empty database.
+    const cycleRead = body.includes("SELECT * FROM habitat_ax_supervisor_cycles WHERE cycle_id");
+    const cycleLock = body.includes("habitat_ax_supervisor_lock");
+    const results = cycleRead
+      ? [{
+          cycle_id: "cyc_stub", trigger: "wiring-test", autonomy_level: 0,
+          started_at: new Date().toISOString(), finished_at: new Date().toISOString(),
+          outcome: "ok", stage: "complete", code: null, overall: "UNKNOWN",
+          tasks_scanned: 0, tasks_stalled: 0, tasks_recovered: 0,
+          tasks_recovery_required: 0, alerts_raised: 0, alerts_suppressed: 0,
+          events_written: 0, duration_ms: 1, created_at: new Date().toISOString()
+        }]
+      : cycleLock
+        ? [{ owner: "supervisor:test" }]
+        : [];
     return {
       ok: true,
       status: 200,
       async json() {
-        return { success: true, result: [{ results: [], success: true, meta: { changes: 0 } }] };
+        return { success: true, result: [{ results, success: true, meta: { changes: cycleRead || cycleLock ? 1 : 0 } }] };
       },
       async text() { return ""; }
     };

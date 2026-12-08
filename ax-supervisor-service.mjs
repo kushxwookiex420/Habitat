@@ -19,6 +19,7 @@
  *   5. Nothing here creates tasks, missions or approvals, and nothing spends.
  */
 
+import { createHash } from "node:crypto";
 import { evaluateSubsystemHealth } from "./ax-subsystem-health.mjs";
 import { classifyFailure, decideRecovery, nextRetry } from "./ax-recovery-engine.mjs";
 import { buildEvent, isOwnerRelevant, severityForKind } from "./ax-operational-events.mjs";
@@ -156,6 +157,11 @@ export function signalsFromSystemStatus(status = {}, extras = {}) {
 export function createSupervisorService({
   repository = null,
   collectSignals = null,
+  // Mission 071: authoritative durable rows (missions, leases, workers, approvals, scheduler,
+  // bridge). These override optional status placeholders instead of being merged over by them.
+  collectOperational = null,
+  leaseRecovery = null,
+  verifyRecovery = null,
   listTasks = null,
   controls = null,
   notify = null,
@@ -278,19 +284,43 @@ export function createSupervisorService({
    * One supervision pass. Bounded by the caller's task limit and by the number of decisions it may
    * persist; it never loops on its own output.
    */
-  async function cycle({ trigger = "manual", autonomyLevel = null, missionEvents = [] } = {}) {
+  async function cycle({ trigger = "manual", autonomyLevel = null, missionEvents = [], cycleKey = null, cycleId: suppliedCycleId = null, signal = null, deadlineMs = null } = {}) {
     const missing = requireRepository();
     if (missing) return { ok: false, ...missing };
+    const stoppedByCaller = () => Boolean(signal?.aborted) || (deadlineMs !== null && deadlineMs !== undefined && Number.isFinite(Number(deadlineMs)) && now().getTime() >= Number(deadlineMs));
+    if (stoppedByCaller()) return { ok: false, code: signal?.aborted ? "cycle_aborted" : "cycle_deadline_exceeded", cycleId: null };
     const startedMs = now().getTime();
     const startedAt = new Date(startedMs).toISOString();
     const state = await currentState();
     const level = autonomyLevel === null ? state.autonomyLevel : Number(autonomyLevel);
-    const cycleId = "sup_" + startedMs.toString(36) + "_" + Math.random().toString(36).slice(2, 8);
-    const counters = { tasksScanned: 0, tasksStalled: 0, tasksRecovered: 0, tasksRecoveryRequired: 0, alertsRaised: 0, alertsSuppressed: 0, eventsWritten: 0 };
+    // A scheduler tick supplies its durable run id. That makes the cycle identity stable across a
+    // retry or a process restart, so the same tick can never perform recovery twice. Manual calls
+    // keep a unique identity per request.
+    const cycleId = suppliedCycleId
+      ? String(suppliedCycleId).slice(0, 119)
+      : cycleKey
+        ? "sup_" + createHash("sha256").update(String(cycleKey), "utf8").digest("hex").slice(0, 40)
+        : "sup_" + startedMs.toString(36) + "_" + Math.random().toString(36).slice(2, 8);
+    const counters = { tasksScanned: 0, tasksStalled: 0, tasksRecovered: 0, tasksRecoveryRequired: 0, alertsRaised: 0, alertsSuppressed: 0, eventsWritten: 0, leasesRecovered: 0, operationalBlocked: 0 };
     const written = [];
 
+    const lockOwner = "supervisor:" + cycleId;
+    let lockHeld = false;
+    if (typeof repository.acquireCycleLock === "function") {
+      let lock;
+      try {
+        lock = await repository.acquireCycleLock({ owner: lockOwner, ttlMs: bounds.cycleLeaseMs, at: startedAt });
+      } catch (error) {
+        log.error?.("SUPERVISOR_CYCLE_LOCK_FAILED", String(error?.message || error).slice(0, 160));
+        return { ok: false, code: "cycle_lock_unavailable", cycleId };
+      }
+      if (!lock?.ok) return { ok: false, code: lock?.code || "cycle_overlap", cycleId, holder: lock?.holder || null };
+      lockHeld = true;
+    }
+
+    try {
     const begun = await repository.beginCycle({ cycleId, trigger, autonomyLevel: level, startedAt, stage: "begin" });
-    if (begun?.duplicate) return { ok: false, code: "cycle_overlap", cycleId };
+    if (begun?.duplicate) return { ok: true, duplicate: true, skipped: true, code: "cycle_duplicate", cycleId };
 
     const emit = async input => {
       const built = buildEvent({ cycleId, at: new Date().toISOString(), ...input });
@@ -313,8 +343,34 @@ export function createSupervisorService({
         });
       }
 
-      const signals = typeof collectSignals === "function" ? await collectSignals({ cycleId, autonomyLevel: level }) : {};
+      const baseSignals = typeof collectSignals === "function" ? await collectSignals({ cycleId, autonomyLevel: level }) : {};
+      let operational = null;
+      if (typeof collectOperational === "function") {
+        try {
+          operational = await collectOperational({ cycleId, autonomyLevel: level });
+        } catch (error) {
+          log.warn?.("SUPERVISOR_OPERATIONAL_SIGNALS_FAILED", String(error?.message || error).slice(0, 160));
+          operational = {
+            ok: false,
+            code: "operational_signals_unavailable",
+            signals: {},
+            meta: {},
+            observedAt: new Date().toISOString()
+          };
+          await emit({ kind: "task.recovery_required", subsystem: "database", severity: "critical", reason: "operational_signals_unavailable", actor: "supervisor" });
+        }
+      }
+      // Authoritative durable rows win over optional status fields. A failed reader contributes no
+      // signals, so the corresponding health entry remains UNKNOWN instead of becoming healthy.
+      const signals = { ...baseSignals, ...(operational?.signals || {}) };
       health = evaluateSubsystemHealth(signals, { now: startedMs });
+      if (operational?.meta) {
+        health.subsystems = health.subsystems.map(item => ({
+          ...item,
+          observedAt: operational.meta[item.id]?.observedAt || null,
+          source: operational.meta[item.id]?.source || "system-status"
+        }));
+      }
       overall = health.overall;
 
       const controlState = controls && typeof controls.snapshot === "function"
@@ -391,13 +447,10 @@ export function createSupervisorService({
           staleMs: bounds.stallMs
         });
 
-        let applied = { applied: false, reason: "observe_only" };
-        if (decision.actionable && !stopped) applied = await applySafe(decision, facts, level);
-        else if (decision.actionable && stopped) applied = { applied: false, reason: "emergency_stop" };
-
         const decisionId = "dec_" + startedMs.toString(36) + "_" + String(task.id || "task").slice(-10) + "_" + Math.random().toString(36).slice(2, 6);
+        let decisionPersisted = false;
         try {
-          await repository.appendDecision({
+          const appended = await repository.appendDecision({
             decisionId,
             at: new Date().toISOString(),
             cycleId,
@@ -405,17 +458,38 @@ export function createSupervisorService({
             decision: decision.decision,
             safe: decision.safe === true,
             actionable: decision.actionable === true,
-            applied: applied.applied === true,
+            applied: false,
             requiresOwner: decision.requiresOwner === true,
-            reason: applied.applied ? decision.reason : (decision.reason + (applied.reason && applied.reason !== "observe_only" ? ": " + applied.reason : "")),
+            reason: decision.reason,
             checkpointId: facts.checkpoint?.id || null,
             attempts: facts.attempts,
             autonomyLevel: level,
-            verification: decision.evidence ? JSON.stringify(decision.evidence).slice(0, 400) : null,
+            verification: "pending",
             evidence: decision.evidence ? JSON.stringify(decision.evidence).slice(0, 800) : null
           });
+          decisionPersisted = appended?.ok !== false;
         } catch (error) {
           log.warn?.("SUPERVISOR_DECISION_WRITE_FAILED", String(error?.message || error).slice(0, 160));
+        }
+
+        let applied = decisionPersisted
+          ? { applied: false, reason: "observe_only" }
+          : { applied: false, reason: "decision_not_persisted" };
+        if (decisionPersisted && decision.actionable && !stopped) applied = await applySafe(decision, facts, level);
+        else if (decisionPersisted && decision.actionable && stopped) applied = { applied: false, reason: "emergency_stop" };
+        if (decisionPersisted && typeof repository.finishDecision === "function") {
+          try {
+            await repository.finishDecision({
+              decisionId,
+              applied: applied.applied === true,
+              verification: applied.applied ? "executor_reported" : "not_applied",
+              reason: applied.applied ? decision.reason : (decision.reason + (applied.reason && applied.reason !== "observe_only" ? ": " + applied.reason : "")),
+              evidence: decision.evidence ? JSON.stringify(decision.evidence).slice(0, 800) : null
+            });
+          } catch (error) {
+            log.warn?.("SUPERVISOR_DECISION_UPDATE_FAILED", String(error?.message || error).slice(0, 160));
+            if (applied.applied) applied = { applied: false, reason: "outcome_not_persisted" };
+          }
         }
 
         if (applied.applied) {
@@ -486,6 +560,170 @@ export function createSupervisorService({
         }
       }
 
+      // ------------------------------------------------------- authoritative operational decisions
+      // These decisions come from durable rows, not from optional status placeholders. The decision
+      // is persisted before any recovery is attempted: a failed decision write is a refusal, never a
+      // silent recovery with a missing audit trail.
+      if (operational && operational.ok !== false && !stoppedByCaller()) {
+        const appendOperationalDecision = async (input) => {
+          try {
+            const appended = await repository.appendDecision({ ...input, autonomyLevel: level, at: new Date().toISOString(), cycleId });
+            return appended?.ok !== false;
+          } catch (error) {
+            log.warn?.("SUPERVISOR_OPERATIONAL_DECISION_WRITE_FAILED", String(error?.message || error).slice(0, 160));
+            return false;
+          }
+        };
+
+        for (const mission of operational.missions?.rows || []) {
+          const classification = mission.classification;
+          if (!classification || classification.state === "healthy") continue;
+          if (classification.state === "unknown") continue;
+          counters.operationalBlocked += 1;
+          const kind = classification.state === "stalled" ? "task.stalled" : "task.recovery_required";
+          const severity = classification.state === "failed" || classification.state === "blocked" ? "critical" : "warning";
+          await emit({
+            kind, subsystem: "missions", severity,
+            missionId: mission.id, taskId: mission.id, newState: classification.state,
+            reason: classification.reason, actor: "supervisor",
+            detail: { ...classification.evidence, observedAt: operational.observedAt }
+          });
+          const decisionId = "dec_op_" + cycleId.slice(4, 28) + "_" + String(mission.id).slice(-10);
+          const persisted = await appendOperationalDecision({
+            decisionId, taskId: String(mission.id || "mission"),
+            decision: "recovery_required", safe: false, actionable: false, applied: false,
+            requiresOwner: true, reason: "mission_" + classification.state,
+            checkpointId: null, attempts: null,
+            verification: "not_attempted",
+            evidence: JSON.stringify({ ...classification.evidence, source: classification.source || null }).slice(0, 800)
+          });
+          if (!persisted) {
+            await emit({ kind: "recovery.refused", subsystem: "missions", severity: "critical", missionId: mission.id, taskId: mission.id, reason: "decision_not_persisted", actor: "supervisor" });
+          }
+        }
+
+        for (const lease of operational.leases?.expired || []) {
+          const decisionId = "dec_lease_" + cycleId.slice(4, 24) + "_" + String(lease.leaseId).slice(-12);
+          const action = "requeue_expired_lease";
+          const executable = level >= 1 && allowed.has(action) && !stopped && !stoppedByCaller() && leaseRecovery && typeof leaseRecovery.releaseExpired === "function";
+          const blockers = [];
+          if (level < 1) blockers.push("observe_only");
+          if (!allowed.has(action)) blockers.push("action_not_allowlisted");
+          if (stopped) blockers.push("emergency_stop");
+          if (stoppedByCaller()) blockers.push(signal?.aborted ? "aborted" : "deadline_exceeded");
+          if (!leaseRecovery) blockers.push("no_recovery_executor");
+          const evidence = {
+            leaseId: lease.leaseId, taskId: lease.taskId, missionId: lease.missionId,
+            workerId: lease.workerId, expiresAt: lease.expiresAt, observedAt: operational.observedAt,
+            source: "habitat_ax_workforce_leases"
+          };
+          const persisted = await appendOperationalDecision({
+            decisionId, taskId: String(lease.taskId || lease.leaseId),
+            decision: "requeue", safe: true, actionable: executable, applied: false,
+            requiresOwner: false, reason: executable ? "expired_lease_owned_by_observed_worker" : (blockers.join(",") || "recovery_unavailable"),
+            checkpointId: null, attempts: lease.attempt, verification: "pending",
+            evidence: JSON.stringify(evidence).slice(0, 800)
+          });
+          if (!persisted) {
+            await emit({
+              kind: "recovery.refused", subsystem: "leases", severity: "critical", taskId: lease.taskId,
+              previousState: "active", newState: "active", reason: "decision_not_persisted", actor: "supervisor",
+              detail: { leaseId: lease.leaseId, workerId: lease.workerId }
+            });
+            continue;
+          }
+          if (!executable) {
+            if (stopped) {
+              await emit({ kind: "recovery.refused", subsystem: "leases", severity: "info", taskId: lease.taskId, reason: "emergency_stop", actor: "supervisor", detail: { leaseId: lease.leaseId } });
+            }
+            continue;
+          }
+          let outcome;
+          try {
+            outcome = await leaseRecovery.releaseExpired({ leaseId: lease.leaseId, workerId: lease.workerId, expectedExpiresAt: lease.expiresAt });
+          } catch (error) {
+            log.warn?.("SUPERVISOR_LEASE_RECOVERY_FAILED", String(error?.message || error).slice(0, 160));
+            outcome = { ok: false, verified: false, code: "lease_recovery_threw" };
+          }
+          let verification = outcome?.verified === true;
+          if (outcome?.ok === true && typeof verifyRecovery === "function") {
+            try {
+              const checked = await verifyRecovery({ action, targetType: "lease", leaseId: lease.leaseId, workerId: lease.workerId, outcome });
+              verification = checked?.verified === true;
+            } catch {
+              verification = false;
+            }
+          }
+          const applied = outcome?.ok === true && verification;
+          try {
+            await repository.finishDecision({
+              decisionId, applied,
+              verification: applied ? "verified_from_durable_storage" : "verification_failed",
+              reason: applied ? "expired_lease_released_and_verified" : (outcome?.code || "recovery_not_verified"),
+              evidence: JSON.stringify({ ...evidence, outcome: outcome?.code || null, verified: verification }).slice(0, 800)
+            });
+          } catch (error) {
+            // The write already happened; report the uncertainty instead of claiming a clean outcome.
+            log.warn?.("SUPERVISOR_DECISION_UPDATE_FAILED", String(error?.message || error).slice(0, 160));
+            verification = false;
+          }
+          if (applied) {
+            counters.leasesRecovered += 1;
+            counters.tasksRecovered += 1;
+            await emit({
+              kind: "recovery.verified", subsystem: "leases", severity: "warning", taskId: lease.taskId,
+              missionId: lease.missionId, previousState: "active", newState: "expired",
+              reason: "expired_lease_released", actor: "supervisor", recoveryAction: action,
+              verification: "verified_from_durable_storage",
+              detail: { leaseId: lease.leaseId, workerId: lease.workerId }
+            });
+          } else {
+            await emit({
+              kind: "recovery.refused", subsystem: "leases", severity: "critical", taskId: lease.taskId,
+              missionId: lease.missionId, previousState: "active", newState: "active",
+              reason: outcome?.code || "recovery_not_verified", actor: "supervisor",
+              detail: { leaseId: lease.leaseId, workerId: lease.workerId, verified: verification }
+            });
+          }
+        }
+
+        for (const execution of operational.leases?.executions || []) {
+          counters.operationalBlocked += 1;
+          await emit({
+            kind: "task.recovery_required", subsystem: "leases", severity: "critical",
+            taskId: execution.task_id, missionId: execution.mission_id, newState: "uncertain",
+            reason: "uncertain_execution_never_replayed", actor: "supervisor",
+            detail: { idempotencyKey: execution.idempotency_key, leaseId: execution.lease_id || null }
+          });
+        }
+        for (const pending of operational.pendingAssignmentReleases || []) {
+          counters.operationalBlocked += 1;
+          await emit({
+            kind: "task.recovery_required", subsystem: "missions", severity: "critical",
+            taskId: pending.taskId, missionId: pending.missionId, newState: "blocked",
+            reason: "assignment_release_pending_reconciliation", actor: "supervisor",
+            detail: { assignmentId: pending.assignmentId || null, code: pending.code || null }
+          });
+        }
+        for (const pending of operational.pendingLeaseReleases || []) {
+          counters.operationalBlocked += 1;
+          await emit({
+            kind: "task.recovery_required", subsystem: "leases", severity: "critical",
+            taskId: pending.taskId, missionId: pending.missionId, newState: "blocked",
+            reason: "lease_release_pending_reconciliation", actor: "supervisor",
+            detail: { leaseId: pending.leaseId || null, workerId: pending.workerId || null, code: pending.code || null }
+          });
+        }
+        if (Number(operational.approvals?.pending || 0) > 0) {
+          counters.operationalBlocked += Number(operational.approvals.pending);
+          await emit({
+            kind: "approval.requested", subsystem: "approvals", severity: "warning",
+            newState: "pending", reason: "owner_approval_pending", actor: "supervisor",
+            detail: { pending: Number(operational.approvals.pending), oldestAt: operational.approvals.oldestAt || null }
+          });
+        }
+      }
+
       // ---------------------------------------------------------------- owner alerts
       const raisedRecent = await repository.listEvents({ kind: "notification.raised", limit: 200 });
       const cooldownStart = startedMs - bounds.alertCooldownMs;
@@ -509,9 +747,11 @@ export function createSupervisorService({
           subsystem: event.subsystem,
           title: event.kind,
           reason: event.reason || event.kind,
-          requiresOwner: event.kind === "task.recovery_required" || event.kind === "approval.requested",
+          requiresOwner: event.kind === "task.recovery_required" || event.kind === "approval.requested" || event.kind === "cycle.interrupted",
           taskId: event.taskId || null,
-          detail: event.detail ? { detail: event.detail } : null
+          missionId: event.missionId || null,
+          observedAt: event.at || startedAt,
+          detail: event.detail ? { detail: event.detail, verification: event.verification || null, recoveryAction: event.recoveryAction || null } : null
         });
       }
 
@@ -538,10 +778,22 @@ export function createSupervisorService({
         });
       }
 
-      await repository.finishCycle({
+      const finished = await repository.finishCycle({
         cycleId, outcome: "ok", stage: "complete", overall,
         counters, durationMs: now().getTime() - startedMs
       });
+      if (finished?.ok === false) {
+        return {
+          ok: false,
+          code: "cycle_completion_not_persisted",
+          cycleId,
+          statePersisted: false,
+          overall,
+          counters,
+          durationMs: now().getTime() - startedMs,
+          events: written.slice(-25)
+        };
+      }
       await emit({ kind: "cycle.finished", subsystem: "supervisor", severity: "info", newState: overall, reason: "supervision_pass_complete", actor: "supervisor" });
 
       return {
@@ -552,10 +804,20 @@ export function createSupervisorService({
         autonomyName: autonomyName(level),
         overall,
         health,
+        operational: operational ? {
+          observedAt: operational.observedAt,
+          missions: operational.missions?.state || null,
+          leases: operational.leases?.state || null,
+          workers: operational.workers?.state || null,
+          approvals: operational.approvals?.state || null,
+          scheduler: operational.scheduler?.state || null,
+          bridge: operational.bridge?.state || null
+        } : null,
         counters,
         durationMs: now().getTime() - startedMs,
         events: written.slice(-25),
-        emergencyStop: stopped
+        emergencyStop: stopped,
+        statePersisted: true
       };
     } catch (error) {
       const code = "supervisor_cycle_failed";
@@ -564,6 +826,15 @@ export function createSupervisorService({
         await repository.finishCycle({ cycleId, outcome: "failed", stage: "cycle", code, overall, counters, durationMs: now().getTime() - startedMs });
       } catch { /* the failed row is already evidence */ }
       return { ok: false, code, cycleId, error: String(error?.message || error).slice(0, 200), counters };
+    }
+    } finally {
+      if (lockHeld) {
+        try {
+          await repository.releaseCycleLock({ owner: lockOwner, at: new Date().toISOString() });
+        } catch (error) {
+          log.warn?.("SUPERVISOR_CYCLE_UNLOCK_FAILED", String(error?.message || error).slice(0, 160));
+        }
+      }
     }
   }
 

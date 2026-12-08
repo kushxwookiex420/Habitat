@@ -5,6 +5,7 @@ import { registerDeviceHabitat } from "./device-habitat.mjs";
 import { registerUniversalCommandRoutes } from "./command-routes.mjs";
 import { createSupervisorService, signalsFromSystemStatus } from "./ax-supervisor-service.mjs";
 import { createQuerySupervisorRepository } from "./ax-supervisor-repository.mjs";
+import { createDurableLeaseRecovery, createOperationalSignalReader } from "./ax-supervisor-operational-reader.mjs";
 import { createD1Query, createD1RowQuery, registerNexusRuntime } from "./nexus-runtime.mjs";
 import { createFailureEscalator } from "./ax-failure-escalation.mjs";
 import { createSchedulerCompat } from "./ax-scheduler-compat.mjs";
@@ -114,7 +115,11 @@ function sanitizeDeviceDetails(value) {
   return details;
 }
 
-/** Task counts for the cockpit, computed from the same task rows every other surface reads. */
+/** Mission 071 activation boundary: automatic supervision is off unless explicitly enabled. */
+export function supervisorAutomationEnabled(env = process.env) {
+  return String(env?.HABITAT_SUPERVISOR_AUTOMATIC_ENABLED || "").trim().toLowerCase() === "true";
+}
+
 function countTaskStates(tasks) {
   const counts = { total: tasks.length, queued: 0, claimed: 0, running: 0, completed: 0, failed: 0, blocked: 0, other: 0 };
   for (const task of tasks) {
@@ -360,6 +365,8 @@ export function registerDeviceCommandBridge(app, {
     const applyEnabled = String(env.HABITAT_SUPERVISOR_APPLY_RECOVERY || "").trim().toLowerCase() === "true";
     const allowedActions = String(env.HABITAT_SUPERVISOR_RECOVERY_ACTIONS || "")
       .split(",").map(item => item.trim()).filter(Boolean);
+    const operationalReader = createOperationalSignalReader({ query: supervisorQuery });
+    const leaseRecovery = createDurableLeaseRecovery({ query: supervisorQuery });
     supervisorRef = createSupervisorService({
       repository: createQuerySupervisorRepository({ query: supervisorQuery }),
       collectSignals: async () => {
@@ -369,9 +376,11 @@ export function registerDeviceCommandBridge(app, {
         const snapshot = controls && typeof controls.snapshot === "function" ? await controls.snapshot() : null;
         return signalsFromSystemStatus(status, {
           controls: { state: snapshot?.state || null },
-          approvals: { pending: 0, oldestAt: null }
+          approvals: { pending: null, oldestAt: null }
         });
       },
+      collectOperational: () => operationalReader.collect(),
+      leaseRecovery,
       listTasks: async ({ limit } = {}) => {
         if (!commandApi || typeof commandApi.engine?.list !== "function") return { ok: true, tasks: [] };
         return commandApi.engine.list({ limit: Math.min(Number(limit) || 50, 100) });
@@ -383,7 +392,16 @@ export function registerDeviceCommandBridge(app, {
           type: "system.recovery",
           dedupeKey: "supervisor:" + String(alert.fingerprint || "alert"),
           title: String(alert.title || "Supervisor alert").slice(0, 120),
-          body: String((alert.subsystem || "supervisor") + ": " + (alert.reason || "needs attention")).slice(0, 600)
+          // Durable inbox record only. No push, SMS or email delivery is claimed or attempted.
+          body: String([
+            (alert.subsystem || "supervisor") + ": " + (alert.reason || "needs attention"),
+            alert.missionId ? "mission=" + String(alert.missionId) : null,
+            alert.taskId ? "task=" + String(alert.taskId) : null,
+            alert.observedAt ? "observed=" + String(alert.observedAt) : null,
+            alert.detail ? "evidence=" + JSON.stringify(alert.detail).slice(0, 240) : null,
+            "ownerActionRequired=" + (alert.requiresOwner === true),
+            "delivery=durable_inbox"
+          ].filter(Boolean).join("; ")).slice(0, 600)
         })
         : null,
       applyRecovery: applyEnabled
@@ -404,7 +422,12 @@ export function registerDeviceCommandBridge(app, {
   // The bounded scheduler is the only recurring entry point, and it is disabled by default with no
   // timer installed. Its run callback is the existing scheduler tick, so maintenance still happens in
   // exactly one place and is recorded in the one durable tick ledger.
-  boundedScheduler = controls && tickRunStore
+  // Mission 071 dormant invocation: the automatic supervisor is mounted only when the owner flag
+    // is exactly "true". The default is disabled, so constructing the bounded scheduler still
+    // creates no supervision cycle. The supervisor remains manually reachable through its existing
+    // authenticated route.
+    const automaticSupervisorEnabled = supervisorAutomationEnabled(env);
+    boundedScheduler = controls && tickRunStore
     ? createBoundedScheduler({
         controls,
         tickRuns: tickRunStore,
@@ -417,6 +440,21 @@ export function registerDeviceCommandBridge(app, {
         // The only mission advancement call in a bounded tick. `missionTick` is the mission
         // runtime's advance contract (limit, signal, deadlineMs, runId); it is not a second engine.
         missions: missionTick ? { advance: (options) => missionTick(options) } : null,
+        // One cycle per eligible bounded tick. `cycleKey` is derived from the durable tick run id,
+        // so a retry/restart of the same tick is an idempotent duplicate rather than a second
+        // recovery. Disabled unless explicitly enabled before process start.
+        supervisor: automaticSupervisorEnabled
+          ? async ({ runId, trigger, signal, deadlineMs } = {}) => {
+              const service = resolveSupervisor();
+              if (!service) return { ok: false, code: "supervisor_not_configured" };
+              return service.cycle({
+                trigger: "scheduler:" + String(trigger || "tick").slice(0, 40),
+                cycleKey: "nexus_tick:" + String(runId || "unknown"),
+                signal,
+                deadlineMs
+              });
+            }
+          : null,
         log
       })
     : null;
