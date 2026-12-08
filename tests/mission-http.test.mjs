@@ -202,6 +202,13 @@ test("HTTP: an authenticated objective becomes a durable, verified, retrievable 
     for (const task of mission.tasks) {
       assert.equal(task.status, "completed");
       assert.equal(task.verifierAgentId, "worker-verifier");
+      // A completed task must still expose the assignment its task.assigned event names, or the mission
+      // cannot be audited against its own assignments once the work is done.
+      assert.ok(task.assignmentId, "the read model keeps the durable assignment id");
+      assert.ok(fetched.json.events.some((event) => {
+        const payload = event.payload && typeof event.payload === "object" ? event.payload : event;
+        return event.type === "task.assigned" && payload.assignmentId === task.assignmentId;
+      }), "the assignment event names the same assignment as the task record");
       assert.ok(task.evidence.length > 0);
       assert.ok(task.verificationEvidence.length > 0);
     }

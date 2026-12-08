@@ -55,10 +55,36 @@ export function missionIdFor({ project = "habitat", objective = "", idempotencyK
   return "msn_" + createHash("sha256").update(material).digest("hex").slice(0, 24);
 }
 
+// A constraint that forbids an action ("no deploy", "never publish", "without spending") is a boundary,
+// not a request. The first staging mission parked at approval_required because its own "no deploy" and
+// "no spend" constraints were read as approvals to grant. Ignore an occurrence that directly follows a
+// negation in the same clause; one plain occurrence anywhere still raises the gate, so this cannot hide
+// a real request for a consequential action.
+const NEGATION_BEFORE_SIGNAL = /\b(no|not|never|without|avoid|avoiding|forbid|forbids|forbidden|prohibit|prohibits|prohibited|non)[\s-]*$/i;
+
+function negatedAt(text, index) {
+  const window = String(text).slice(Math.max(0, index - 40), index);
+  const clause = window.split(/[.;:,()[\]{}]/).pop();
+  return NEGATION_BEFORE_SIGNAL.test(clause);
+}
+
 export function detectApprovals({ text = "" } = {}) {
+  const source = String(text ?? "");
   const found = [];
   for (const signal of APPROVAL_SIGNALS) {
-    if (signal.re.test(text) && !found.some(item => item.reason === signal.reason)) {
+    const flags = signal.re.flags.includes("g") ? signal.re.flags : signal.re.flags + "g";
+    const matcher = new RegExp(signal.re.source, flags);
+    let raised = false;
+    let match;
+    while ((match = matcher.exec(source)) !== null) {
+      if (!negatedAt(source, match.index)) {
+        raised = true;
+        break;
+      }
+      // A zero-length match would not advance lastIndex; keep the loop finite.
+      if (matcher.lastIndex <= match.index) matcher.lastIndex = match.index + 1;
+    }
+    if (raised && !found.some(item => item.reason === signal.reason)) {
       found.push({ reason: signal.reason, status: "pending", decidedAt: null, decidedBy: null });
     }
   }
