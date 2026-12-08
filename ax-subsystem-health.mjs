@@ -285,14 +285,30 @@ function evaluateLeases(signals) {
       expired, uncertain, executionTruncated: true, executionInventoryComplete: false
     });
   }
-  if (block.truncated === true) {
-    return entry("leases", "UNAVAILABLE", "lease_inventory_truncated", { expired, uncertain, truncated: true });
+  // A complete execution inventory must be stated, not inferred from a missing truncation flag.
+  // Without that affirmative evidence an unseen uncertain execution cannot be ruled out.
+  if (block.executionInventoryComplete !== true) {
+    return unknown("leases", "execution_inventory_completeness_missing", {
+      checked: true, executionInventoryComplete: block.executionInventoryComplete ?? null
+    });
+  }
+  if (block.truncated === true || block.inventoryComplete === false) {
+    return entry("leases", "UNAVAILABLE", "lease_inventory_truncated", {
+      expired, uncertain, truncated: true, inventoryComplete: false
+    });
+  }
+  // The same rule applies to the lease inventory: only an explicit complete observation counts.
+  if (block.inventoryComplete !== true) {
+    return unknown("leases", "lease_inventory_completeness_missing", {
+      checked: true, inventoryComplete: block.inventoryComplete ?? null
+    });
   }
   if (expired > 0) {
     return entry("leases", "DEGRADED", "expired_leases", { expired }, { expiredMax: 0 });
   }
   return entry("leases", "HEALTHY", "no_expired_leases", {
-    expired: 0, uncertain: 0, executionQueryAvailable: true
+    expired: 0, uncertain: 0, executionQueryAvailable: true,
+    inventoryComplete: true, executionInventoryComplete: true
   }, { expiredMax: 0, uncertainMax: 0 });
 }
 

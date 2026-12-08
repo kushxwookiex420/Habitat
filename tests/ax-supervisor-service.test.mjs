@@ -24,7 +24,7 @@ function healthySignals(overrides = {}) {
     nexus: { runtimeEnabled: true, workerMounted: true, liveWorkers: 1, lastHeartbeatAt: at(NOW - 1000) },
     queue: { total: 0, queued: 0, stalled: 0 },
     heartbeat: { configured: true, ageMs: 1000 },
-    leases: { checked: true, expired: 0, uncertain: 0, executionQueryAvailable: true },
+    leases: { checked: true, expired: 0, uncertain: 0, executionQueryAvailable: true, inventoryComplete: true, executionInventoryComplete: true },
     missions: { enabled: true, active: 0, failed: 0 },
     scheduler: { enabled: true, fresh: true, lastRunAt: at(NOW - 1000) },
     android: { paired: 1, recentlySeen: true },

@@ -15,6 +15,7 @@ import { createWorkforceV1 } from "../ax-workforce-v1.mjs";
 import { createQuerySupervisorRepository } from "../ax-supervisor-repository.mjs";
 import { createSupervisorService } from "../ax-supervisor-service.mjs";
 import { createDurableLeaseRecovery, createOperationalSignalReader } from "../ax-supervisor-operational-reader.mjs";
+import { evaluateSubsystemHealth } from "../ax-subsystem-health.mjs";
 
 const NOW = Date.parse("2026-12-08T12:00:00.000Z");
 const iso = ms => new Date(ms).toISOString();
@@ -541,4 +542,32 @@ test("071T.10 no uncertain execution is replayed, released or modified", async (
   assert.equal(after.length, 51);
   assert.equal(after.every(row => row.state === "uncertain"), true);
   assert.equal(report.counters.leasesRecovered, 0);
+});
+
+test("071U.01 reader completeness signals are required before lease health is HEALTHY", async () => {
+  const h = await runtime();
+  const collected = await h.reader.collect();
+  assert.equal(collected.leases.signals.checked, true);
+  assert.equal(collected.leases.signals.inventoryComplete, true);
+  assert.equal(collected.leases.signals.executionInventoryComplete, true);
+  const leasesState = signals => evaluateSubsystemHealth({ ...baseSignals(), leases: signals }, { now: NOW })
+    .subsystems.find(item => item.id === "leases");
+
+  assert.equal(leasesState(collected.leases.signals).state, "HEALTHY");
+
+  const missingLease = leasesState({ ...collected.leases.signals, inventoryComplete: undefined });
+  assert.equal(missingLease.state, "UNKNOWN");
+  assert.equal(missingLease.reason, "lease_inventory_completeness_missing");
+
+  const incompleteLease = leasesState({ ...collected.leases.signals, inventoryComplete: false });
+  assert.equal(incompleteLease.state, "UNAVAILABLE");
+  assert.equal(incompleteLease.reason, "lease_inventory_truncated");
+
+  const missingExecution = leasesState({ ...collected.leases.signals, executionInventoryComplete: undefined });
+  assert.equal(missingExecution.state, "UNKNOWN");
+  assert.equal(missingExecution.reason, "execution_inventory_completeness_missing");
+
+  const incompleteExecution = leasesState({ ...collected.leases.signals, executionInventoryComplete: false });
+  assert.equal(incompleteExecution.state, "UNAVAILABLE");
+  assert.equal(incompleteExecution.reason, "execution_inventory_truncated");
 });

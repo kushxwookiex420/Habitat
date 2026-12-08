@@ -41,6 +41,7 @@
     "milestone:acceptance": "node scripts/milestone-001-acceptance.mjs",
     "milestone:engineering": "node scripts/milestone-002-engineering-demo.mjs",
     "supervisor:acceptance": "node scripts/supervisor-acceptance.mjs",
+    "autonomy:test": "node scripts/autonomy-test.mjs",
     "task:acceptance": "node scripts/task-lifecycle-acceptance.mjs",
     "artifact:acceptance": "node scripts/artifact-store-acceptance.mjs",
     "mission:loop-acceptance": "node scripts/mission-042-lifecycle-acceptance.mjs",

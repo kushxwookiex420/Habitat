@@ -29,6 +29,8 @@ jobs:
         run: npm install --no-audit --no-fund
       - name: Run unit tests
         run: npm test
+      - name: Run local autonomy acceptance test
+        run: npm run autonomy:test
       - name: Check application and pipeline scripts
         run: npm run check
       - name: Check database migrations
