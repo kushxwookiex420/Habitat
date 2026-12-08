@@ -1,0 +1,15 @@
+{
+  "businessName": "Sample Trade Co",
+  "trade": "licensed electrician",
+  "area": "Example Town",
+  "phone": "+1 555 0100",
+  "email": "hello@example.com",
+  "tagline": "Same-week callouts, fixed quotes, no surprises.",
+  "abn": "00 000 000 000",
+  "licence": "EC-00000",
+  "services": [
+    { "name": "Switchboard upgrades", "detail": "Safe, compliant replacements with the certificate included." },
+    { "name": "Lighting installs", "detail": "Indoor and outdoor, including sensor and LED retrofits." },
+    { "name": "Fault finding", "detail": "Tripping circuits and dead power points traced and repaired." }
+  ]
+}
