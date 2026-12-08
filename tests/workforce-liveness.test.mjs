@@ -159,6 +159,20 @@ test("the runtime heartbeat loop refreshes persisted liveness without a caller",
   }
 });
 
+test("shutdown stops future heartbeat writes and is idempotent", async () => {
+  const h = await harness({ tick: realClock(), intervalMs: 1_000 });
+  try {
+    const before = h.runtime.status().leases.liveness.beats;
+    h.runtime.shutdown();
+    h.runtime.shutdown();
+    assert.equal(h.runtime.status().leases.liveness.timerRunning, false);
+    await new Promise(resolve => setTimeout(resolve, 1_200));
+    assert.equal(h.runtime.status().leases.liveness.beats, before, "no beat runs after shutdown");
+  } finally {
+    await h.close();
+  }
+});
+
 test("a missing heartbeat is ineligible until the runtime persists one", async () => {
   const h = await harness();
   try {

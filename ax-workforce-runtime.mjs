@@ -365,14 +365,21 @@ export function createWorkforceRuntime({
   }
 
   /**
-   * Mirror the registered agents into the lease layer. A worker is only revived on boot if it was not
-   * explicitly deregistered: starting a process is not owner consent to undo a deregistration.
+   * Mirror the registered agents into the lease layer. Boot is an identity refresh, not a readiness
+   * decision: a worker that was unavailable, draining, busy or non-accepting stays that way. Only a new
+   * worker gets the default state. A deregistered worker is never revived, and a failed state read is
+   * skipped rather than overwritten with a default.
    */
   async function registerWorkers(leases, workforce) {
     for (const agent of workforce.agents()) {
       try {
         const existing = await leases.worker(agent.id);
         if (existing.ok && existing.worker.state === "deregistered") continue;
+        if (!existing.ok && existing.code !== "worker_unknown") {
+          log.warn?.("WORKFORCE_V1_REGISTRATION_READ_FAILED", JSON.stringify({ workerId: agent.id, code: existing.code || "worker_read_failed" }));
+          continue;
+        }
+        const preserved = existing.ok ? existing.worker : null;
         const registered = await leases.registerWorker({
           id: agent.id,
           label: agent.name,
@@ -380,7 +387,8 @@ export function createWorkforceRuntime({
           adapterId: agent.adapterId,
           capabilities: agent.capabilities,
           maxConcurrent: agent.availability?.maxConcurrent || 1,
-          accepting: agent.availability?.accepting !== false,
+          accepting: preserved ? preserved.accepting === true : agent.availability?.accepting !== false,
+          state: preserved ? preserved.state : "online",
           trusted: true
         });
         if (!registered.ok) log.warn?.("WORKFORCE_V1_REGISTRATION_FAILED", JSON.stringify({ workerId: agent.id, code: registered.code }));
