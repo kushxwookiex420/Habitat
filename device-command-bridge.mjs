@@ -1232,6 +1232,13 @@ export function registerDeviceCommandBridge(app, {
     if (photonConfig.enabled) {
       app.post("/ax/photon/webhook", async (req, res) => {
         res.set("cache-control", "no-store");
+        // Bound the delivery before the adapter looks at it. The server's JSON parser has its own
+        // global limit; this is the transport's own, and it is checked against the declared length so
+        // an oversized retry never reaches the inbox, the status callbacks or D1.
+        const declared = Number(req.headers?.["content-length"] || 0);
+        if (Number.isFinite(declared) && declared > 64 * 1024) {
+          return res.status(413).json({ ok: false, code: "payload_too_large" });
+        }
         let outcome;
         try {
           outcome = await photon.handleWebhook({ headers: req.headers || {}, body: req.body ?? null });

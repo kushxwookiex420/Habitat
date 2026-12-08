@@ -117,3 +117,26 @@ test("an enabled transport mounts the webhook and refuses an unverified delivery
   assert.equal(refused.body.code, "webhook_secret_invalid");
   assert.equal(refused.headers["cache-control"], "no-store");
 });
+
+test("the webhook refuses an oversized delivery before the adapter sees it", async () => {
+  const app = makeApp();
+  const bridge = registerDeviceCommandBridge(app, {
+    env: {
+      HABITAT_AX_COMMAND_TOKEN: "command-secret",
+      HABITAT_PHOTON_ENABLED: "true",
+      HABITAT_PHOTON_TELEGRAM_BOT_TOKEN: "123456789:" + "A".repeat(32),
+      HABITAT_PHOTON_WEBHOOK_SECRET: "whsec_" + "s".repeat(24),
+      HABITAT_PHOTON_ALLOWED_TELEGRAM_USERS: "111111111"
+    },
+    repository: inertRepository()
+  });
+  await bridge.initialize();
+
+  const oversized = await invoke(app, "POST /ax/photon/webhook", {
+    headers: { "content-length": String(80 * 1024) },
+    body: { update_id: 1 }
+  });
+  assert.equal(oversized.statusCode, 413);
+  assert.equal(oversized.body.code, "payload_too_large");
+  assert.equal(oversized.headers["cache-control"], "no-store");
+});

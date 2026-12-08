@@ -66,7 +66,11 @@ export const PHOTON_LIMITS = Object.freeze({
   rateWindowMs: 60_000,
   inboxItems: 5,
   inboxBodyChars: 140,
-  deliveryAttempts: 3
+  deliveryAttempts: 3,
+  // A Telegram update that carries one text message is a few hundred bytes. The cap is enforced by
+  // content-length before the adapter runs and again on the parsed body, so a hostile delivery is
+  // rejected before any inbox read, D1 write or provider call.
+  webhookMaxBytes: 64 * 1024
 });
 
 const TELEGRAM_SECRET_HEADER = "x-telegram-bot-api-secret-token";
@@ -82,6 +86,18 @@ function flag(value) {
 function nowIso(clock) {
   const value = clock();
   return value instanceof Date ? value.toISOString() : String(value);
+}
+
+/**
+ * The bot token is part of the request path, so a plaintext origin would put it on the wire. Only
+ * https is accepted; plain http survives solely for a loopback test double, never for a real host.
+ */
+export function isSecureTelegramOrigin(value) {
+  let parsed;
+  try { parsed = new URL(String(value || "")); } catch { return false; }
+  if (parsed.protocol === "https:") return true;
+  if (parsed.protocol !== "http:") return false;
+  return ["127.0.0.1", "localhost", "::1", "[::1]"].includes(parsed.hostname);
 }
 
 /** Constant-time comparison that does not leak length through an early return. */
@@ -159,6 +175,16 @@ export function photonUnavailableReason(config, { spectrumInstalled = false } = 
 export function createTelegramTransport({ token, baseUrl = "https://api.telegram.org", fetchImpl = fetch, timeoutMs = 10_000 } = {}) {
   const credential = String(token || "").trim();
   const root = String(baseUrl || "").replace(/\/+$/, "");
+  if (!isSecureTelegramOrigin(root)) {
+    // Fail closed without sending: an insecure origin means the token would be transmitted in
+    // cleartext, so this transport reports the fault instead of ever attempting a request.
+    return Object.freeze({
+      name: "telegram",
+      durable: false,
+      insecure: true,
+      async send() { return { ok: false, code: "insecure_base_url" }; }
+    });
+  }
 
   async function call(method, payload) {
     if (!credential) return { ok: false, code: "bot_token_missing" };
@@ -283,9 +309,9 @@ export function normalizeTelegramUpdate(update) {
     messageId,
     text,
     receivedAt: message.date ? new Date(Number(message.date) * 1000).toISOString() : null,
-    // A group chat is not a private owner channel; the allowlist still applies, but the reply is
-    // addressed to the group, which is stated rather than silently treated as a DM.
-    chatType: clean(chat.type, 20) || "private"
+    // Reported verbatim, never defaulted. A missing type is not treated as private: the caller in
+    // handleInbound refuses anything that is not an explicit private conversation.
+    chatType: clean(chat.type, 20).toLowerCase() || null
   };
 }
 
@@ -355,10 +381,14 @@ export function createPhotonCommunications({
   log = console
 } = {}) {
   const settings = config || readPhotonConfig(env);
-  const reason = photonUnavailableReason(settings, { spectrumInstalled: Boolean(transport) });
   const active = transport || (settings.provider === "telegram" && settings.telegramToken
     ? createTelegramTransport({ token: settings.telegramToken, baseUrl: settings.telegramBaseUrl })
     : null);
+  // An insecure base URL is a hard unavailable state, not a warning: the first message would put
+  // the bot token on the wire in cleartext.
+  const reason = active?.insecure === true
+    ? "insecure_base_url"
+    : photonUnavailableReason(settings, { spectrumInstalled: Boolean(transport) });
   const allowed = new Set(settings.allowedUsers);
   const recent = new Map();
 
@@ -460,6 +490,27 @@ export function createPhotonCommunications({
       return { ok: false, code: "sender_not_allowed", status: 403 };
     }
 
+    // 1b. The pilot is a private owner conversation and nothing else. A group, supergroup or channel
+    //     would disclose /inbox and /status to every member, and a conversation that is not the
+    //     sender's own chat would redirect answers elsewhere. Both are refused here, before any
+    //     inbox read, status read, durable write or outbound reply.
+    const chatType = String(inbound.chatType ?? "").trim().toLowerCase();
+    if (chatType !== "private" || conversationId !== senderId) {
+      await audit({
+        category: "photon.conversation_rejected",
+        severity: "high",
+        outcome: "denied",
+        actor: "photon",
+        summary: "A message outside a private owner conversation was refused",
+        evidence: JSON.stringify({
+          provider: settings.provider,
+          chatType: chatType || null,
+          sameConversation: conversationId === senderId
+        })
+      });
+      return { ok: false, code: "conversation_not_private", status: 403 };
+    }
+
     // 2. Bounds, before any storage. A too-large body is refused and not truncated silently.
     const text = String(inbound.text ?? "");
     if (!text.trim()) return { ok: false, code: "empty_body", status: 400 };
@@ -481,7 +532,9 @@ export function createPhotonCommunications({
         idempotencyKey: idempotencyFor(inbound)
       });
       if (recorded.ok === false) return { ok: false, code: recorded.code || "message_channel_unavailable", status: 503 };
-      if (recorded.replayed === true) return { ok: true, duplicate: true, refused: command };
+      // A redelivery cannot tell whether the first refusal reached Telegram. No second reply is sent
+      // (Telegram has no idempotent send), and the outcome is reported as unknown rather than claimed.
+      if (recorded.replayed === true) return { ok: true, duplicate: true, refused: command, replyOutcome: "unknown" };
       const sent = await reply(inbound, refusal);
       if (!sent.ok) await reportDeliveryFailure(inbound, sent);
       await audit({
@@ -508,8 +561,11 @@ export function createPhotonCommunications({
     });
     if (recorded.ok === false) return { ok: false, code: recorded.code || "message_channel_unavailable", status: 503 };
     if (recorded.replayed === true) {
-      // Already answered. Never send a second reply for the same provider message id.
-      return { ok: true, duplicate: true, messageId: recorded.message?.id || null };
+      // The durable record proves exactly one entry in the shared history. It does not prove the first
+      // reply reached Telegram, and Telegram offers no idempotent send, so a resend here would produce
+      // duplicate answers on ordinary webhook retries. The reply is therefore at most once and this
+      // outcome is reported as unknown, with the message still visible through /inbox and the cockpit.
+      return { ok: true, duplicate: true, messageId: recorded.message?.id || null, replyOutcome: "unknown" };
     }
 
     // 5. Compose the answer. Read-only by construction: these callbacks can only read.
@@ -555,6 +611,15 @@ export function createPhotonCommunications({
    */
   async function handleWebhook({ headers = {}, body = null, rawBody = null } = {}) {
     if (reason) return { status: 503, body: { ok: false, code: reason, error: "The Photon transport is not available." } };
+    // Bounded before parsing and again after: a delivery that is not one small update never reaches
+    // the inbox, the status callbacks or D1.
+    const declared = Number(headers["content-length"] ?? headers["Content-Length"] ?? 0);
+    if (Number.isFinite(declared) && declared > PHOTON_LIMITS.webhookMaxBytes) {
+      return { status: 413, body: { ok: false, code: "payload_too_large" } };
+    }
+    if (typeof rawBody === "string" && rawBody.length > PHOTON_LIMITS.webhookMaxBytes) {
+      return { status: 413, body: { ok: false, code: "payload_too_large" } };
+    }
     const presented = typeof headers[TELEGRAM_SECRET_HEADER] === "string"
       ? headers[TELEGRAM_SECRET_HEADER]
       : headers[TELEGRAM_SECRET_HEADER.toUpperCase()];
@@ -574,6 +639,9 @@ export function createPhotonCommunications({
       try { update = JSON.parse(rawBody); } catch { return { status: 400, body: { ok: false, code: "invalid_json" } }; }
     }
     if (!update || typeof update !== "object") return { status: 400, body: { ok: false, code: "invalid_update" } };
+    if (JSON.stringify(update).length > PHOTON_LIMITS.webhookMaxBytes) {
+      return { status: 413, body: { ok: false, code: "payload_too_large" } };
+    }
     const inbound = normalizeTelegramUpdate(update);
     if (!inbound) return { status: 200, body: { ok: true, ignored: "no_text_message" } };
     const outcome = await handleInbound(inbound);
@@ -648,7 +716,18 @@ export function createPhotonCommunications({
         inbound: settings.provider === "telegram" ? "telegram_webhook" : "spectrum_fusor",
         outbound: live ? "bot_api" : null,
         polling: false,
-        backgroundTimers: 0
+        backgroundTimers: 0,
+        insecureBaseUrl: active?.insecure === true,
+        privateConversationOnly: true
+      },
+      // Stated, not implied. Telegram has no idempotent sendMessage, so a reply cannot be exactly once.
+      delivery: {
+        inboundHistory: "exactly_one_record_per_provider_message_id",
+        replies: "best_effort_at_most_once",
+        exactlyOnce: false,
+        uncertainWindow:
+          "after the durable record and before sendMessage: the retry is suppressed as a duplicate, " +
+          "no second reply is sent, and the message remains visible in /inbox and the cockpit"
       },
       limits: { ...settings.limits }
     };

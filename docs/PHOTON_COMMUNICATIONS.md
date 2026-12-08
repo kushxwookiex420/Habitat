@@ -1,6 +1,12 @@
 # Photon / Spectrum communications for Habitat AX
 
-**Mission 081. Status: read-only pilot, disabled by default, no new dependency, no migration.**
+**Mission 081 (+ 081-S hardening). Status: read-only pilot, disabled by default, no new dependency,
+no migration.**
+
+Branch dependency, recorded rather than assumed: `mission/081-photon-communications` descends from
+`60bb7710`, the head of PR #223, and must be reviewed after #223. It is not rebased onto any other
+base. Hardening pass 081-S added private-chat-only inbound enforcement, an explicit reply-delivery
+guarantee, and the transport security checks in §8b.
 
 This document is the operator's guide to the one optional external messaging transport that exists in
 this repository, plus the evidence behind the decision not to enable Photon Spectrum at $0.
@@ -127,6 +133,14 @@ row where noted:
 2. **Sender allowlist.** Unlisted → `sender_not_allowed` (`403`), audited as `photon.sender_rejected`,
    no reply and no record. Nothing in the message text can change this: an inbound is authorized by
    the numeric sender id alone.
+
+   **2b. Private conversation only.** `chatType` must be exactly `private` **and**
+   `conversationId` must equal `senderId`, otherwise the message is refused with
+   `conversation_not_private` (`403`) before any inbox read, status read, durable write or reply. A
+   group, supergroup or channel is refused even when the sender is allowlisted, because `/inbox` and
+   `/status` would otherwise be disclosed to every member. A private chat whose id is not the
+   sender's own chat is refused too, so an allowlisted sender cannot redirect answers into another
+   conversation. A delivery that omits `chat.type` is not assumed private.
 3. **Bounds.** Empty body → `400`; over `3500` characters → `message_too_large` (`413`), not truncated.
 4. **Rate.** More than 20 accepted messages per sender per 60 s → `rate_limited` (`429`).
 5. **Durable record**, keyed `photon:<provider>:<conversation>:<message id>`. A redelivered webhook
@@ -166,6 +180,30 @@ Target events (existing notification types): `system.recovery`, `run.completed`,
 `run.needs_approval`, `task.failed`, `task.approval_required`. Approval *requests* may be pushed;
 the approval itself cannot happen in a chat.
 
+### 7b. Delivery guarantee, stated exactly
+
+| What | Guarantee |
+| --- | --- |
+| Inbound history | Exactly one durable record per `(provider, conversation, message id)`. A redelivery replays that row. |
+| Replies | **Best effort, at most once.** Never exactly once. |
+| Notification pushes | At least once, through the existing outbox with bounded attempts and backoff. |
+
+Why replies are at most once: the order is *durable record, then `sendMessage`*. If the process dies
+in that window, Telegram's retry finds the durable record, treats the delivery as a duplicate and
+**does not send a second reply** — because Telegram's Bot API has no idempotent `sendMessage`, so a
+resend would duplicate answers on ordinary webhook retries, not just after a crash. The duplicate
+response therefore reports `replyOutcome: "unknown"` rather than claiming delivery, and the message
+itself is never lost: it is visible in `/inbox` and in the cockpit.
+
+Could a safe durable reply state fix it? Not without a larger design. The existing notification
+outbox has claim/`markDelivered`/`markFailed` and a stable dedupe id, but its schema
+(`habitat_ax_notifications`) has no per-conversation target or metadata column, and its delivery
+function is global. Routing replies through it would need either a migration (forbidden in this
+mission) or overloading `run_id`/`task_id` as a chat id (a lie in the schema). So the window is
+documented and surfaced in diagnostics instead of papered over, and the guarantee is
+`delivery.replies = "best_effort_at_most_once"`, `delivery.exactlyOnce = false` in
+`GET /ax/command/photon`.
+
 ## 8. Diagnostics
 
 `GET /ax/command/photon` (AX credential required, `cache-control: no-store`) returns readiness,
@@ -187,7 +225,15 @@ Example, disabled:
   "configured": { "telegramToken": false, "webhookSecret": false, "ownerChatId": false },
   "senderAllowlist": { "count": 0 },
   "capabilities": { "readOnly": true, "approvals": false, "execution": false, "controlPlane": false },
-  "chrome": { "inbound": "telegram_webhook", "outbound": null, "polling": false, "backgroundTimers": 0 }
+  "chrome": {
+    "inbound": "telegram_webhook", "outbound": null, "polling": false,
+    "backgroundTimers": 0, "insecureBaseUrl": false, "privateConversationOnly": true
+  },
+  "delivery": {
+    "inboundHistory": "exactly_one_record_per_provider_message_id",
+    "replies": "best_effort_at_most_once",
+    "exactlyOnce": false
+  }
 }
 ```
 
@@ -195,6 +241,24 @@ Example, disabled:
 is enabled**. It authenticates a delivery with the provider secret header (constant-time comparison),
 answers `401` otherwise, `200 { ignored: "no_text_message" }` for updates that carry no text, and never
 throws into the server.
+
+### 8b. Transport security checks
+
+* **No plaintext token.** The bot token is part of the Bot API request path, so the transport refuses
+  any base URL that is not `https:`. Plain `http:` is accepted only for loopback (`127.0.0.1`,
+  `localhost`, `::1`) as a test double. An insecure origin makes the transport `unavailable` with
+  reason `insecure_base_url`, reports `chrome.insecureBaseUrl: true`, and never attempts a request —
+  the token is not merely rejected, it is never put on the wire.
+* **Bounded deliveries.** A webhook is rejected with `413 payload_too_large` when the declared
+  `content-length` exceeds 64 KiB, when a raw body exceeds 64 KiB, or when a parsed update serializes
+  beyond 64 KiB. Malformed JSON answers `400 invalid_json`; a non-object update answers
+  `400 invalid_update`. The route checks `content-length` before the adapter runs, and the adapter
+  re-checks before any inbox read, status callback, durable write or provider call. Text is capped at
+  3500 characters inside the message path as well.
+* **Nothing secret is logged.** The transport writes no log line at all — not the token, the webhook
+  secret, a sender id, or inbox content. The only log statement in the wiring names the provider when
+  the webhook is mounted. Diagnostics are asserted, by test, to contain no configuration value, no
+  sender id and no message body.
 
 The route is classified in `scripts/ax-openapi-contract.mjs` as an operator exclusion, alongside
 recovery, providers and diagnostics, so the ChatGPT-facing OpenAPI document stays at its thirteen
@@ -234,8 +298,13 @@ durable channel:
 | 15. Existing message-channel tests remain green | the five suites above: 72 tests pass |
 
 Additional coverage: 15 (webhook secret), 16 (Bot API request shape), 17 (configuration parsing),
-18 (no configuration value in diagnostics), and `tests/ax-photon-bridge-wiring.test.mjs` (the route
-is authenticated and absent when disabled; an enabled webhook refuses an unverified delivery).
+18 (no configuration value in diagnostics), 19–20 (group, supergroup, channel and mismatched
+conversation refusals for `/inbox` and `/status`, with no inbox read and no reply), 21 (crash after the
+durable record: the retry is a duplicate, no second reply, outcome reported `unknown`), 22 (plaintext
+origin never sends the token), 23 (oversized and malformed webhook bodies), 24 (no secret, sender id or
+inbox content in logs or diagnostics), and `tests/ax-photon-bridge-wiring.test.mjs` (the route is
+authenticated and absent when disabled; an enabled webhook refuses an unverified delivery and an
+oversized one).
 
 Full repository suite in this worktree, after `npm install` (the repository ships no lockfile):
 **2532 tests, 2532 pass, 0 fail**. The two route-count assertions in `tests/command-routes.test.mjs`
@@ -280,8 +349,10 @@ pilot avoids.
 ## 12. Known limits
 
 * Telegram only. Typed text and commands; no media, no attachments, no edits-as-new-messages.
-* Group chats are accepted if the sender is allowlisted, and replies go to the group. Treat a group
-  as a shared channel, not a private one.
+* Private chats only. Groups, supergroups and channels are refused, even for an allowlisted sender,
+  because `/inbox` and `/status` would be disclosed to every member.
+* Replies are at most once (§7b). After a crash in the record-to-send window the owner sees the
+  message in `/inbox` but may not receive a reply; this is not silently retried, by design.
 * The rate limiter is per process and in memory; D1 remains the durable record, and the channel
   enforces its own window.
 * Notification pushes need `HABITAT_PHOTON_OWNER_CHAT_ID`; without it `deliverPending` reports

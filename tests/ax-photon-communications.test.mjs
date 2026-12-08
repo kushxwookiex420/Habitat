@@ -7,6 +7,7 @@ import {
   PHOTON_REFUSED_COMMANDS,
   createPhotonCommunications,
   createTelegramTransport,
+  isSecureTelegramOrigin,
   normalizeTelegramUpdate,
   parseTelegramAllowlist,
   photonUnavailableReason,
@@ -76,6 +77,8 @@ function inbound(overrides = {}) {
     conversationId: "111111111",
     messageId: "42",
     text: "/help",
+    // The pilot is private-chat only, so every accepted inbound in these tests states it explicitly.
+    chatType: "private",
     ...overrides
   };
 }
@@ -390,4 +393,193 @@ test("18. no configuration value of any kind reaches the status output", async (
   assert.equal(service.state().senderAllowlist.count, 1);
   assert.equal(service.state().capabilities.approvals, false);
   assert.equal(service.state().capabilities.execution, false);
+});
+
+test("19. an allowlisted sender cannot read inbox or status into a group", async () => {
+  const inboxReads = [];
+  const { service, transport, channel } = await harness({
+    statusProvider: async () => ({ commit: "deadbeef" }),
+    inboxProvider: async () => {
+      inboxReads.push(1);
+      return [{ kind: "note", status: "sent", body: "private owner note" }];
+    }
+  });
+
+  for (const [index, chatType] of ["group", "supergroup", "channel"].entries()) {
+    const conversationId = "-10012345678" + index;
+    for (const [offset, text] of ["/inbox", "/status"].entries()) {
+      const outcome = await service.handleInbound(inbound({
+        chatType,
+        conversationId,
+        messageId: String(900 + index * 10 + offset),
+        text
+      }));
+      assert.equal(outcome.code, "conversation_not_private", chatType + " " + text);
+      assert.equal(outcome.status, 403);
+      assert.equal(outcome.delivered, undefined);
+    }
+  }
+
+  // A delivery that omits the chat type is not assumed private either.
+  const untyped = await service.handleInbound(inbound({ chatType: null, messageId: "950" }));
+  assert.equal(untyped.code, "conversation_not_private");
+
+  assert.equal(inboxReads.length, 0, "no inbox read happened");
+  assert.equal(transport.calls.length, 0, "nothing was sent into the group");
+  assert.deepEqual(await channel.list({}), []);
+});
+
+test("20. a private chat whose conversation is not the sender is refused", async () => {
+  const { service, transport, channel } = await harness();
+  const redirected = await service.handleInbound(inbound({ conversationId: "222222222", text: "/inbox" }));
+  assert.equal(redirected.code, "conversation_not_private");
+  assert.equal(redirected.status, 403);
+  assert.equal(transport.calls.length, 0);
+  assert.deepEqual(await channel.list({}), []);
+
+  const update = normalizeTelegramUpdate({
+    message: { message_id: 7, text: "/status", from: { id: 111111111 }, chat: { id: -1001234567890, type: "group" } }
+  });
+  assert.equal(update.chatType, "group");
+  const groupOutcome = await service.handleInbound(update);
+  assert.equal(groupOutcome.code, "conversation_not_private");
+});
+
+test("21. a crash after the durable record is visible and never replies twice", async () => {
+  const crashing = {
+    name: "telegram",
+    durable: false,
+    calls: 0,
+    async send() {
+      this.calls += 1;
+      // The process dies before sendMessage returns, so the reply's fate is genuinely unknown.
+      throw new Error("simulated crash before sendMessage completed");
+    }
+  };
+  const { service, channel } = await harness({ transport: crashing });
+
+  const first = await service.handleInbound(inbound({ text: "/status", messageId: "501" }));
+  assert.equal(first.ok, false);
+  assert.equal(first.code, "delivery_failed");
+  assert.equal((await channel.list({})).length, 1, "the inbound message is durable before the reply");
+
+  const retry = await service.handleInbound(inbound({ text: "/status", messageId: "501" }));
+  assert.equal(retry.duplicate, true, "the retry is recognised as the same provider message");
+  assert.equal(retry.replyOutcome, "unknown", "an uncertain reply is reported as unknown, not as delivered");
+  assert.equal(crashing.calls, 1, "the retry does not resend: Telegram has no idempotent send");
+  assert.equal((await channel.list({})).length, 1);
+
+  // The guarantee is stated in diagnostics so an operator can read it, not infer it.
+  assert.equal(service.state().delivery.exactlyOnce, false);
+  assert.equal(service.state().delivery.replies, "best_effort_at_most_once");
+  assert.match(service.state().delivery.uncertainWindow, /suppressed as a duplicate/);
+});
+
+test("22. a plaintext Telegram origin is unavailable and never transmits the token", async () => {
+  assert.equal(isSecureTelegramOrigin("https://api.telegram.org"), true);
+  assert.equal(isSecureTelegramOrigin("http://api.telegram.org"), false);
+  assert.equal(isSecureTelegramOrigin("http://127.0.0.1:8787"), true, "loopback is a test double only");
+  assert.equal(isSecureTelegramOrigin("ftp://api.telegram.org"), false);
+  assert.equal(isSecureTelegramOrigin("not a url"), false);
+
+  const original = globalThis.fetch;
+  let calls = 0;
+  globalThis.fetch = async () => {
+    calls += 1;
+    throw new Error("network must not be used for an insecure origin");
+  };
+  try {
+    const { service, transport } = await harness({
+      env: { ...ENABLED_ENV, HABITAT_PHOTON_TELEGRAM_BASE_URL: "http://api.telegram.org" },
+      transport: null
+    });
+    assert.equal(service.state().state, "unavailable");
+    assert.equal(service.state().reason, "insecure_base_url");
+    assert.equal(service.state().chrome.insecureBaseUrl, true);
+    assert.equal((await service.handleWebhook({ headers: {}, body: {} })).status, 503);
+    assert.equal((await service.handleInbound(inbound())).code, "insecure_base_url");
+    assert.equal(calls, 0, "no request was attempted");
+    assert.equal(transport, null);
+  } finally {
+    globalThis.fetch = original;
+  }
+});
+
+test("23. oversized and malformed webhook bodies are refused before processing", async () => {
+  const reads = [];
+  const { service, transport, channel } = await harness({
+    statusProvider: async () => { reads.push("status"); return {}; },
+    inboxProvider: async () => { reads.push("inbox"); return []; }
+  });
+  const secret = ENABLED_ENV.HABITAT_PHOTON_WEBHOOK_SECRET;
+  const headers = { "x-telegram-bot-api-secret-token": secret };
+
+  const declaredTooBig = await service.handleWebhook({
+    headers: { ...headers, "content-length": String(80 * 1024) },
+    body: { update_id: 1 }
+  });
+  assert.equal(declaredTooBig.status, 413);
+  assert.equal(declaredTooBig.body.code, "payload_too_large");
+
+  const parsedTooBig = await service.handleWebhook({
+    headers,
+    body: { update_id: 2, filler: "x".repeat(70 * 1024) }
+  });
+  assert.equal(parsedTooBig.status, 413);
+
+  const rawTooBig = await service.handleWebhook({ headers, rawBody: "x".repeat(70 * 1024) });
+  assert.equal(rawTooBig.status, 413);
+
+  const malformed = await service.handleWebhook({ headers, rawBody: "{not json" });
+  assert.equal(malformed.status, 400);
+  assert.equal(malformed.body.code, "invalid_json");
+
+  const notAnUpdate = await service.handleWebhook({ headers, body: "hello" });
+  assert.equal(notAnUpdate.status, 400);
+  assert.equal(notAnUpdate.body.code, "invalid_update");
+
+  assert.deepEqual(reads, []);
+  assert.equal(transport.calls.length, 0);
+  assert.deepEqual(await channel.list({}), []);
+});
+
+test("24. no secret, sender id or inbox content reaches logs or diagnostics", async () => {
+  const logged = [];
+  const spy = {
+    log: (...args) => logged.push(args.join(" ")),
+    warn: (...args) => logged.push(args.join(" ")),
+    error: (...args) => logged.push(args.join(" "))
+  };
+  const repository = createMemoryMessageRepository();
+  await repository.initialize();
+  const channel = createMessageChannel({
+    repository,
+    allowedAdapters: ["runtime.health"],
+    rateMax: 200,
+    log: quiet
+  });
+  const service = createPhotonCommunications({
+    env: ENABLED_ENV,
+    channel,
+    transport: fakeTransport(),
+    statusProvider: async () => ({ commit: "abc123" }),
+    inboxProvider: async () => ([{ kind: "note", status: "sent", body: "secret owner note 42" }]),
+    log: spy
+  });
+
+  await service.handleInbound(inbound({ text: "/inbox" }));
+  await service.handleInbound(inbound({ text: "sk-live-SECRETTOKEN987654321", messageId: "2" }));
+
+  assert.deepEqual(logged, [], "the transport does not log message content or configuration");
+  const serialized = JSON.stringify(service.state());
+  for (const forbidden of [
+    "secret owner note 42",
+    "sk-live-SECRETTOKEN987654321",
+    "111111111",
+    ENABLED_ENV.HABITAT_PHOTON_TELEGRAM_BOT_TOKEN,
+    ENABLED_ENV.HABITAT_PHOTON_WEBHOOK_SECRET
+  ]) {
+    assert.equal(serialized.includes(forbidden), false, "diagnostics must not contain " + forbidden.slice(0, 10));
+  }
+  assert.equal(service.state().delivery.exactlyOnce, false);
 });
