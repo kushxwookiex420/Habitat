@@ -136,12 +136,22 @@ export function createDurableWorkforce({ repository, adapters = [], now = () => 
     if (!id || !ownerTaskId) return { ok: false, code: "assignment_reconciliation_input_invalid" };
 
     let durable = await repository.getAssignment(id);
-    if (!durable) return { ok: true, durableVerified: true, assignmentId: id, state: "missing" };
+    let current = engine.assignments().find(item => item.id === id) || null;
+    if (!durable) {
+      if (current && current.taskId !== ownerTaskId) {
+        return { ok: false, code: "assignment_ownership_mismatch", assignmentId: id, ownerTaskId: current.taskId };
+      }
+      // A missing durable row owns no persisted capacity. Still clear a matching in-memory slot
+      // so this process cannot remain artificially at capacity until restart.
+      if (current?.state === "active") {
+        engine.release({ assignmentId: id, state: "released", reason: String(reason).slice(0, 120) });
+        try { await flushAudit(); } catch {}
+      }
+      return { ok: true, durableVerified: true, assignmentId: id, state: "missing" };
+    }
     if (durable.taskId !== ownerTaskId) {
       return { ok: false, code: "assignment_ownership_mismatch", assignmentId: id, ownerTaskId: durable.taskId };
     }
-
-    let current = engine.assignments().find(item => item.id === id) || null;
     if (durable.state !== "active") {
       if (!current || current.state !== durable.state) {
         await hydrate({ force: true });
