@@ -198,25 +198,28 @@ export function createOperationalSignalReader({
 
   async function readLeases(observedAt) {
     const source = "habitat_ax_workforce_leases+habitat_ax_workforce_executions";
+    const leaseLimit = bounded(bounds.leaseLimit, OPERATIONAL_LIMITS.leaseLimit, 200);
+    // Fetch one extra row as a bounded overflow probe. The extra row is never returned or acted on.
     const leasesResult = await safeQuery(
       "SELECT lease_id, task_id, mission_id, worker_id, state, attempt, acquired_at, renewed_at, expires_at " +
         "FROM habitat_ax_workforce_leases WHERE state IN ('active','uncertain') ORDER BY expires_at ASC LIMIT ?",
-      [bounded(bounds.leaseLimit, OPERATIONAL_LIMITS.leaseLimit, 200)]
+      [leaseLimit + 1]
     );
     if (!leasesResult.ok) {
       return {
-        state: entry("unavailable", source, observedAt, { code: leasesResult.code, error: leasesResult.error || null }),
+        state: entry("unavailable", source, observedAt, { code: leasesResult.code, error: leasesResult.error || null, limit: leaseLimit }, "lease_query_unavailable"),
         rows: [], expired: [], uncertainLeases: [], executions: [],
-        signals: { checked: false, state: "unavailable", active: null, expired: null, uncertain: null, executionQueryAvailable: null }
+        signals: { checked: false, available: false, state: "unavailable", active: null, expired: null, uncertain: null, executionQueryAvailable: null, truncated: null, limit: leaseLimit }
       };
     }
+    const leaseTruncated = leasesResult.rows.length > leaseLimit;
     const executionsResult = await safeQuery(
       "SELECT idempotency_key, mission_id, task_id, worker_id, lease_id, attempt, state, started_at, updated_at " +
         "FROM habitat_ax_workforce_executions WHERE state = 'uncertain' ORDER BY updated_at DESC LIMIT ?",
       [bounded(bounds.executionLimit, OPERATIONAL_LIMITS.executionLimit, 100)]
     );
     const atMs = Date.parse(observedAt);
-    const rows = leasesResult.rows.map(row => ({
+    const rows = leasesResult.rows.slice(0, leaseLimit).map(row => ({
       leaseId: row.lease_id,
       taskId: row.task_id,
       missionId: row.mission_id,
@@ -242,6 +245,9 @@ export function createOperationalSignalReader({
     } else if (uncertain > 0) {
       state = "blocked";
       reason = uncertainLeases.length ? "uncertain_lease" : "uncertain_execution";
+    } else if (leaseTruncated) {
+      state = "unavailable";
+      reason = "lease_inventory_truncated";
     } else if (expired.length > 0) {
       state = "stalled";
       reason = "expired_lease_observed";
@@ -252,7 +258,9 @@ export function createOperationalSignalReader({
         expired: expired.length,
         uncertainLeases: uncertainLeases.length,
         uncertainExecutions: executions.length,
-        executionQuery: executionsResult.ok ? "ok" : executionsResult.code
+        executionQuery: executionsResult.ok ? "ok" : executionsResult.code,
+        truncated: leaseTruncated,
+        limit: leaseLimit
       }, reason),
       rows,
       expired,
@@ -260,30 +268,38 @@ export function createOperationalSignalReader({
       executions,
       signals: {
         checked: true,
+        available: true,
         state,
         active: rows.filter(row => row.state === "active").length,
         expired: expired.length,
         uncertain,
-        executionQueryAvailable: executionsResult.ok
+        executionQueryAvailable: executionsResult.ok,
+        truncated: leaseTruncated,
+        inventoryComplete: !leaseTruncated,
+        limit: leaseLimit
       }
     };
   }
 
   async function readWorkers(observedAt) {
     const source = "habitat_ax_workforce_workers";
+    const workerLimit = bounded(bounds.workerLimit, OPERATIONAL_LIMITS.workerLimit, 200);
+    // One extra row detects a partial inventory without an unbounded scan.
     const result = await safeQuery(
       "SELECT worker_id, state, accepting, heartbeat_at, registered_at, record_json " +
         "FROM habitat_ax_workforce_workers ORDER BY heartbeat_at DESC LIMIT ?",
-      [bounded(bounds.workerLimit, OPERATIONAL_LIMITS.workerLimit, 200)]
+      [workerLimit + 1]
     );
     if (!result.ok) {
       return {
-        state: entry("unavailable", source, observedAt, { code: result.code, error: result.error || null }),
-        rows: []
+        state: entry("unavailable", source, observedAt, { code: result.code, error: result.error || null, limit: workerLimit }, "worker_query_unavailable"),
+        rows: [],
+        signals: { checked: false, available: false, total: null, truncated: null, inventoryComplete: null, limit: workerLimit }
       };
     }
+    const workerTruncated = result.rows.length > workerLimit;
     const atMs = Date.parse(observedAt);
-    const rows = result.rows.map(row => {
+    const rows = result.rows.slice(0, workerLimit).map(row => {
       const state = String(row.state || "unknown").toLowerCase();
       const accepting = Number(row.accepting) !== 0;
       const heartbeatAt = iso(row.heartbeat_at);
@@ -309,9 +325,19 @@ export function createOperationalSignalReader({
     const states = rows.map(row => row.classification.state);
     return {
       state: rows.length === 0
-        ? entry("unknown", source, observedAt, { total: 0 }, "no_worker_rows")
-        : entry(worst(states), source, observedAt, { total: rows.length, accepting: rows.filter(row => row.accepting).length }),
-      rows
+        ? entry("unknown", source, observedAt, { total: 0, truncated: false, limit: workerLimit }, "no_worker_rows")
+        : workerTruncated
+          ? entry("unavailable", source, observedAt, { total: rows.length, accepting: rows.filter(row => row.accepting).length, truncated: true, limit: workerLimit }, "worker_inventory_truncated")
+          : entry(worst(states), source, observedAt, { total: rows.length, accepting: rows.filter(row => row.accepting).length, truncated: false, limit: workerLimit }),
+      rows,
+      signals: {
+        checked: true,
+        available: true,
+        total: rows.length,
+        truncated: workerTruncated,
+        inventoryComplete: !workerTruncated,
+        limit: workerLimit
+      }
     };
   }
 

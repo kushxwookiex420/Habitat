@@ -273,3 +273,134 @@ test("071R.10 expired-lease recovery still proves ownership and reports durable 
   assert.equal(foreign.ok, false);
   assert.equal(h.db.prepare("SELECT state FROM habitat_ax_workforce_leases WHERE lease_id = 'lease-foreign'").get().state, "active");
 });
+
+test("071S.01 a missing worker table creates durable owner attention", async () => {
+  const h = await runtime();
+  h.db.exec("DROP TABLE habitat_ax_workforce_workers");
+  const report = await h.service.cycle({ trigger: "test" });
+  assert.equal(report.operational.workers.state, "unavailable");
+
+  const event = (await h.store.listEvents({ kind: "worker.inventory_incomplete" }))[0];
+  assert.ok(event, "inventory failure must be durable");
+  const detail = eventDetail(event);
+  assert.equal(detail.scope, "inventory");
+  assert.equal(detail.reason, "worker_query_unavailable");
+  assert.match(detail.source, /habitat_ax_workforce_workers/);
+  assert.equal(detail.observedAt, iso(NOW));
+  assert.equal(detail.available, false);
+  assert.ok((await h.store.listDecisions({})).some(item => /worker_inventory_worker_query_unavailable/.test(item.reason)));
+  assert.ok(h.alerts.some(item => item.title === "Worker inventory requires owner attention"));
+});
+
+test("071S.02 an empty worker inventory is explicitly unknown and escalated", async () => {
+  const h = await runtime();
+  const report = await h.service.cycle({ trigger: "test" });
+  assert.equal(report.operational.workers.state, "unknown");
+  const event = (await h.store.listEvents({ kind: "worker.inventory_incomplete" }))[0];
+  assert.ok(event);
+  const detail = eventDetail(event);
+  assert.equal(detail.reason, "no_worker_rows");
+  assert.equal(detail.total, 0);
+  assert.equal(detail.checked, true);
+  assert.ok((await h.store.listDecisions({})).some(item => /worker_inventory_no_worker_rows/.test(item.reason)));
+  assert.ok(h.alerts.some(item => item.title === "Worker inventory requires owner attention"));
+  assert.equal(h.db.prepare("SELECT COUNT(*) AS total FROM habitat_ax_workforce_workers").get().total, 0);
+});
+
+test("071S.03 worker inventory overflow is detected and escalated", async () => {
+  const workers = Array.from({ length: 101 }, (_, index) => ({
+    id: "worker-" + index, label: "worker", state: "online", accepting: true, heartbeatAt: iso(NOW - 1000)
+  }));
+  const h = await runtime({ workers });
+  const collected = await h.reader.collect();
+  assert.equal(collected.workers.state.state, "unavailable");
+  assert.equal(collected.workers.state.reason, "worker_inventory_truncated");
+  assert.equal(collected.workers.signals.truncated, true);
+  assert.equal(collected.workers.signals.limit, 100);
+  assert.equal(collected.workers.rows.length, 100);
+
+  const report = await h.service.cycle({ trigger: "test" });
+  assert.equal(report.operational.workers.state, "unavailable");
+  const event = (await h.store.listEvents({ kind: "worker.inventory_incomplete" }))[0];
+  assert.ok(event);
+  assert.equal(eventDetail(event).truncated, true);
+  assert.equal(eventDetail(event).total, 100);
+  assert.ok(h.alerts.some(item => item.title === "Worker inventory requires owner attention"));
+  assert.equal(h.db.prepare("SELECT COUNT(*) AS total FROM habitat_ax_workforce_workers").get().total, 101);
+});
+
+test("071S.04 lease inventory overflow is detected and cannot be healthy", async () => {
+  const leases = Array.from({ length: 101 }, (_, index) => ({
+    leaseId: "lease-overflow-" + index,
+    taskId: "task-" + index,
+    missionId: "msn-" + index,
+    workerId: "worker-a",
+    expiresAt: iso(NOW + 60_000)
+  }));
+  const h = await runtime({ leases });
+  const report = await h.service.cycle({ trigger: "test" });
+  assert.equal(report.operational.leases.state, "unavailable");
+  assert.equal(report.health.subsystems.find(item => item.id === "leases").state, "UNAVAILABLE");
+  const event = (await h.store.listEvents({ kind: "lease.inventory_incomplete" }))[0];
+  assert.ok(event);
+  assert.equal(eventDetail(event).truncated, true);
+  assert.ok((await h.store.listDecisions({})).some(item => item.reason === "lease_inventory_truncated"));
+  assert.ok(h.alerts.some(item => item.title === "lease.inventory_incomplete"));
+  assert.equal(h.db.prepare("SELECT COUNT(*) AS total FROM habitat_ax_workforce_leases").get().total, 101);
+});
+
+test("071S.05 repeated worker-inventory observations deduplicate their alert", async () => {
+  const h = await runtime();
+  await h.service.cycle({ trigger: "first" });
+  const first = h.alerts.filter(item => item.title === "Worker inventory requires owner attention");
+  assert.equal(first.length, 1);
+  await h.service.cycle({ trigger: "second" });
+  const second = h.alerts.filter(item => item.title === "Worker inventory requires owner attention");
+  assert.equal(second.length, 1);
+  const suppressed = await h.store.listEvents({ kind: "notification.suppressed" });
+  assert.ok(suppressed.some(item => JSON.parse(item.detail || "{}").fingerprint === first[0].fingerprint));
+});
+
+test("071S.06 a healthy worker inventory still produces no worker alert", async () => {
+  const h = await runtime({
+    workers: [{ id: "worker-healthy", label: "healthy", state: "online", accepting: true, heartbeatAt: iso(NOW - 1000) }]
+  });
+  const report = await h.service.cycle({ trigger: "test" });
+  assert.equal(report.operational.workers.state, "healthy");
+  assert.equal(h.alerts.some(item => item.workerId === "worker-healthy"), false);
+  assert.equal((await h.store.listEvents({ kind: "worker.unhealthy" })).length, 0);
+  assert.equal((await h.store.listEvents({ kind: "worker.inventory_incomplete" })).length, 0);
+  assert.equal((await h.workforce.getWorker("worker-healthy")).state, "online");
+});
+
+test("071S.07 uncertain lease and execution remain owner-action and are never released or replayed", async () => {
+  const h = await runtime({
+    leases: [{ leaseId: "lease-uncertain", taskId: "task-lease", missionId: "msn-u", workerId: "worker-a", state: "uncertain", expiresAt: iso(NOW - 60_000) }],
+    executions: [{ idempotencyKey: "idem-uncertain", missionId: "msn-u", taskId: "task-exec", workerId: "worker-a", leaseId: "lease-u" }]
+  });
+  const report = await h.service.cycle({ trigger: "test" });
+  assert.equal(report.operational.leases.state, "blocked");
+  assert.equal(report.health.subsystems.find(item => item.id === "leases").state, "REQUIRES_OWNER_ACTION");
+  assert.equal(h.db.prepare("SELECT state FROM habitat_ax_workforce_leases WHERE lease_id = 'lease-uncertain'").get().state, "uncertain");
+  assert.equal(h.db.prepare("SELECT state FROM habitat_ax_workforce_executions WHERE idempotency_key = 'idem-uncertain'").get().state, "uncertain");
+  assert.ok(h.alerts.some(item => item.leaseId === "lease-uncertain"));
+  assert.ok(h.alerts.some(item => /uncertain_execution_never_replayed/.test(item.reason)));
+});
+
+test("071S.08 expired-lease recovery still requires ownership and durable read-back", async () => {
+  const h = await runtime({
+    leases: [{ leaseId: "lease-owned", taskId: "task-owned", missionId: "msn-owned", workerId: "worker-a", expiresAt: iso(NOW - 60_000) }]
+  });
+  await h.store.setAutonomyLevel({ level: 1, by: "owner" });
+  const report = await h.service.cycle({ trigger: "test" });
+  assert.equal(report.counters.leasesRecovered, 1);
+  const decision = (await h.store.listDecisions({})).find(item => item.taskId === "task-owned");
+  assert.equal(decision.applied, true);
+  assert.match(decision.verification, /verified_from_durable_storage/);
+
+  h.db.prepare("INSERT INTO habitat_ax_workforce_leases (lease_id, task_id, mission_id, worker_id, state, attempt, acquired_at, expires_at, record_json) VALUES ('lease-protected', 'task-p', 'msn-p', 'worker-c', 'active', 1, ?, ?, '{}')")
+    .run(iso(NOW - 60_000), iso(NOW - 60_000));
+  const foreign = await h.recovery.releaseExpired({ leaseId: "lease-protected", workerId: "worker-b" });
+  assert.equal(foreign.ok, false);
+  assert.equal(h.db.prepare("SELECT state FROM habitat_ax_workforce_leases WHERE lease_id = 'lease-protected'").get().state, "active");
+});

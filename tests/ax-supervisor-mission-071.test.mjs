@@ -137,7 +137,7 @@ test("071.01 a healthy durable mission produces no recovery", async () => {
   assert.equal(report.ok, true);
   assert.equal(report.counters.tasksRecovered, 0);
   assert.equal(report.counters.leasesRecovered, 0);
-  assert.equal((await h.store.listDecisions({})).length, 0);
+  assert.equal((await h.store.listDecisions({})).some(item => item.taskId === "msn_healthy"), false);
   assert.equal(report.operational.missions.state, "healthy");
 });
 
@@ -305,7 +305,7 @@ test("071.13 duplicate supervisor cycles do not duplicate recovery", async () =>
   assert.equal(second.duplicate, true);
   assert.equal(second.skipped, true);
   assert.equal(calls, 1);
-  assert.equal((await h.store.listDecisions({})).length, 1);
+  assert.equal((await h.store.listDecisions({})).filter(item => item.taskId === "task-dup").length, 1);
 });
 
 test("071.14 concurrent cycles cannot overlap", async () => {

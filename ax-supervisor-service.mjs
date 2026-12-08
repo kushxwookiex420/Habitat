@@ -588,9 +588,54 @@ export function createSupervisorService({
           }
         };
 
+        // An empty result is not proof that the inventory is empty, and a truncated result is not
+        // proof that the unseen workers are healthy. Both become explicit owner-attention evidence.
+        const workerInventory = operational.workers;
+        const workerRows = Array.isArray(workerInventory?.rows) ? workerInventory.rows : [];
+        const workerSignals = workerInventory?.signals || {};
+        const workerInventoryUnavailable = workerSignals.available === false || workerSignals.checked === false;
+        const workerInventoryTruncated = workerSignals.truncated === true;
+        const workerInventoryEmpty = workerSignals.checked === true && workerRows.length === 0;
+        if (workerInventoryUnavailable || workerInventoryTruncated || workerInventoryEmpty) {
+          const reason = workerInventory?.state?.reason || (workerInventoryTruncated ? "worker_inventory_truncated" : workerInventoryUnavailable ? "worker_query_unavailable" : "no_worker_rows");
+          const classification = workerInventory?.state?.state || (workerInventoryUnavailable ? "unavailable" : "unknown");
+          const severity = classification === "unavailable" ? "critical" : "warning";
+          const fingerprint = stableFingerprint("worker_inventory_", classification, reason, workerInventoryTruncated ? "truncated" : "bounded");
+          const detail = {
+            scope: "inventory", classification, state: classification,
+            reason, failureReason: reason,
+            source: workerInventory?.state?.source || null,
+            observedAt: workerInventory?.state?.observedAt || operational.observedAt,
+            checked: workerSignals.checked ?? null, available: workerSignals.available ?? null,
+            total: workerSignals.total ?? workerRows.length, truncated: workerInventoryTruncated,
+            limit: workerSignals.limit ?? null
+          };
+          await emit({
+            kind: "worker.inventory_incomplete", subsystem: "nexus_worker", severity,
+            reason, actor: "supervisor", fingerprint, detail
+          });
+          const decisionId = "dec_worker_inv_" + cycleId.slice(4, 28) + "_" + createHash("sha256").update(String(reason), "utf8").digest("hex").slice(0, 10);
+          const persisted = await appendOperationalDecision({
+            decisionId, taskId: "worker-inventory",
+            decision: "recovery_required", safe: false, actionable: false, applied: false,
+            requiresOwner: true, reason: "worker_inventory_" + reason,
+            checkpointId: null, attempts: null, verification: "not_attempted",
+            evidence: JSON.stringify(detail).slice(0, 800)
+          });
+          if (!persisted) {
+            await emit({ kind: "recovery.refused", subsystem: "nexus_worker", severity: "critical", reason: "decision_not_persisted", actor: "supervisor", detail: { scope: "inventory" } });
+          }
+          workerAlerts.push({
+            fingerprint, severity, subsystem: "nexus_worker",
+            title: "Worker inventory requires owner attention",
+            reason, requiresOwner: true, observedAt: detail.observedAt,
+            detail: { ...detail, verification: "not_attempted", recoveryAction: null }
+          });
+        }
+
         // Worker observations never mutate a worker, its readiness or its lease. They become durable
         // evidence and an owner escalation only; recovery remains conditional and lease-scoped.
-        for (const worker of operational.workers?.rows || []) {
+        for (const worker of workerRows) {
           const classification = worker.classification;
           if (!classification || classification.state === "healthy" || !worker.workerId) continue;
           counters.operationalBlocked += 1;
@@ -656,6 +701,34 @@ export function createSupervisorService({
           if (!persisted) {
             await emit({ kind: "recovery.refused", subsystem: "missions", severity: "critical", missionId: mission.id, taskId: mission.id, reason: "decision_not_persisted", actor: "supervisor" });
           }
+        }
+
+        const leaseInventory = operational.leases;
+        if (leaseInventory?.signals?.truncated === true) {
+          const reason = "lease_inventory_truncated";
+          const fingerprint = stableFingerprint("lease_inventory_", reason);
+          const detail = {
+            scope: "inventory", source: leaseInventory.state?.source || null,
+            classification: leaseInventory.state?.state || null,
+            observedAt: leaseInventory.state?.observedAt || operational.observedAt,
+            failureReason: reason, limit: leaseInventory.signals.limit ?? null,
+            active: leaseInventory.signals.active ?? null,
+            expired: leaseInventory.signals.expired ?? null,
+            uncertain: leaseInventory.signals.uncertain ?? null,
+            truncated: true
+          };
+          await emit({
+            kind: "lease.inventory_incomplete", subsystem: "leases", severity: "critical",
+            reason, actor: "supervisor", fingerprint, detail
+          });
+          const decisionId = "dec_lease_inv_" + cycleId.slice(4, 28) + "_" + createHash("sha256").update(reason, "utf8").digest("hex").slice(0, 10);
+          await appendOperationalDecision({
+            decisionId, taskId: "lease-inventory",
+            decision: "recovery_required", safe: false, actionable: false, applied: false,
+            requiresOwner: true, reason: "lease_inventory_truncated",
+            checkpointId: null, attempts: null, verification: "not_attempted",
+            evidence: JSON.stringify(detail).slice(0, 800)
+          });
         }
 
         for (const lease of operational.leases?.expired || []) {
