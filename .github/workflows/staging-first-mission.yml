@@ -1,14 +1,14 @@
 name: Staging first verified mission (owner dispatch)
 
-# ONE bounded, read-only mission against the deployed staging service, followed to a terminal state.
+# Submit exactly one bounded, read-only mission to the deployed staging service.
 #
 # The mission asks the in-process worker to analyse the repository tests tree and the separate
 # recompute verifier to re-derive the same evidence. No network beyond the staging service itself,
 # no shell execution by the worker, no write, no deploy, no migration, no scheduler tick, no provider
 # activation, no notification, no spend.
 #
-# Advancing the mission needs a scheduler tick. That stays a separate owner dispatch
-# (staging-scheduler-tick.yml); this workflow never ticks on its own.
+# This workflow only queues the mission. A separate owner dispatch of
+# staging-scheduler-tick.yml is required to advance it; polling is a separate read-only step.
 #
 # Manual dispatch only, repository owner only, exact confirmation phrase. The staging database
 # identity is checked against production before any request; a match refuses.
@@ -29,7 +29,7 @@ concurrency:
 
 jobs:
   mission:
-    name: One read-only staging mission
+    name: Submit one read-only staging mission
     if: github.actor == github.repository_owner
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -65,14 +65,14 @@ jobs:
           fi
           echo "gate passed: owner dispatch, distinct nonproduction database, expected staging commit configured"
 
-      - name: Submit and follow one read-only mission
+      - name: Submit one read-only mission (no scheduler tick)
         env:
           HABITAT_AX_COMMAND_TOKEN: ${{ secrets.HABITAT_AX_COMMAND_TOKEN }}
           HABITAT_EXPECTED_STAGING_COMMIT: ${{ vars.HABITAT_EXPECTED_STAGING_COMMIT }}
           STAGING_BASE_URL: https://habitat-staging-e3ie.onrender.com
         run: |
           set -euo pipefail
-          node scripts/staging-first-mission.mjs --all --timeout 240000
+          node scripts/staging-first-mission.mjs --submit --out .scratch/mission-056/first-mission.json
 
       - name: Upload the mission evidence
         if: always()
