@@ -16,8 +16,18 @@ on:
   workflow_dispatch:
     inputs:
       confirm:
-        description: "Type run-first-mission to submit one read-only mission to staging"
+        description: "Type run-first-mission to submit or verify the bounded staging mission"
         required: true
+        type: string
+      mode:
+        description: "submit (one mission + one tick) or verify (post-restart read only)"
+        required: true
+        default: "submit"
+        type: string
+      mission_id:
+        description: "Existing mission id for verify mode; blank for submit mode"
+        required: false
+        default: ""
         type: string
 
 permissions:
@@ -45,7 +55,7 @@ jobs:
           CONFIRM: ${{ inputs.confirm || '' }}
           STAGING_DB: ${{ vars.HABITAT_STAGING_D1_DATABASE_ID }}
           PROD_DB: ${{ vars.HABITAT_D1_DATABASE_ID }}
-          EXPECTED_STAGING_COMMIT: ${{ vars.HABITAT_EXPECTED_STAGING_COMMIT }}
+          EXPECTED_STAGING_COMMIT: "31c0e6f429cc9cd406b740674933002e7482a6a3"
         run: |
           set -euo pipefail
           if [ "${CONFIRM}" != "run-first-mission" ]; then
@@ -59,25 +69,32 @@ jobs:
             echo "::error::the staging database identity is missing or equals production; refusing"
             exit 1
           fi
-          if [ -z "${expected}" ]; then
-            echo "::error::HABITAT_EXPECTED_STAGING_COMMIT is required; refusing before any mission request"
+          if [ "${expected}" != "31c0e6f429cc9cd406b740674933002e7482a6a3" ]; then
+            echo "::error::unexpected approved commit; refusing before any mission request"
             exit 1
           fi
-          echo "gate passed: owner dispatch, distinct nonproduction database, expected staging commit configured"
+          echo "gate passed: owner dispatch, distinct nonproduction database, exact approved staging commit"
 
-      - name: Submit and follow one read-only mission
+      - name: Submit or verify one bounded staging mission
         env:
           HABITAT_AX_COMMAND_TOKEN: ${{ secrets.HABITAT_AX_COMMAND_TOKEN }}
-          HABITAT_EXPECTED_STAGING_COMMIT: ${{ vars.HABITAT_EXPECTED_STAGING_COMMIT }}
+          HABITAT_EXPECTED_STAGING_COMMIT: "31c0e6f429cc9cd406b740674933002e7482a6a3"
+          HABITAT_MISSION_IDEMPOTENCY_KEY: mission-067-live-${{ github.run_id }}
           STAGING_BASE_URL: https://habitat-staging-e3ie.onrender.com
+          CF_ACCOUNT: ${{ vars.CLOUDFLARE_ACCOUNT_ID }}
+          CF_TOKEN: ${{ secrets.HABITAT_D1_API_TOKEN }}
+          STAGING_DB: ${{ vars.HABITAT_STAGING_D1_DATABASE_ID }}
+          PROD_DB: ${{ vars.HABITAT_D1_DATABASE_ID }}
+          MODE: ${{ inputs.mode || 'submit' }}
+          MISSION_ID: ${{ inputs.mission_id || '' }}
         run: |
           set -euo pipefail
-          node scripts/staging-first-mission.mjs --all --timeout 240000
+          node scripts/mission-067-live-proof.mjs --mode "${MODE}" --mission "${MISSION_ID}" --out .scratch/mission-067/evidence.json
 
       - name: Upload the mission evidence
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: first-staging-mission
-          path: .scratch/mission-056/first-mission.json
+          name: mission-067-live-evidence
+          path: .scratch/mission-067/evidence.json
           if-no-files-found: warn
