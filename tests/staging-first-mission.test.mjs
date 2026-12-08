@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { readFile } from "node:fs/promises";
+import { execFileSync } from "node:child_process";
 
 import {
   BLOCKED,
@@ -219,4 +220,18 @@ test("one-shot scheduler workflow has exactly one scheduler tick POST and a live
   assert.ok(workflow.includes("Confirm the tick advanced the staging D1 scheduler row"));
   assert.ok(workflow.indexOf("Prove live staging identity and inspect staging D1 row") < workflow.indexOf("One scheduler tick"));
   assert.ok(workflow.indexOf("Confirm the tick advanced the staging D1 scheduler row") > workflow.indexOf("One scheduler tick"));
+});
+
+test("a fresh dispatch key overrides the canonical first-mission key", () => {
+  const key = "staging-first-mission-066-probe";
+  const out = execFileSync(process.execPath, [
+    "--input-type=module",
+    "-e",
+    "import { IDEMPOTENCY_KEY } from './scripts/staging-first-mission.mjs'; process.stdout.write(IDEMPOTENCY_KEY);"
+  ], {
+    cwd: process.cwd(),
+    encoding: "utf8",
+    env: { ...process.env, HABITAT_MISSION_IDEMPOTENCY_KEY: key }
+  });
+  assert.equal(out, key);
 });
