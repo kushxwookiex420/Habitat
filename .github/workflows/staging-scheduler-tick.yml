@@ -200,6 +200,7 @@ jobs:
         env:
           HABITAT_AX_COMMAND_TOKEN: ${{ secrets.HABITAT_AX_COMMAND_TOKEN }}
           HABITAT_EXPECTED_STAGING_COMMIT: ${{ vars.HABITAT_EXPECTED_STAGING_COMMIT }}
+          HABITAT_MISSION_IDEMPOTENCY_KEY: staging-first-mission-066-${{ github.run_id }}
           STAGING_BASE_URL: https://habitat-staging-e3ie.onrender.com
         run: |
           set -euo pipefail

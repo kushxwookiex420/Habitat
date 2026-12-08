@@ -31,7 +31,7 @@ export const STAGING_HOST = "habitat-staging-e3ie.onrender.com";
 export const PRODUCTION_HOSTS = ["habitat-1-szzd.onrender.com", "habitat-1.onrender.com"];
 export const DEFAULT_BASE = "https://" + STAGING_HOST;
 export const REPORT_PATH = ".scratch/mission-056/first-mission.json";
-export const IDEMPOTENCY_KEY = "staging-first-mission-v1";
+export const IDEMPOTENCY_KEY = String(process.env.HABITAT_MISSION_IDEMPOTENCY_KEY || "").trim() || "staging-first-mission-v1";
 
 export const VERIFIED = "VERIFIED_INDEPENDENT_RESULT";
 export const BLOCKED = "BLOCKED";
