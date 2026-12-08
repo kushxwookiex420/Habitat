@@ -28,6 +28,10 @@ set -euo pipefail
 : "${PROD_DB:?production D1 database id is required for the refusal check}"
 : "${EXPECTED_COMMIT:?the exact staging commit under test is required}"
 
+# Read-only preflight in the Render staging dashboard: verify the existing
+# HABITAT_SUPERVISOR_AUTOMATIC_ENABLED setting is exactly true. Do not change it
+# in this run. If it is absent/false or cannot be verified, stop before submission.
+
 STAGING_BASE="https://habitat-staging-e3ie.onrender.com"
 EVIDENCE_DIR=".scratch/mission-072"
 mkdir -p "$EVIDENCE_DIR"
@@ -351,7 +355,7 @@ Stop condition: if local acceptance is missing or fails, do not begin the live s
 
 ## Step 11 — Confirm observe-mode supervision within the single tick
 
-The bounded scheduler must run its attached supervisor callback inside the same tick lease/deadline. Do not call the separate `/ax/command/supervisor/cycle` endpoint during this first acceptance; that would be an additional live operation outside the one-tick scope.
+The bounded scheduler runs its supervisor callback inside the same tick lease/deadline only when the process was started with HABITAT_SUPERVISOR_AUTOMATIC_ENABLED=true. Before this run, verify that exact existing staging setting through a read-only Render dashboard inspection; do not add/change it or restart the service. If it is not already true, the supervisor callback is not attached and this first run is BLOCKED. Do not proceed with a mission-only tick. Do not call the separate `/ax/command/supervisor/cycle` endpoint during this first acceptance; that would be an additional live operation outside the one-tick scope.
 
 Inspect the response saved in `tick.json` and the read-only supervisor ledger/status after the tick. Required evidence:
 
