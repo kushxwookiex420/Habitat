@@ -55,7 +55,7 @@ import { createD1CostLedgerStoreFromEnv } from "./d1-ax-cost-ledger-repository.m
 import { detectSandbox } from "./nexus-sandbox.mjs";
 import { createD1AxMessageRepository } from "./d1-ax-message-repository.mjs";
 import { createMessageChannel } from "./ax-message-channel.mjs";
-import { autonomousPolicy, dispatchObjective } from "./ax-objective-dispatch.mjs";
+import { autonomousPolicy, dispatchObjective, runObjectiveAutonomy } from "./ax-objective-dispatch.mjs";
 import { createAxNetworkService } from "./ax-network-service.mjs";
 
 // The command contract lives in device-commands.mjs so the allowlist, the payload validation and
@@ -721,53 +721,17 @@ export function registerDeviceCommandBridge(app, {
 
     const orchestrator = typeof orchestratorResolver === "function" ? orchestratorResolver() : null;
     if (objectives && orchestrator?.enabled) {
-      const advanced = [];
-      let rows = [];
-      try {
-        rows = await objectives.list({ limit: 20 });
-      } catch (error) {
-        report.objectives = { ok: false, code: "objective_list_failed" };
-      }
-      for (const row of rows) {
-        const policy = autonomousPolicy(row);
-        if (!policy.ok) continue;
-        try {
-          const started = await objectives.start(row.id, { by: "nexus-autonomy" });
-          if (started.ok !== true) {
-            advanced.push({ id: row.id, ok: false, code: started.code || "start_failed" });
-            continue;
-          }
-          // An agent-oriented plan is driven by the mission work cycle, not by the adapter
-          // dispatcher: the two never share a run. The cycle owns its own lease, so a mission that
-          // is already running answers `work_cycle_busy` and is retried on a later tick.
-          const agentPlan = Array.isArray(row.plan?.steps) && row.plan.steps.length > 0 &&
-            row.plan.steps.every(step => step.agent && !step.adapter);
-          const cycle = agentPlan ? resolveWorkCycle() : null;
-          if (cycle) {
-            const mission = await cycle.run({ objectiveId: row.id, by: "nexus-autonomy" });
-            advanced.push({
-              id: row.id,
-              ok: mission.ok === true,
-              code: mission.code || null,
-              runId: null,
-              missionStatus: mission.status || null
-            });
-            continue;
-          }
-          const dispatched = await dispatchObjective({
-            objectives,
-            orchestrator,
-            objectiveId: row.id,
-            recordSecurity: entry => securityEvents?.record(entry),
-            by: "nexus-autonomy"
-          });
-          advanced.push({ id: row.id, ok: dispatched.ok === true, code: dispatched.code || null, runId: dispatched.run?.id || null });
-        } catch (error) {
-          log.error?.("AX_AUTONOMY_OBJECTIVE_FAILED", String(error?.message || error).slice(0, 160));
-          advanced.push({ id: row.id, ok: false, code: "autonomy_error" });
-        }
-      }
-      report.objectives = { ok: true, examined: rows.length, advanced };
+      // The loop lives in ax-objective-dispatch so the admission boundary it honours is the same code
+      // the tests exercise, not a bridge-only copy.
+      report.objectives = await runObjectiveAutonomy({
+        objectives,
+        controls,
+        orchestrator,
+        resolveWorkCycle,
+        securityEvents,
+        by: "nexus-autonomy",
+        log
+      });
     } else if (objectives) {
       report.objectives = { ok: false, code: orchestrator?.code || "orchestrator_not_resolved", reason: "objective autonomy needs a configured Ax run store" };
     }

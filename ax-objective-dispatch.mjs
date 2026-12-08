@@ -1,4 +1,5 @@
 import { READ_ONLY_ADAPTER_NAMES } from "./nexus-adapter-registration.mjs";
+import { executionRefusal } from "./ax-execution-controls.mjs";
 
 /**
  * One implementation of "dispatch an objective into a real Ax run".
@@ -62,6 +63,8 @@ export async function dispatchObjective({
   objectiveId,
   estimateUsd = null,
   recordSecurity = null,
+  // Durable execution-control plane, shared by the HTTP dispatch route and the autonomous pass.
+  controls = null,
   by = "ax"
 } = {}) {
   if (!objectives) return { ok: false, code: "objectives_not_configured" };
@@ -73,6 +76,11 @@ export async function dispatchObjective({
   if (objective.status !== "executing") {
     return { ok: false, code: "invalid_transition", error: "Start the objective before dispatching work.", from: objective.status };
   }
+
+  // Admission boundary: refused before a reservation or run record exists, so a pause cannot leave
+  // budget reserved against work that never started.
+  const refusal = await executionRefusal(controls);
+  if (refusal) return { ...refusal };
 
   const runKey = "objective:" + objective.id;
   const accountingBefore = objectives.accountingOf(objective);
@@ -166,4 +174,81 @@ export async function dispatchObjective({
     objective: resolvedObjective,
     accounting: resolvedObjective ? objectives.accountingOf(resolvedObjective) : null
   };
+}
+
+/**
+ * One autonomous objective pass, shared by the scheduler tick and the tests.
+ *
+ * This is the code the bridge runs; it is not a test-only replica. It exists as a function so the
+ * admission boundary can be exercised directly: a paused, stopped or unreadable control plane is
+ * checked once before any objective is started, which is what keeps an objective from being moved to
+ * `executing` with no work behind it. Each eligible objective then runs through the same work cycle
+ * or adapter dispatch as an owner-triggered run, and those paths gate again on their own.
+ */
+export async function runObjectiveAutonomy({
+  objectives,
+  controls = null,
+  orchestrator = null,
+  resolveWorkCycle = null,
+  policyFn = autonomousPolicy,
+  dispatch = dispatchObjective,
+  securityEvents = null,
+  by = "nexus-autonomy",
+  limit = 20,
+  log = console
+} = {}) {
+  const advanced = [];
+  let rows = [];
+  try {
+    rows = await objectives.list({ limit });
+  } catch (error) {
+    log.error?.("AX_AUTONOMY_OBJECTIVE_LIST_FAILED", String(error?.message || error).slice(0, 160));
+    return { ok: false, code: "objective_list_failed", advanced };
+  }
+
+  for (const row of rows) {
+    const policy = policyFn(row);
+    if (!policy.ok) continue;
+    // The admission boundary. A pause acknowledged here guarantees no objective was started, no
+    // lease was taken and no agent was invoked; it is a boundary check, not an atomic fence.
+    const refusal = await executionRefusal(controls);
+    if (refusal) return { ok: true, examined: rows.length, advanced, refused: refusal.code, refusedState: refusal.state || null };
+    try {
+      const started = await objectives.start(row.id, { by });
+      if (started.ok !== true) {
+        advanced.push({ id: row.id, ok: false, code: started.code || "start_failed" });
+        continue;
+      }
+      // An agent-oriented plan is driven by the mission work cycle, not by the adapter dispatcher:
+      // the two never share a run. The cycle owns its own lease, so a mission already running
+      // answers `work_cycle_busy` and is picked up on a later tick.
+      const steps = Array.isArray(row.plan?.steps) ? row.plan.steps : [];
+      const agentPlan = steps.length > 0 && steps.every(step => step.agent && !step.adapter);
+      const cycle = agentPlan && typeof resolveWorkCycle === "function" ? resolveWorkCycle() : null;
+      if (cycle) {
+        const mission = await cycle.run({ objectiveId: row.id, by });
+        advanced.push({
+          id: row.id,
+          ok: mission.ok === true,
+          code: mission.code || null,
+          runId: null,
+          missionStatus: mission.status || null
+        });
+        continue;
+      }
+      const dispatched = await dispatch({
+        objectives,
+        orchestrator,
+        objectiveId: row.id,
+        recordSecurity: entry => securityEvents?.record(entry),
+        controls,
+        by
+      });
+      advanced.push({ id: row.id, ok: dispatched.ok === true, code: dispatched.code || null, runId: dispatched.run?.id || null });
+    } catch (error) {
+      log.error?.("AX_AUTONOMY_OBJECTIVE_FAILED", String(error?.message || error).slice(0, 160));
+      advanced.push({ id: row.id, ok: false, code: "autonomy_error" });
+    }
+  }
+  return { ok: true, examined: rows.length, advanced };
 }
