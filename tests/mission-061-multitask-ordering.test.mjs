@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { DatabaseSync } from "node:sqlite";
-import { mkdtemp, rm } from "node:fs/promises";
+import { cp, mkdtemp, rm } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 
@@ -36,6 +36,11 @@ function task(id, dependsOn = []) {
 
 async function harness() {
   const dir = await mkdtemp(path.join(os.tmpdir(), "mission-061s-"));
+  const root = path.join(dir, "repo");
+  // The worker and the verifier both hash tests/. Reading the live checkout makes a valid mission
+  // fail whenever another test file changes that tree between the two runs (the full suite runs files
+  // concurrently). A copy keeps the digest stable without weakening the evidence check.
+  await cp(path.join(process.cwd(), "tests"), path.join(root, "tests"), { recursive: true });
   const file = path.join(dir, "runtime.sqlite");
   const db = new DatabaseSync(file);
   const query = queryFrom(db);
@@ -43,15 +48,15 @@ async function harness() {
   await createWorkforceRepository({ query, now }).initialize();
   await createMissionRepository({ query, now }).initialize();
   const runtime = createWorkforceRuntime({
-    env: { HABITAT_WORKFORCE_ENABLED: "true", HABITAT_REPO_ROOT: process.cwd(), ...CREDENTIALS },
+    env: { HABITAT_WORKFORCE_ENABLED: "true", HABITAT_REPO_ROOT: root, ...CREDENTIALS },
     query,
-    rootDir: process.cwd(),
+    rootDir: root,
     artifactsDir: path.join(dir, "artifacts"),
     now,
     log: quiet
   });
   await runtime.initialize();
-  return { dir, file, db, service: runtime.missionService() };
+  return { dir, root, file, db, service: runtime.missionService() };
 }
 
 async function submit(h, key, taskSpecs) {
@@ -84,7 +89,7 @@ function nextSeq(db, missionId) {
 }
 
 async function verdict(h, missionId) {
-  return auditFromDatabase({ dbPath: h.file, missionId, rootDir: process.cwd(), now: () => new Date(NOW).toISOString() });
+  return auditFromDatabase({ dbPath: h.file, missionId, rootDir: h.root, now: () => new Date(NOW).toISOString() });
 }
 
 test("a valid two-task mission with both verifications before completion audits clean", async () => {
