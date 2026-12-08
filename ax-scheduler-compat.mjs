@@ -6,85 +6,100 @@
  * `code: "disabled"`, and the maintenance result of the legacy tick sits inside `result`. The four
  * AX<->Nexus integration tests pin the legacy contract, so the two cannot simply be swapped.
  *
- * This adapter is the single translation point: it drives the bounded scheduler, passes the legacy
- * tick's own return value through unchanged, adds bounded metadata, and never reports `ok: true` for
- * a tick that did not execute. Readiness is enabled on demand through `configure`, which is
- * scheduling permission only - it does not touch executor permission, the worker or recovery.
+ * Authorization (Mission 073-S). This adapter is the only place that translates an authenticated HTTP
+ * caller into scheduler permission, and the translation is deliberately narrow:
+ *
+ *   - `authorization: "manual"`    one Ax command credential, exactly one bounded tick. The bounded
+ *                                  scheduler receives `oneShot`, so the durable `enabled` flag stays
+ *                                  false and recurrence is never armed as a side effect.
+ *   - `authorization: "recurring"` the external scheduler credential. It receives no exception: the
+ *                                  durable `enabled` gate applies exactly as before.
+ *   - anything else                refused. There is no default, so a caller that forgets to state its
+ *                                  authorization cannot silently obtain the manual exception.
+ *
+ * The authorization value comes from the credential that authenticated the request (see
+ * `requireScheduler` in command-routes.mjs). It is never read from `trigger`, the route name or the
+ * request body.
+ *
+ * Fail-closed execution record. Every executed tick must be classifiable in the durable ledger. When
+ * the ledger or migration 0033 is unavailable there is NO fallback to the raw legacy scheduler: a
+ * tick whose authorization cannot be recorded is refused instead of run, because an unrecorded
+ * execution is indistinguishable from a recurring one that bypassed its gate.
+ *
+ * The adapter never reports `ok: true` for a tick that did not execute.
  */
 
-export const SCHEDULER_COMPAT_VERSION = 1;
+export const SCHEDULER_COMPAT_VERSION = 2;
+
+/** The only two authorization classes a tick may execute under. */
+export const SCHEDULER_AUTHORIZATIONS = Object.freeze(["manual", "recurring"]);
 
 /** Mirrors the legacy scheduler's clamp: at most this many missed ticks are reported as such. */
 export const MISSED_TICK_WINDOW = 144;
 
 const FAILURE_CODES = new Set([
   "disabled", "stopped", "paused", "overlap", "tick_run_conflict", "lock_unavailable",
-  "duration_exceeded", "failure_threshold", "tick_ledger_unavailable", "scheduler_not_configured"
+  "duration_exceeded", "failure_threshold", "tick_ledger_unavailable", "scheduler_not_configured",
+  "scheduler_authorization_required", "tick_run_authorization_schema_missing"
 ]);
 
 function isObject(value) {
   return Boolean(value) && typeof value === "object" && !Array.isArray(value);
 }
 
+function normalizeAuthorization(value) {
+  const text = typeof value === "string" ? value.trim().toLowerCase() : "";
+  return SCHEDULER_AUTHORIZATIONS.includes(text) ? text : null;
+}
+
+function cleanTrigger(value, fallback) {
+  const text = String(value === null || value === undefined ? "" : value).replace(/\s+/g, " ").trim();
+  return text ? text.slice(0, 80) : fallback;
+}
+
 /**
  * @param {object} options
- * @param {object} options.bounded     the bounded scheduler ({ tick, status, configure })
- * @param {Function} options.legacy    () => legacy scheduler, used for status fields only
- * @param {boolean} [options.autoEnable] legacy fallback that persists scheduling permission. Off by
- *   default: a manual tick is allowed to run once through `oneShot`, without turning on the recurring
- *   schedule behind it.
+ * @param {object} options.bounded     the bounded scheduler ({ tick, status })
+ * @param {Function} [options.legacy]  () => legacy scheduler, read for status fields only. It is never
+ *   used to execute a tick: the legacy scheduler has no authorization class and no enabled gate.
  */
-export function createSchedulerCompat({ bounded, legacy = null, autoEnable = false, intervalMs = 300_000, log = console } = {}) {
+export function createSchedulerCompat({ bounded, legacy = null, intervalMs = 300_000, log = console } = {}) {
   if (!bounded || typeof bounded.tick !== "function" || typeof bounded.status !== "function") {
     throw new Error("scheduler compat requires a bounded scheduler with tick and status.");
-  }
-
-  async function enableScheduling() {
-    if (!autoEnable || typeof bounded.configure !== "function") return false;
-    try {
-      await bounded.configure({ enabled: true, intervalMs });
-      return true;
-    } catch (error) {
-      log.warn?.("SCHEDULER_COMPAT_CONFIGURE_FAILED " + String(error?.message || error).slice(0, 160));
-      return false;
-    }
   }
 
   /**
    * One tick. The bounded scheduler is authoritative; the legacy tick runs inside it as runOnce, so
    * there is still exactly one maintenance implementation.
    */
-  async function tick({ trigger = "manual" } = {}) {
-    // A manual tick is one bounded unit of work, not a request to enable recurring scheduling. The
-    // bounded scheduler accepts `oneShot` for exactly this case, so the durable enabled flag stays
-    // false and a later status read cannot misrepresent the schedule as active.
-    let outcome = await bounded.tick({ trigger, oneShot: true });
-    let configuredOnDemand = false;
-    if (outcome?.ok === false && outcome.code === "disabled" && await enableScheduling()) {
-      configuredOnDemand = true;
-      outcome = await bounded.tick({ trigger, oneShot: true });
+  async function tick({ trigger = "manual", authorization = null } = {}) {
+    const executionClass = normalizeAuthorization(authorization);
+    const label = cleanTrigger(trigger, executionClass === "manual" ? "manual" : "scheduled");
+
+    // An unrecognized or absent authorization is refused before the scheduler is touched. This is the
+    // fail-closed default: the manual exception is never inferred.
+    if (!executionClass) {
+      return {
+        ok: false,
+        ran: false,
+        tickId: null,
+        trigger: label,
+        code: "scheduler_authorization_required",
+        reason: "scheduler_authorization_required",
+        bounded: {
+          version: SCHEDULER_COMPAT_VERSION,
+          code: "scheduler_authorization_required",
+          executionClass: null,
+          oneShot: false,
+          authorizationRequired: true
+        }
+      };
     }
 
-    // The bounded scheduler owns the tick only where its durable ledger exists. Without migration
-    // 0028 it refuses with `tick_ledger_unavailable`; falling back to the legacy scheduler keeps the
-    // single maintenance implementation running, and the response says so instead of reporting a
-    // bounded success that did not happen.
-    let fallback = null;
-    if (outcome?.ok === false && outcome.code === "tick_ledger_unavailable" && typeof legacy === "function") {
-      const legacyScheduler = await Promise.resolve().then(legacy).catch(() => null);
-      if (legacyScheduler && typeof legacyScheduler.tick === "function") {
-        const legacyOutcome = await legacyScheduler.tick({ trigger });
-        fallback = "legacy_tick_ledger_unavailable";
-        return {
-          ...(isObject(legacyOutcome) ? legacyOutcome : {}),
-          ok: legacyOutcome?.ok === true,
-          tickId: legacyOutcome?.tickId || null,
-          trigger,
-          ran: legacyOutcome?.ok === true,
-          bounded: { version: SCHEDULER_COMPAT_VERSION, code: "tick_ledger_unavailable", degraded: true, fallback }
-        };
-      }
-    }
+    // Only an explicitly manual authorization receives the one-shot exception. A recurring tick keeps
+    // the durable `enabled` gate, which is the whole point of separating the two credentials.
+    const oneShot = executionClass === "manual";
+    const outcome = await bounded.tick({ trigger: label, oneShot, executionClass });
 
     const inner = isObject(outcome?.result) ? outcome.result : null;
     const executed = outcome?.ok === true && outcome?.ran !== false;
@@ -95,7 +110,7 @@ export function createSchedulerCompat({ bounded, legacy = null, autoEnable = fal
         ...base,
         ok: true,
         tickId: outcome.runId || base.tickId || null,
-        trigger,
+        trigger: label,
         ran: true,
         // Bounded evidence is additive; nothing in `base` is rewritten.
         bounded: {
@@ -104,8 +119,8 @@ export function createSchedulerCompat({ bounded, legacy = null, autoEnable = fal
           counters: outcome.counters || {},
           consecutiveFailures: Number(outcome.consecutiveFailures || 0),
           emergencyStop: outcome.emergencyStop === true,
-          oneShot: true,
-          configuredOnDemand,
+          oneShot,
+          executionClass,
           // Preserve the bounded scheduler's same-tick supervision evidence at the HTTP boundary.
           // Without this field, callers could see ok:true while the observe pass remained invisible.
           supervision: outcome.supervision || null
@@ -118,7 +133,7 @@ export function createSchedulerCompat({ bounded, legacy = null, autoEnable = fal
       ...base,
       ok: false,
       tickId: outcome?.runId || base.tickId || null,
-      trigger,
+      trigger: label,
       ran: outcome?.ran === true,
       code,
       reason: FAILURE_CODES.has(code) ? code : "scheduler_tick_failed",
@@ -129,8 +144,11 @@ export function createSchedulerCompat({ bounded, legacy = null, autoEnable = fal
         code,
         outcome: outcome?.outcome || null,
         counters: outcome?.counters || {},
-        oneShot: true,
-        configuredOnDemand
+        oneShot,
+        executionClass,
+        // The durable ledger could not record (or could not accept) this run. No work was performed
+        // and there is no legacy fallback that would perform it unclassified.
+        unrecorded: code === "tick_run_authorization_schema_missing" || code === "tick_ledger_unavailable"
       }
     };
   }
@@ -138,7 +156,7 @@ export function createSchedulerCompat({ bounded, legacy = null, autoEnable = fal
   /**
    * Status keeps every legacy field callers read and adds the bounded view. `missedBeyondWindow` is
    * derived here from the bounded last-run timestamp and interval, so there is still one source of
-   * truth for elapsed time.
+   * truth for elapsed time. `lastRun.executionClass` comes from the durable authorization row.
    */
   async function status() {
     const legacyStatus = typeof legacy === "function"
@@ -164,5 +182,5 @@ export function createSchedulerCompat({ bounded, legacy = null, autoEnable = fal
     };
   }
 
-  return { tick, status, enableScheduling, bounded };
+  return { tick, status, bounded };
 }

@@ -383,6 +383,16 @@ export function tickRunRollbackStatements() {
   ];
 }
 
+/** 0033 tick authorization ledger: additive, diagnostics only, dropped before 0028's tick runs. */
+export const TICK_AUTHORIZATION_TABLES = Object.freeze(["habitat_ax_tick_run_authorization"]);
+export const TICK_AUTHORIZATION_INDEXES = Object.freeze(["habitat_ax_tick_run_authorization_class"]);
+export function tickRunAuthorizationRollbackStatements() {
+  return [
+    ...TICK_AUTHORIZATION_INDEXES.map(name => "DROP INDEX IF EXISTS " + name),
+    ...TICK_AUTHORIZATION_TABLES.map(name => "DROP TABLE IF EXISTS " + name)
+  ];
+}
+
 /**
  * 0030 mission graph: sibling tables only. Every row references 0011's habitat_ax_missions(id), so the
  * rollback must drop the graph before the mission aggregate it points at.
@@ -479,6 +489,7 @@ export async function runRollbackChecks() {
     check("0023 creates every work-order table", WORK_ORDER_TABLES.every(name => tables(db).includes(name)));
     check("0025 creates the task delivery ledger", TASK_DELIVERY_TABLES.every(name => tables(db).includes(name)) && TASK_DELIVERY_INDEXES.every(name => objects(db).includes("index:" + name)));
     check("0028 creates the durable tick-run ledger", TICK_RUN_TABLES.every(name => tables(db).includes(name)) && TICK_RUN_INDEXES.every(name => objects(db).includes("index:" + name)));
+    check("0033 creates the tick authorization ledger", TICK_AUTHORIZATION_TABLES.every(name => tables(db).includes(name)) && TICK_AUTHORIZATION_INDEXES.every(name => objects(db).includes("index:" + name)));
     check("0030 creates the mission graph tables and index", MISSION_GRAPH_TABLES.every(name => tables(db).includes(name)) && MISSION_GRAPH_INDEXES.every(name => objects(db).includes("index:" + name)));
     check("0024 creates every ChatGPT submission table", CHATGPT_TABLES.every(name => tables(db).includes(name)) && CHATGPT_INDEXES.every(name => objects(db).includes("index:" + name)));
     // 0018 stands alone: a database that stops there still has a working lease layer.
@@ -532,6 +543,10 @@ export async function runRollbackChecks() {
     check("0010 rollback removes every workforce table and index",
       WORKFORCE_TABLES.every(name => !tables(db).includes(name)) &&
       WORKFORCE_INDEXES.every(name => objects(db).every(item => item !== "index:" + name)));
+    for (const statement of tickRunAuthorizationRollbackStatements()) db.exec(statement);
+    check("0033 rollback removes the tick authorization ledger and its index",
+      TICK_AUTHORIZATION_TABLES.every(name => !tables(db).includes(name)) &&
+      TICK_AUTHORIZATION_INDEXES.every(name => objects(db).every(item => item !== "index:" + name)));
     for (const statement of tickRunRollbackStatements()) db.exec(statement);
     check("0028 rollback removes the tick-run table and its indexes",
       TICK_RUN_TABLES.every(name => !tables(db).includes(name)) &&

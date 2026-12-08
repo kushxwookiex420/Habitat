@@ -463,8 +463,11 @@ export function registerDeviceCommandBridge(app, {
       })
     : null;
 
+  // One adapter, no on-demand enablement: a manual Ax tick never arms recurrence, and an external
+  // scheduler tick keeps the durable `enabled` gate. The legacy scheduler is read for status fields
+  // only; it can no longer execute a tick, because it holds no authorization class and no enabled gate.
   const schedulerCompat = boundedScheduler
-    ? createSchedulerCompat({ bounded: boundedScheduler, legacy: () => resolveScheduler(), autoEnable: false, log })
+    ? createSchedulerCompat({ bounded: boundedScheduler, legacy: () => resolveScheduler(), log })
     : null;
 
   /** The composed cockpit payload. Every field is owned by another module; nothing is re-derived. */
@@ -1290,7 +1293,10 @@ export function registerDeviceCommandBridge(app, {
       // overlap lock, failure threshold) and the adapter preserves the legacy response contract the
       // existing callers and integration tests depend on. Enabling scheduling never enables the
       // executor, the Nexus worker or recovery - those remain independent controls.
-      schedulerProvider: () => schedulerCompat || resolveScheduler(),
+      // Fail closed: without the bounded scheduler there is no durable tick ledger, so there is no
+      // way to record an execution class or gate recurrence. The tick route then answers 503 instead
+      // of delegating to the raw legacy scheduler, which would run any authenticated tick unclassified.
+      schedulerProvider: () => schedulerCompat,
       supervisorProvider: () => resolveSupervisor(),
       projectProvider: () => projects,
       deviceStateProvider: () => deviceSnapshot(),

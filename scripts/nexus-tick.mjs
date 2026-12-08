@@ -226,9 +226,12 @@ export async function runTick({ env = process.env, fetchImpl = fetch, rootDir = 
         // Close it as interrupted before this tick adds its own row.
         const stale = await tickRuns.reapStale({ lane: "nexus_tick", maxAgeMs: Math.max(config.leaseMs * 2, 60_000) });
         reapedRuns = stale.reaped;
-      } catch {
+      } catch (error) {
+        // Surface the ledger's own refusal (for example `tick_run_authorization_schema_missing` when
+        // migration 0033 is absent) instead of a generic begin failure. This CLI never fabricates an
+        // authorization class: it records what the ledger will accept, and says so when it cannot.
         runRecord = null;
-        runState = { available: false, code: "tick_run_begin_failed" };
+        runState = { available: false, code: error?.code || "tick_run_begin_failed" };
       }
     }
 

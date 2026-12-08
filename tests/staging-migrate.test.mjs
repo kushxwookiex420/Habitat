@@ -154,16 +154,16 @@ test("an explicit scope applies only the authorised files", async () => {
     env: {
       ...env(),
       STAGING_MIGRATE_FROM: "0020",
-      STAGING_MIGRATE_EXPECT: "0020_ax_browser.sql,0021_ax_cockpit.sql,0022_ax_opportunities.sql,0023_ax_work_orders.sql,0024_chatgpt_submissions.sql,0025_ax_task_deliveries.sql,0026_ax_run_checkpoints.sql,0027_ax_wake_admissions.sql,0028_ax_tick_runs.sql,0029_ax_supervisor.sql,0030_ax_mission_graph.sql,0031_ax_provider_executions.sql,0032_ax_artifacts.sql"
+      STAGING_MIGRATE_EXPECT: "0020_ax_browser.sql,0021_ax_cockpit.sql,0022_ax_opportunities.sql,0023_ax_work_orders.sql,0024_chatgpt_submissions.sql,0025_ax_task_deliveries.sql,0026_ax_run_checkpoints.sql,0027_ax_wake_admissions.sql,0028_ax_tick_runs.sql,0029_ax_supervisor.sql,0030_ax_mission_graph.sql,0031_ax_provider_executions.sql,0032_ax_artifacts.sql,0033_ax_tick_run_authorization.sql"
     },
     fetchImpl: sim.fetchImpl,
     rootDir: process.cwd()
   });
   assert.equal(report.ok, true, JSON.stringify(report));
   assert.equal(report.fromMigration, "0020");
-  assert.deepEqual(report.applied, ["0020_ax_browser.sql", "0021_ax_cockpit.sql", "0022_ax_opportunities.sql", "0023_ax_work_orders.sql", "0024_chatgpt_submissions.sql", "0025_ax_task_deliveries.sql", "0026_ax_run_checkpoints.sql", "0027_ax_wake_admissions.sql", "0028_ax_tick_runs.sql", "0029_ax_supervisor.sql", "0030_ax_mission_graph.sql", "0031_ax_provider_executions.sql", "0032_ax_artifacts.sql"]);
+  assert.deepEqual(report.applied, ["0020_ax_browser.sql", "0021_ax_cockpit.sql", "0022_ax_opportunities.sql", "0023_ax_work_orders.sql", "0024_chatgpt_submissions.sql", "0025_ax_task_deliveries.sql", "0026_ax_run_checkpoints.sql", "0027_ax_wake_admissions.sql", "0028_ax_tick_runs.sql", "0029_ax_supervisor.sql", "0030_ax_mission_graph.sql", "0031_ax_provider_executions.sql", "0032_ax_artifacts.sql", "0033_ax_tick_run_authorization.sql"]);
   const ddl = sim.calls.filter((call) => call.method === "POST" && /CREATE (TABLE|INDEX)/i.test(call.sql || ""));
-  assert.equal(ddl.length, 13, "one statement batch per scoped migration file, nothing else");
+  assert.equal(ddl.length, 14, "one statement batch per scoped migration file, nothing else");
   assert.deepEqual(report.missingTables, []);
   assert.deepEqual(report.missingIndexes, []);
 });
@@ -174,13 +174,13 @@ test("an exact 0024-only scope never includes earlier migrations", async () => {
     env: {
       ...env(),
       STAGING_MIGRATE_FROM: "0024",
-      STAGING_MIGRATE_EXPECT: "0024_chatgpt_submissions.sql,0025_ax_task_deliveries.sql,0026_ax_run_checkpoints.sql,0027_ax_wake_admissions.sql,0028_ax_tick_runs.sql,0029_ax_supervisor.sql,0030_ax_mission_graph.sql,0031_ax_provider_executions.sql,0032_ax_artifacts.sql"
+      STAGING_MIGRATE_EXPECT: "0024_chatgpt_submissions.sql,0025_ax_task_deliveries.sql,0026_ax_run_checkpoints.sql,0027_ax_wake_admissions.sql,0028_ax_tick_runs.sql,0029_ax_supervisor.sql,0030_ax_mission_graph.sql,0031_ax_provider_executions.sql,0032_ax_artifacts.sql,0033_ax_tick_run_authorization.sql"
     },
     fetchImpl: sim.fetchImpl,
     rootDir: process.cwd()
   });
   assert.equal(report.ok, true, JSON.stringify(report));
-  assert.deepEqual(report.applied, ["0024_chatgpt_submissions.sql", "0025_ax_task_deliveries.sql", "0026_ax_run_checkpoints.sql", "0027_ax_wake_admissions.sql", "0028_ax_tick_runs.sql", "0029_ax_supervisor.sql", "0030_ax_mission_graph.sql", "0031_ax_provider_executions.sql", "0032_ax_artifacts.sql"]);
+  assert.deepEqual(report.applied, ["0024_chatgpt_submissions.sql", "0025_ax_task_deliveries.sql", "0026_ax_run_checkpoints.sql", "0027_ax_wake_admissions.sql", "0028_ax_tick_runs.sql", "0029_ax_supervisor.sql", "0030_ax_mission_graph.sql", "0031_ax_provider_executions.sql", "0032_ax_artifacts.sql", "0033_ax_tick_run_authorization.sql"]);
   assert.deepEqual(report.missingTables, []);
   assert.deepEqual(report.missingIndexes, []);
 });
@@ -241,7 +241,7 @@ test("a missing 0022/0023 prerequisite aborts before the bookmark and before any
     return inner(url, options);
   };
   const report = await runStagingMigration({
-    env: { ...env(), STAGING_MIGRATE_FROM: "0024", STAGING_MIGRATE_EXPECT: "0024_chatgpt_submissions.sql,0025_ax_task_deliveries.sql,0026_ax_run_checkpoints.sql,0027_ax_wake_admissions.sql,0028_ax_tick_runs.sql,0029_ax_supervisor.sql,0030_ax_mission_graph.sql,0031_ax_provider_executions.sql,0032_ax_artifacts.sql" },
+    env: { ...env(), STAGING_MIGRATE_FROM: "0024", STAGING_MIGRATE_EXPECT: "0024_chatgpt_submissions.sql,0025_ax_task_deliveries.sql,0026_ax_run_checkpoints.sql,0027_ax_wake_admissions.sql,0028_ax_tick_runs.sql,0029_ax_supervisor.sql,0030_ax_mission_graph.sql,0031_ax_provider_executions.sql,0032_ax_artifacts.sql,0033_ax_tick_run_authorization.sql" },
     fetchImpl,
     rootDir: process.cwd()
   });
@@ -267,7 +267,7 @@ async function runScopedWithOmit(omit) {
     return inner(url, options);
   };
   const report = await runStagingMigration({
-    env: { ...env(), STAGING_MIGRATE_FROM: "0024", STAGING_MIGRATE_EXPECT: "0024_chatgpt_submissions.sql,0025_ax_task_deliveries.sql,0026_ax_run_checkpoints.sql,0027_ax_wake_admissions.sql,0028_ax_tick_runs.sql,0029_ax_supervisor.sql,0030_ax_mission_graph.sql,0031_ax_provider_executions.sql,0032_ax_artifacts.sql" },
+    env: { ...env(), STAGING_MIGRATE_FROM: "0024", STAGING_MIGRATE_EXPECT: "0024_chatgpt_submissions.sql,0025_ax_task_deliveries.sql,0026_ax_run_checkpoints.sql,0027_ax_wake_admissions.sql,0028_ax_tick_runs.sql,0029_ax_supervisor.sql,0030_ax_mission_graph.sql,0031_ax_provider_executions.sql,0032_ax_artifacts.sql,0033_ax_tick_run_authorization.sql" },
     fetchImpl,
     rootDir: process.cwd()
   });

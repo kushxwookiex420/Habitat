@@ -21,7 +21,8 @@ const MIGRATIONS = [
   "0025_ax_task_deliveries.sql",
   "0026_ax_run_checkpoints.sql",
   "0027_ax_wake_admissions.sql",
-  "0028_ax_tick_runs.sql"
+  "0028_ax_tick_runs.sql",
+  "0033_ax_tick_run_authorization.sql"
 ];
 const CREDS = {
   CLOUDFLARE_ACCOUNT_ID: "acct-tick-runs",
@@ -32,10 +33,11 @@ const CREDS = {
 const quiet = { log() {}, warn() {}, error() {} };
 const NOW = Date.parse("2026-12-06T12:00:00.000Z");
 
-function sqlite({ withTickRuns = true } = {}) {
+function sqlite({ withTickRuns = true, withAuthorization = true } = {}) {
   const db = new DatabaseSync(":memory:");
   for (const file of MIGRATIONS) {
     if (!withTickRuns && file.includes("0028")) continue;
+    if (!withAuthorization && file.includes("0033")) continue;
     db.exec(readFileSync(new URL("../migrations/" + file, import.meta.url), "utf8"));
   }
   const rowQuery = async (sql, params = []) => {
@@ -93,11 +95,14 @@ test("a run is opened, closed once, and read back with counters", async () => {
   assert.equal(latest.counters.tasksCompleted, 1);
   assert.equal(latest.counters.checkpointsSaved, 1);
   assert.equal(latest.checkpointStore, "d1");
-  // Diagnostics only: nothing payload-shaped is stored or exposed.
+  // Diagnostics only: nothing payload-shaped is stored or exposed. The authorization fields (0033)
+  // say who authorized the run; they carry the class and the bounded label, never a credential.
   assert.deepEqual(
     Object.keys(latest).sort(),
-    ["checkpointStore", "code", "counters", "detail", "finishedAt", "lane", "outcome", "owner", "runId", "stage", "startedAt"]
+    ["authorizationRecorded", "checkpointStore", "code", "counters", "detail", "executionClass", "finishedAt", "lane", "outcome", "owner", "runId", "stage", "startedAt", "trigger"]
   );
+  assert.equal(latest.executionClass, "recurring", "the fail-closed default for a direct embedder");
+  assert.equal(latest.authorizationRecorded, true);
 });
 
 test("a duplicate begin writes nothing and a second finish cannot rewrite the result", async () => {
@@ -358,4 +363,60 @@ test("checkpoint failure blocks completion while the tick itself is still record
   const latest = await createQueryTickRuns({ query: d1.rowQuery }).latest();
   assert.equal(latest.counters.tasksFailed, 1);
   assert.equal(latest.counters.checkpointsFailed, 1);
+});
+
+/* ------------------------------------------------- tick authorization (0033) ------------------------------------------- */
+
+test("the ledger records the authorization class and trigger of a run", async () => {
+  const { rowQuery } = sqlite();
+  const runs = createQueryTickRuns({ query: rowQuery });
+  await runs.begin({ runId: "tick_manual", startedAt: "2026-12-06T12:00:00.000Z", executionClass: "manual", trigger: "owner-073-manual" });
+  await runs.begin({ runId: "tick_recurring", startedAt: "2026-12-06T12:00:01.000Z", executionClass: "recurring", trigger: "github-actions-scheduled" });
+
+  const recurringRun = await runs.latest();
+  assert.equal(recurringRun.runId, "tick_recurring");
+  assert.equal(recurringRun.executionClass, "recurring");
+  assert.equal(recurringRun.trigger, "github-actions-scheduled");
+  assert.equal(recurringRun.authorizationRecorded, true);
+});
+
+test("an unauthorized execution class is refused before a run is opened", async () => {
+  const { rowQuery, db } = sqlite();
+  const runs = createQueryTickRuns({ query: rowQuery });
+  await assert.rejects(
+    () => runs.begin({ runId: "tick_bad", executionClass: "owner" }),
+    error => error.code === "tick_execution_class_invalid"
+  );
+  assert.equal(db.prepare("SELECT COUNT(*) AS n FROM habitat_ax_tick_runs").get().n, 0);
+  assert.equal(db.prepare("SELECT COUNT(*) AS n FROM habitat_ax_tick_run_authorization").get().n, 0);
+});
+
+test("a pre-0033 database still reads runs but refuses to start an unclassifiable one", async () => {
+  const { rowQuery, db } = sqlite({ withAuthorization: false });
+  const runs = createQueryTickRuns({ query: rowQuery });
+
+  // A row written before the authorization ledger existed.
+  db.prepare("INSERT INTO habitat_ax_tick_runs (run_id, lane, owner, started_at, outcome, created_at) VALUES ('tick_legacy', 'nexus_tick', 'old', ?, 'ok', ?)")
+    .run("2026-12-06T11:00:00.000Z", "2026-12-06T11:00:00.000Z");
+  const latest = await runs.latest();
+  assert.equal(latest.runId, "tick_legacy");
+  assert.equal(latest.executionClass, "unknown", "an unrecorded run is never guessed as manual or recurring");
+  assert.equal(latest.authorizationRecorded, false);
+
+  assert.deepEqual(await runs.verify(), { ok: false, code: "tick_run_authorization_schema_missing" });
+  await assert.rejects(
+    () => runs.begin({ runId: "tick_new", executionClass: "manual" }),
+    error => error.code === "tick_run_authorization_schema_missing"
+  );
+  assert.equal(db.prepare("SELECT COUNT(*) AS n FROM habitat_ax_tick_runs").get().n, 1, "no unclassified run is opened");
+});
+
+test("authorization rows follow retention pruning", async () => {
+  const { rowQuery, db } = sqlite();
+  const runs = createQueryTickRuns({ query: rowQuery });
+  await runs.begin({ runId: "tick_old", startedAt: "2026-10-01T00:00:00.000Z", executionClass: "manual", trigger: "old" });
+  await runs.finish({ runId: "tick_old", outcome: "ok" });
+  const pruned = await runs.prune({ keepDays: 30, nowIso: "2026-12-06T12:00:00.000Z" });
+  assert.equal(pruned.pruned, 1);
+  assert.equal(db.prepare("SELECT COUNT(*) AS n FROM habitat_ax_tick_run_authorization").get().n, 0);
 });

@@ -73,13 +73,34 @@ test("the scheduler is disabled by default and runs nothing", async () => {
 test("a one-shot tick runs without enabling the recurring schedule", async () => {
   let called = 0;
   const { scheduler } = build({ runOnce: async () => { called += 1; return { ok: true }; } });
-  const result = await scheduler.tick({ trigger: "manual", oneShot: true });
+  const result = await scheduler.tick({ trigger: "manual", oneShot: true, executionClass: "manual" });
   assert.equal(result.ok, true);
   assert.equal(result.ran, true);
   assert.equal(called, 1);
   const status = await scheduler.status();
   assert.equal(status.enabled, false, "the manual tick must not persist scheduling enablement");
   assert.equal(status.state, "disabled");
+  assert.equal(status.lastRun.executionClass, "manual", "the ledger records the execution class");
+  assert.equal(status.lastRun.trigger, "manual");
+});
+
+test("oneShot without a manual execution class is refused, never executed", async () => {
+  let called = 0;
+  const { scheduler } = build({ runOnce: async () => { called += 1; return { ok: true }; } });
+  const result = await scheduler.tick({ trigger: "spoof", oneShot: true, executionClass: "recurring" });
+  assert.equal(result.ok, false);
+  assert.equal(result.ran, false);
+  assert.equal(result.code, "scheduler_authorization_required");
+  assert.equal(called, 0);
+});
+
+test("a manual execution class without oneShot cannot bypass the disabled gate", async () => {
+  let called = 0;
+  const { scheduler } = build({ runOnce: async () => { called += 1; return { ok: true }; } });
+  const result = await scheduler.tick({ trigger: "spoof", oneShot: false, executionClass: "manual" });
+  assert.equal(result.ok, false);
+  assert.equal(result.code, "scheduler_authorization_required");
+  assert.equal(called, 0);
 });
 
 test("a paused system refuses to start a tick even when the policy is enabled", async () => {

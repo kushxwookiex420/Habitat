@@ -1819,13 +1819,34 @@ export function registerUniversalCommandRoutes(app, {
   }));
 
   // ------------------------------------------------------- security audit and scheduler contract
+  /**
+   * The ONLY place a tick's authorization class is decided. It is derived from which credential
+   * authenticated the request and nothing else: not the trigger string, not the route, not the body.
+   *
+   *   Ax credential (bridge or command) -> "manual": exactly one bounded tick, no recurrence arming.
+   *   X-Scheduler-Token                -> "recurring": the durable enabled gate still applies.
+   *
+   * Presenting both credentials is ambiguous and refused, so a caller can never fall back from the
+   * recurring path to the manual one by adding an Ax header to a cron request.
+   */
   function requireScheduler(req, res, next) {
-    const manual = Boolean(anyAxToken) && axRole(req) !== null;
+    const role = axRole(req);
+    const manual = Boolean(anyAxToken) && role !== null;
     const external = Boolean(schedulerToken) && safeEqual(String(req.headers?.["x-scheduler-token"] || ""), schedulerToken);
+    // A valid scheduler token plus ANY presented bearer is ambiguous, whether or not that bearer is a
+    // valid Ax credential: otherwise an invalid bearer beside the cron token would quietly resolve to
+    // the recurring class instead of being refused.
+    const presentedBearer = Boolean(String(req.headers?.authorization || "").trim());
+    if (external && presentedBearer) {
+      recordSecurity({ category: "auth.failure", severity: "medium", outcome: "denied", actor: "scheduler", summary: "Scheduler tick rejected: manual and recurring credentials were both presented" });
+      return res.status(401).json({ ok: false, code: "scheduler_auth_ambiguous", error: "Present exactly one credential: an Ax credential for one manual tick, or the scheduler token for recurring ticks." });
+    }
     if (!manual && !external) {
       recordSecurity({ category: "auth.failure", severity: "medium", outcome: "denied", actor: "scheduler", summary: "Scheduler tick rejected: no valid scheduler or Ax credential" });
       return res.status(401).json({ ok: false, code: "scheduler_auth_required", error: "A scheduler token or Ax credential is required for a tick." });
     }
+    req.schedulerAuthorization = manual ? "manual" : "recurring";
+    req.schedulerCredential = manual ? "ax_" + role : "scheduler_token";
     next();
   }
 
@@ -1870,8 +1891,13 @@ export function registerUniversalCommandRoutes(app, {
   route.post("/ax/command/scheduler/tick", requireScheduler, serviceGuard(async (req, res) => {
     const scheduler = resolveService(schedulerProvider);
     if (!scheduler) return capabilityUnavailable(res, "scheduler_not_configured", "The scheduler contract is not mounted on this service.");
-    const outcome = await scheduler.tick({ trigger: req.body?.trigger || (req.headers?.["x-scheduler-token"] ? "external" : "manual") });
-    res.status(outcome.ok === true ? 200 : outcome.code === "tick_overlap" ? 409 : 500).json(outcome);
+    // `trigger` is a bounded label for the ledger. It is never an authorization source, and a body
+    // field such as `authorization`, `oneShot` or `executionClass` is ignored entirely.
+    const authorization = req.schedulerAuthorization;
+    const trigger = String(req.body?.trigger || "").slice(0, 80) || (authorization === "manual" ? "manual" : "external");
+    const outcome = await scheduler.tick({ trigger, authorization });
+    const conflict = outcome.code === "overlap" || outcome.code === "tick_overlap" || outcome.code === "tick_run_conflict";
+    res.status(outcome.ok === true ? 200 : conflict ? 409 : 500).json(outcome);
   }));
 
   // ------------------------------------------------------------ autonomous supervisor (mission 040)

@@ -15,6 +15,14 @@
  *
  * Safety properties this module is expected to hold:
  *   - disabled by default, and refusal is explicit (`disabled`)
+ *   - `enabled` is the recurring-schedule arming flag ONLY. The execution kill switches are the
+ *     control plane's `paused` / `stopped` states, checked before any other gate, so neither a manual
+ *     nor a recurring tick can run after an emergency stop.
+ *   - a tick runs while `enabled` is false only when the caller passes BOTH `executionClass:
+ *     "manual"` and `oneShot: true`. That pair is the single explicitly authorized owner tick; it is
+ *     never inferred here. The HTTP layer decides it from the authenticated credential.
+ *   - every executed tick records its `executionClass` and `trigger` durably; if that cannot be
+ *     stored, the tick is refused rather than run unclassified.
  *   - never runs while paused or stopped (`paused` / `stopped`), and never runs after an emergency stop
  *   - two concurrent `tick()` calls cannot both execute (`overlap`), enforced by a durable conditional
  *     lease, not by a process-local flag
@@ -26,6 +34,7 @@
  */
 
 import { randomUUID } from "node:crypto";
+import { normalizeExecutionClass, TICK_AUTHORIZATION_SCHEMA_CODE } from "./ax-tick-run-repository.mjs";
 
 export const SCHEDULER_DEFAULTS = Object.freeze({
   enabled: false,
@@ -428,7 +437,7 @@ export function createBoundedScheduler({
    * Every refusal is explicit and machine-readable. Nothing runs because a timer fired: this method
    * is called by an authorized trigger, and the system must be running, enabled and unlocked.
    */
-  async function tick({ trigger = "manual", runId = null, oneShot = false } = {}) {
+  async function tick({ trigger = "manual", runId = null, oneShot = false, executionClass = "recurring" } = {}) {
     let facts;
     try {
       facts = await state();
@@ -439,7 +448,15 @@ export function createBoundedScheduler({
     if (!facts.ok) return { ok: false, ran: false, code: facts.code, trigger };
     if (facts.control.state === "stopped") return { ok: false, ran: false, code: "stopped", trigger };
     if (facts.control.state === "paused") return { ok: false, ran: false, code: "paused", trigger };
-    if (!facts.policy.enabled && !oneShot) return { ok: false, ran: false, code: "disabled", trigger };
+
+    // Authorization is explicit or absent. `oneShot` without a manual class (or a manual class without
+    // `oneShot`) is an inconsistent request, not a tick: refuse it rather than run work whose durable
+    // record would disagree with the permission that allowed it.
+    const cls = normalizeExecutionClass(executionClass) || "recurring";
+    if (oneShot !== (cls === "manual")) {
+      return { ok: false, ran: false, code: "scheduler_authorization_required", trigger, executionClass: cls };
+    }
+    if (!facts.policy.enabled && !oneShot) return { ok: false, ran: false, code: "disabled", trigger, executionClass: cls };
 
     // A previous run that overran its own bound means the workload is not bounded in practice; refuse
     // to start another one until an operator has looked at it.
@@ -494,9 +511,19 @@ export function createBoundedScheduler({
     let counters = {};
 
     try {
-      const begun = await tickRuns.begin({ runId: id, lane: "nexus_tick", owner: "bounded-scheduler", startedAt });
+      // The authorization class is written before the run row. If migration 0033 is absent the ledger
+      // refuses and no work starts: an unrecorded execution would be indistinguishable from a
+      // recurring tick that bypassed its gate.
+      let begun;
+      try {
+        begun = await tickRuns.begin({ runId: id, lane: "nexus_tick", owner: "bounded-scheduler", startedAt, executionClass: cls, trigger });
+      } catch (error) {
+        const code = error?.code === TICK_AUTHORIZATION_SCHEMA_CODE ? TICK_AUTHORIZATION_SCHEMA_CODE : "tick_run_begin_failed";
+        log.error?.("SCHEDULER_BEGIN_FAILED " + clean(error?.message, 160));
+        return { ok: false, ran: false, code, trigger, runId: id, executionClass: cls };
+      }
       if (begun?.ok === false || begun?.duplicate) {
-        return { ok: false, ran: false, code: begun?.duplicate ? "overlap" : "tick_run_conflict", trigger, runId: id };
+        return { ok: false, ran: false, code: begun?.duplicate ? "overlap" : "tick_run_conflict", trigger, runId: id, executionClass: cls };
       }
 
       // Stale-run maintenance belongs to the tick lifecycle, before any work is claimed: a row left
@@ -683,7 +710,8 @@ export function createBoundedScheduler({
       counters,
       consecutiveFailures: failures,
       emergencyStop: emergency,
-      trigger
+      trigger,
+      executionClass: cls
     };
   }
 

@@ -21,7 +21,8 @@ const MIGRATIONS = [
   "0025_ax_task_deliveries.sql",
   "0026_ax_run_checkpoints.sql",
   "0027_ax_wake_admissions.sql",
-  "0028_ax_tick_runs.sql"
+  "0028_ax_tick_runs.sql",
+  "0033_ax_tick_run_authorization.sql"
 ];
 const CREDS = {
   CLOUDFLARE_ACCOUNT_ID: "acct-lifecycle",

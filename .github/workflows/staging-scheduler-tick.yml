@@ -221,18 +221,21 @@ jobs:
         if: env.SKIP_TICK != '1'
         env:
           HABITAT_BASE_URL: ${{ vars.HABITAT_BASE_URL }}
-          AX_SCHEDULER_TOKEN: ${{ secrets.AX_SCHEDULER_TOKEN }}
           HABITAT_AX_COMMAND_TOKEN: ${{ secrets.HABITAT_AX_COMMAND_TOKEN }}
         run: |
           set -euo pipefail
           base="${HABITAT_BASE_URL%/}"
           mkdir -p .scratch/mission-072
           tick_file=".scratch/mission-072/tick.json"
-          if [ -n "${AX_SCHEDULER_TOKEN:-}" ]; then
-            auth=(-H "X-Scheduler-Token: ${AX_SCHEDULER_TOKEN}")
-          else
-            auth=(-H "Authorization: Bearer ${HABITAT_AX_COMMAND_TOKEN}")
+          # This workflow is the ONE owner-authorized manual tick. It must use the Ax command
+          # credential, which is the only credential that carries the one-shot authorization. The
+          # recurring X-Scheduler-Token is refused while recurrence is disarmed (that is the point) and
+          # sending both is refused as ambiguous, so it is never used here.
+          if [ -z "${HABITAT_AX_COMMAND_TOKEN:-}" ]; then
+            echo "::error::HABITAT_AX_COMMAND_TOKEN is required for the one-shot manual tick; AX_SCHEDULER_TOKEN is the recurring credential and cannot authorize it"
+            exit 1
           fi
+          auth=(-H "Authorization: Bearer ${HABITAT_AX_COMMAND_TOKEN}")
           code="$(curl -sS --max-time 120 -o "${tick_file}" -w '%{http_code}' -X POST "${base}/ax/command/scheduler/tick" \
             "${auth[@]}" \
             -H "Content-Type: application/json" \
@@ -245,7 +248,7 @@ jobs:
           jq . "${tick_file}"
           # Require explicit proof that the same bounded tick completed its observe-mode
           # supervision pass. The compatibility adapter exposes this as bounded.supervision.
-          jq -e '.ok == true and .ran == true and .tickId != null and .bounded.oneShot == true and .bounded.configuredOnDemand == false and .bounded.supervision.ok == true and .bounded.supervision.cycleId != null and .bounded.supervision.autonomyLevel == 0' "${tick_file}" > /dev/null || {
+          jq -e '.ok == true and .ran == true and .tickId != null and .bounded.oneShot == true and .bounded.executionClass == "manual" and .bounded.supervision.ok == true and .bounded.supervision.cycleId != null and .bounded.supervision.autonomyLevel == 0' "${tick_file}" > /dev/null || {
             echo "::error::tick or same-tick supervisor evidence missing/failed; do not retry"
             exit 1
           }

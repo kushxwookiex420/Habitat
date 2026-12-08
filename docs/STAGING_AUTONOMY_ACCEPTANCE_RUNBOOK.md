@@ -12,6 +12,8 @@ This first live acceptance is deliberately limited to **one successful bounded m
 - Direct Cloudflare D1 SQL access in this runbook is **read-only SELECT only**. The authenticated mission-submit endpoint and the single scheduler-tick endpoint intentionally write staging mission, execution, and tick-ledger records. Do not issue direct `INSERT`, `UPDATE`, `DELETE`, migrations, or schema changes.
 - Autonomy must remain **level 0 / OBSERVE** for the whole run. Do not call `/ax/command/supervisor/autonomy`.
 - Exactly one scheduler tick total in this first acceptance. The one tick is a durable staging write and may claim/execute the submitted mission. Do not retry it automatically.
+- The single tick must be sent with the **manual Ax command credential** (`Authorization: Bearer`), never with `X-Scheduler-Token`, and never with both. Only the Ax credential carries the one-shot authorization; a request presenting both is refused as ambiguous.
+- Migration **0033** (`habitat_ax_tick_run_authorization`) must be applied to the staging database before the tick. Without it the tick is refused with `tick_run_authorization_schema_missing` and no work runs; that refusal is a prerequisite blocker, not a retry.
 - A failed, blocked, or unverified mission is evidence. Never relabel it as verified.
 - Preserve `asg_0005` and every unrelated durable assignment. Do not release, rewrite, or reconcile them.
 - If any expected evidence is missing, stop and record the step as **BLOCKED**. Do not continue to a later step to compensate.
@@ -166,6 +168,8 @@ Stop condition: stop before submission. Do not restart the service or register a
 
 Before dispatch:
 - Complete Steps 1–3 and verify the existing staging Render setting `HABITAT_SUPERVISOR_AUTOMATIC_ENABLED=true` through read-only dashboard inspection. Do not change it or restart Render.
+- Migration **0033** (`habitat_ax_tick_run_authorization`) must already be applied to the staging database by a separately approved migration run. Without it the tick is refused with `tick_run_authorization_schema_missing` and no work runs; that is a blocker, not a retry.
+- The single tick is sent by the workflow with the **manual Ax command credential**. A request carrying the recurring `X-Scheduler-Token`, or both credentials, is refused by design and must not be substituted to make the run pass.
 - Confirm CI is green on the exact PR head and the staging deployment is that exact commit.
 - Confirm no prior first-mission or scheduler-tick dispatch has been run for this acceptance. If uncertain, STOP; do not create another mission or tick.
 

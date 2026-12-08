@@ -29,6 +29,7 @@ function check(letter, name, passed, detail = null) {
 function open(file = ":memory:") {
   const db = new DatabaseSync(file);
   db.exec(readFileSync(join(root, "migrations/0028_ax_tick_runs.sql"), "utf8"));
+  db.exec(readFileSync(join(root, "migrations/0033_ax_tick_run_authorization.sql"), "utf8"));
   for (const statement of CONTROL_SCHEMA) db.exec(statement);
   return db;
 }
