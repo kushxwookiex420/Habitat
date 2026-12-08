@@ -196,6 +196,10 @@ is enabled**. It authenticates a delivery with the provider secret header (const
 answers `401` otherwise, `200 { ignored: "no_text_message" }` for updates that carry no text, and never
 throws into the server.
 
+The route is classified in `scripts/ax-openapi-contract.mjs` as an operator exclusion, alongside
+recovery, providers and diagnostics, so the ChatGPT-facing OpenAPI document stays at its thirteen
+operations and the contract check still refuses any unclassified route.
+
 `/system/status` was deliberately left untouched: it is built in `server.mjs` from process-level
 state, and this transport lives in the bridge. The authenticated route above is the same read-only
 diagnostics surface, without spreading a new dependency into the status builder.
@@ -227,11 +231,16 @@ durable channel:
 | 12. Provider failures do not crash Habitat | 12 |
 | 13. Outbound delivery retries safely (stable key) | 13 |
 | 14. No provider network calls while disabled | 14 |
-| 15. Existing message-channel tests remain green | run above; 72 tests pass |
+| 15. Existing message-channel tests remain green | the five suites above: 72 tests pass |
 
 Additional coverage: 15 (webhook secret), 16 (Bot API request shape), 17 (configuration parsing),
 18 (no configuration value in diagnostics), and `tests/ax-photon-bridge-wiring.test.mjs` (the route
 is authenticated and absent when disabled; an enabled webhook refuses an unverified delivery).
+
+Full repository suite in this worktree, after `npm install` (the repository ships no lockfile):
+**2532 tests, 2532 pass, 0 fail**. The two route-count assertions in `tests/command-routes.test.mjs`
+and `tests/ax-openapi-contract.test.mjs` were updated from 115 to 116 because this mission mounts one
+new route; that is the only change either test needed.
 
 ## 10. Dependency and license audit
 
