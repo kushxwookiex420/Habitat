@@ -105,7 +105,10 @@ export function createSchedulerCompat({ bounded, legacy = null, autoEnable = fal
           consecutiveFailures: Number(outcome.consecutiveFailures || 0),
           emergencyStop: outcome.emergencyStop === true,
           oneShot: true,
-          configuredOnDemand
+          configuredOnDemand,
+          // Preserve the bounded scheduler's same-tick supervision evidence at the HTTP boundary.
+          // Without this field, callers could see ok:true while the observe pass remained invisible.
+          supervision: outcome.supervision || null
         }
       };
     }
