@@ -70,6 +70,18 @@ test("the scheduler is disabled by default and runs nothing", async () => {
   assert.equal(status.state, "disabled");
 });
 
+test("a one-shot tick runs without enabling the recurring schedule", async () => {
+  let called = 0;
+  const { scheduler } = build({ runOnce: async () => { called += 1; return { ok: true }; } });
+  const result = await scheduler.tick({ trigger: "manual", oneShot: true });
+  assert.equal(result.ok, true);
+  assert.equal(result.ran, true);
+  assert.equal(called, 1);
+  const status = await scheduler.status();
+  assert.equal(status.enabled, false, "the manual tick must not persist scheduling enablement");
+  assert.equal(status.state, "disabled");
+});
+
 test("a paused system refuses to start a tick even when the policy is enabled", async () => {
   const controls = fakeControls({ state: "paused" });
   const { scheduler } = build({ controls });

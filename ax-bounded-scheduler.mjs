@@ -428,7 +428,7 @@ export function createBoundedScheduler({
    * Every refusal is explicit and machine-readable. Nothing runs because a timer fired: this method
    * is called by an authorized trigger, and the system must be running, enabled and unlocked.
    */
-  async function tick({ trigger = "manual", runId = null } = {}) {
+  async function tick({ trigger = "manual", runId = null, oneShot = false } = {}) {
     let facts;
     try {
       facts = await state();
@@ -439,7 +439,7 @@ export function createBoundedScheduler({
     if (!facts.ok) return { ok: false, ran: false, code: facts.code, trigger };
     if (facts.control.state === "stopped") return { ok: false, ran: false, code: "stopped", trigger };
     if (facts.control.state === "paused") return { ok: false, ran: false, code: "paused", trigger };
-    if (!facts.policy.enabled) return { ok: false, ran: false, code: "disabled", trigger };
+    if (!facts.policy.enabled && !oneShot) return { ok: false, ran: false, code: "disabled", trigger };
 
     // A previous run that overran its own bound means the workload is not bounded in practice; refuse
     // to start another one until an operator has looked at it.

@@ -30,8 +30,9 @@ function isObject(value) {
  * @param {object} options
  * @param {object} options.bounded     the bounded scheduler ({ tick, status, configure })
  * @param {Function} options.legacy    () => legacy scheduler, used for status fields only
- * @param {boolean} [options.autoEnable] enable scheduling on demand; never execution. Off by default:
- *   a one-shot manual tick must not leave recurring scheduling enabled behind it.
+ * @param {boolean} [options.autoEnable] legacy fallback that persists scheduling permission. Off by
+ *   default: a manual tick is allowed to run once through `oneShot`, without turning on the recurring
+ *   schedule behind it.
  */
 export function createSchedulerCompat({ bounded, legacy = null, autoEnable = false, intervalMs = 300_000, log = console } = {}) {
   if (!bounded || typeof bounded.tick !== "function" || typeof bounded.status !== "function") {
@@ -54,11 +55,14 @@ export function createSchedulerCompat({ bounded, legacy = null, autoEnable = fal
    * there is still exactly one maintenance implementation.
    */
   async function tick({ trigger = "manual" } = {}) {
-    let outcome = await bounded.tick({ trigger });
+    // A manual tick is one bounded unit of work, not a request to enable recurring scheduling. The
+    // bounded scheduler accepts `oneShot` for exactly this case, so the durable enabled flag stays
+    // false and a later status read cannot misrepresent the schedule as active.
+    let outcome = await bounded.tick({ trigger, oneShot: true });
     let configuredOnDemand = false;
     if (outcome?.ok === false && outcome.code === "disabled" && await enableScheduling()) {
       configuredOnDemand = true;
-      outcome = await bounded.tick({ trigger });
+      outcome = await bounded.tick({ trigger, oneShot: true });
     }
 
     // The bounded scheduler owns the tick only where its durable ledger exists. Without migration
@@ -100,6 +104,7 @@ export function createSchedulerCompat({ bounded, legacy = null, autoEnable = fal
           counters: outcome.counters || {},
           consecutiveFailures: Number(outcome.consecutiveFailures || 0),
           emergencyStop: outcome.emergencyStop === true,
+          oneShot: true,
           configuredOnDemand
         }
       };
@@ -121,6 +126,7 @@ export function createSchedulerCompat({ bounded, legacy = null, autoEnable = fal
         code,
         outcome: outcome?.outcome || null,
         counters: outcome?.counters || {},
+        oneShot: true,
         configuredOnDemand
       }
     };

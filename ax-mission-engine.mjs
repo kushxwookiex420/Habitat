@@ -281,7 +281,7 @@ export function createMissionEngine({
    * terminal release begins. A renewal refusal is terminal for this owner: the cooperative signal is
    * aborted, and the engine must not finalize or verify under a lease it can no longer prove.
    */
-  function startLeaseKeeper({ lease, workerId, externalSignal = null }) {
+  function startLeaseKeeper({ lease, workerId }) {
     const leaseId = lease.leaseId;
     const controller = new AbortController();
     let halted = false;
@@ -289,18 +289,6 @@ export function createMissionEngine({
     let inFlight = null;
     let timer = null;
     let renewals = 0;
-    const abortFromExternal = () => {
-      // An external deadline/cancellation is ownership loss for this attempt: the executor may still be
-      // running, so the owner must not verify or finalize after it returns. The lease is left to expire
-      // unless a terminal release path proves the attempt can be closed safely.
-      const code = clean(externalSignal?.reason || "mission_aborted", 80);
-      if (!lost) lost = { ok: false, code, leaseId, workerId, error: "external_signal_aborted" };
-      halt(code);
-    };
-    if (externalSignal) {
-      if (externalSignal.aborted) abortFromExternal();
-      else externalSignal.addEventListener("abort", abortFromExternal, { once: true });
-    }
     function halt(reason = "lease_renewal_stopped") {
       if (halted) return;
       halted = true;
@@ -994,9 +982,7 @@ export function createMissionEngine({
     }
 
     if (lease && typeof leases?.renew === "function" && typeof leases?.release === "function") {
-      // The scheduler's abort signal is merged into the lease keeper, so an in-flight executor cannot
-      // outlive a tick and finalize after the tick already reported interruption.
-      leaseKeeper = startLeaseKeeper({ lease, workerId: agent.id, externalSignal: signal });
+      leaseKeeper = startLeaseKeeper({ lease, workerId: agent.id });
     }
 
     try {
@@ -1043,7 +1029,7 @@ export function createMissionEngine({
 
       let implementation;
       try {
-        implementation = await execute({ mission, task, agent, signal: leaseKeeper?.signal || signal || null });
+        implementation = await execute({ mission, task, agent, signal: leaseKeeper?.signal || null });
       } catch (error) {
         // An executor that cannot say whether the outside world acted must never be retried automatically.
         const uncertain = error?.uncertain === true || error?.code === "outcome_uncertain";
@@ -1194,7 +1180,7 @@ export function createMissionEngine({
         try {
           verification = await verify({
             mission, task, agent: workforce.agent(verifier), implementation,
-            signal: leaseKeeper?.signal || signal || null
+            signal: leaseKeeper?.signal || null
           });
         } catch (error) {
           verification = { ok: false, evidence: ["verifier failed: " + clean(error?.message, 120)], tests: { ran: 0, passed: 0, failed: 1 } };

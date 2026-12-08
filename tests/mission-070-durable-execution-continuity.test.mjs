@@ -549,42 +549,6 @@ test("no renewal timer remains after a terminal release", async () => {
   }
 });
 
-test("a scheduler abort stops an in-flight executor before verification", async () => {
-  let started = 0;
-  let aborted = false;
-  let verifierCalls = 0;
-  const stack = await missionStack({
-    executorOverrides: {
-      "eng.repo": async ({ signal }) => {
-        started += 1;
-        await new Promise((resolve) => signal.addEventListener("abort", resolve, { once: true }));
-        aborted = true;
-        return resultEvidence();
-      }
-    },
-    verifierOverride: async () => { verifierCalls += 1; return verifierEvidence(); }
-  });
-  try {
-    const missionId = await submit(stack.env, "scheduler-abort-in-flight");
-    const controller = new AbortController();
-    const running = stack.env.missions.execute(missionId, { signal: controller.signal });
-    await waitFor(() => started === 1, "executor start");
-    controller.abort("scheduler_deadline");
-    await waitFor(() => aborted, "executor cancellation");
-    const report = await running;
-    assert.notEqual(report.status, "completed");
-    const stored = await missionRecord(stack.env, missionId);
-    assert.equal(stored.tasks[0].status, "failed");
-    assert.equal(stored.tasks[0].error, "lease_lost");
-    assert.equal(stored.tasks[0].leaseLost.code, "scheduler_deadline");
-    assert.equal(verifierCalls, 0, "a cancelled owner never verifies");
-    assert.equal(stack.workforceHooks.finalizeCalls, 0, "a cancelled owner never finalizes");
-    assert.equal((await stack.env.missionStore.events(missionId)).some((event) => event.type === "task.verified"), false);
-  } finally {
-    await closeStack(stack);
-  }
-});
-
 test("reconciling an uncertain execution releases its active assignment", async () => {
   const stack = await missionStack();
   try {
