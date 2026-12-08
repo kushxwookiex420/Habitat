@@ -1279,6 +1279,8 @@ export function registerDeviceCommandBridge(app, {
       objectiveProvider: () => objectives,
       agentProvider: () => resolveAgents(),
       workProvider: () => resolveWorkCycle(),
+      // The dispatch route reserves budget before it runs work; the pause must be answered first.
+      executionControlsProvider: () => controls,
       plannerProvider: () => missionPlanner,
       // The HTTP mission routes must resolve the same D1-backed service as the scheduler/workforce runtime.
       missionProvider: () => (typeof missions === "function" ? missions() : missions),

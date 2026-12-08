@@ -104,6 +104,7 @@ function reply(res, outcome) {
 }
 
 import { registerControlRoutes } from "./ax-control-routes.mjs";
+import { executionRefusal } from "./ax-execution-controls.mjs";
 
 export function registerUniversalCommandRoutes(app, {
   env = process.env,
@@ -121,6 +122,9 @@ export function registerUniversalCommandRoutes(app, {
   // Optional Habitat-native Ax. Absent or disabled, the run routes answer 503 instead of pretending
   // an agent exists.
   orchestratorProvider = null,
+  // Optional durable execution-control plane, so an owner pause is refused before this route reserves
+  // budget rather than after the orchestrator has already said no.
+  executionControlsProvider = null,
   // Optional durable Ax memory repository. Absent, memory routes answer 503 and the planner simply
   // receives no memory context.
   memoryProvider = null,
@@ -612,6 +616,11 @@ export function registerUniversalCommandRoutes(app, {
 
   function resolveOrchestrator() {
     try { return typeof orchestratorProvider === "function" ? orchestratorProvider() : null; }
+    catch { return null; }
+  }
+
+  function resolveControls() {
+    try { return typeof executionControlsProvider === "function" ? executionControlsProvider() : null; }
     catch { return null; }
   }
 
@@ -1571,6 +1580,11 @@ export function registerUniversalCommandRoutes(app, {
     // concurrent dispatch reserves once and can never spend the same budget twice. The reservation
     // is the smaller of what remains and the run's own maximum, so several child runs cannot jointly
     // exceed the objective's limit.
+    // Containment before the reservation: a paused or stopped deployment must not leave a reserved
+    // execution behind just to have the orchestrator refuse the run a moment later.
+    const refusal = await executionRefusal(resolveControls());
+    if (refusal) return objectiveReply(res, refusal);
+
     const runKey = "objective:" + objective.id;
     const accountingBefore = service.accountingOf(objective);
     const requestedEstimate = Number(req.body?.estimateUsd);

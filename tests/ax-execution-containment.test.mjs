@@ -2,6 +2,8 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { createAxOrchestrator } from "../ax-orchestrator.mjs";
 import { executionRefusal } from "../ax-execution-controls.mjs";
+import { createMemoryObjectiveRepository } from "../ax-objective-repository.mjs";
+import { createObjectiveService } from "../ax-objectives.mjs";
 import { registerUniversalCommandRoutes } from "../command-routes.mjs";
 
 /**
@@ -149,6 +151,53 @@ test("POST /ax/command/runs answers 409 while paused and 200 when running", asyn
   assert.equal(paused.statusCode, 409, JSON.stringify(paused.body));
   assert.equal(paused.body.code, "paused");
   assert.equal(h.created.length, 0, "the HTTP route created no run while paused");
+});
+
+test("POST /ax/command/objectives/:id/dispatch is refused while paused", async () => {
+  const objectives = createObjectiveService({ repository: createMemoryObjectiveRepository(), log: quiet });
+  const created = await objectives.create({
+    objective: "Research the README.md evidence",
+    requestedBy: "owner",
+    criteria: [{ id: "c1", statement: "Repository evidence cites README.md" }],
+    budgetUsd: 0.05
+  });
+  assert.equal(created.ok, true, JSON.stringify(created));
+  const id = created.objective.id;
+  // Walk the durable lifecycle to `executing`, which is the only status `/dispatch` accepts.
+  const understood = await objectives.understand(id, { summary: "Read the repository evidence." });
+  assert.equal(understood.ok, true, JSON.stringify(understood));
+  const planned = await objectives.plan(id, {
+    steps: [{ objective: "inspect README.md", agent: "research", adapter: "repo.inspect" }],
+    risk: "low"
+  });
+  assert.equal(planned.ok, true, JSON.stringify(planned));
+  const started = await objectives.start(id);
+  assert.equal(started.ok, true, JSON.stringify(started));
+  assert.equal((await objectives.get(id)).status, "executing");
+
+  const h = harness({ state: "paused" });
+  const app = makeApp();
+  registerUniversalCommandRoutes(app, {
+    env: { HABITAT_AX_COMMAND_TOKEN: COMMAND_TOKEN, HABITAT_AX_BRIDGE_TOKEN: "axbridge_" + "b".repeat(28) },
+    repository: commandStore(),
+    registry,
+    objectiveProvider: () => objectives,
+    orchestratorProvider: () => h.orchestrator,
+    executionControlsProvider: () => ({ snapshot: async () => ({ ok: true, state: "paused" }) })
+  });
+  const response = await invoke(app, "POST /ax/command/objectives/:id/dispatch", {
+    params: { id },
+    headers: { authorization: "Bearer " + COMMAND_TOKEN },
+    body: {}
+  });
+  assert.equal(response.statusCode, 409, JSON.stringify(response.body));
+  assert.equal(response.body.code, "paused");
+  assert.equal(h.created.length, 0, "a paused dispatch created no run");
+  assert.equal(h.submitted.length, 0);
+  const after = await objectives.get(id);
+  const accounting = objectives.accountingOf(after);
+  assert.equal(accounting.executions.length, 0, "no budget was reserved for refused work");
+  assert.equal(accounting.reservedUsd, 0);
 });
 
 test("POST /ax/command/runs reports an unreadable control plane as unavailable, not as a bad request", async () => {
