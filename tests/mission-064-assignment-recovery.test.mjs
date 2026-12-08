@@ -289,10 +289,10 @@ test("a failed release is durable, blocks the mission and is reconciled on the n
     withVerifier: false,
     wrapWorkforce: (base) => {
       const wrapped = { ...base };
-      wrapped.release = async (args) => {
+      wrapped.reconcileRelease = async (args) => {
         releaseAttempts += 1;
         if (releaseAttempts === 1) throw new Error("release storage unavailable");
-        return base.release(args);
+        return base.reconcileRelease(args);
       };
       return wrapped;
     }
@@ -316,6 +316,50 @@ test("a failed release is durable, blocks the mission and is reconciled on the n
   } finally { h.db.close(); }
 });
 
+test("database save failure after in-memory release remains pending until durable retry and fresh hydration", async () => {
+  const h = await harness({ withVerifier: false });
+  try {
+    let failReleasedWrite = true;
+    const saveAssignment = h.workforceRepository.saveAssignment.bind(h.workforceRepository);
+    h.workforceRepository.saveAssignment = async (assignment) => {
+      if (failReleasedWrite && assignment.state === "released") {
+        failReleasedWrite = false;
+        throw new Error("injected database failure after in-memory release");
+      }
+      return saveAssignment(assignment);
+    };
+    const missionId = await submit(h.engine, "m064-release-save-after-memory-mutation");
+    await h.engine.advance({ missionId, limit: 5 });
+    const blocked = (await h.engine.get(missionId)).record;
+    const assignmentId = blocked.tasks[0].assignmentReleasePending?.assignmentId;
+    assert.ok(assignmentId, JSON.stringify(blocked.tasks[0]));
+    assert.equal(blocked.status, "blocked");
+    const firstDurable = await h.workforceRepository.getAssignment(assignmentId);
+    assert.equal(firstDurable.state, "active", "failed DB write must leave durable capacity occupied");
+    assert.equal(h.workforce.assignments().find(item => item.id === assignmentId).state, "released",
+      "test proves memory mutated before the database write failed");
+    await h.engine.advance({ missionId, limit: 5 });
+    const recovered = (await h.engine.get(missionId)).record;
+    assert.equal(recovered.status, "failed");
+    assert.equal(recovered.tasks[0].assignmentReleasePending, undefined);
+    const durableAfterRetry = await h.workforceRepository.getAssignment(assignmentId);
+    assert.equal(durableAfterRetry.state, "released");
+    const fresh = createDurableWorkforce({
+      repository: h.workforceRepository,
+      adapters: [
+        { id: "eng.probe", kind: "coding", execute: async () => ({ ok: true }) },
+        { id: "verifier.probe", kind: "verification", execute: async () => ({ ok: true }) }
+      ],
+      now,
+      log: quiet
+    });
+    await fresh.hydrate();
+    assert.equal(fresh.assignments().find(item => item.id === assignmentId).state, "released",
+      "fresh hydration must retain the durable non-active state");
+    const capacity = await fresh.assign({ taskId: "capacity-after-durable-retry", agentId: ENGINEER });
+    assert.equal(capacity.ok, true, JSON.stringify(capacity));
+  } finally { h.db.close(); }
+});
 test("a successful task keeps its completed assignment and repeated release is idempotent", async () => {
   const h = await harness();
   try {
