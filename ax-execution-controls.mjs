@@ -18,6 +18,36 @@ import { RISK_CLASSES, canExecuteWithoutApproval, riskClassForTask, requiresAppr
 
 export const CONTROL_STATES = Object.freeze(["running", "paused", "stopped"]);
 
+/**
+ * The containment check for entry paths that start work outside the scheduler and the NEXUS executor:
+ * the objective work cycle, the Ax orchestrator (and therefore `/ax/command/runs` and
+ * `/objectives/:id/dispatch`) and recovery-driven runs.
+ *
+ * Returns `null` when work may start, or `{ ok:false, code, state, error }`. It is checked before any
+ * lease or run record exists, so a refusal cannot strand either. An unreadable control plane refuses
+ * rather than assuming execution is allowed, and a pause is never rewritten into a cancellation of
+ * work that is already running - that is the operator's explicit stop.
+ */
+export async function executionRefusal(controls) {
+  if (!controls || typeof controls.snapshot !== "function") return null;
+  let snapshot;
+  try {
+    snapshot = await controls.snapshot();
+  } catch {
+    snapshot = null;
+  }
+  if (!snapshot || snapshot.ok === false) {
+    return { ok: false, code: "control_unavailable", state: null, error: "Execution controls are unreadable, so this work refuses to start." };
+  }
+  if (snapshot.state === "stopped") {
+    return { ok: false, code: "stopped", state: snapshot.state, error: "Execution is stopped by the owner; this work will not start." };
+  }
+  if (snapshot.state === "paused") {
+    return { ok: false, code: "paused", state: snapshot.state, error: "Execution is paused by the owner; this work will not start." };
+  }
+  return null;
+}
+
 export const DEFAULT_LIMITS = Object.freeze({
   maxConcurrentTasks: 1,
   maxTaskDurationMs: 120_000,

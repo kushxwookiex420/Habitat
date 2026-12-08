@@ -32,7 +32,12 @@ const STATUS_BY_CODE = Object.freeze({
   idempotency_conflict: 409,
   budget_exhausted: 409,
   objective_terminal: 409,
-  key_reused: 409
+  key_reused: 409,
+  // Execution-control refusals: the work did not start because the owner paused or stopped it, and an
+  // unreadable control plane is unavailable rather than a bad request.
+  paused: 409,
+  stopped: 409,
+  control_unavailable: 503
 });
 
 function bearer(req) {
@@ -646,6 +651,14 @@ export function registerUniversalCommandRoutes(app, {
     // A run that could not be made durable is a server failure, not a created run.
     if (outcome.code === "store_unavailable") {
       return res.status(503).json({ ok: false, code: "store_unavailable", error: outcome.error });
+    }
+    // A refused run is not a created run: the control plane said no before the record existed.
+    if (["paused", "stopped", "control_unavailable"].includes(outcome.code)) {
+      return res.status(outcome.code === "control_unavailable" ? 503 : 409).json({
+        ok: false,
+        code: outcome.code,
+        error: outcome.error
+      });
     }
     // Input mistakes are 400; anything else is 201 because a run record exists. The run's own
     // status and `verified` flag carry whether the work succeeded.

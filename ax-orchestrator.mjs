@@ -2,6 +2,7 @@ import { createHash, randomBytes } from "node:crypto";
 import { evidenceDigest, taskIdForKey } from "./universal-command-engine.mjs";
 import { notificationEventsForRun } from "./ax-notifications.mjs";
 import { signalsForPlanStep } from "./ax-priority-policy.mjs";
+import { executionRefusal } from "./ax-execution-controls.mjs";
 
 /**
  * Habitat-native Ax.
@@ -309,6 +310,9 @@ export function createAxOrchestrator({
   // Optional approved-memory context. Absent or failing, planning proceeds without it and the run
   // records why, because a memory outage must not corrupt or fail task execution.
   memory = null,
+  // Durable execution-control plane. `/ax/command/runs` and `/objectives/:id/dispatch` start agent
+  // work directly, so an owner pause or stop must refuse them here, before a run record exists.
+  controls = null,
   // Optional durable notification sink. Best-effort: it never changes a run's verdict.
   notify = null,
   log = console,
@@ -911,6 +915,9 @@ export function createAxOrchestrator({
   }
 
   async function runObjective({ objective, requestedBy = "ax", runKey = null, objectiveId = null } = {}) {
+    // Same durable gate as the scheduler tick, the NEXUS executor and the work cycle.
+    const refusal = await executionRefusal(controls);
+    if (refusal) return refusal;
     const text = String(objective || "").trim().slice(0, 2000);
     const key = runKey === null || runKey === undefined ? null : String(runKey).trim();
     if (key !== null && !key) {

@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { executionRefusal } from "./ax-execution-controls.mjs";
 
 /**
  * The NEXUS work cycle.
@@ -114,6 +115,7 @@ export function createWorkCycle({
   memory = null,
   messages = null,
   security = null,
+  controls = null,
   log = console,
   now = () => new Date().toISOString(),
   nowMs = () => Date.now(),
@@ -588,6 +590,12 @@ export function createWorkCycle({
       durationMs: 0
     };
     if (!report.objectiveId) return { ...report, code: "objective_id_required" };
+
+    // `POST /ax/command/objectives/:id/work` starts agent execution directly: it is neither a
+    // scheduler tick nor a NEXUS command-task claim, so the durable control plane is consulted here,
+    // before the lease is claimed, so a refused run creates no lease and can strand none.
+    const refusal = await executionRefusal(controls);
+    if (refusal) return { ...report, ...refusal };
 
     const owner = ownerTag(by + ":" + report.objectiveId);
     const lease = await claimLease(report.objectiveId, owner);

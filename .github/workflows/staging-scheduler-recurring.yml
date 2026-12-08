@@ -63,7 +63,6 @@ jobs:
         env:
           BASE_URL: ${{ env.STAGING_SERVICE_URL }}
           AX_SCHEDULER_TOKEN: ${{ secrets.AX_SCHEDULER_TOKEN }}
-          HABITAT_AX_COMMAND_TOKEN: ${{ secrets.HABITAT_AX_COMMAND_TOKEN }}
           STAGING_DB: ${{ vars.HABITAT_STAGING_D1_DATABASE_ID }}
           PROD_DB: ${{ vars.HABITAT_D1_DATABASE_ID }}
         run: |
@@ -73,8 +72,11 @@ jobs:
             https://habitat-staging-e3ie.onrender.com) echo "target: staging service" ;;
             *) echo "::error::target is not the staging service; refusing"; exit 1 ;;
           esac
-          if [[ -z "${AX_SCHEDULER_TOKEN:-}" && -z "${HABITAT_AX_COMMAND_TOKEN:-}" ]]; then
-            echo "::error::neither AX_SCHEDULER_TOKEN nor HABITAT_AX_COMMAND_TOKEN is available"
+          # This workflow is the recurring path. It demands the scheduler credential and never falls
+          # back to the Ax command token: a manual dispatch of this file must not silently perform a
+          # tick under manual-class authorization just because the scheduler secret is missing.
+          if [[ -z "${AX_SCHEDULER_TOKEN:-}" ]]; then
+            echo "::error::AX_SCHEDULER_TOKEN is not available; the recurring tick has no credential and will not fall back to the Ax command token"
             exit 1
           fi
           db="$(printf '%s' "${STAGING_DB:-}" | tr -d '[:space:]')"
@@ -129,16 +131,11 @@ jobs:
         env:
           BASE_URL: ${{ env.STAGING_SERVICE_URL }}
           AX_SCHEDULER_TOKEN: ${{ secrets.AX_SCHEDULER_TOKEN }}
-          HABITAT_AX_COMMAND_TOKEN: ${{ secrets.HABITAT_AX_COMMAND_TOKEN }}
         run: |
           set -euo pipefail
-          if [[ -n "${AX_SCHEDULER_TOKEN:-}" ]]; then
-            auth=(-H "X-Scheduler-Token: ${AX_SCHEDULER_TOKEN}")
-          else
-            auth=(-H "Authorization: Bearer ${HABITAT_AX_COMMAND_TOKEN}")
-          fi
+          # One credential, one execution class: the scheduler token. No Ax command-token fallback.
           response="$(curl -sS --max-time 90 --fail-with-body -X POST "${BASE_URL%/}/ax/command/scheduler/tick" \
-            "${auth[@]}" -H "Content-Type: application/json" \
+            -H "X-Scheduler-Token: ${AX_SCHEDULER_TOKEN}" -H "Content-Type: application/json" \
             --data '{"trigger":"github-actions-scheduled"}')"
           printf '%s\n' "$response" | jq .
           printf '%s\n' "$response" | jq -e '.ok == true' > /dev/null

@@ -1343,6 +1343,8 @@ export function registerDeviceCommandBridge(app, {
             };
           } else {
             axOrchestrator = createAxOrchestrator({
+              // The orchestrator's routes start agent work directly; they must honour the pause/stop.
+              controls,
               engine: commandApi.engine,
               // In-process execution when the runtime is mounted; otherwise the run is queued for
               // the cron executor and says so instead of spinning.
@@ -1499,6 +1501,9 @@ export function registerDeviceCommandBridge(app, {
       memory: memoryContext,
       messages,
       security: securityEvents,
+      // The same durable control plane the scheduler and NEXUS executor honour: the work-cycle route
+      // is a separate entry path into agent execution and must not outlive an owner pause or stop.
+      controls,
       log
     });
     return workCycleRef;
