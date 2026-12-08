@@ -24,6 +24,19 @@ const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const ACCOUNT_ID = /^[0-9a-f]{32}$/i;
 const MODES = Object.freeze(["verify", "migrate"]);
 const SCHEMA_SQL = "SELECT type, name FROM sqlite_master WHERE name LIKE 'habitat%' ORDER BY type, name";
+export const TICK_AUTHORIZATION_TABLE = "habitat_ax_tick_run_authorization";
+export const TICK_AUTHORIZATION_INDEX = "habitat_ax_tick_run_authorization_class";
+const TICK_RUNS_TABLE = "habitat_ax_tick_runs";
+
+/**
+ * The authorization ledger only means something if the deployed DDL still forbids an invented class.
+ * The check is textual on purpose: SQLite exposes the original statement, and a normalised comparison
+ * survives formatting changes without accepting a table that dropped the constraint.
+ */
+export function tickAuthorizationCheckOk(tableSql) {
+  const normalized = String(tableSql || "").toLowerCase().replace(/\s+/g, " ");
+  return normalized.includes("check (execution_class in ('manual', 'recurring'))");
+}
 
 function trimmed(value) {
   return String(value ?? "").trim();
@@ -103,6 +116,41 @@ export async function runD1StagingVerification({
     return { ok: true, rows: results };
   }
 
+  /**
+   * Read-only evidence for migration 0033. Table presence is not enough to call the ledger enforced:
+   * the deployed DDL must still carry the two-class CHECK, every authorization row must belong to a
+   * real tick run, and pre-0033 runs must stay readable and unclassified instead of being guessed.
+   * Every probe below is a SELECT.
+   */
+  async function probeTickAuthorization(tables) {
+    const absent = { present: false, checkOk: false, runs: null, authorized: null, unclassified: null, orphans: null, error: null };
+    if (!tables.includes(TICK_AUTHORIZATION_TABLE)) return absent;
+    const ddl = await query("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = '" + TICK_AUTHORIZATION_TABLE + "'");
+    if (!ddl.ok) return { ...absent, present: true, error: ddl.error };
+    const checkOk = tickAuthorizationCheckOk(ddl.rows[0]?.sql);
+    if (!tables.includes(TICK_RUNS_TABLE)) {
+      return { present: true, checkOk, runs: null, authorized: null, unclassified: null, orphans: null, error: "tick_runs_table_missing" };
+    }
+    const runs = await query("SELECT COUNT(*) AS runs FROM " + TICK_RUNS_TABLE);
+    if (!runs.ok) return { present: true, checkOk, runs: null, authorized: null, unclassified: null, orphans: null, error: runs.error };
+    const linked = await query("SELECT COUNT(*) AS authorized FROM " + TICK_AUTHORIZATION_TABLE + " a JOIN " + TICK_RUNS_TABLE + " r ON r.run_id = a.run_id");
+    if (!linked.ok) return { present: true, checkOk, runs: null, authorized: null, unclassified: null, orphans: null, error: linked.error };
+    const orphans = await query("SELECT COUNT(*) AS orphans FROM " + TICK_AUTHORIZATION_TABLE + " a LEFT JOIN " + TICK_RUNS_TABLE + " r ON r.run_id = a.run_id WHERE r.run_id IS NULL");
+    if (!orphans.ok) return { present: true, checkOk, runs: null, authorized: null, unclassified: null, orphans: null, error: orphans.error };
+    const totalRuns = Number(runs.rows[0]?.runs ?? 0);
+    const authorizedRuns = Number(linked.rows[0]?.authorized ?? 0);
+    return {
+      present: true,
+      checkOk,
+      runs: totalRuns,
+      authorized: authorizedRuns,
+      // Pre-0033 runs have no authorization row; they stay readable and are reported, never guessed.
+      unclassified: Math.max(0, totalRuns - authorizedRuns),
+      orphans: Number(orphans.rows[0]?.orphans ?? 0),
+      error: null
+    };
+  }
+
   async function inspect() {
     const schema = await query(SCHEMA_SQL);
     if (!schema.ok) return schema;
@@ -115,7 +163,8 @@ export async function runD1StagingVerification({
       tables,
       p1Tables: presence,
       p1TableCount: Object.values(presence).filter(Boolean).length,
-      missingP1Tables: Object.keys(presence).filter((name) => !presence[name])
+      missingP1Tables: Object.keys(presence).filter((name) => !presence[name]),
+      tickAuthorization: await probeTickAuthorization(tables)
     };
   }
 
@@ -157,7 +206,8 @@ export async function runD1StagingVerification({
       indexes: after.objects.filter((item) => item.type === "index").map((item) => item.name),
       p1TableCount: after.p1TableCount,
       missingP1Tables: after.missingP1Tables,
-      tables: after.tables
+      tables: after.tables,
+      tickAuthorization: after.tickAuthorization
     },
     applied,
     note: "No token, header or credential value appears in this report. Production was never targeted."

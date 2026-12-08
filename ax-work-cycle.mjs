@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { executionRefusal } from "./ax-execution-controls.mjs";
 
 /**
  * The NEXUS work cycle.
@@ -114,6 +115,7 @@ export function createWorkCycle({
   memory = null,
   messages = null,
   security = null,
+  controls = null,
   log = console,
   now = () => new Date().toISOString(),
   nowMs = () => Date.now(),
@@ -246,14 +248,34 @@ export function createWorkCycle({
     return lastStop > 0 && lastStop > lastResume;
   }
 
-  function checkInterrupted(objectiveId, startedAtMs, objective) {
+  function controlCode(refusal) {
+    return refusal.code === "paused" ? "execution_paused" : refusal.code === "stopped" ? "execution_stopped" : "control_unavailable";
+  }
+
+  function localInterruption(objectiveId, startedAtMs, objective) {
     if (revoked) return { stopped: true, code: "agents_revoked", reason: "Agent permissions were revoked." };
     if (stopped.has(objectiveId)) return { stopped: true, code: "work_stopped", reason: "An operator stopped this work cycle." };
     if (["cancelled", "failed", "blocked", "completed"].includes(objective?.status)) {
       return { stopped: true, code: "objective_" + objective.status, reason: "The objective is no longer executing." };
     }
     if (stopRequested(objective, startedAtMs)) return { stopped: true, code: "work_stopped", reason: "An operator recorded a durable stop request." };
-    return { stopped: false };
+    return null;
+  }
+
+  /**
+   * A producing step is admitted only when the local stop/revocation state and the durable control
+   * plane both allow it. The control read happens immediately before the step and is an admission
+   * boundary, not an atomic fence: a pause that lands after it returns can still let the step already
+   * admitted finish. What the pause acknowledges is that no further step begins, that the mission is
+   * left in a truthful `interrupted` state (resumable, evidence intact) and that nothing is reported
+   * as cancelled or completed.
+   */
+  async function checkInterrupted(objectiveId, startedAtMs, objective) {
+    const local = localInterruption(objectiveId, startedAtMs, objective);
+    if (local) return local;
+    const refusal = await executionRefusal(controls);
+    if (!refusal) return { stopped: false };
+    return { stopped: true, code: controlCode(refusal), reason: refusal.error || "Execution is not permitted by the control plane." };
   }
 
   /**
@@ -291,6 +313,11 @@ export function createWorkCycle({
       if (understood.ok !== true) return { ok: false, code: understood.code || "understand_failed", error: understood.error || null };
       objective = understood.objective;
     }
+
+    // Planning delegates to the Director agent, so it is an execution boundary of its own: a pause
+    // acknowledged here guarantees no agent was invoked and the objective keeps its pre-plan state.
+    const planning = await executionRefusal(controls);
+    if (planning) return { ok: false, code: controlCode(planning), error: planning.error };
 
     const director = await agents.delegateAndReview({
       objective: objective.objective,
@@ -589,6 +616,12 @@ export function createWorkCycle({
     };
     if (!report.objectiveId) return { ...report, code: "objective_id_required" };
 
+    // `POST /ax/command/objectives/:id/work` starts agent execution directly: it is neither a
+    // scheduler tick nor a NEXUS command-task claim, so the durable control plane is consulted here,
+    // before the lease is claimed, so a refused run creates no lease and can strand none.
+    const refusal = await executionRefusal(controls);
+    if (refusal) return { ...report, ...refusal };
+
     const owner = ownerTag(by + ":" + report.objectiveId);
     const lease = await claimLease(report.objectiveId, owner);
     if (lease.ok !== true) {
@@ -694,7 +727,7 @@ export function createWorkCycle({
           if (step.agent === "verification") continue;
           const latest = await load(objective.id);
           if (!latest) return { ...report, code: "not_found" };
-          const interrupted = checkInterrupted(objective.id, startedAtMs, latest);
+          const interrupted = await checkInterrupted(objective.id, startedAtMs, latest);
           if (interrupted.stopped) {
             if (["cancelled", "failed", "blocked", "completed"].includes(latest.status)) {
               return { ...report, code: interrupted.code, status: latest.status, error: interrupted.reason };

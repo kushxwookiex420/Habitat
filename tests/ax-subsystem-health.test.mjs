@@ -26,7 +26,7 @@ function healthySignals(overrides = {}) {
     nexus: { runtimeEnabled: true, workerMounted: true, liveWorkers: 1, lastHeartbeatAt: "2026-12-06T19:59:30.000Z" },
     queue: { total: 3, queued: 1, stalled: 0, oldestQueuedAt: "2026-12-06T19:59:00.000Z" },
     heartbeat: { configured: true, lastBeatAt: "2026-12-06T19:59:45.000Z", ageMs: 15000 },
-    leases: { checked: true, expired: 0 },
+    leases: { checked: true, expired: 0, uncertain: 0, executionQueryAvailable: true, inventoryComplete: true, executionInventoryComplete: true },
     missions: { enabled: true, active: 0, failed: 0 },
     scheduler: { enabled: true, fresh: true, lastRunAt: "2026-12-06T19:59:00.000Z" },
     android: { paired: 1, recentlySeen: true, lastSeenAt: "2026-12-06T19:59:50.000Z" },
@@ -183,9 +183,46 @@ test("leases are UNKNOWN until checked and DEGRADED when any have expired", () =
   const unchecked = evaluateSubsystemHealth(healthySignals({ leases: { checked: false } }), { now: NOW });
   assert.equal(pick(unchecked, "leases").state, "UNKNOWN");
 
-  const expired = evaluateSubsystemHealth(healthySignals({ leases: { checked: true, expired: 3 } }), { now: NOW });
+  const expired = evaluateSubsystemHealth(healthySignals({ leases: { checked: true, expired: 3, uncertain: 0, executionQueryAvailable: true, inventoryComplete: true, executionInventoryComplete: true } }), { now: NOW });
   assert.equal(pick(expired, "leases").state, "DEGRADED");
   assert.equal(pick(expired, "leases").evidence.expired, 3);
+});
+
+test("lease health requires every affirmative observation and never guesses health", () => {
+  const baseline = { checked: true, expired: 0, uncertain: 0, executionQueryAvailable: true, inventoryComplete: true, executionInventoryComplete: true };
+  assert.equal(pick(evaluateSubsystemHealth(healthySignals({ leases: baseline }), { now: NOW }), "leases").state, "HEALTHY");
+
+  const incomplete = [
+    ["checked missing", { expired: 0, uncertain: 0, executionQueryAvailable: true }],
+    ["checked false", { ...baseline, checked: false }],
+    ["expired missing", { checked: true, uncertain: 0, executionQueryAvailable: true }],
+    ["expired null", { ...baseline, expired: null }],
+    ["expired negative", { ...baseline, expired: -1 }],
+    ["expired malformed", { ...baseline, expired: "0" }],
+    ["uncertain missing", { checked: true, expired: 0, executionQueryAvailable: true }],
+    ["uncertain null", { ...baseline, uncertain: null }],
+    ["uncertain negative", { ...baseline, uncertain: -1 }],
+    ["execution query missing", { checked: true, expired: 0, uncertain: 0 }],
+    ["execution query null", { ...baseline, executionQueryAvailable: null }],
+    ["execution query false", { ...baseline, executionQueryAvailable: false }],
+    ["observation unavailable", { ...baseline, state: "unavailable" }],
+    ["lease inventory truncated", { ...baseline, truncated: true }],
+    ["lease inventory completeness missing", { ...baseline, inventoryComplete: undefined }],
+    ["lease inventory completeness null", { ...baseline, inventoryComplete: null }],
+    ["lease inventory incomplete", { ...baseline, inventoryComplete: false }],
+    ["execution inventory truncated", { ...baseline, executionTruncated: true }],
+    ["execution inventory completeness missing", { ...baseline, executionInventoryComplete: undefined }],
+    ["execution inventory completeness null", { ...baseline, executionInventoryComplete: null }],
+    ["execution inventory incomplete", { ...baseline, executionInventoryComplete: false }]
+  ];
+  for (const [label, leases] of incomplete) {
+    const state = pick(evaluateSubsystemHealth(healthySignals({ leases }), { now: NOW }), "leases").state;
+    assert.notEqual(state, "HEALTHY", label + " must not be healthy");
+  }
+
+  const uncertain = evaluateSubsystemHealth(healthySignals({ leases: { ...baseline, uncertain: 2 } }), { now: NOW });
+  assert.equal(pick(uncertain, "leases").state, "REQUIRES_OWNER_ACTION");
+  assert.equal(pick(uncertain, "leases").reason, "uncertain_outcome_requires_owner");
 });
 
 test("missions distinguish disabled, failing and clear", () => {

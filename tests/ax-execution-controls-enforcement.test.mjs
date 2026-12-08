@@ -8,6 +8,7 @@ import { createExecutionControls } from "../ax-execution-controls.mjs";
 import { createQueryControlRepository } from "../ax-control-repository.mjs";
 import { createUniversalCommandEngine } from "../universal-command-engine.mjs";
 import { createToolRegistry } from "../tool-registry.mjs";
+import { buildReadOnlyNexusAdapters, READ_ONLY_ADAPTER_PREFIXES } from "../nexus-adapter-registration.mjs";
 
 /**
  * Enforcement, not status fields: a pause or stop written through the durable control plane must
@@ -86,6 +87,66 @@ test("a durable pause refuses the claim and leaves the queued task untouched", a
   assert.equal(ran.exitCode, 0, JSON.stringify(ran.report));
   assert.equal(ran.report.tick.claimed, 1);
   assert.equal((await d1.repository.get("cmd_paused")).status, "done");
+});
+
+test("a pause that lands between the claim gate and the claim returns the task unexecuted", async () => {
+  const d1 = sqliteD1();
+  d1.db.exec(NEXUS_HEARTBEAT_TABLE_SQL);
+  await d1.repository.initialize();
+  await d1.repository.create(queuedTask("cmd_race"));
+
+  // Models the real race: the gate authorises on `running`, then the owner's pause lands while the
+  // claim write is in flight. The control plane is readable throughout - only its state changed.
+  let pausedAfterGate = false;
+  let flipped = false;
+  const controls = {
+    async snapshot() { return { ok: true, state: pausedAfterGate ? "paused" : "running", limits: {} }; },
+    async gateClaim() { if (!flipped) { flipped = true; pausedAfterGate = true; } return { ok: true }; },
+    async gateTask() { return { ok: true }; },
+    retryDecision() { return { nextDelayMs: 0 }; }
+  };
+  const runs = [];
+  // The real read-only adapter, wrapped only to count invocations: the resumed run must produce the
+  // same evidence a normal tick would, not a stubbed success.
+  const baseAdapters = buildReadOnlyNexusAdapters({
+    rootDir: process.cwd(),
+    allowedPrefixes: READ_ONLY_ADAPTER_PREFIXES,
+    taskRepository: d1.repository,
+    d1Query: d1.query
+  });
+  const health = baseAdapters["runtime.health"];
+  const adapters = { ...baseAdapters, "runtime.health": async input => { runs.push(1); return health(input); } };
+  const worker = createNexusWorker({
+    repository: d1.repository,
+    engine: createUniversalCommandEngine({ repository: d1.repository, registry: createToolRegistry({ env: {} }) }),
+    query: d1.query,
+    adapters,
+    controls,
+    workerId: "nexus-race",
+    pollMs: 1000,
+    leaseMs: 60_000,
+    now: () => new Date().toISOString(),
+    log: quiet
+  });
+
+  const report = await worker.tick();
+  assert.equal(runs.length, 0, "no adapter ran after the pause landed");
+  assert.equal(report.skipped, true);
+  assert.equal(report.reason, "control_paused");
+  assert.equal(report.claimed, 0);
+
+  const stored = await d1.repository.get("cmd_race");
+  assert.equal(stored.status, "queued", "the task is back in the queue, not failed or cancelled");
+  assert.equal(stored.fence ?? null, null, "the claim fence was released by its owner");
+  assert.equal(stored.claimedBy ?? null, null);
+  assert.equal(stored.attempts, 0, "an unexecuted claim does not consume an attempt");
+
+  // Resume still runs the same task exactly once; the returned claim did not damage it.
+  pausedAfterGate = false;
+  const resumed = await worker.tick();
+  assert.equal(runs.length, 1);
+  assert.equal(resumed.claimed, 1);
+  assert.equal((await d1.repository.get("cmd_race")).status, "done");
 });
 
 test("an emergency stop blocks claims and freezes recovery until a reset", async () => {

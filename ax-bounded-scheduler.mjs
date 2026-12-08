@@ -15,6 +15,14 @@
  *
  * Safety properties this module is expected to hold:
  *   - disabled by default, and refusal is explicit (`disabled`)
+ *   - `enabled` is the recurring-schedule arming flag ONLY. The execution kill switches are the
+ *     control plane's `paused` / `stopped` states, checked before any other gate, so neither a manual
+ *     nor a recurring tick can run after an emergency stop.
+ *   - a tick runs while `enabled` is false only when the caller passes BOTH `executionClass:
+ *     "manual"` and `oneShot: true`. That pair is the single explicitly authorized owner tick; it is
+ *     never inferred here. The HTTP layer decides it from the authenticated credential.
+ *   - every executed tick records its `executionClass` and `trigger` durably; if that cannot be
+ *     stored, the tick is refused rather than run unclassified.
  *   - never runs while paused or stopped (`paused` / `stopped`), and never runs after an emergency stop
  *   - two concurrent `tick()` calls cannot both execute (`overlap`), enforced by a durable conditional
  *     lease, not by a process-local flag
@@ -26,6 +34,7 @@
  */
 
 import { randomUUID } from "node:crypto";
+import { normalizeExecutionClass, TICK_AUTHORIZATION_SCHEMA_CODE } from "./ax-tick-run-repository.mjs";
 
 export const SCHEDULER_DEFAULTS = Object.freeze({
   enabled: false,
@@ -266,6 +275,11 @@ export function createBoundedScheduler({
   // same tick, after the bounded work and before the tick is closed, so it inherits the deadline, the
   // control-plane state and the overlap lock. The scheduler owns no mission state of its own.
   missions = null,
+  // Mission 071: one supervision cycle per eligible bounded tick. The callback defaults to null, so
+  // the feature is dormant unless the process explicitly attaches it. It runs after mission
+  // advancement, inside the same tick lease and deadline; its failure degrades this tick but cannot
+  // rewrite mission results that were already durably recorded.
+  supervisor = null,
   store = null,
   now = () => new Date().toISOString(),
   nowMs = () => Date.now(),
@@ -282,6 +296,9 @@ export function createBoundedScheduler({
   }
   if (missions !== null && (typeof missions !== "object" || typeof missions.advance !== "function")) {
     throw new Error("The bounded scheduler accepts mission advancement only as an object with an advance() function.");
+  }
+  if (supervisor !== null && typeof supervisor !== "function") {
+    throw new Error("The bounded scheduler accepts supervision only as a function.");
   }
   const schedulerStore = store || createMemorySchedulerStore();
 
@@ -420,7 +437,7 @@ export function createBoundedScheduler({
    * Every refusal is explicit and machine-readable. Nothing runs because a timer fired: this method
    * is called by an authorized trigger, and the system must be running, enabled and unlocked.
    */
-  async function tick({ trigger = "manual", runId = null } = {}) {
+  async function tick({ trigger = "manual", runId = null, oneShot = false, executionClass = "recurring" } = {}) {
     let facts;
     try {
       facts = await state();
@@ -431,7 +448,15 @@ export function createBoundedScheduler({
     if (!facts.ok) return { ok: false, ran: false, code: facts.code, trigger };
     if (facts.control.state === "stopped") return { ok: false, ran: false, code: "stopped", trigger };
     if (facts.control.state === "paused") return { ok: false, ran: false, code: "paused", trigger };
-    if (!facts.policy.enabled) return { ok: false, ran: false, code: "disabled", trigger };
+
+    // Authorization is explicit or absent. `oneShot` without a manual class (or a manual class without
+    // `oneShot`) is an inconsistent request, not a tick: refuse it rather than run work whose durable
+    // record would disagree with the permission that allowed it.
+    const cls = normalizeExecutionClass(executionClass) || "recurring";
+    if (oneShot !== (cls === "manual")) {
+      return { ok: false, ran: false, code: "scheduler_authorization_required", trigger, executionClass: cls };
+    }
+    if (!facts.policy.enabled && !oneShot) return { ok: false, ran: false, code: "disabled", trigger, executionClass: cls };
 
     // A previous run that overran its own bound means the workload is not bounded in practice; refuse
     // to start another one until an operator has looked at it.
@@ -482,12 +507,23 @@ export function createBoundedScheduler({
     let failureCode = null;
     let result = null;
     let missionReport = null;
+    let supervisionReport = null;
     let counters = {};
 
     try {
-      const begun = await tickRuns.begin({ runId: id, lane: "nexus_tick", owner: "bounded-scheduler", startedAt });
+      // The authorization class is written before the run row. If migration 0033 is absent the ledger
+      // refuses and no work starts: an unrecorded execution would be indistinguishable from a
+      // recurring tick that bypassed its gate.
+      let begun;
+      try {
+        begun = await tickRuns.begin({ runId: id, lane: "nexus_tick", owner: "bounded-scheduler", startedAt, executionClass: cls, trigger });
+      } catch (error) {
+        const code = error?.code === TICK_AUTHORIZATION_SCHEMA_CODE ? TICK_AUTHORIZATION_SCHEMA_CODE : "tick_run_begin_failed";
+        log.error?.("SCHEDULER_BEGIN_FAILED " + clean(error?.message, 160));
+        return { ok: false, ran: false, code, trigger, runId: id, executionClass: cls };
+      }
       if (begun?.ok === false || begun?.duplicate) {
-        return { ok: false, ran: false, code: begun?.duplicate ? "overlap" : "tick_run_conflict", trigger, runId: id };
+        return { ok: false, ran: false, code: begun?.duplicate ? "overlap" : "tick_run_conflict", trigger, runId: id, executionClass: cls };
       }
 
       // Stale-run maintenance belongs to the tick lifecycle, before any work is claimed: a row left
@@ -529,31 +565,62 @@ export function createBoundedScheduler({
       try {
         result = await Promise.race([
           Promise.resolve().then(async () => {
-            const report = await runOnce({
-              runId: id,
-              limits: facts.limits,
-              deadlineMs: nowMs() + facts.limits.maxTickDurationMs,
-              signal: controller.signal,
-              trigger
-            });
-            // A failed bounded run does not advance missions: the tick's own work did not complete, and
-            // starting more work on top of a known failure hides it.
-            if (!missions || report?.ok === false) return report;
+            let report;
             try {
-              missionReport = await missions.advance({
-                limit: Math.min(facts.limits.maxTasksPerTick, 10),
-                signal: controller.signal,
+              report = await runOnce({
+                runId: id,
+                limits: facts.limits,
                 deadlineMs: nowMs() + facts.limits.maxTickDurationMs,
-                runId: id
+                signal: controller.signal,
+                trigger
               });
             } catch (error) {
-              missionReport = { ok: false, code: "mission_pass_failed", error: clean(error?.message, 200) };
+              // A thrown maintenance pass is still a completed observation opportunity. The supervisor
+              // must see the failure instead of being skipped with the exception.
+              report = { ok: false, code: "run_threw", error: clean(error?.message, 200) };
             }
-            // A mission pass that could not even read its queue is a real fault, not "nothing to do".
-            if (missionReport && missionReport.ok === false) {
-              return { ...report, ok: false, code: missionReport.code || "mission_pass_failed", missions: missionReport };
+            let combined = report;
+            // A failed bounded run does not advance missions: the tick's own work did not complete, and
+            // starting more work on top of a known failure hides it.
+            if (missions && report?.ok !== false) {
+              try {
+                missionReport = await missions.advance({
+                  limit: Math.min(facts.limits.maxTasksPerTick, 10),
+                  signal: controller.signal,
+                  deadlineMs: nowMs() + facts.limits.maxTickDurationMs,
+                  runId: id
+                });
+              } catch (error) {
+                missionReport = { ok: false, code: "mission_pass_failed", error: clean(error?.message, 200) };
+              }
+              // A mission pass that could not even read its queue is a real fault, not "nothing to do".
+              if (missionReport && missionReport.ok === false) {
+                combined = { ...report, ok: false, code: missionReport.code || "mission_pass_failed", missions: missionReport };
+              }
             }
-            return { ...report, missions: missionReport };
+            // Supervision observes the system, including a failed maintenance or mission pass. It is
+            // independent of whether work advanced, but never runs after the tick was aborted.
+            if (typeof supervisor === "function" && !controller.signal.aborted) {
+              try {
+                supervisionReport = await supervisor({
+                  runId: id,
+                  signal: controller.signal,
+                  deadlineMs: nowMs() + facts.limits.maxTickDurationMs,
+                  trigger
+                });
+              } catch (error) {
+                supervisionReport = { ok: false, code: "supervision_pass_failed", error: clean(error?.message, 200) };
+              }
+              if (supervisionReport && supervisionReport.ok === false) {
+                // Mission work has already completed and was recorded. The tick is failed because
+                // supervision did not complete, not because the mission result is being rewritten.
+                // A prior failure keeps its more specific code.
+                combined = combined?.ok === false
+                  ? { ...combined, supervision: supervisionReport }
+                  : { ...report, ok: false, code: supervisionReport.code || "supervision_pass_failed", missions: missionReport, supervision: supervisionReport };
+              }
+            }
+            return { ...combined, missions: missionReport, supervision: supervisionReport };
           }),
           deadline
         ]);
@@ -639,10 +706,12 @@ export function createBoundedScheduler({
       outcome,
       result,
       missions: missionReport,
+      supervision: supervisionReport,
       counters,
       consecutiveFailures: failures,
       emergencyStop: emergency,
-      trigger
+      trigger,
+      executionClass: cls
     };
   }
 

@@ -549,6 +549,58 @@ test("no renewal timer remains after a terminal release", async () => {
   }
 });
 
+test("reconciling an uncertain execution releases its active assignment", async () => {
+  const stack = await missionStack();
+  try {
+    const missionId = await submit(stack.env, "uncertain-assignment-release");
+    const agentId = stack.env.workforce.agents({ capability: "engineering" })[0]?.id;
+    assert.ok(agentId);
+    const taskKey = missionId + ".t1";
+    const assigned = await stack.env.workforce.assign({
+      taskId: taskKey,
+      agentId,
+      requires: ["engineering"],
+      workspaceKey: "mission/" + missionId + "/t1"
+    });
+    assert.equal(assigned.ok, true, JSON.stringify(assigned));
+    const lease = await stack.env.leases.acquire({
+      taskId: taskKey, missionId, workerId: agentId, requires: ["engineering"], attempt: 1, ttlMs: 5_000
+    });
+    assert.equal(lease.ok, true, JSON.stringify(lease));
+    const begun = await stack.env.leases.executionBegin({
+      missionId, taskId: taskKey, workerId: agentId, attempt: 1, leaseId: lease.leaseId
+    });
+    assert.equal(begun.ok, true, JSON.stringify(begun));
+    assert.equal((await stack.env.leases.executionComplete({
+      idempotencyKey: begun.idempotencyKey,
+      state: "succeeded",
+      result: { status: "completed", evidence: ["executor returned after the process died"] }
+    })).ok, true);
+
+    const record = await missionRecord(stack.env, missionId);
+    record.status = "running";
+    record.tasks[0].status = "running";
+    record.tasks[0].attempts = 1;
+    record.tasks[0].agentId = agentId;
+    record.tasks[0].assignmentId = assigned.assignmentId;
+    record.tasks[0].leaseId = lease.leaseId;
+    assert.equal((await stack.env.missionStore.save(record, record.version)).ok, true);
+
+    stack.tick.advance(6_000);
+    await stack.env.leases.recover();
+    await stack.env.missions.execute(missionId);
+
+    const stored = await missionRecord(stack.env, missionId);
+    assert.equal(stored.tasks[0].status, "failed");
+    assert.equal(stored.tasks[0].error, "outcome_uncertain");
+    assert.equal(stored.tasks[0].assignmentId, null);
+    const assignment = (await stack.env.workforce.assignments()).find((item) => item.id === assigned.assignmentId);
+    assert.notEqual(assignment?.state, "active", "uncertain work no longer holds a worker slot");
+  } finally {
+    await closeStack(stack);
+  }
+});
+
 test("an uncertain executor outcome is never invoked twice", async () => {
   let calls = 0;
   const stack = await missionStack({

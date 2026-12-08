@@ -48,6 +48,7 @@ const quiet = { log() {}, warn() {}, error() {} };
 
 const MIGRATION_0026 = readFileSync(new URL("../migrations/0026_ax_run_checkpoints.sql", import.meta.url), "utf8");
 const MIGRATION_0028 = readFileSync(new URL("../migrations/0028_ax_tick_runs.sql", import.meta.url), "utf8");
+const MIGRATION_0033 = readFileSync(new URL("../migrations/0033_ax_tick_run_authorization.sql", import.meta.url), "utf8");
 
 /**
  * A D1 transport shim: same request shape as the repository, SQLite as the engine. `fail(sql)` may be
@@ -57,6 +58,7 @@ function makeD1() {
   const db = new DatabaseSync(":memory:");
   db.exec(MIGRATION_0026);
   db.exec(MIGRATION_0028);
+  db.exec(MIGRATION_0033);
   const urls = [];
   let failure = null;
   const fetchImpl = async (url, init = {}) => {

@@ -41,6 +41,13 @@ function list(value) {
   return Array.isArray(value) ? value : [];
 }
 
+/** Queue priority is an ordering hint only. It never grants authorization. */
+function missionPriority(value) {
+  const numeric = Number(value);
+  if (!Number.isInteger(numeric) || numeric < 0 || numeric > 100) return 0;
+  return numeric;
+}
+
 function stopReason(signal, deadlineMs) {
   if (signal?.aborted) return "advance_aborted";
   if (deadlineMs !== null && deadlineMs !== undefined && deadlineMs !== "") {
@@ -274,7 +281,7 @@ export function createMissionEngine({
    * terminal release begins. A renewal refusal is terminal for this owner: the cooperative signal is
    * aborted, and the engine must not finalize or verify under a lease it can no longer prove.
    */
-  function startLeaseKeeper({ lease, workerId, externalSignal = null }) {
+  function startLeaseKeeper({ lease, workerId }) {
     const leaseId = lease.leaseId;
     const controller = new AbortController();
     let halted = false;
@@ -282,13 +289,6 @@ export function createMissionEngine({
     let inFlight = null;
     let timer = null;
     let renewals = 0;
-    const abortFromExternal = () => {
-      if (!controller.signal.aborted) controller.abort(externalSignal?.reason || "mission_aborted");
-    };
-    if (externalSignal) {
-      if (externalSignal.aborted) abortFromExternal();
-      else externalSignal.addEventListener("abort", abortFromExternal, { once: true });
-    }
     function halt(reason = "lease_renewal_stopped") {
       if (halted) return;
       halted = true;
@@ -452,6 +452,7 @@ export function createMissionEngine({
       id,
       project,
       objective,
+      priority: missionPriority(spec.priority),
       requirements: list(spec.requirements).map(item => clean(item, 400)).filter(Boolean),
       acceptanceCriteria: criteria.map((statement, index) => ({ id: "c" + (index + 1), statement, required: true })),
       constraints: list(spec.constraints).map(item => clean(item, 300)).filter(Boolean),
@@ -517,12 +518,18 @@ export function createMissionEngine({
           const started = executions.some((item) => item.state === "succeeded");
           const unknown = lease.state === "uncertain" || executions.some((item) => item.state === "uncertain") || started;
           if (unknown) {
+            const assignmentId = task.assignmentId;
             task.status = "failed";
             task.error = "outcome_uncertain";
             task.assignmentId = null;
+            // An uncertain execution is never replayed, but its capacity is still ours to clean up.
+            // Releasing the exact assignment only after the durable reason is known prevents a crashed
+            // worker from holding a slot forever without turning the unknown outcome into a retry.
+            await releaseAssignment(mission, task, assignmentId, "outcome_uncertain");
             await emit(mission.id, "task.outcome_uncertain", {
               taskId: task.id, leaseId: lease.leaseId, workerId: lease.workerId,
-              reason: started ? "operation_completed_without_result" : "lease_lost_without_outcome"
+              reason: started ? "operation_completed_without_result" : "lease_lost_without_outcome",
+              assignmentId
             });
             continue;
           }
@@ -754,7 +761,9 @@ export function createMissionEngine({
     return attempted;
   }
 
-  async function runTask(mission, task) {
+  async function runTask(mission, task, { signal = null, deadlineMs = null } = {}) {
+    const stopped = stopReason(signal, deadlineMs);
+    if (stopped) return { ok: false, interrupted: true, code: stopped, statePersisted: true };
     // Mandatory security gate: the persisted task is re-validated immediately before any executor can run.
     // A refusal is durable evidence and an audit event; nothing below this point executes.
     const gate = executionGate({ mission, task, now: now() });
@@ -1479,7 +1488,7 @@ export function createMissionEngine({
       processed += 1;
       let taskResult;
       try {
-        taskResult = await runTask(mission, ready);
+        taskResult = await runTask(mission, ready, { signal, deadlineMs });
       } catch (error) {
         // An event failure after verified finalize must not turn completed work into a failed task.
         if (ready.status === "completed") {
@@ -1510,6 +1519,10 @@ export function createMissionEngine({
           processed,
           tasks: mission.tasks.map(task => ({ id: task.id, status: task.status, error: task.error }))
         };
+      }
+      if (taskResult?.interrupted) {
+        interrupted = taskResult.code || "advance_aborted";
+        break;
       }
       if (taskResult?.statePersisted === false) {
         return {

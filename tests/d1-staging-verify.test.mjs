@@ -127,9 +127,14 @@ test("migrate mode applies every numbered migration and then verifies", async ()
   const files = migrationFiles(process.cwd());
   assert.ok(files.length >= 9, "the full migration set is present (0001-0009)");
   assert.deepEqual(report.applied, files, "every migration is applied in filename order");
-  assert.equal(sim.calls.length, files.length + 2, "one call per migration, plus an inspect before and after");
+  // One call per migration, one schema inspect before, and the post-migration inspect plus its four
+  // read-only 0033 probes (deployed DDL, class CHECK, run linkage, unclassified/orphan counts).
+  assert.equal(sim.calls.length, files.length + 1 + 5, "one call per migration, an inspect before, and the inspected result with its 0033 probes");
   assert.equal(report.ok, true, JSON.stringify(report.after));
   assert.equal(report.after.p1TableCount, P1_TABLES.length);
+  assert.equal(report.after.tickAuthorization.present, true, "0033's ledger is reported by the verifier");
+  const probes = sim.calls.filter((call) => /^\s*SELECT\s/i.test(String(call.sql || "")));
+  assert.equal(probes.length >= 6, true);
 });
 
 test("a D1 error stops the run and is reported without the token", async () => {

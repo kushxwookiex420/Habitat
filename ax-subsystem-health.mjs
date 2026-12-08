@@ -236,15 +236,80 @@ function evaluateHeartbeat(signals, config) {
   return entry("heartbeat", "HEALTHY", "beating", evidence, { heartbeatStaleMs: config.heartbeatStaleMs });
 }
 
+function validLeaseCount(value) {
+  return typeof value === "number" && Number.isFinite(value) && value >= 0;
+}
+
 function evaluateLeases(signals) {
   const block = signals.leases;
-  if (!block || block.checked !== true) return unknown("leases", "not_checked", { checked: block?.checked ?? null });
-  const expired = Number(block.expired);
-  if (!Number.isFinite(expired)) return unknown("leases", "no_lease_observation", { checked: true });
+  if (!block) return unknown("leases");
+  if (block.checked !== true) {
+    if (block.state === "unavailable") return entry("leases", "UNAVAILABLE", "lease_observation_unavailable", { checked: false });
+    return unknown("leases", "not_checked", { checked: block.checked ?? null });
+  }
+
+  // Complete affirmative evidence is required. Missing/null/malformed counters are not zero, and a
+  // healthy lease inventory cannot be inferred from a partial observation.
+  if (!validLeaseCount(block.expired)) {
+    return unknown("leases", "no_valid_expired_count", { checked: true, expired: block.expired ?? null });
+  }
+  if (!validLeaseCount(block.uncertain)) {
+    return unknown("leases", "no_valid_uncertain_count", { checked: true, uncertain: block.uncertain ?? null });
+  }
+  const expired = block.expired;
+  const uncertain = block.uncertain;
+  if (uncertain > 0) {
+    return entry("leases", "REQUIRES_OWNER_ACTION", "uncertain_outcome_requires_owner", {
+      uncertain,
+      expired,
+      executionQueryAvailable: block.executionQueryAvailable ?? null,
+      truncated: block.truncated ?? null
+    }, { uncertainMax: 0 });
+  }
+  if (block.state === "unavailable") {
+    return entry("leases", "UNAVAILABLE", "lease_observation_unavailable", {
+      checked: true,
+      executionQueryAvailable: block.executionQueryAvailable ?? null
+    });
+  }
+  // The execution ledger is the only durable proof that no external operation is unsettled. If it
+  // cannot be read, lease health is unknowable and must not be reported as healthy.
+  if (block.executionQueryAvailable === false) {
+    return entry("leases", "UNAVAILABLE", "execution_observation_unavailable", { checked: true });
+  }
+  if (block.executionQueryAvailable !== true) {
+    return unknown("leases", "execution_observation_missing", { checked: true, executionQueryAvailable: block.executionQueryAvailable ?? null });
+  }
+  if (block.executionTruncated === true || block.executionInventoryComplete === false) {
+    return entry("leases", "UNAVAILABLE", "execution_inventory_truncated", {
+      expired, uncertain, executionTruncated: true, executionInventoryComplete: false
+    });
+  }
+  // A complete execution inventory must be stated, not inferred from a missing truncation flag.
+  // Without that affirmative evidence an unseen uncertain execution cannot be ruled out.
+  if (block.executionInventoryComplete !== true) {
+    return unknown("leases", "execution_inventory_completeness_missing", {
+      checked: true, executionInventoryComplete: block.executionInventoryComplete ?? null
+    });
+  }
+  if (block.truncated === true || block.inventoryComplete === false) {
+    return entry("leases", "UNAVAILABLE", "lease_inventory_truncated", {
+      expired, uncertain, truncated: true, inventoryComplete: false
+    });
+  }
+  // The same rule applies to the lease inventory: only an explicit complete observation counts.
+  if (block.inventoryComplete !== true) {
+    return unknown("leases", "lease_inventory_completeness_missing", {
+      checked: true, inventoryComplete: block.inventoryComplete ?? null
+    });
+  }
   if (expired > 0) {
     return entry("leases", "DEGRADED", "expired_leases", { expired }, { expiredMax: 0 });
   }
-  return entry("leases", "HEALTHY", "no_expired_leases", { expired: 0 }, { expiredMax: 0 });
+  return entry("leases", "HEALTHY", "no_expired_leases", {
+    expired: 0, uncertain: 0, executionQueryAvailable: true,
+    inventoryComplete: true, executionInventoryComplete: true
+  }, { expiredMax: 0, uncertainMax: 0 });
 }
 
 function evaluateMissions(signals) {

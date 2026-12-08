@@ -18,6 +18,9 @@ import { migrationFiles, runD1StagingVerification } from "./d1-staging-verify.mj
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const ACCOUNT_ID = /^[0-9a-f]{32}$/i;
 export const FROM_MIGRATION = "0010";
+/** 0033's ledger. Presence alone is not readiness; see `tickAuthorizationFailure`. */
+export const TICK_AUTHORIZATION_TABLE = "habitat_ax_tick_run_authorization";
+export const TICK_AUTHORIZATION_INDEX = "habitat_ax_tick_run_authorization_class";
 export const EXPECTED_TABLES = Object.freeze([
   "habitat_ax_worker_adapters", "habitat_ax_workers", "habitat_ax_worker_assignments",
   "habitat_ax_worker_results", "habitat_ax_worker_audit", "habitat_ax_missions",
@@ -46,7 +49,9 @@ export const EXPECTED_TABLES = Object.freeze([
   "habitat_ax_provider_executions",
   // 0032 durable artifacts and verification records
   "habitat_ax_artifact_objects", "habitat_ax_artifact_chunks", "habitat_ax_artifact_manifests",
-  "habitat_ax_artifact_verifications"
+  "habitat_ax_artifact_verifications",
+  // 0033 durable tick execution class and trigger
+  TICK_AUTHORIZATION_TABLE
 ]);
 export const EXPECTED_INDEXES = Object.freeze([
   "habitat_ax_workers_specialty", "habitat_ax_worker_assignments_active_task",
@@ -72,18 +77,20 @@ export const EXPECTED_INDEXES = Object.freeze([
   "habitat_ax_tick_runs_lane_started", "habitat_ax_tick_runs_lane_outcome_started",
   "habitat_ax_provider_executions_provider_state", "habitat_ax_provider_executions_task",
   "habitat_ax_artifact_objects_created", "habitat_ax_artifact_manifests_created",
-  "habitat_ax_artifact_verifications_state"
+  "habitat_ax_artifact_verifications_state",
+  // 0033 authorization class audit index
+  TICK_AUTHORIZATION_INDEX
 ]);
 
 // The runner's postcondition requires the complete pre-existing AX schema plus the P1
 // finance tables. Verify every one before any write, excluding only the objects the chain's own
-// migrations create (0024/0025 and now 0028) — a table this run is about to create cannot also be
-// a prerequisite of the run.
+// migrations create (0024/0025, 0028 and now 0033) — a table this run is about to create cannot also
+// be a prerequisite of the run.
 export const REQUIRED_PREMIGRATION_TABLES = Object.freeze(
-  EXPECTED_TABLES.filter((name) => !["habitat_ax_chatgpt_submissions", "habitat_ax_task_deliveries", "habitat_ax_tick_runs"].includes(name))
+  EXPECTED_TABLES.filter((name) => !["habitat_ax_chatgpt_submissions", "habitat_ax_task_deliveries", "habitat_ax_tick_runs", TICK_AUTHORIZATION_TABLE].includes(name))
 );
 export const REQUIRED_PREMIGRATION_INDEXES = Object.freeze(
-  EXPECTED_INDEXES.filter((name) => name !== "habitat_ax_chatgpt_submissions_mission" && !name.startsWith("habitat_ax_task_deliveries_") && !name.startsWith("habitat_ax_tick_runs_"))
+  EXPECTED_INDEXES.filter((name) => name !== "habitat_ax_chatgpt_submissions_mission" && !name.startsWith("habitat_ax_task_deliveries_") && !name.startsWith("habitat_ax_tick_runs_") && name !== TICK_AUTHORIZATION_INDEX)
 );
 
 // Migrations 0022, 0023 and 0024 form a dependency chain. A run scoped to 0024 skips the
@@ -146,6 +153,10 @@ export const MIGRATION_CREATES = Object.freeze({
       "habitat_ax_artifact_manifests_created",
       "habitat_ax_artifact_verifications_state"
     ])
+  }),
+  "0033_ax_tick_run_authorization.sql": Object.freeze({
+    tables: Object.freeze([TICK_AUTHORIZATION_TABLE]),
+    indexes: Object.freeze([TICK_AUTHORIZATION_INDEX])
   })
 });
 // 0022's own prerequisites (the 0021 cockpit objects) are part of the global pre-migration list,
@@ -217,6 +228,21 @@ async function verifyTimestampRestorePoint({ accountId, databaseId, token, fetch
   const bookmark = String(body?.result?.bookmark || "").trim();
   if (!bookmark) return { ok: false, code: "backup_unavailable", error: "Time Travel bookmark response had no bookmark." };
   return { ok: true };
+}
+
+/**
+ * Fail-closed checks for the 0033 ledger. Returns the refusal code, or null when the ledger is
+ * demonstrably enforced: present, carrying the two-class CHECK, readable, and free of authorization
+ * rows that do not belong to a tick run. `unclassified` is reported, never treated as an error - those
+ * are the pre-0033 runs that must stay readable and must never be guessed as manual or recurring.
+ */
+export function tickAuthorizationFailure(evidence) {
+  if (!evidence || evidence.present !== true) return "tick_authorization_schema_missing";
+  if (evidence.error) return "tick_authorization_unreadable";
+  if (evidence.checkOk !== true) return "tick_authorization_check_missing";
+  if (!Number.isInteger(evidence.runs) || !Number.isInteger(evidence.unclassified)) return "tick_authorization_unreadable";
+  if (Number(evidence.orphans) > 0) return "tick_authorization_orphaned";
+  return null;
 }
 
 export async function runStagingMigration({ env = process.env, fetchImpl = fetch, rootDir = process.cwd(), log = () => {} } = {}) {
@@ -320,7 +346,32 @@ export async function runStagingMigration({ env = process.env, fetchImpl = fetch
   const requiredIndexes = new Set([...EXPECTED_INDEXES.filter((name) => !laterIndexes.has(name)), ...scopedCreatedIndexes]);
   const missingTables = [...requiredTables].filter((name) => !tables.has(name));
   const missingIndexes = [...requiredIndexes].filter((name) => !indexes.has(name));
-  const ok = missingTables.length === 0 && missingIndexes.length === 0;
+  // 0033's ledger is only enforced if the deployed DDL still refuses an invented execution class and
+  // every authorization row points at a real tick run. Both facts are read back from the same
+  // read-only inspection: a table that exists without its CHECK constraint is a silent downgrade.
+  const tickAuthorization = report.after?.tickAuthorization || null;
+  const tickAuthorizationCode = requiredTables.has(TICK_AUTHORIZATION_TABLE)
+    ? tickAuthorizationFailure(tickAuthorization)
+    : null;
+  const ok = missingTables.length === 0 && missingIndexes.length === 0 && tickAuthorizationCode === null;
+  if (tickAuthorizationCode) {
+    return {
+      ok: false,
+      code: tickAuthorizationCode,
+      mode: "migrate",
+      databaseId: target.databaseId,
+      productionIdDiffers: true,
+      fromMigration: from,
+      applied: report.applied,
+      before: report.before,
+      after: report.after,
+      missingTables,
+      missingIndexes,
+      tickAuthorization,
+      recovery,
+      note: "Migrations were applied but the 0033 authorization ledger is not demonstrably enforced. Do not accept this database; inspect the evidence before any further write."
+    };
+  }
   return {
     ok,
     code: ok ? null : "readiness_schema_incomplete",
@@ -333,6 +384,7 @@ export async function runStagingMigration({ env = process.env, fetchImpl = fetch
     after: report.after,
     missingTables,
     missingIndexes,
+    tickAuthorization,
     recovery,
     note: "No token, header, encryption key or credential value appears in this report. Production was never targeted."
   };

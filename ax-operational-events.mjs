@@ -22,12 +22,16 @@ export const OPERATIONAL_EVENT_KINDS = Object.freeze([
   "cycle.interrupted",
   "worker.started",
   "worker.heartbeat",
+  "worker.unhealthy",
+  "worker.inventory_incomplete",
   "task.claimed",
   "task.stalled",
   "task.duplicate",
   "checkpoint.created",
   "checkpoint.missing",
   "lease.expired",
+  "lease.inventory_incomplete",
+  "execution.inventory_incomplete",
   "recovery.initiated",
   "recovery.refused",
   "recovery.verified",
@@ -41,6 +45,7 @@ export const OPERATIONAL_EVENT_KINDS = Object.freeze([
   "emergency_stop.activated",
   "security.boundary",
   "notification.raised",
+  "notification.delivery_failed",
   "notification.suppressed",
   "mission.completed",
   "autonomy.changed",
@@ -81,12 +86,16 @@ const KIND_SEVERITY = Object.freeze({
   "cycle.interrupted": "critical",
   "worker.started": "info",
   "worker.heartbeat": "info",
+  "worker.unhealthy": "warning",
+  "worker.inventory_incomplete": "warning",
   "task.claimed": "info",
   "task.stalled": "warning",
   "task.duplicate": "warning",
   "checkpoint.created": "info",
   "checkpoint.missing": "warning",
   "lease.expired": "warning",
+  "lease.inventory_incomplete": "warning",
+  "execution.inventory_incomplete": "critical",
   "recovery.initiated": "warning",
   "recovery.refused": "info",
   "recovery.verified": "info",
@@ -100,6 +109,7 @@ const KIND_SEVERITY = Object.freeze({
   "emergency_stop.activated": "critical",
   "security.boundary": "critical",
   "notification.raised": "info",
+  "notification.delivery_failed": "critical",
   "notification.suppressed": "info",
   "mission.completed": "info",
   "autonomy.changed": "warning",
@@ -163,7 +173,13 @@ export function buildEvent(input = {}) {
   return {
     ok: true,
     event: {
-      eventId: clean(input.eventId, EVENT_LIMITS.idMax) || "evt_" + fingerprint.slice(0, 16) + "_" + Date.parse(at).toString(36),
+      // The kind is part of the identity: a notification.raised event deliberately shares its
+      // source event's fingerprint, but it must still be its own durable row so alert dedupe can
+      // find it on the next cycle.
+      eventId: clean(input.eventId, EVENT_LIMITS.idMax) || "evt_" + createHash("sha256")
+        .update([kind, subsystem, fingerprint, at].join("|"), "utf8")
+        .digest("hex")
+        .slice(0, 20) + "_" + Date.parse(at).toString(36),
       at,
       cycleId: clean(input.cycleId, EVENT_LIMITS.idMax),
       kind,

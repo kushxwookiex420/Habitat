@@ -224,7 +224,7 @@ export function createMissionPipeline({
       ...(commandTask ? ["command-task:" + commandTask.id] : [])
     ];
     const intake = await missions.intake(
-      { project, objective: text, acceptanceCriteria: criteria, tasks: planTasks, constraints: linked },
+      { project, objective: text, acceptanceCriteria: criteria, tasks: planTasks, constraints: linked, priority },
       { submittedBy, idempotencyKey: idempotencyKey || (commandTask ? commandTask.id : null) }
     );
     if (!intake.ok) return intake;

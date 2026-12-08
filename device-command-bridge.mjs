@@ -5,6 +5,7 @@ import { registerDeviceHabitat } from "./device-habitat.mjs";
 import { registerUniversalCommandRoutes } from "./command-routes.mjs";
 import { createSupervisorService, signalsFromSystemStatus } from "./ax-supervisor-service.mjs";
 import { createQuerySupervisorRepository } from "./ax-supervisor-repository.mjs";
+import { createDurableLeaseRecovery, createOperationalSignalReader } from "./ax-supervisor-operational-reader.mjs";
 import { createD1Query, createD1RowQuery, registerNexusRuntime } from "./nexus-runtime.mjs";
 import { createFailureEscalator } from "./ax-failure-escalation.mjs";
 import { createSchedulerCompat } from "./ax-scheduler-compat.mjs";
@@ -54,7 +55,7 @@ import { createD1CostLedgerStoreFromEnv } from "./d1-ax-cost-ledger-repository.m
 import { detectSandbox } from "./nexus-sandbox.mjs";
 import { createD1AxMessageRepository } from "./d1-ax-message-repository.mjs";
 import { createMessageChannel } from "./ax-message-channel.mjs";
-import { autonomousPolicy, dispatchObjective } from "./ax-objective-dispatch.mjs";
+import { autonomousPolicy, dispatchObjective, runObjectiveAutonomy } from "./ax-objective-dispatch.mjs";
 import { createAxNetworkService } from "./ax-network-service.mjs";
 
 // The command contract lives in device-commands.mjs so the allowlist, the payload validation and
@@ -114,7 +115,11 @@ function sanitizeDeviceDetails(value) {
   return details;
 }
 
-/** Task counts for the cockpit, computed from the same task rows every other surface reads. */
+/** Mission 071 activation boundary: automatic supervision is off unless explicitly enabled. */
+export function supervisorAutomationEnabled(env = process.env) {
+  return String(env?.HABITAT_SUPERVISOR_AUTOMATIC_ENABLED || "").trim().toLowerCase() === "true";
+}
+
 function countTaskStates(tasks) {
   const counts = { total: tasks.length, queued: 0, claimed: 0, running: 0, completed: 0, failed: 0, blocked: 0, other: 0 };
   for (const task of tasks) {
@@ -360,6 +365,10 @@ export function registerDeviceCommandBridge(app, {
     const applyEnabled = String(env.HABITAT_SUPERVISOR_APPLY_RECOVERY || "").trim().toLowerCase() === "true";
     const allowedActions = String(env.HABITAT_SUPERVISOR_RECOVERY_ACTIONS || "")
       .split(",").map(item => item.trim()).filter(Boolean);
+    const operationalReader = createOperationalSignalReader({ query: supervisorQuery });
+    // Two independent gates protect recovery: the owner-raised autonomy level and this explicit apply
+    // flag. Constructing the executor while the flag is off made the second gate cosmetic for leases.
+    const leaseRecovery = applyEnabled ? createDurableLeaseRecovery({ query: supervisorQuery }) : null;
     supervisorRef = createSupervisorService({
       repository: createQuerySupervisorRepository({ query: supervisorQuery }),
       collectSignals: async () => {
@@ -369,9 +378,11 @@ export function registerDeviceCommandBridge(app, {
         const snapshot = controls && typeof controls.snapshot === "function" ? await controls.snapshot() : null;
         return signalsFromSystemStatus(status, {
           controls: { state: snapshot?.state || null },
-          approvals: { pending: 0, oldestAt: null }
+          approvals: { pending: null, oldestAt: null }
         });
       },
+      collectOperational: () => operationalReader.collect(),
+      leaseRecovery,
       listTasks: async ({ limit } = {}) => {
         if (!commandApi || typeof commandApi.engine?.list !== "function") return { ok: true, tasks: [] };
         return commandApi.engine.list({ limit: Math.min(Number(limit) || 50, 100) });
@@ -381,9 +392,20 @@ export function registerDeviceCommandBridge(app, {
       notify: notifications
         ? async alert => notifications.record({
           type: "system.recovery",
+          severity: ["critical", "warning"].includes(alert.severity) ? alert.severity : "info",
           dedupeKey: "supervisor:" + String(alert.fingerprint || "alert"),
+          taskId: alert.taskId ? String(alert.taskId) : null,
           title: String(alert.title || "Supervisor alert").slice(0, 120),
-          body: String((alert.subsystem || "supervisor") + ": " + (alert.reason || "needs attention")).slice(0, 600)
+          // Durable inbox record only. No push, SMS or email delivery is claimed or attempted.
+          body: String([
+            (alert.subsystem || "supervisor") + ": " + (alert.reason || "needs attention"),
+            alert.missionId ? "mission=" + String(alert.missionId) : null,
+            alert.taskId ? "task=" + String(alert.taskId) : null,
+            alert.observedAt ? "observed=" + String(alert.observedAt) : null,
+            alert.detail ? "evidence=" + JSON.stringify(alert.detail).slice(0, 240) : null,
+            "ownerActionRequired=" + (alert.requiresOwner === true),
+            "delivery=durable_inbox"
+          ].filter(Boolean).join("; ")).slice(0, 600)
         })
         : null,
       applyRecovery: applyEnabled
@@ -404,7 +426,12 @@ export function registerDeviceCommandBridge(app, {
   // The bounded scheduler is the only recurring entry point, and it is disabled by default with no
   // timer installed. Its run callback is the existing scheduler tick, so maintenance still happens in
   // exactly one place and is recorded in the one durable tick ledger.
-  boundedScheduler = controls && tickRunStore
+  // Mission 071 dormant invocation: the automatic supervisor is mounted only when the owner flag
+    // is exactly "true". The default is disabled, so constructing the bounded scheduler still
+    // creates no supervision cycle. The supervisor remains manually reachable through its existing
+    // authenticated route.
+    const automaticSupervisorEnabled = supervisorAutomationEnabled(env);
+    boundedScheduler = controls && tickRunStore
     ? createBoundedScheduler({
         controls,
         tickRuns: tickRunStore,
@@ -417,10 +444,28 @@ export function registerDeviceCommandBridge(app, {
         // The only mission advancement call in a bounded tick. `missionTick` is the mission
         // runtime's advance contract (limit, signal, deadlineMs, runId); it is not a second engine.
         missions: missionTick ? { advance: (options) => missionTick(options) } : null,
+        // One cycle per eligible bounded tick. `cycleKey` is derived from the durable tick run id,
+        // so a retry/restart of the same tick is an idempotent duplicate rather than a second
+        // recovery. Disabled unless explicitly enabled before process start.
+        supervisor: automaticSupervisorEnabled
+          ? async ({ runId, trigger, signal, deadlineMs } = {}) => {
+              const service = resolveSupervisor();
+              if (!service) return { ok: false, code: "supervisor_not_configured" };
+              return service.cycle({
+                trigger: "scheduler:" + String(trigger || "tick").slice(0, 40),
+                cycleKey: "nexus_tick:" + String(runId || "unknown"),
+                signal,
+                deadlineMs
+              });
+            }
+          : null,
         log
       })
     : null;
 
+  // One adapter, no on-demand enablement: a manual Ax tick never arms recurrence, and an external
+  // scheduler tick keeps the durable `enabled` gate. The legacy scheduler is read for status fields
+  // only; it can no longer execute a tick, because it holds no authorization class and no enabled gate.
   const schedulerCompat = boundedScheduler
     ? createSchedulerCompat({ bounded: boundedScheduler, legacy: () => resolveScheduler(), log })
     : null;
@@ -676,53 +721,17 @@ export function registerDeviceCommandBridge(app, {
 
     const orchestrator = typeof orchestratorResolver === "function" ? orchestratorResolver() : null;
     if (objectives && orchestrator?.enabled) {
-      const advanced = [];
-      let rows = [];
-      try {
-        rows = await objectives.list({ limit: 20 });
-      } catch (error) {
-        report.objectives = { ok: false, code: "objective_list_failed" };
-      }
-      for (const row of rows) {
-        const policy = autonomousPolicy(row);
-        if (!policy.ok) continue;
-        try {
-          const started = await objectives.start(row.id, { by: "nexus-autonomy" });
-          if (started.ok !== true) {
-            advanced.push({ id: row.id, ok: false, code: started.code || "start_failed" });
-            continue;
-          }
-          // An agent-oriented plan is driven by the mission work cycle, not by the adapter
-          // dispatcher: the two never share a run. The cycle owns its own lease, so a mission that
-          // is already running answers `work_cycle_busy` and is retried on a later tick.
-          const agentPlan = Array.isArray(row.plan?.steps) && row.plan.steps.length > 0 &&
-            row.plan.steps.every(step => step.agent && !step.adapter);
-          const cycle = agentPlan ? resolveWorkCycle() : null;
-          if (cycle) {
-            const mission = await cycle.run({ objectiveId: row.id, by: "nexus-autonomy" });
-            advanced.push({
-              id: row.id,
-              ok: mission.ok === true,
-              code: mission.code || null,
-              runId: null,
-              missionStatus: mission.status || null
-            });
-            continue;
-          }
-          const dispatched = await dispatchObjective({
-            objectives,
-            orchestrator,
-            objectiveId: row.id,
-            recordSecurity: entry => securityEvents?.record(entry),
-            by: "nexus-autonomy"
-          });
-          advanced.push({ id: row.id, ok: dispatched.ok === true, code: dispatched.code || null, runId: dispatched.run?.id || null });
-        } catch (error) {
-          log.error?.("AX_AUTONOMY_OBJECTIVE_FAILED", String(error?.message || error).slice(0, 160));
-          advanced.push({ id: row.id, ok: false, code: "autonomy_error" });
-        }
-      }
-      report.objectives = { ok: true, examined: rows.length, advanced };
+      // The loop lives in ax-objective-dispatch so the admission boundary it honours is the same code
+      // the tests exercise, not a bridge-only copy.
+      report.objectives = await runObjectiveAutonomy({
+        objectives,
+        controls,
+        orchestrator,
+        resolveWorkCycle,
+        securityEvents,
+        by: "nexus-autonomy",
+        log
+      });
     } else if (objectives) {
       report.objectives = { ok: false, code: orchestrator?.code || "orchestrator_not_resolved", reason: "objective autonomy needs a configured Ax run store" };
     }
@@ -1234,6 +1243,8 @@ export function registerDeviceCommandBridge(app, {
       objectiveProvider: () => objectives,
       agentProvider: () => resolveAgents(),
       workProvider: () => resolveWorkCycle(),
+      // The dispatch route reserves budget before it runs work; the pause must be answered first.
+      executionControlsProvider: () => controls,
       plannerProvider: () => missionPlanner,
       // The HTTP mission routes must resolve the same D1-backed service as the scheduler/workforce runtime.
       missionProvider: () => (typeof missions === "function" ? missions() : missions),
@@ -1248,7 +1259,10 @@ export function registerDeviceCommandBridge(app, {
       // overlap lock, failure threshold) and the adapter preserves the legacy response contract the
       // existing callers and integration tests depend on. Enabling scheduling never enables the
       // executor, the Nexus worker or recovery - those remain independent controls.
-      schedulerProvider: () => schedulerCompat || resolveScheduler(),
+      // Fail closed: without the bounded scheduler there is no durable tick ledger, so there is no
+      // way to record an execution class or gate recurrence. The tick route then answers 503 instead
+      // of delegating to the raw legacy scheduler, which would run any authenticated tick unclassified.
+      schedulerProvider: () => schedulerCompat,
       supervisorProvider: () => resolveSupervisor(),
       projectProvider: () => projects,
       deviceStateProvider: () => deviceSnapshot(),
@@ -1295,6 +1309,8 @@ export function registerDeviceCommandBridge(app, {
             };
           } else {
             axOrchestrator = createAxOrchestrator({
+              // The orchestrator's routes start agent work directly; they must honour the pause/stop.
+              controls,
               engine: commandApi.engine,
               // In-process execution when the runtime is mounted; otherwise the run is queued for
               // the cron executor and says so instead of spinning.
@@ -1451,6 +1467,9 @@ export function registerDeviceCommandBridge(app, {
       memory: memoryContext,
       messages,
       security: securityEvents,
+      // The same durable control plane the scheduler and NEXUS executor honour: the work-cycle route
+      // is a separate entry path into agent execution and must not outlive an owner pause or stop.
+      controls,
       log
     });
     return workCycleRef;

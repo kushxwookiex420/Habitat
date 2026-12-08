@@ -274,12 +274,28 @@ export function createWorkforceV1({
     const worker = await repository.getWorker(workerId);
     if (!worker) return { ok: false, code: "worker_unknown" };
     if (worker.state === "deregistered") return { ok: false, code: "worker_deregistered" };
-    const nextState = state === null || state === undefined ? (worker.state === "online" || worker.state === "busy" ? worker.state : "online") : text(state, 20);
+    // Mission 071: liveness and readiness are separate facts. An omitted state refreshes only the
+    // heartbeat. It must never promote an unavailable, draining, busy or non-accepting worker into
+    // an eligible state: only an explicit signed state transition may change protected state.
+    const explicit = state !== null && state !== undefined && String(state).trim() !== "";
+    const nextState = explicit ? text(state, 20) : worker.state;
     if (!WORKER_STATES.includes(nextState) || nextState === "deregistered") return { ok: false, code: "worker_state_invalid" };
     const at = iso(now());
-    const next = { ...worker, state: nextState, heartbeatAt: at, detail: detail ? text(detail, 200) : null, revision: Number(worker.revision) + 1 };
-    await repository.saveWorker(next);
-    return { ok: true, worker: next, health: deriveHealth(next) };
+    const next = { ...worker, state: nextState, heartbeatAt: at, detail: detail ? text(detail, 200) : (worker.detail || null), revision: Number(worker.revision) + 1 };
+    try {
+      await repository.saveWorker(next);
+    } catch (error) {
+      // A failed persistence is not a heartbeat. The caller must not believe liveness was refreshed.
+      return { ok: false, code: "worker_heartbeat_failed", error: text(error?.message, 160) };
+    }
+    return {
+      ok: true,
+      worker: next,
+      health: deriveHealth(next),
+      explicitState: explicit,
+      readinessChanged: explicit && nextState !== worker.state,
+      statePreserved: !explicit
+    };
   }
 
   async function workers({ capability = null, state = null, healthyOnly = false } = {}) {

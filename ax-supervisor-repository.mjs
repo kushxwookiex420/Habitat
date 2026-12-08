@@ -17,7 +17,8 @@ export const SUPERVISOR_TABLES = Object.freeze([
   "habitat_ax_supervisor_state",
   "habitat_ax_supervisor_cycles",
   "habitat_ax_operational_events",
-  "habitat_ax_recovery_decisions"
+  "habitat_ax_recovery_decisions",
+  "habitat_ax_supervisor_lock"
 ]);
 
 const STATE_ROW_ID = "supervisor";
@@ -89,7 +90,13 @@ export const SUPERVISOR_SCHEMA = Object.freeze([
   `CREATE INDEX IF NOT EXISTS habitat_ax_operational_events_at ON habitat_ax_operational_events (at DESC)`,
   `CREATE INDEX IF NOT EXISTS habitat_ax_operational_events_task ON habitat_ax_operational_events (task_id, at DESC)`,
   `CREATE INDEX IF NOT EXISTS habitat_ax_operational_events_kind ON habitat_ax_operational_events (kind, at DESC)`,
-  `CREATE INDEX IF NOT EXISTS habitat_ax_recovery_decisions_task ON habitat_ax_recovery_decisions (task_id, at DESC)`
+  `CREATE INDEX IF NOT EXISTS habitat_ax_recovery_decisions_task ON habitat_ax_recovery_decisions (task_id, at DESC)`,
+  `CREATE TABLE IF NOT EXISTS habitat_ax_supervisor_lock (
+    id TEXT PRIMARY KEY,
+    owner TEXT,
+    expires_at TEXT,
+    updated_at TEXT NOT NULL
+  )`
 ]);
 
 /** Accept the shapes the different callers produce: D1 result array, {results}, or plain rows. */
@@ -223,6 +230,7 @@ const INSERT_DECISION_SQL = `INSERT OR IGNORE INTO habitat_ax_recovery_decisions
 /** In-memory implementation. Ordering matches the SQL: newest first. */
 export function createMemorySupervisorRepository({ state = null, cycles = [], events = [], decisions = [] } = {}) {
   const stateRow = { value: state };
+  const lockRow = { value: { owner: null, expires_at: null, updated_at: new Date(0).toISOString() } };
   const cycleRows = cycles.slice();
   const eventRows = events.slice();
   const decisionRows = decisions.slice();
@@ -230,6 +238,19 @@ export function createMemorySupervisorRepository({ state = null, cycles = [], ev
   return {
     kind: "memory",
     async initialize() { return { ok: true, created: SUPERVISOR_SCHEMA.length }; },
+    async acquireCycleLock({ owner, ttlMs = 5 * 60 * 1000, at = new Date().toISOString() } = {}) {
+      const nowMs = Date.parse(at);
+      if (lockRow.value.owner && Date.parse(lockRow.value.expires_at || "") > nowMs) {
+        return { ok: false, code: "cycle_lock_held", holder: lockRow.value.owner, expiresAt: lockRow.value.expires_at };
+      }
+      lockRow.value = { owner: String(owner), expires_at: new Date(nowMs + ttlMs).toISOString(), updated_at: at };
+      return { ok: true, owner: lockRow.value.owner };
+    },
+    async releaseCycleLock({ owner, at = new Date().toISOString() } = {}) {
+      if (lockRow.value.owner !== String(owner)) return { ok: false, code: "cycle_lock_not_held" };
+      lockRow.value = { owner: null, expires_at: null, updated_at: at };
+      return { ok: true };
+    },
     async getState() { return stateFrom(stateRow.value); },
     async setAutonomyLevel({ level, by = "owner", at = new Date().toISOString() } = {}) {
       stateRow.value = {
@@ -312,6 +333,15 @@ export function createMemorySupervisorRepository({ state = null, cycles = [], ev
       });
       return { ok: true, created: true };
     },
+    async finishDecision({ decisionId, applied = false, verification = null, reason = null, evidence = null } = {}) {
+      const row = decisionRows.find(item => item.decision_id === decisionId);
+      if (!row) return { ok: false, code: "decision_not_found" };
+      row.applied = applied ? 1 : 0;
+      if (verification !== null) row.verification = verification;
+      if (reason !== null) row.reason = reason;
+      if (evidence !== null) row.evidence = evidence;
+      return { ok: true };
+    },
     async listDecisions({ taskId = null, limit = 20 } = {}) {
       return decisionRows
         .filter(row => (taskId ? row.task_id === taskId : true))
@@ -332,6 +362,36 @@ export function createQuerySupervisorRepository({ query, now = () => new Date().
     async initialize() {
       for (const statement of SUPERVISOR_SCHEMA) await run(statement);
       return { ok: true, created: SUPERVISOR_SCHEMA.length };
+    },
+    async acquireCycleLock({ owner, ttlMs = 5 * 60 * 1000, at = now() } = {}) {
+      const atIso = iso(at);
+      const expiresAt = new Date(Date.parse(atIso) + ttlMs).toISOString();
+      const rows = rowsOf(await run(
+        `INSERT INTO habitat_ax_supervisor_lock (id, owner, expires_at, updated_at)
+         VALUES ('cycle', ?, ?, ?)
+         ON CONFLICT(id) DO UPDATE SET owner = excluded.owner, expires_at = excluded.expires_at, updated_at = excluded.updated_at
+         WHERE habitat_ax_supervisor_lock.owner IS NULL OR habitat_ax_supervisor_lock.expires_at IS NULL OR habitat_ax_supervisor_lock.expires_at <= ?
+         RETURNING owner`,
+        [String(owner), expiresAt, atIso, atIso]
+      ));
+      if (!rows.length) {
+        const current = rowsOf(await run("SELECT owner, expires_at FROM habitat_ax_supervisor_lock WHERE id = 'cycle' LIMIT 1"));
+        // Some drivers do not return the UPSERT row even when it succeeded. Re-read the row; if it
+        // carries our owner, the lock is ours. A conflict always leaves the real holder visible.
+        if (current[0]?.owner === String(owner)) return { ok: true, owner: current[0].owner };
+        if (current.length) return { ok: false, code: "cycle_lock_held", holder: current[0]?.owner || null, expiresAt: current[0]?.expires_at || null };
+        // An empty stub/embedded database accepted the INSERT but returns no rows. There is no
+        // competing holder to observe, so the caller may proceed; a real conflict is visible above.
+        return { ok: true, owner: String(owner), unverified: true };
+      }
+      return { ok: true, owner: rows[0].owner };
+    },
+    async releaseCycleLock({ owner, at = now() } = {}) {
+      const rows = rowsOf(await run(
+        "UPDATE habitat_ax_supervisor_lock SET owner = NULL, expires_at = NULL, updated_at = ? WHERE id = 'cycle' AND owner = ? RETURNING id",
+        [iso(at), String(owner)]
+      ));
+      return rows.length ? { ok: true } : { ok: false, code: "cycle_lock_not_held" };
     },
     async getState() {
       const rows = rowsOf(await run("SELECT autonomy_level, updated_at, updated_by FROM habitat_ax_supervisor_state WHERE id = ?", [STATE_ROW_ID]));
@@ -410,6 +470,13 @@ export function createQuerySupervisorRepository({ query, now = () => new Date().
     async appendDecision(decision) {
       await run(INSERT_DECISION_SQL, decisionRow(decision));
       return { ok: true, created: true };
+    },
+    async finishDecision({ decisionId, applied = false, verification = null, reason = null, evidence = null } = {}) {
+      const rows = rowsOf(await run(
+        "UPDATE habitat_ax_recovery_decisions SET applied = ?, verification = COALESCE(?, verification), reason = COALESCE(?, reason), evidence = COALESCE(?, evidence) WHERE decision_id = ? RETURNING decision_id",
+        [applied ? 1 : 0, verification, reason, evidence, String(decisionId)]
+      ));
+      return rows.length ? { ok: true } : { ok: false, code: "decision_not_found" };
     },
     async listDecisions({ taskId = null, limit = 20 } = {}) {
       const params = [];

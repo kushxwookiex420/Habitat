@@ -207,9 +207,12 @@ export function createMissionRepository({ query, now = () => new Date().toISOStr
 
     async list({ status = null, limit = 50 } = {}) {
       const bound = Math.max(1, Math.min(100, Number(limit) || 50));
+      // Priority is the owner's ordering hint, not an authorization. Ties keep the older FIFO order so
+      // a queue with no priorities behaves exactly as before.
+      const order = "ORDER BY COALESCE(json_extract(record_json, '$.priority'), 0) DESC, updated_at ASC";
       const rows = status
-        ? await query("SELECT record_json FROM habitat_ax_missions WHERE status = ? ORDER BY updated_at DESC LIMIT ?", [String(status), bound])
-        : await query("SELECT record_json FROM habitat_ax_missions ORDER BY updated_at DESC LIMIT ?", [bound]);
+        ? await query("SELECT record_json FROM habitat_ax_missions WHERE status = ? " + order + " LIMIT ?", [String(status), bound])
+        : await query("SELECT record_json FROM habitat_ax_missions " + order + " LIMIT ?", [bound]);
       return (rows || []).map(row => parse(row.record_json)).filter(Boolean);
     },
 

@@ -61,6 +61,20 @@ test("the recurring tick is staging-only, gated and bounded", () => {
   assert.equal(/wrangler deploy|render deploy/.test(text), false);
 });
 
+test("the recurring tick requires the scheduler credential and has no Ax command-token fallback", () => {
+  const text = read("staging-scheduler-recurring.yml");
+  assert.match(text, /X-Scheduler-Token: \$\{AX_SCHEDULER_TOKEN\}/);
+  // A manual dispatch of the recurring workflow must not perform a manual-class tick through the Ax
+  // command credential: the scheduler secret is required, with no fallback of any kind.
+  assert.equal(text.includes("HABITAT_AX_COMMAND_TOKEN"), false, "the recurring workflow must not read the Ax command token");
+  // The only bearer headers left are the Cloudflare D1 read checks, which never reach staging
+  // execution. No Ax bearer may remain on the tick path.
+  assert.equal(/Bearer \$\{HABITAT_AX_COMMAND_TOKEN\}/.test(text), false);
+  assert.equal((text.match(/X-Scheduler-Token/g) || []).length, 1, "exactly one scheduler-credential header");
+  assert.match(text, /if \[\[ -z "\$\{AX_SCHEDULER_TOKEN:-\}" \]\]/);
+  assert.match(text, /will not fall back to the Ax command token/);
+});
+
 test("the recurring tick verifies durable freshness and reports failures", () => {
   const text = read("staging-scheduler-recurring.yml");
   assert.match(text, /issues: write/);

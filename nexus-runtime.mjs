@@ -5,6 +5,7 @@ import { createToolRegistry } from "./tool-registry.mjs";
 import { READ_ONLY_ADAPTER_NAMES } from "./nexus-adapter-registration.mjs";
 import { CONTAINED_ADAPTER_NAMES } from "./ax-artifact-adapter.mjs";
 import { applyRiskGate, attemptTimeoutFor, readQueueCounts } from "./nexus-control-plane.mjs";
+import { createClaimGuard } from "./nexus-claim-guard.mjs";
 
 /**
  * NEXUS RUNTIME — the executor behind habitat_command_tasks.
@@ -154,55 +155,8 @@ export const NEXUS_HEARTBEAT_SQL =
   "heartbeat_at = excluded.heartbeat_at, state = excluded.state, claimed = excluded.claimed, " +
   "completed = excluded.completed, failed = excluded.failed, detail = excluded.detail";
 
-export const NEXUS_CLAIM_SQL =
-  // A task is claimable only when it is queued (or approved working with no fence) AND it names an
-  // adapter. Legacy or adapter-less rows stay queued for manual handling instead of being silently
-  // claimed and failed by the worker. An unknown non-empty adapter is still claimed so the worker
-  // can fail it with an explicit "no adapter registered" error.
-  "UPDATE habitat_command_tasks SET status = 'working', " +
-  "record_json = json_set(record_json, '$.status', 'working', '$.claimedBy', ?, '$.leaseUntil', ?, '$.fence', ?, '$.updatedAt', ?), " +
-  "updated_at = ? WHERE id = (SELECT id FROM habitat_command_tasks WHERE (status = 'queued' " +
-  "OR (status = 'working' AND json_extract(record_json, '$.fence') IS NULL)) " +
-  "AND json_extract(record_json, '$.adapter') IS NOT NULL " +
-  "AND json_extract(record_json, '$.adapter') <> '' " +
-  // Owner-assigned priority decides order first; equal priorities keep FIFO by updated_at. A task
-  // without a priority field sorts as 0, so old rows are unaffected.
-  // A retry backoff is a durable not-before timestamp written by recoverExpired; a task is not
-  // claimable before it elapses. Legacy rows have no such field and stay claimable.
-  "AND (json_extract(record_json, '$.notBefore') IS NULL OR json_extract(record_json, '$.notBefore') <= ?) " +
-  "ORDER BY COALESCE(json_extract(record_json, '$.priority'), 0) DESC, updated_at ASC LIMIT 1) " +
-  "AND (status = 'queued' OR (status = 'working' AND json_extract(record_json, '$.fence') IS NULL)) " +
-  "AND json_extract(record_json, '$.adapter') IS NOT NULL " +
-  "AND json_extract(record_json, '$.adapter') <> '' " +
-  "RETURNING record_json";
-
-export const NEXUS_RENEW_SQL =
-  // Extends a live lease, but only for the worker that still owns the fence.
-  "UPDATE habitat_command_tasks SET record_json = json_set(record_json, '$.leaseUntil', ?, '$.updatedAt', ?), " +
-  "updated_at = ? WHERE id = ? AND status = 'working' " +
-  "AND json_extract(record_json, '$.fence') IS ? RETURNING id";
-
-export const NEXUS_REQUEUE_SQL =
-  // Atomic recovery: only one recoverer can move a given fence back to queued.
-  "UPDATE habitat_command_tasks SET status = 'queued', " +
-  "record_json = json_set(record_json, '$.status', 'queued', '$.attempts', ?, '$.notBefore', ?, '$.leaseUntil', NULL, " +
-  "'$.claimedBy', NULL, '$.fence', NULL, '$.updatedAt', ?), " +
-  "updated_at = ? WHERE id = ? AND status = 'working' " +
-  "AND json_extract(record_json, '$.fence') IS ? RETURNING id";
-
-export const NEXUS_SEIZE_SQL =
-  // Atomic takeover before failing exhausted work, so two recoverers cannot fail it twice.
-  "UPDATE habitat_command_tasks SET record_json = json_set(record_json, '$.claimedBy', ?, '$.fence', ?, '$.updatedAt', ?), " +
-  "updated_at = ? WHERE id = ? AND status = 'working' " +
-  "AND json_extract(record_json, '$.fence') IS ? RETURNING id";
-
-export const NEXUS_EXPIRED_SQL =
-  // Two cases are expired: a lease that has run out, and a 'working' row that never got a lease
-  // (for example a task moved to working by another path). Without the second case such a row
-  // would stay 'working' forever. ISO-8601 strings compare correctly as text in SQLite/D1.
-  "SELECT id, record_json FROM habitat_command_tasks WHERE status = 'working' " +
-  "AND (json_extract(record_json, '$.leaseUntil') < ? " +
-  "OR (json_extract(record_json, '$.leaseUntil') IS NULL AND updated_at < ?)) LIMIT 10";
+export { NEXUS_CLAIM_SQL, NEXUS_EXPIRED_SQL, NEXUS_RENEW_SQL, NEXUS_REQUEUE_SQL, NEXUS_SEIZE_SQL } from "./nexus-runtime-sql.mjs";
+import { NEXUS_CLAIM_SQL, NEXUS_EXPIRED_SQL, NEXUS_RENEW_SQL, NEXUS_REQUEUE_SQL, NEXUS_SEIZE_SQL } from "./nexus-runtime-sql.mjs";
 
 /** Real D1 HTTP query for claims, lease recovery and heartbeats. Same database as the repo. */
 export function createD1Query({ accountId, databaseId, apiToken, fetchImpl = fetch } = {}) {
@@ -532,6 +486,8 @@ export function createNexusWorker({
     return task;
   }
 
+  const guardClaim = controls ? createClaimGuard({ controls, query, now, counters, log }) : null;
+
   function adapterFor(task) {
     const name = String(task?.adapter || task?.tool || "").trim();
     return { name, run: name ? adapters[name] || null : null };
@@ -852,6 +808,10 @@ export function createNexusWorker({
       }
       const task = await claim();
       if (task) {
+        // Nothing has executed yet: a pause, stop or unreadable plane between the gate and this
+        // claim returns it to the queue unexecuted.
+        const held = guardClaim ? await guardClaim.after(task) : null;
+        if (held) { lastTick = { at, ...held, ...delta() }; return lastTick; }
         await heartbeat("executing", task.id);
         await execute(task);
       }

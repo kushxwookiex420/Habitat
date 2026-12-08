@@ -221,29 +221,52 @@ jobs:
         if: env.SKIP_TICK != '1'
         env:
           HABITAT_BASE_URL: ${{ vars.HABITAT_BASE_URL }}
-          AX_SCHEDULER_TOKEN: ${{ secrets.AX_SCHEDULER_TOKEN }}
           HABITAT_AX_COMMAND_TOKEN: ${{ secrets.HABITAT_AX_COMMAND_TOKEN }}
         run: |
           set -euo pipefail
           base="${HABITAT_BASE_URL%/}"
-          if [ -n "${AX_SCHEDULER_TOKEN:-}" ]; then
-            auth=(-H "X-Scheduler-Token: ${AX_SCHEDULER_TOKEN}")
-          else
-            auth=(-H "Authorization: Bearer ${HABITAT_AX_COMMAND_TOKEN}")
+          mkdir -p .scratch/mission-072
+          tick_file=".scratch/mission-072/tick.json"
+          # This workflow is the ONE owner-authorized manual tick. It must use the Ax command
+          # credential, which is the only credential that carries the one-shot authorization. The
+          # recurring X-Scheduler-Token is refused while recurrence is disarmed (that is the point) and
+          # sending both is refused as ambiguous, so it is never used here.
+          if [ -z "${HABITAT_AX_COMMAND_TOKEN:-}" ]; then
+            echo "::error::HABITAT_AX_COMMAND_TOKEN is required for the one-shot manual tick; AX_SCHEDULER_TOKEN is the recurring credential and cannot authorize it"
+            exit 1
           fi
-          response="$(curl -sS --max-time 120 -X POST "${base}/ax/command/scheduler/tick" \
+          auth=(-H "Authorization: Bearer ${HABITAT_AX_COMMAND_TOKEN}")
+          code="$(curl -sS --max-time 120 -o "${tick_file}" -w '%{http_code}' -X POST "${base}/ax/command/scheduler/tick" \
             "${auth[@]}" \
             -H "Content-Type: application/json" \
             --data '{"trigger":"github-actions-manual"}')"
-          printf '%s\n' "${response}" | jq .
-          printf '%s\n' "${response}" | jq -e '.ok == true' > /dev/null
+          if [ "${code}" != "200" ]; then
+            echo "::error::scheduler tick returned HTTP ${code}; do not retry automatically"
+            jq . "${tick_file}" || cat "${tick_file}"
+            exit 1
+          fi
+          jq . "${tick_file}"
+          # Require explicit proof that the same bounded tick completed its observe-mode
+          # supervision pass. The compatibility adapter exposes this as bounded.supervision.
+          jq -e '.ok == true and .ran == true and .tickId != null and .bounded.oneShot == true and .bounded.executionClass == "manual" and .bounded.supervision.ok == true and .bounded.supervision.cycleId != null and .bounded.supervision.autonomyLevel == 0' "${tick_file}" > /dev/null || {
+            echo "::error::tick or same-tick supervisor evidence missing/failed; do not retry"
+            exit 1
+          }
           {
-            echo "## Staging scheduler tick: PASS"
+            echo "## Staging scheduler tick and same-tick supervision: PASS"
             echo ""
-            echo '```json'
-            printf '%s\n' "${response}" | jq .
+            echo ' ```json'
+            jq . "${tick_file}"
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload tick evidence
+        if: always() && env.SKIP_TICK != '1'
+        uses: actions/upload-artifact@v4
+        with:
+          name: staging-scheduler-tick-evidence
+          path: .scratch/mission-072/tick.json
+          if-no-files-found: warn
 
       - name: Confirm the tick advanced the staging D1 scheduler row
         if: env.SKIP_TICK != '1'

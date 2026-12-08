@@ -42,6 +42,17 @@ function sim({ tables, indexes, applyBatches = Infinity } = {}) {
     }
     const sql = JSON.parse(options.body).sql;
     calls.push({ url, method: "POST", sql });
+    // Migration 0033's read-only probes, answered separately from the schema listing.
+    if (/^\s*SELECT\s+sql\s+FROM\s+sqlite_master/i.test(sql)) {
+      const present = objects.has("table:habitat_ax_tick_run_authorization");
+      const rows = present
+        ? [{ sql: "CREATE TABLE habitat_ax_tick_run_authorization (run_id TEXT PRIMARY KEY, execution_class TEXT NOT NULL CHECK (execution_class IN ('manual', 'recurring')))" }]
+        : [];
+      return { ok: true, status: 200, json: async () => ({ success: true, result: [{ results: rows }] }) };
+    }
+    if (/COUNT\(\*\) AS runs/i.test(sql)) return { ok: true, status: 200, json: async () => ({ success: true, result: [{ results: [{ runs: 0 }] }] }) };
+    if (/COUNT\(\*\) AS authorized/i.test(sql)) return { ok: true, status: 200, json: async () => ({ success: true, result: [{ results: [{ authorized: 0 }] }] }) };
+    if (/COUNT\(\*\) AS orphans/i.test(sql)) return { ok: true, status: 200, json: async () => ({ success: true, result: [{ results: [{ orphans: 0 }] }] }) };
     if (/^SELECT\s/i.test(sql)) {
       const rows = [...objects].map((entry) => { const [type, name] = entry.split(":"); return { type, name }; });
       return { ok: true, status: 200, json: async () => ({ success: true, result: [{ results: rows }] }) };

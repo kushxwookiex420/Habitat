@@ -97,6 +97,19 @@ test("a complete mission is planned, delegated, independently verified and compl
   db.close();
 });
 
+test("mission priority is persisted and orders the durable queue", async () => {
+  const { engine, missionStore, db } = await setup();
+  const low = await engine.intake(spec({ objective: "Low priority repository review", priority: 5 }));
+  const high = await engine.intake(spec({ objective: "High priority repository review", priority: 90 }));
+  const normal = await engine.intake(spec({ objective: "Normal priority repository review" }));
+  assert.equal(low.ok && high.ok && normal.ok, true);
+  const listed = await missionStore.list({ limit: 10 });
+  assert.deepEqual(listed.map(mission => mission.id), [high.missionId, low.missionId, normal.missionId]);
+  assert.equal(listed[0].priority, 90);
+  assert.equal(listed[2].priority, 0);
+  db.close();
+});
+
 test("a failing task leaves the mission failed while completed work remains recorded", async () => {
   const { engine, missionStore, workforce, db } = await setup();
   const intake = await engine.intake(spec({

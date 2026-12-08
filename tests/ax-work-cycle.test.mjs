@@ -520,3 +520,228 @@ test("director and verification are assigned by role only, never auto-routed", (
   assert.notEqual(selectAgent("Plan the mission and coordinate the agents").agent, "director");
   assert.equal(selectAgent("Audit token permissions for a security issue").agent, "security");
 });
+
+// ------------------------------------------------- durable execution-control containment
+// `POST /ax/command/objectives/:id/work` starts agent execution directly. It is neither a scheduler
+// tick nor a NEXUS command-task claim, so these tests are the proof that an owner pause or stop also
+// contains this entry path.
+
+/** Stand-in for `ax-execution-controls`: the durable row's state is the only thing that matters. */
+function controlPlane(state = "running") {
+  const ref = { state };
+  return { ref, snapshot: async () => ({ ok: true, state: ref.state }) };
+}
+
+function cycleWith(objectiveHarness, controls) {
+  return createWorkCycle({ objectives: objectiveHarness.objectives, agents: objectiveHarness.agents, controls, log: quiet });
+}
+
+test("9: a durable pause refuses the work-cycle route before any lease or agent call", async () => {
+  const h = await harness();
+  try {
+    const objective = await makeObjective(h, { text: "Research the README.md evidence", criteria: RESEARCH_CRITERIA });
+    const before = (await h.objectives.get(objective.id)).status;
+    const report = await cycleWith(h, controlPlane("paused")).run({ objectiveId: objective.id, by: "test" });
+    assert.equal(report.ok, false);
+    assert.equal(report.code, "paused");
+    assert.equal(report.lease, null, "a refused cycle claims no lease, so none can be stranded");
+    assert.equal(h.calls.research + h.calls.engineering, 0, "no agent was invoked");
+    assert.equal((await h.objectives.get(objective.id)).status, before, "the objective was not advanced");
+  } finally {
+    await h.cleanup();
+  }
+});
+
+test("10: an emergency stop refuses the work-cycle route and names the control", async () => {
+  const h = await harness();
+  try {
+    const objective = await makeObjective(h, { text: "Research the README.md evidence", criteria: RESEARCH_CRITERIA });
+    const report = await cycleWith(h, controlPlane("stopped")).run({ objectiveId: objective.id, by: "test" });
+    assert.equal(report.ok, false);
+    assert.equal(report.code, "stopped");
+    assert.equal(report.state, "stopped");
+    assert.equal(report.lease, null);
+    assert.equal(h.calls.research, 0);
+  } finally {
+    await h.cleanup();
+  }
+});
+
+test("11: an unreadable control plane refuses instead of assuming execution is allowed", async () => {
+  const h = await harness();
+  try {
+    const objective = await makeObjective(h, { text: "Research the README.md evidence", criteria: RESEARCH_CRITERIA });
+    const controls = { snapshot: async () => { throw new Error("D1 unavailable"); } };
+    const report = await cycleWith(h, controls).run({ objectiveId: objective.id, by: "test" });
+    assert.equal(report.ok, false);
+    assert.equal(report.code, "control_unavailable");
+    assert.equal(h.calls.research, 0, "no work starts when the gate cannot be read");
+  } finally {
+    await h.cleanup();
+  }
+});
+
+test("12: the HTTP work route is refused while paused and permitted once running", async () => {
+  const h = await harness();
+  try {
+    const objective = await makeObjective(h, {
+      text: "Research the README.md evidence and inspect module.mjs",
+      criteria: RESEARCH_CRITERIA
+    });
+    const controls = controlPlane("paused");
+    const app = makeApp();
+    registerUniversalCommandRoutes(app, {
+      env: {
+        HABITAT_AX_COMMAND_TOKEN: COMMAND_TOKEN,
+        HABITAT_AX_BRIDGE_TOKEN: BRIDGE_TOKEN,
+        AX_NEXUS_TOKEN: NEXUS_TOKEN
+      },
+      repository: null,
+      registry: { summary: () => ({ tools: [] }) },
+      objectiveProvider: () => h.objectives,
+      workProvider: () => cycleWith(h, controls),
+      messageProvider: () => h.channel
+    });
+    const request = {
+      params: { id: objective.id },
+      headers: { authorization: "Bearer " + COMMAND_TOKEN },
+      body: {}
+    };
+    const paused = await invoke(app, "POST /ax/command/objectives/:id/work", request);
+    assert.equal(paused.statusCode, 409, JSON.stringify(paused.body));
+    assert.equal(paused.body.code, "paused");
+    assert.equal(h.calls.research, 0, "the paused route started no agent");
+
+    controls.ref.state = "running";
+    const resumed = await invoke(app, "POST /ax/command/objectives/:id/work", request);
+    assert.equal(resumed.statusCode, 200, JSON.stringify(resumed.body));
+    assert.equal(resumed.body.ok, true);
+  } finally {
+    await h.cleanup();
+  }
+});
+
+test("14: a pause after admission refuses before the Director and leaves a truthful non-executing state", async () => {
+  const h = await harness();
+  try {
+    const objective = await makeObjective(h, { text: "Research the README.md evidence", criteria: RESEARCH_CRITERIA });
+    // Admission (call 1) allows the lease; the planning boundary (call 2) sees the pause.
+    let calls = 0;
+    const gated = { snapshot: async () => ({ ok: true, state: ++calls === 1 ? "running" : "paused" }) };
+    const report = await cycleWith(h, gated).run({ objectiveId: objective.id, by: "test" });
+    assert.equal(report.code, "execution_paused");
+    assert.equal(report.steps.length, 0, "no producing step was admitted");
+    assert.equal(h.calls.research + h.calls.engineering, 0, "no agent transport was invoked");
+    const stored = await h.objectives.get(objective.id);
+    assert.notEqual(stored.status, "executing", "a refused run must not leave a misleading running state");
+    assert.equal(stored.status, "understood");
+  } finally {
+    await h.cleanup();
+  }
+});
+
+test("15: a pause between two producing steps keeps completed evidence and starts no later step", async () => {
+  const h = await harness();
+  try {
+    const objective = await makeObjective(h, {
+      text: "Research the README.md evidence and inspect module.mjs with an allowlisted syntax check",
+      criteria: RESEARCH_CRITERIA
+    });
+    // Admission + planning + first step allow; the check before the second producing step pauses.
+    let calls = 0;
+    const gated = { snapshot: async () => ({ ok: true, state: ++calls <= 3 ? "running" : "paused" }) };
+    const report = await cycleWith(h, gated).run({ objectiveId: objective.id, by: "test" });
+    assert.equal(report.code, "execution_paused");
+    assert.equal(h.calls.research, 1, "the admitted step ran once");
+    assert.equal(h.calls.engineering, 0, "the later step never began");
+    const completed = report.steps.filter(step => step.ok === true);
+    assert.ok(completed.length >= 1, JSON.stringify(report.steps));
+    const stored = await h.objectives.get(objective.id);
+    assert.equal(stored.status, "interrupted", "paused work is interrupted, not failed or cancelled");
+    assert.ok((stored.evidence || []).length >= 1, "completed evidence survives the pause");
+  } finally {
+    await h.cleanup();
+  }
+});
+
+test("16: a stop during a step finishes that step truthfully and admits no successor", async () => {
+  const h = await harness();
+  try {
+    const objective = await makeObjective(h, {
+      text: "Research the README.md evidence and inspect module.mjs with an allowlisted syntax check",
+      criteria: RESEARCH_CRITERIA
+    });
+    const controls = controlPlane("running");
+    h.hooks.onResearch = async () => { controls.ref.state = "stopped"; };
+    const report = await cycleWith(h, controls).run({ objectiveId: objective.id, by: "test" });
+    assert.equal(report.code, "execution_stopped");
+    assert.equal(h.calls.engineering, 0, "no successor step began after the stop");
+    assert.equal(report.steps[0]?.ok, true, "the step already running finished on its own terms");
+    const stored = await h.objectives.get(objective.id);
+    assert.equal(stored.status, "interrupted");
+    assert.notEqual(report.code, "work_stopped");
+  } finally {
+    await h.cleanup();
+  }
+});
+
+test("17: an unreadable control plane before a step fails closed instead of invoking the agent", async () => {
+  const h = await harness();
+  try {
+    const objective = await makeObjective(h, { text: "Research the README.md evidence", criteria: RESEARCH_CRITERIA });
+    let calls = 0;
+    const gated = {
+      snapshot: async () => {
+        calls += 1;
+        if (calls <= 2) return { ok: true, state: "running" };
+        throw new Error("control row unavailable");
+      }
+    };
+    const report = await cycleWith(h, gated).run({ objectiveId: objective.id, by: "test" });
+    assert.equal(report.code, "control_unavailable");
+    assert.equal(h.calls.research, 0, "no agent was invoked without a readable gate");
+    assert.equal((await h.objectives.get(objective.id)).status, "interrupted");
+  } finally {
+    await h.cleanup();
+  }
+});
+
+test("18: two cycles on one objective run each producing step exactly once", async () => {
+  const h = await harness();
+  try {
+    const objective = await makeObjective(h, { text: "Research the README.md evidence", criteria: RESEARCH_CRITERIA });
+    const [first, second] = await Promise.all([
+      cycleWith(h, controlPlane("running")).run({ objectiveId: objective.id, by: "worker-a" }),
+      cycleWith(h, controlPlane("running")).run({ objectiveId: objective.id, by: "worker-b" })
+    ]);
+    const busy = [first, second].filter(report => report.code === "work_cycle_busy");
+    assert.equal(busy.length, 1, JSON.stringify([first.code, second.code]));
+    assert.equal(h.calls.research, 1, "the objective lease prevents duplicate agent work");
+  } finally {
+    await h.cleanup();
+  }
+});
+
+test("13: pausing during the only running step does not cancel or fail that work", async () => {
+  const h = await harness();
+  try {
+    const objective = await makeObjective(h, {
+      text: "Research the README.md evidence",
+      criteria: RESEARCH_CRITERIA
+    });
+    const controls = controlPlane("running");
+    // The owner pauses while the first agent is already working. The gate is checked at start only:
+    // a pause must not be rewritten into a cancellation of work that is already executing.
+    h.hooks.onResearch = async () => { controls.ref.state = "paused"; };
+    const report = await cycleWith(h, controls).run({ objectiveId: objective.id, by: "test" });
+    assert.equal(report.steps[0]?.ok, true, "the step already executing finishes on its own terms");
+    assert.equal(report.code, "execution_paused");
+    assert.notEqual(report.code, "work_stopped", "a pause is not an operator cancellation");
+    assert.notEqual(report.status, "cancelled");
+    const stored = await h.objectives.get(objective.id);
+    assert.equal(stored.status, "interrupted", "paused work is resumable, not closed");
+    assert.ok((stored.evidence || []).length >= 1, "the completed step's evidence is kept");
+  } finally {
+    await h.cleanup();
+  }
+});

@@ -98,9 +98,25 @@ await scheduler.status()
 // { ok, enabled, state, intervalMs, lastRun, lastRunAgeMs, missedTicks, stale,
 //   consecutiveFailures, failureThreshold, nextExpectedAt, limits }
 await scheduler.configure({ enabled, intervalMs, maxTasksPerTick, maxTickDurationMs, failureThreshold }, { by })
-await scheduler.tick()   // { ok, ran, code: "disabled"|"paused"|"stopped"|"overlap"|"duration_exceeded"|"failure_threshold", runId, result }
+await scheduler.tick({ executionClass, oneShot })
+// { ok, ran, code: "disabled"|"paused"|"stopped"|"overlap"|"duration_exceeded"|"failure_threshold"|
+//   "scheduler_authorization_required", runId, executionClass, result }
 await scheduler.emergencyStop({ by, reason })
 ```
+
+Authorization is explicit and credential-scoped (`POST /ax/command/scheduler/tick`):
+
+| Credential | `executionClass` | Recurrence disabled | Recurrence enabled |
+| --- | --- | --- | --- |
+| Ax command / bridge token | `manual`, `oneShot: true` | one bounded tick runs | one bounded tick runs |
+| `X-Scheduler-Token` | `recurring`, `oneShot: false` | refused `disabled` | normal recurring tick |
+| both presented | — | refused `scheduler_auth_ambiguous` | refused |
+
+A manual one-shot never persists `enabled`. Operational stop is `controls.state` (`paused`/`stopped`),
+which is checked before the disabled gate and therefore blocks both classes. Every executed tick
+records `execution_class` and `trigger` in `habitat_ax_tick_run_authorization` (migration 0033); when
+that ledger is unavailable the tick is refused (`tick_run_authorization_schema_missing`) rather than
+run unclassified. There is no fallback to the raw legacy scheduler for execution.
 
 Defaults: `enabled:false`, `intervalMs:300000`, bounded minimum 60000. The scheduler never starts a
 timer and never schedules itself; `tick()` is the only entry point. Overlap is prevented by a durable

@@ -1,6 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { readFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -115,8 +116,16 @@ async function invoke(app, key, req = {}) {
 const axAuth = { authorization: "Bearer " + COMMAND_TOKEN };
 const nexusAuth = { "x-nexus-token": NEXUS_TOKEN };
 
+// The composition root refuses to execute a tick whose authorization cannot be recorded, so the
+// simulated D1 database must carry the durable ledger that production gets from migrations 0028 and
+// 0033. Without it the tick is refused with `tick_ledger_unavailable` instead of falling back to the
+// unclassifiable legacy scheduler.
+const TICK_LEDGER_SQL = ["0028_ax_tick_runs.sql", "0033_ax_tick_run_authorization.sql"]
+  .map(name => readFileSync(new URL("../migrations/" + name, import.meta.url), "utf8"));
+
 async function mountBridge({ db, plan, envOverrides = {} } = {}) {
   const env = envFor(envOverrides);
+  for (const sql of TICK_LEDGER_SQL) db.exec(sql);
   const fetchImpl = d1Fetch({ db, plan });
   const app = makeApp();
   const bridge = registerDeviceCommandBridge(app, {

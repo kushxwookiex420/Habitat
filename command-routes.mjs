@@ -32,7 +32,12 @@ const STATUS_BY_CODE = Object.freeze({
   idempotency_conflict: 409,
   budget_exhausted: 409,
   objective_terminal: 409,
-  key_reused: 409
+  key_reused: 409,
+  // Execution-control refusals: the work did not start because the owner paused or stopped it, and an
+  // unreadable control plane is unavailable rather than a bad request.
+  paused: 409,
+  stopped: 409,
+  control_unavailable: 503
 });
 
 function bearer(req) {
@@ -99,6 +104,7 @@ function reply(res, outcome) {
 }
 
 import { registerControlRoutes } from "./ax-control-routes.mjs";
+import { executionRefusal } from "./ax-execution-controls.mjs";
 
 export function registerUniversalCommandRoutes(app, {
   env = process.env,
@@ -116,6 +122,9 @@ export function registerUniversalCommandRoutes(app, {
   // Optional Habitat-native Ax. Absent or disabled, the run routes answer 503 instead of pretending
   // an agent exists.
   orchestratorProvider = null,
+  // Optional durable execution-control plane, so an owner pause is refused before this route reserves
+  // budget rather than after the orchestrator has already said no.
+  executionControlsProvider = null,
   // Optional durable Ax memory repository. Absent, memory routes answer 503 and the planner simply
   // receives no memory context.
   memoryProvider = null,
@@ -473,6 +482,7 @@ export function registerUniversalCommandRoutes(app, {
     missionId: mission.id,
     project: mission.project,
     objective: mission.objective,
+    priority: Number.isInteger(mission.priority) ? mission.priority : 0,
     status: mission.status,
     acceptanceCriteria: mission.acceptanceCriteria,
     approvals: (mission.approvals || []).map((item) => ({ id: item.id, kind: item.kind, status: item.status, reason: item.reason })),
@@ -609,6 +619,11 @@ export function registerUniversalCommandRoutes(app, {
     catch { return null; }
   }
 
+  function resolveControls() {
+    try { return typeof executionControlsProvider === "function" ? executionControlsProvider() : null; }
+    catch { return null; }
+  }
+
   /** Shared closed-door answer: no agent, no route, and a reason the caller can act on. */
   function orchestratorUnavailable(res) {
     const orchestrator = resolveOrchestrator();
@@ -645,6 +660,14 @@ export function registerUniversalCommandRoutes(app, {
     // A run that could not be made durable is a server failure, not a created run.
     if (outcome.code === "store_unavailable") {
       return res.status(503).json({ ok: false, code: "store_unavailable", error: outcome.error });
+    }
+    // A refused run is not a created run: the control plane said no before the record existed.
+    if (["paused", "stopped", "control_unavailable"].includes(outcome.code)) {
+      return res.status(outcome.code === "control_unavailable" ? 503 : 409).json({
+        ok: false,
+        code: outcome.code,
+        error: outcome.error
+      });
     }
     // Input mistakes are 400; anything else is 201 because a run record exists. The run's own
     // status and `verified` flag carry whether the work succeeded.
@@ -1557,6 +1580,11 @@ export function registerUniversalCommandRoutes(app, {
     // concurrent dispatch reserves once and can never spend the same budget twice. The reservation
     // is the smaller of what remains and the run's own maximum, so several child runs cannot jointly
     // exceed the objective's limit.
+    // Containment before the reservation: a paused or stopped deployment must not leave a reserved
+    // execution behind just to have the orchestrator refuse the run a moment later.
+    const refusal = await executionRefusal(resolveControls());
+    if (refusal) return objectiveReply(res, refusal);
+
     const runKey = "objective:" + objective.id;
     const accountingBefore = service.accountingOf(objective);
     const requestedEstimate = Number(req.body?.estimateUsd);
@@ -1818,13 +1846,34 @@ export function registerUniversalCommandRoutes(app, {
   }));
 
   // ------------------------------------------------------- security audit and scheduler contract
+  /**
+   * The ONLY place a tick's authorization class is decided. It is derived from which credential
+   * authenticated the request and nothing else: not the trigger string, not the route, not the body.
+   *
+   *   Ax credential (bridge or command) -> "manual": exactly one bounded tick, no recurrence arming.
+   *   X-Scheduler-Token                -> "recurring": the durable enabled gate still applies.
+   *
+   * Presenting both credentials is ambiguous and refused, so a caller can never fall back from the
+   * recurring path to the manual one by adding an Ax header to a cron request.
+   */
   function requireScheduler(req, res, next) {
-    const manual = Boolean(anyAxToken) && axRole(req) !== null;
+    const role = axRole(req);
+    const manual = Boolean(anyAxToken) && role !== null;
     const external = Boolean(schedulerToken) && safeEqual(String(req.headers?.["x-scheduler-token"] || ""), schedulerToken);
+    // A valid scheduler token plus ANY presented bearer is ambiguous, whether or not that bearer is a
+    // valid Ax credential: otherwise an invalid bearer beside the cron token would quietly resolve to
+    // the recurring class instead of being refused.
+    const presentedBearer = Boolean(String(req.headers?.authorization || "").trim());
+    if (external && presentedBearer) {
+      recordSecurity({ category: "auth.failure", severity: "medium", outcome: "denied", actor: "scheduler", summary: "Scheduler tick rejected: manual and recurring credentials were both presented" });
+      return res.status(401).json({ ok: false, code: "scheduler_auth_ambiguous", error: "Present exactly one credential: an Ax credential for one manual tick, or the scheduler token for recurring ticks." });
+    }
     if (!manual && !external) {
       recordSecurity({ category: "auth.failure", severity: "medium", outcome: "denied", actor: "scheduler", summary: "Scheduler tick rejected: no valid scheduler or Ax credential" });
       return res.status(401).json({ ok: false, code: "scheduler_auth_required", error: "A scheduler token or Ax credential is required for a tick." });
     }
+    req.schedulerAuthorization = manual ? "manual" : "recurring";
+    req.schedulerCredential = manual ? "ax_" + role : "scheduler_token";
     next();
   }
 
@@ -1869,8 +1918,13 @@ export function registerUniversalCommandRoutes(app, {
   route.post("/ax/command/scheduler/tick", requireScheduler, serviceGuard(async (req, res) => {
     const scheduler = resolveService(schedulerProvider);
     if (!scheduler) return capabilityUnavailable(res, "scheduler_not_configured", "The scheduler contract is not mounted on this service.");
-    const outcome = await scheduler.tick({ trigger: req.body?.trigger || (req.headers?.["x-scheduler-token"] ? "external" : "manual") });
-    res.status(outcome.ok === true ? 200 : outcome.code === "tick_overlap" ? 409 : 500).json(outcome);
+    // `trigger` is a bounded label for the ledger. It is never an authorization source, and a body
+    // field such as `authorization`, `oneShot` or `executionClass` is ignored entirely.
+    const authorization = req.schedulerAuthorization;
+    const trigger = String(req.body?.trigger || "").slice(0, 80) || (authorization === "manual" ? "manual" : "external");
+    const outcome = await scheduler.tick({ trigger, authorization });
+    const conflict = outcome.code === "overlap" || outcome.code === "tick_overlap" || outcome.code === "tick_run_conflict";
+    res.status(outcome.ok === true ? 200 : conflict ? 409 : 500).json(outcome);
   }));
 
   // ------------------------------------------------------------ autonomous supervisor (mission 040)

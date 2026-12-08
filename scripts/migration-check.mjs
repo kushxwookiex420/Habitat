@@ -88,7 +88,9 @@ export async function runMigrationChecks() {
       "habitat_ax_artifact_objects",
       "habitat_ax_artifact_chunks",
       "habitat_ax_artifact_manifests",
-      "habitat_ax_artifact_verifications"
+      "habitat_ax_artifact_verifications",
+      "habitat_ax_tick_runs",
+      "habitat_ax_tick_run_authorization"
     ]) {
       check("fresh table " + name, freshTables.includes(name));
     }
@@ -135,7 +137,8 @@ export async function runMigrationChecks() {
       "habitat_ax_provider_executions_task",
       "habitat_ax_artifact_objects_created",
       "habitat_ax_artifact_manifests_created",
-      "habitat_ax_artifact_verifications_state"
+      "habitat_ax_artifact_verifications_state",
+      "habitat_ax_tick_run_authorization_class"
     ]) {
       check("fresh index " + name, freshIndexes.includes(name));
     }
@@ -176,7 +179,28 @@ export async function runMigrationChecks() {
       .run("probe/artifact", Buffer.from("probe").toString("base64"));
     fresh.prepare("INSERT INTO habitat_ax_artifact_verifications (task_id, artifact_id, state, verifier_id, checks_json, created_at, updated_at) VALUES (?, ?, 'verified', ?, '[]', ?, ?)")
       .run("probe-task", "a".repeat(64), "verifier:probe", new Date().toISOString(), new Date().toISOString());
+    // 0033: a tick run and its authorization class must both survive a repeated application, and a
+    // pre-0033 row (no authorization row) must still be readable.
+    fresh.prepare("INSERT INTO habitat_ax_tick_runs (run_id, lane, owner, started_at, outcome, created_at) VALUES (?, 'nexus_tick', 'probe', ?, 'ok', ?)")
+      .run("tick_probe_manual", new Date().toISOString(), new Date().toISOString());
+    fresh.prepare("INSERT INTO habitat_ax_tick_runs (run_id, lane, owner, started_at, outcome, created_at) VALUES (?, 'nexus_tick', 'probe', ?, 'ok', ?)")
+      .run("tick_probe_legacy", new Date().toISOString(), new Date().toISOString());
+    fresh.prepare("INSERT INTO habitat_ax_tick_run_authorization (run_id, execution_class, trigger, started_at, created_at) VALUES (?, 'manual', 'probe', ?, ?)")
+      .run("tick_probe_manual", new Date().toISOString(), new Date().toISOString());
     await applyAll(fresh, files);
+    check("re-running migrations preserves the tick authorization ledger",
+      fresh.prepare("SELECT execution_class FROM habitat_ax_tick_run_authorization WHERE run_id = 'tick_probe_manual'").get()?.execution_class === "manual" &&
+      fresh.prepare("SELECT COUNT(*) AS n FROM habitat_ax_tick_runs").get().n === 2);
+    check("0033 accepts only the two authorized execution classes",
+      (() => {
+        try {
+          fresh.prepare("INSERT INTO habitat_ax_tick_run_authorization (run_id, execution_class, trigger, started_at, created_at) VALUES ('tick_bad', 'owner', null, ?, ?)")
+            .run(new Date().toISOString(), new Date().toISOString());
+          return false;
+        } catch {
+          return true;
+        }
+      })());
     check("re-running migrations preserves artifact objects and verdicts",
       fresh.prepare("SELECT COUNT(*) AS n FROM habitat_ax_artifact_objects").get().n === 1 &&
       fresh.prepare("SELECT COUNT(*) AS n FROM habitat_ax_artifact_manifests").get().n === 1 &&

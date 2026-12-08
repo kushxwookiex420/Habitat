@@ -24,7 +24,7 @@ function healthySignals(overrides = {}) {
     nexus: { runtimeEnabled: true, workerMounted: true, liveWorkers: 1, lastHeartbeatAt: at(NOW - 1000) },
     queue: { total: 0, queued: 0, stalled: 0 },
     heartbeat: { configured: true, ageMs: 1000 },
-    leases: { checked: true, expired: 0 },
+    leases: { checked: true, expired: 0, uncertain: 0, executionQueryAvailable: true, inventoryComplete: true, executionInventoryComplete: true },
     missions: { enabled: true, active: 0, failed: 0 },
     scheduler: { enabled: true, fresh: true, lastRunAt: at(NOW - 1000) },
     android: { paired: 1, recentlySeen: true },
@@ -211,6 +211,30 @@ test("the same outage alerts once and is then suppressed", async () => {
   assert.equal(alerts.length, 1, "the second pass must suppress the duplicate");
   const suppressed = await store.listEvents({ kind: "notification.suppressed" });
   assert.equal(suppressed.length, 1);
+});
+
+test("a failed owner notification is retried instead of suppressing the alert", async () => {
+  const alerts = [];
+  let attempts = 0;
+  const signals = healthySignals({ schema: { checked: true, missing: ["habitat_ax_tick_runs"] } });
+  const { service, store } = harness({
+    signals,
+    notify: async alert => {
+      alerts.push(alert);
+      attempts += 1;
+      return attempts === 1
+        ? { ok: false, code: "notification_store_unavailable" }
+        : { ok: true, notification: { id: "ntf_retry" } };
+    }
+  });
+  await service.cycle({ trigger: "test" });
+  assert.equal(alerts.length, 1);
+  await service.cycle({ trigger: "test" });
+  assert.equal(alerts.length, 2, "an undelivered alert is attempted again on the next cycle");
+  const failed = await store.listEvents({ kind: "notification.delivery_failed" });
+  assert.equal(failed.length, 1);
+  const cycles = await store.latestCycles({ limit: 5 });
+  assert.ok(cycles.length >= 2);
 });
 
 test("an unfinished previous cycle is reaped as interrupted", async () => {
