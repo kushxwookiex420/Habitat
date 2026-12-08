@@ -175,7 +175,9 @@ export function createDurableWorkforce({ repository, adapters = [], now = () => 
     if (durable?.state === "active") {
       return { ok: false, code: "assignment_release_not_durable", assignmentId: id };
     }
-    return { ok: true, durableVerified: true, assignmentId: id, state: durable?.state || "missing" };
+    let auditPersisted = true;
+    try { await flushAudit(); } catch { auditPersisted = false; }
+    return { ok: true, durableVerified: true, auditPersisted, assignmentId: id, state: durable?.state || "missing" };
   }
 
   async function retry(input) {
