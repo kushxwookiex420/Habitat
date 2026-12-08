@@ -443,38 +443,33 @@ export function createMissionEngine({
   }
 
   /**
-   * Release exactly the assignment the failed task owns. Capacity is a durable workforce fact, so a
-   * release failure is persisted on the task as a reconciliation state and emitted; it is never a
-   * silent warning. `assignment_not_active`/`unknown_assignment` are success: there is no live slot.
+   * Release exactly the assignment the failed task owns. A release is complete only after the
+   * durable repository confirms that exact row is no longer active.
    */
   async function releaseAssignment(mission, task, assignmentId, reason) {
     const id = clean(assignmentId, 80);
     if (!task || !id) return { ok: true, skipped: true, assignmentId: id || null };
-    const owned = typeof workforce.assignments === "function"
-      ? workforce.assignments().find(item => item.id === id)
-      : null;
-    if (owned && owned.taskId !== missionTaskKey(mission.id, task.id)) {
-      // A corrupted task pointer must never release another task's live slot.
-      task.assignmentReleasePending = { assignmentId: id, code: "assignment_ownership_mismatch", at: now() };
-      await emit(mission.id, "task.assignment_release_failed", { taskId: task.id, assignmentId: id, code: "assignment_ownership_mismatch" });
-      log.error?.("MISSION_ASSIGNMENT_OWNERSHIP_MISMATCH", JSON.stringify({ taskId: task.id, assignmentId: id, owner: owned.taskId }));
-      return { ok: false, code: "assignment_ownership_mismatch", assignmentId: id };
+    if (typeof workforce.reconcileRelease !== "function") {
+      const code = "durable_release_reconciliation_unsupported";
+      task.assignmentReleasePending = { assignmentId: id, code, at: now() };
+      await emit(mission.id, "task.assignment_release_failed", { taskId: task.id, assignmentId: id, code });
+      return { ok: false, code, assignmentId: id };
     }
-    if (typeof workforce.release !== "function") {
-      task.assignmentReleasePending = { assignmentId: id, code: "release_unsupported", at: now() };
-      return { ok: false, code: "release_unsupported", assignmentId: id };
-    }
-    let released = null;
+    let outcome;
     try {
-      released = await workforce.release({ assignmentId: id, state: "released", reason: clean(reason || "task_failed", 120) });
+      outcome = await workforce.reconcileRelease({
+        assignmentId: id,
+        taskId: missionTaskKey(mission.id, task.id),
+        reason: clean(reason || "task_failed", 120)
+      });
     } catch (error) {
-      released = { ok: false, code: "release_exception", error: String(error?.message || error).slice(0, 120) };
+      outcome = { ok: false, code: "durable_release_reconciliation_failed", error: String(error?.message || error).slice(0, 120) };
     }
-    if (released?.ok || ["assignment_not_active", "unknown_assignment"].includes(released?.code)) {
+    if (outcome?.ok === true && outcome?.durableVerified === true) {
       delete task.assignmentReleasePending;
-      return { ok: true, code: released?.code || null, assignmentId: id };
+      return { ok: true, code: null, assignmentId: id, durableState: outcome.state };
     }
-    const code = clean(released?.code || "assignment_release_failed", 80);
+    const code = clean(outcome?.code || "assignment_release_failed", 80);
     task.assignmentReleasePending = { assignmentId: id, code, at: now() };
     task.evidence = [...new Set([...(task.evidence || []), "release:pending:" + code + "@" + id])].slice(0, 50);
     await emit(mission.id, "task.assignment_release_failed", { taskId: task.id, assignmentId: id, code });
