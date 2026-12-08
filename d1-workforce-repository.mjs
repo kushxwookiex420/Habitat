@@ -123,6 +123,12 @@ export function createWorkforceRepository({ query, now = () => new Date().toISOS
       return (rows || []).map(row => parse(row.record_json, null)).filter(Boolean);
     },
 
+    /** Read one assignment by its exact durable identity; never infer ownership from memory. */
+    async getAssignment(id) {
+      const rows = await query("SELECT record_json FROM habitat_ax_worker_assignments WHERE id = ?", [id]);
+      return parse(rows?.[0]?.record_json, null);
+    },
+
     async saveResult(result) {
       const approvalState = APPROVAL_STATES.includes(result.approvalState)
         ? result.approvalState
