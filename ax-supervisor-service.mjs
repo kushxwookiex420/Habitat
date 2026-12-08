@@ -86,6 +86,16 @@ function num(value, fallback = null) {
   return Number.isFinite(numeric) ? numeric : fallback;
 }
 
+function detailOf(value) {
+  if (!value) return null;
+  if (typeof value === "object") return value;
+  try { return JSON.parse(String(value)); } catch { return null; }
+}
+
+function stableFingerprint(prefix, ...parts) {
+  return prefix + createHash("sha256").update(parts.map(part => String(part ?? "-")).join("|"), "utf8").digest("hex").slice(0, 32);
+}
+
 /**
  * Map the service's existing /system/status output onto the health evaluator's input. Reusing that
  * collector means the supervisor cannot disagree with the surface the owner already reads.
@@ -323,7 +333,9 @@ export function createSupervisorService({
     if (begun?.duplicate) return { ok: true, duplicate: true, skipped: true, code: "cycle_duplicate", cycleId };
 
     const emit = async input => {
-      const built = buildEvent({ cycleId, at: new Date().toISOString(), ...input });
+      // Use the service clock, not the wall clock: a caller/test that supplies `now` must produce
+      // ledger timestamps that agree with its own dedupe/cooldown window.
+      const built = buildEvent({ cycleId, at: new Date(now().getTime()).toISOString(), ...input });
       if (!built.ok) return null;
       const outcome = await writeEvent(built.event);
       if (outcome?.ok) { counters.eventsWritten += 1; written.push(built.event); }
@@ -564,6 +576,7 @@ export function createSupervisorService({
       // These decisions come from durable rows, not from optional status placeholders. The decision
       // is persisted before any recovery is attempted: a failed decision write is a refusal, never a
       // silent recovery with a missing audit trail.
+      const workerAlerts = [];
       if (operational && operational.ok !== false && !stoppedByCaller()) {
         const appendOperationalDecision = async (input) => {
           try {
@@ -574,6 +587,49 @@ export function createSupervisorService({
             return false;
           }
         };
+
+        // Worker observations never mutate a worker, its readiness or its lease. They become durable
+        // evidence and an owner escalation only; recovery remains conditional and lease-scoped.
+        for (const worker of operational.workers?.rows || []) {
+          const classification = worker.classification;
+          if (!classification || classification.state === "healthy" || !worker.workerId) continue;
+          counters.operationalBlocked += 1;
+          const severity = classification.state === "unavailable" || classification.state === "failed" ? "critical" : "warning";
+          const fingerprint = stableFingerprint("worker_", worker.workerId, classification.state, classification.reason);
+          const detail = {
+            workerId: worker.workerId,
+            state: worker.state,
+            accepting: worker.accepting === true,
+            heartbeatAt: worker.heartbeatAt || null,
+            heartbeatAgeMs: worker.heartbeatAgeMs,
+            classification: classification.state,
+            source: classification.source,
+            observedAt: classification.observedAt
+          };
+          await emit({
+            kind: "worker.unhealthy", subsystem: "nexus_worker", severity,
+            previousState: worker.state, newState: classification.state,
+            reason: classification.reason, actor: "supervisor", fingerprint, detail
+          });
+          const decisionId = "dec_worker_" + cycleId.slice(4, 28) + "_" + createHash("sha256").update(String(worker.workerId), "utf8").digest("hex").slice(0, 10);
+          const persisted = await appendOperationalDecision({
+            decisionId, taskId: "worker:" + String(worker.workerId),
+            decision: "recovery_required", safe: false, actionable: false, applied: false,
+            requiresOwner: true, reason: "worker_" + classification.reason,
+            checkpointId: null, attempts: null, verification: "not_attempted",
+            evidence: JSON.stringify(detail).slice(0, 800)
+          });
+          if (!persisted) {
+            await emit({ kind: "recovery.refused", subsystem: "nexus_worker", severity: "critical", reason: "decision_not_persisted", actor: "supervisor", detail: { workerId: worker.workerId } });
+          }
+          workerAlerts.push({
+            fingerprint, severity, subsystem: "nexus_worker",
+            title: "Worker " + worker.workerId + " is " + classification.state,
+            reason: classification.reason, requiresOwner: true,
+            workerId: worker.workerId, observedAt: classification.observedAt,
+            detail: { ...detail, verification: "not_attempted", recoveryAction: null }
+          });
+        }
 
         for (const mission of operational.missions?.rows || []) {
           const classification = mission.classification;
@@ -687,13 +743,39 @@ export function createSupervisorService({
           }
         }
 
+        for (const lease of operational.leases?.uncertainLeases || []) {
+          counters.operationalBlocked += 1;
+          const fingerprint = stableFingerprint("lease_uncertain_", lease.leaseId, lease.workerId, lease.taskId);
+          await emit({
+            kind: "task.recovery_required", subsystem: "leases", severity: "critical",
+            taskId: lease.taskId, missionId: lease.missionId, newState: "uncertain",
+            reason: "uncertain_lease_never_released", actor: "supervisor", fingerprint,
+            detail: {
+              leaseId: lease.leaseId, workerId: lease.workerId, expiresAt: lease.expiresAt,
+              source: operational.leases?.state?.source || null, observedAt: operational.observedAt
+            }
+          });
+          const decisionId = "dec_lease_u_" + cycleId.slice(4, 24) + "_" + createHash("sha256").update(String(lease.leaseId), "utf8").digest("hex").slice(0, 10);
+          await appendOperationalDecision({
+            decisionId, taskId: String(lease.taskId || lease.leaseId),
+            decision: "recovery_required", safe: false, actionable: false, applied: false,
+            requiresOwner: true, reason: "uncertain_lease_requires_owner",
+            checkpointId: null, attempts: lease.attempt, verification: "not_attempted",
+            evidence: JSON.stringify({ leaseId: lease.leaseId, workerId: lease.workerId, expiresAt: lease.expiresAt, observedAt: operational.observedAt }).slice(0, 800)
+          });
+        }
+
         for (const execution of operational.leases?.executions || []) {
           counters.operationalBlocked += 1;
           await emit({
             kind: "task.recovery_required", subsystem: "leases", severity: "critical",
             taskId: execution.task_id, missionId: execution.mission_id, newState: "uncertain",
             reason: "uncertain_execution_never_replayed", actor: "supervisor",
-            detail: { idempotencyKey: execution.idempotency_key, leaseId: execution.lease_id || null }
+            detail: {
+              idempotencyKey: execution.idempotency_key, leaseId: execution.lease_id || null,
+              workerId: execution.worker_id || null, source: operational.leases?.state?.source || null,
+              observedAt: operational.observedAt
+            }
           });
         }
         for (const pending of operational.pendingAssignmentReleases || []) {
@@ -732,6 +814,7 @@ export function createSupervisorService({
       );
 
       const candidates = [];
+      candidates.push(...workerAlerts);
       for (const subsystem of health.subsystems) {
         if (subsystem.state === "REQUIRES_OWNER_ACTION") {
           candidates.push({ fingerprint: "health:" + subsystem.id, severity: "critical", subsystem: subsystem.id, title: "Owner action required: " + subsystem.label, reason: subsystem.reason, requiresOwner: true, detail: subsystem.evidence });
@@ -741,6 +824,7 @@ export function createSupervisorService({
       }
       for (const event of written) {
         if (!isOwnerRelevant(event)) continue;
+        const evidence = detailOf(event.detail) || {};
         candidates.push({
           fingerprint: event.fingerprint,
           severity: event.severity,
@@ -750,15 +834,24 @@ export function createSupervisorService({
           requiresOwner: event.kind === "task.recovery_required" || event.kind === "approval.requested" || event.kind === "cycle.interrupted",
           taskId: event.taskId || null,
           missionId: event.missionId || null,
+          workerId: evidence.workerId || null,
+          leaseId: evidence.leaseId || null,
           observedAt: event.at || startedAt,
           detail: event.detail ? { detail: event.detail, verification: event.verification || null, recoveryAction: event.recoveryAction || null } : null
         });
       }
 
+      const candidateFingerprints = new Set();
       for (const alert of candidates) {
+        if (!alert?.fingerprint) continue;
+        if (candidateFingerprints.has(alert.fingerprint)) {
+          counters.alertsSuppressed += 1;
+          continue;
+        }
+        candidateFingerprints.add(alert.fingerprint);
         if (alreadyRaised.has(alert.fingerprint)) {
           counters.alertsSuppressed += 1;
-          await emit({ kind: "notification.suppressed", subsystem: "supervisor", severity: "info", reason: "deduplicated_within_cooldown", actor: "supervisor", detail: { fingerprint: alert.fingerprint } });
+          await emit({ kind: "notification.suppressed", subsystem: "supervisor", severity: "info", fingerprint: alert.fingerprint, reason: "deduplicated_within_cooldown", actor: "supervisor", detail: { fingerprint: alert.fingerprint } });
           continue;
         }
         let delivered = { ok: false, code: "notifier_unavailable" };
@@ -774,7 +867,13 @@ export function createSupervisorService({
           kind: "notification.raised", subsystem: "supervisor", severity: alert.severity,
           fingerprint: alert.fingerprint,
           reason: alert.title, actor: "supervisor",
-          detail: { fingerprint: alert.fingerprint, delivered: delivered?.ok === true, code: delivered?.code || null, requiresOwner: alert.requiresOwner === true }
+          detail: {
+            fingerprint: alert.fingerprint, workerId: alert.workerId || null,
+            leaseId: alert.leaseId || null, taskId: alert.taskId || null,
+            missionId: alert.missionId || null, alertReason: alert.reason || null,
+            delivered: delivered?.ok === true, code: delivered?.code || null,
+            requiresOwner: alert.requiresOwner === true
+          }
         });
       }
 

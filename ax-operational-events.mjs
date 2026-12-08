@@ -22,6 +22,7 @@ export const OPERATIONAL_EVENT_KINDS = Object.freeze([
   "cycle.interrupted",
   "worker.started",
   "worker.heartbeat",
+  "worker.unhealthy",
   "task.claimed",
   "task.stalled",
   "task.duplicate",
@@ -81,6 +82,7 @@ const KIND_SEVERITY = Object.freeze({
   "cycle.interrupted": "critical",
   "worker.started": "info",
   "worker.heartbeat": "info",
+  "worker.unhealthy": "warning",
   "task.claimed": "info",
   "task.stalled": "warning",
   "task.duplicate": "warning",
@@ -163,7 +165,13 @@ export function buildEvent(input = {}) {
   return {
     ok: true,
     event: {
-      eventId: clean(input.eventId, EVENT_LIMITS.idMax) || "evt_" + fingerprint.slice(0, 16) + "_" + Date.parse(at).toString(36),
+      // The kind is part of the identity: a notification.raised event deliberately shares its
+      // source event's fingerprint, but it must still be its own durable row so alert dedupe can
+      // find it on the next cycle.
+      eventId: clean(input.eventId, EVENT_LIMITS.idMax) || "evt_" + createHash("sha256")
+        .update([kind, subsystem, fingerprint, at].join("|"), "utf8")
+        .digest("hex")
+        .slice(0, 20) + "_" + Date.parse(at).toString(36),
       at,
       cycleId: clean(input.cycleId, EVENT_LIMITS.idMax),
       kind,

@@ -59,7 +59,8 @@ async function runtime({
   paired = [],
   controls = { state: "running" },
   signals = baseSignals(),
-  tasks = []
+  tasks = [],
+  readerQuery = null
 } = {}) {
   const db = new DatabaseSync(":memory:");
   const query = sqliteQuery(db);
@@ -105,7 +106,10 @@ async function runtime({
       .run(device.deviceId || "phone", device.lastSeenAt || iso(NOW - 1000), device.revokedAt || null);
   }
 
-  const reader = createOperationalSignalReader({ query, now: () => iso(NOW) });
+  const reader = createOperationalSignalReader({
+    query: typeof readerQuery === "function" ? readerQuery(query) : query,
+    now: () => iso(NOW)
+  });
   const recovery = createDurableLeaseRecovery({ query, now: () => iso(NOW) });
   const alerts = [];
   const created = {

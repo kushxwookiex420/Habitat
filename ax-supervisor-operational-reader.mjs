@@ -207,7 +207,7 @@ export function createOperationalSignalReader({
       return {
         state: entry("unavailable", source, observedAt, { code: leasesResult.code, error: leasesResult.error || null }),
         rows: [], expired: [], uncertainLeases: [], executions: [],
-        signals: { checked: false, active: null, expired: null, uncertain: null }
+        signals: { checked: false, state: "unavailable", active: null, expired: null, uncertain: null, executionQueryAvailable: null }
       };
     }
     const executionsResult = await safeQuery(
@@ -231,9 +231,21 @@ export function createOperationalSignalReader({
     const expired = rows.filter(row => row.expired);
     const uncertainLeases = rows.filter(row => row.state === "uncertain");
     const executions = executionsResult.ok ? executionsResult.rows : [];
-    const state = expired.length || uncertainLeases.length || !executionsResult.ok
-      ? "stalled"
-      : "healthy";
+    const uncertain = uncertainLeases.length + executions.length;
+    // Uncertainty is an owner-attention condition, and an unreadable execution ledger removes our
+    // ability to prove that no external operation is unsettled. Neither may collapse to healthy.
+    let state = "healthy";
+    let reason = "leases_current";
+    if (!executionsResult.ok) {
+      state = "unavailable";
+      reason = "execution_query_unavailable";
+    } else if (uncertain > 0) {
+      state = "blocked";
+      reason = uncertainLeases.length ? "uncertain_lease" : "uncertain_execution";
+    } else if (expired.length > 0) {
+      state = "stalled";
+      reason = "expired_lease_observed";
+    }
     return {
       state: entry(state, source, observedAt, {
         active: rows.filter(row => row.state === "active").length,
@@ -241,16 +253,17 @@ export function createOperationalSignalReader({
         uncertainLeases: uncertainLeases.length,
         uncertainExecutions: executions.length,
         executionQuery: executionsResult.ok ? "ok" : executionsResult.code
-      }, expired.length ? "expired_lease_observed" : uncertainLeases.length ? "uncertain_lease" : !executionsResult.ok ? "execution_query_unavailable" : "leases_current"),
+      }, reason),
       rows,
       expired,
       uncertainLeases,
       executions,
       signals: {
         checked: true,
+        state,
         active: rows.filter(row => row.state === "active").length,
         expired: expired.length,
-        uncertain: uncertainLeases.length + executions.length,
+        uncertain,
         executionQueryAvailable: executionsResult.ok
       }
     };

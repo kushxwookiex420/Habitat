@@ -238,9 +238,29 @@ function evaluateHeartbeat(signals, config) {
 
 function evaluateLeases(signals) {
   const block = signals.leases;
-  if (!block || block.checked !== true) return unknown("leases", "not_checked", { checked: block?.checked ?? null });
+  if (!block) return unknown("leases");
+  if (block.state === "unavailable") {
+    return entry("leases", "UNAVAILABLE", "lease_observation_unavailable", {
+      checked: block.checked ?? null,
+      executionQueryAvailable: block.executionQueryAvailable ?? null
+    });
+  }
+  if (block.checked !== true) return unknown("leases", "not_checked", { checked: block.checked ?? null });
+  // The execution ledger is the only durable proof that no external operation is unsettled. If it
+  // cannot be read, lease health is unknowable and must not be reported as healthy.
+  if (block.executionQueryAvailable === false) {
+    return entry("leases", "UNAVAILABLE", "execution_observation_unavailable", { checked: true });
+  }
   const expired = Number(block.expired);
   if (!Number.isFinite(expired)) return unknown("leases", "no_lease_observation", { checked: true });
+  const uncertain = Number(block.uncertain);
+  if (Number.isFinite(uncertain) && uncertain > 0) {
+    return entry("leases", "REQUIRES_OWNER_ACTION", "uncertain_outcome_requires_owner", {
+      uncertain,
+      expired,
+      executionQueryAvailable: block.executionQueryAvailable ?? null
+    }, { uncertainMax: 0 });
+  }
   if (expired > 0) {
     return entry("leases", "DEGRADED", "expired_leases", { expired }, { expiredMax: 0 });
   }
