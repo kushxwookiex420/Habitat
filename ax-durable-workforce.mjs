@@ -149,6 +149,83 @@ export function createDurableWorkforce({ repository, adapters = [], now = () => 
     return outcome;
   }
 
+  /**
+   * Reconcile exactly one failed task's assignment against the durable row.
+   *
+   * The in-memory map is only a cache. A release is successful only when the exact persisted row is
+   * missing or no longer active after the write. If persistence or the verification read fails, memory
+   * is restored to the last durable active row so capacity cannot appear free in this process.
+   */
+  async function reconcileRelease({ assignmentId, taskId, reason = null } = {}) {
+    await hydrate();
+    const id = String(assignmentId || "").trim().slice(0, 80);
+    const ownerTaskId = String(taskId || "").trim().slice(0, 300);
+    const boundedReason = reason ? String(reason).trim().slice(0, 200) : null;
+    if (!id || !ownerTaskId) {
+      return { ok: false, durable: false, code: "assignment_release_binding_required", assignmentId: id || null };
+    }
+    if (typeof repository.getAssignment !== "function") {
+      return { ok: false, durable: false, code: "assignment_lookup_unsupported", assignmentId: id };
+    }
+
+    let persisted;
+    try {
+      persisted = await repository.getAssignment(id);
+    } catch (error) {
+      return { ok: false, durable: false, code: "assignment_read_failed", assignmentId: id, error: String(error?.message || error).slice(0, 120) };
+    }
+    if (persisted && String(persisted.taskId) !== ownerTaskId) {
+      return { ok: false, durable: true, code: "assignment_ownership_mismatch", assignmentId: id };
+    }
+    if (!persisted) {
+      const current = engine.assignments().find(item => item.id === id);
+      if (current && current.state === "active") {
+        engine.syncAssignment({ ...current, state: "released", releasedAt: now(), reason: boundedReason });
+      }
+      return { ok: true, durable: true, reconciled: true, missing: true, state: "missing", assignmentId: id };
+    }
+    if (persisted.state !== "active") {
+      engine.syncAssignment(persisted);
+      return { ok: true, durable: true, reconciled: true, state: persisted.state, assignmentId: id, assignment: persisted };
+    }
+
+    const next = { ...persisted, state: "released", releasedAt: now(), reason: boundedReason };
+    // Deliberately mutate the cache first so a persistence failure exercises the same rollback path as
+    // a stale in-memory release. The durable re-read below decides success, not this mutation.
+    engine.syncAssignment(next);
+    let saveError = null;
+    try {
+      await repository.saveAssignment(next);
+    } catch (error) {
+      saveError = error;
+    }
+
+    let verified;
+    try {
+      verified = await repository.getAssignment(id);
+    } catch (error) {
+      // Never leave the cache claiming a slot is free when the durable outcome is unreadable.
+      engine.syncAssignment(persisted);
+      return { ok: false, durable: false, code: "assignment_verify_failed", assignmentId: id, error: String(error?.message || error).slice(0, 120) };
+    }
+    if (!verified) {
+      return { ok: true, durable: true, reconciled: true, missing: true, state: "missing", assignmentId: id };
+    }
+    if (verified.state === "active") {
+      engine.syncAssignment(verified);
+      return {
+        ok: false,
+        durable: true,
+        code: saveError ? "assignment_release_persist_failed" : "assignment_release_not_durable",
+        assignmentId: id,
+        state: verified.state,
+        error: saveError ? String(saveError.message || saveError).slice(0, 120) : null
+      };
+    }
+    engine.syncAssignment(verified);
+    return { ok: true, durable: true, reconciled: true, state: verified.state, assignmentId: id, assignment: verified };
+  }
+
   /** Owner approval is a separate act from verification and is stored separately. */
   async function approve({ resultId, state = "approved", by = "owner" } = {}) {
     await hydrate();
@@ -164,6 +241,7 @@ export function createDurableWorkforce({ repository, adapters = [], now = () => 
     healthCheck,
     assign,
     release,
+    reconcileRelease,
     retry,
     handoff,
     finalize,

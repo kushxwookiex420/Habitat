@@ -395,6 +395,24 @@ export function createWorkforce({ log = console, now = () => new Date().toISOStr
   }
 
   /**
+   * Replace one in-memory assignment from a durable read without replaying history or appending audit.
+   * The durable wrapper uses this after reconciliation and to roll memory back when a write fails.
+   */
+  function syncAssignment(record) {
+    const id = text(record?.id, 60);
+    if (!id) return { ok: false, code: "assignment_id_invalid" };
+    const current = assignments.get(id);
+    if (!current) {
+      const created = { ...record, id };
+      assignments.set(id, created);
+      return { ok: true, assignment: { ...created } };
+    }
+    const next = { ...current, ...record, id };
+    assignments.set(id, next);
+    return { ok: true, assignment: { ...next } };
+  }
+
+  /**
    * Rehydrate persisted state. Used by the durable wrapper only: these records were validated before
    * they were written, and re-validating a historical record against today's rules could silently
    * drop work that is still in flight.
@@ -443,6 +461,7 @@ export function createWorkforce({ log = console, now = () => new Date().toISOStr
     recommendConcurrency,
     agents,
     restore,
+    syncAssignment,
     snapshot,
     adapters: () => Array.from(adapterMap.values()).map(({ execute, health, ...rest }) => rest),
     agent: id => agentMap.get(text(id, 120)) || null,
