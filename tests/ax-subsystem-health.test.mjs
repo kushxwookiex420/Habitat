@@ -206,7 +206,9 @@ test("lease health requires every affirmative observation and never guesses heal
     ["execution query null", { ...baseline, executionQueryAvailable: null }],
     ["execution query false", { ...baseline, executionQueryAvailable: false }],
     ["observation unavailable", { ...baseline, state: "unavailable" }],
-    ["inventory truncated", { ...baseline, truncated: true }]
+    ["lease inventory truncated", { ...baseline, truncated: true }],
+    ["execution inventory truncated", { ...baseline, executionTruncated: true }],
+    ["execution inventory incomplete", { ...baseline, executionInventoryComplete: false }]
   ];
   for (const [label, leases] of incomplete) {
     const state = pick(evaluateSubsystemHealth(healthySignals({ leases }), { now: NOW }), "leases").state;

@@ -722,12 +722,57 @@ export function createSupervisorService({
             reason, actor: "supervisor", fingerprint, detail
           });
           const decisionId = "dec_lease_inv_" + cycleId.slice(4, 28) + "_" + createHash("sha256").update(reason, "utf8").digest("hex").slice(0, 10);
-          await appendOperationalDecision({
+          const persisted = await appendOperationalDecision({
             decisionId, taskId: "lease-inventory",
             decision: "recovery_required", safe: false, actionable: false, applied: false,
             requiresOwner: true, reason: "lease_inventory_truncated",
             checkpointId: null, attempts: null, verification: "not_attempted",
             evidence: JSON.stringify(detail).slice(0, 800)
+          });
+          if (!persisted) {
+            await emit({ kind: "recovery.refused", subsystem: "leases", severity: "critical", reason: "decision_not_persisted", actor: "supervisor", detail: { scope: "lease_inventory" } });
+          }
+        }
+
+        // The execution ledger is the only proof that no uncertain external operation is hidden.
+        // A failed or truncated execution inventory is therefore an owner-visible gap, not a clean
+        // lease result. The probe row is never included in `executions`, so no extra row is acted on.
+        const executionTruncated = leaseInventory?.signals?.executionTruncated === true;
+        const executionUnavailable = leaseInventory?.signals?.executionQueryAvailable === false;
+        if (executionTruncated || executionUnavailable) {
+          const reason = executionTruncated ? "execution_inventory_truncated" : "execution_query_unavailable";
+          const fingerprint = stableFingerprint("execution_inventory_", reason, leaseInventory.signals.executionLimit ?? "-");
+          const detail = {
+            scope: "execution_inventory",
+            source: leaseInventory.state?.source || null,
+            classification: leaseInventory.state?.state || null,
+            observedAt: leaseInventory.state?.observedAt || operational.observedAt,
+            failureReason: reason, limit: leaseInventory.signals.executionLimit ?? null,
+            truncated: executionTruncated, executionInventoryComplete: false,
+            executionQueryAvailable: leaseInventory.signals.executionQueryAvailable ?? null,
+            uncertain: leaseInventory.signals.uncertain ?? null,
+            uncertainExecutions: leaseInventory.signals.uncertainExecutions ?? null
+          };
+          await emit({
+            kind: "execution.inventory_incomplete", subsystem: "leases", severity: "critical",
+            reason, actor: "supervisor", fingerprint, detail
+          });
+          const decisionId = "dec_execution_inv_" + cycleId.slice(4, 28) + "_" + createHash("sha256").update(reason, "utf8").digest("hex").slice(0, 10);
+          const persisted = await appendOperationalDecision({
+            decisionId, taskId: "execution-inventory",
+            decision: "recovery_required", safe: false, actionable: false, applied: false,
+            requiresOwner: true, reason,
+            checkpointId: null, attempts: null, verification: "not_attempted",
+            evidence: JSON.stringify(detail).slice(0, 800)
+          });
+          if (!persisted) {
+            await emit({ kind: "recovery.refused", subsystem: "leases", severity: "critical", reason: "decision_not_persisted", actor: "supervisor", detail: { scope: "execution_inventory" } });
+          }
+          workerAlerts.push({
+            fingerprint, severity: "critical", subsystem: "leases",
+            title: "Execution inventory requires owner attention",
+            reason, requiresOwner: true, observedAt: detail.observedAt,
+            detail: { ...detail, verification: "not_attempted", recoveryAction: null }
           });
         }
 

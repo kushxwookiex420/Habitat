@@ -280,6 +280,11 @@ function evaluateLeases(signals) {
   if (block.executionQueryAvailable !== true) {
     return unknown("leases", "execution_observation_missing", { checked: true, executionQueryAvailable: block.executionQueryAvailable ?? null });
   }
+  if (block.executionTruncated === true || block.executionInventoryComplete === false) {
+    return entry("leases", "UNAVAILABLE", "execution_inventory_truncated", {
+      expired, uncertain, executionTruncated: true, executionInventoryComplete: false
+    });
+  }
   if (block.truncated === true) {
     return entry("leases", "UNAVAILABLE", "lease_inventory_truncated", { expired, uncertain, truncated: true });
   }

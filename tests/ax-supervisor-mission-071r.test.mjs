@@ -404,3 +404,141 @@ test("071S.08 expired-lease recovery still requires ownership and durable read-b
   assert.equal(foreign.ok, false);
   assert.equal(h.db.prepare("SELECT state FROM habitat_ax_workforce_leases WHERE lease_id = 'lease-protected'").get().state, "active");
 });
+
+function uncertainExecutionFixtures(count) {
+  return Array.from({ length: count }, (_, index) => ({
+    idempotencyKey: "idem-" + index,
+    missionId: "msn-overflow",
+    taskId: "task-" + index,
+    workerId: "worker-a",
+    leaseId: "lease-" + index
+  }));
+}
+
+test("071T.01 exactly 50 uncertain executions are observed completely", async () => {
+  const h = await runtime({ executions: uncertainExecutionFixtures(50) });
+  const collected = await h.reader.collect();
+  assert.equal(collected.leases.executions.length, 50);
+  assert.equal(collected.leases.signals.executionLimit, 50);
+  assert.equal(collected.leases.signals.executionTruncated, false);
+  assert.equal(collected.leases.signals.executionInventoryComplete, true);
+  assert.equal(collected.leases.signals.uncertainExecutions, 50);
+  assert.equal(collected.leases.signals.uncertain, 50);
+});
+
+test("071T.02 fifty-one uncertain executions trigger inventory truncation", async () => {
+  const h = await runtime({ executions: uncertainExecutionFixtures(51) });
+  const report = await h.service.cycle({ trigger: "test" });
+  assert.equal(report.operational.leases.state, "unavailable");
+  const collected = await h.reader.collect();
+  assert.equal(collected.leases.executions.length, 50);
+  assert.equal(collected.leases.signals.executionLimit, 50);
+  assert.equal(collected.leases.signals.executionTruncated, true);
+  assert.equal(collected.leases.signals.executionInventoryComplete, false);
+  assert.equal(collected.leases.signals.uncertainExecutions, 50);
+});
+
+test("071T.03 the fifty-first probe execution is never returned or acted on", async () => {
+  const h = await runtime({ executions: uncertainExecutionFixtures(51) });
+  // Make the probe row deterministic: it is the oldest row, beyond the 50-row observation bound.
+  h.db.prepare("UPDATE habitat_ax_workforce_executions SET updated_at = ? WHERE idempotency_key = 'idem-50'")
+    .run(iso(NOW - 5000));
+  const collected = await h.reader.collect();
+  const observed = collected.leases.executions.map(item => item.idempotency_key);
+  assert.equal(observed.length, 50);
+  assert.equal(observed.includes("idem-50"), false);
+
+  await h.service.cycle({ trigger: "test" });
+  const executionEvents = await h.store.listEvents({ kind: "task.recovery_required", limit: 200 });
+  const acted = executionEvents.filter(item => /uncertain_execution_never_replayed/.test(item.reason));
+  assert.equal(acted.length, 50);
+  assert.equal(acted.some(item => eventDetail(item).idempotencyKey === "idem-50"), false);
+});
+
+test("071T.04 truncated execution inventory cannot produce healthy lease status", async () => {
+  const h = await runtime({ executions: uncertainExecutionFixtures(51) });
+  const report = await h.service.cycle({ trigger: "test" });
+  const leases = report.health.subsystems.find(item => item.id === "leases");
+  assert.notEqual(leases.state, "HEALTHY");
+  assert.equal(leases.state, "REQUIRES_OWNER_ACTION");
+  assert.equal(report.operational.leases.state, "unavailable");
+});
+
+test("071T.05 execution inventory truncation persists a durable event", async () => {
+  const h = await runtime({ executions: uncertainExecutionFixtures(51) });
+  await h.service.cycle({ trigger: "test" });
+  const event = (await h.store.listEvents({ kind: "execution.inventory_incomplete" }))[0];
+  assert.ok(event, "execution inventory truncation must be durable");
+  const detail = eventDetail(event);
+  assert.equal(detail.scope, "execution_inventory");
+  assert.equal(detail.failureReason, "execution_inventory_truncated");
+  assert.match(detail.source, /habitat_ax_workforce_executions/);
+  assert.equal(detail.observedAt, iso(NOW));
+  assert.equal(detail.limit, 50);
+  assert.equal(detail.truncated, true);
+  assert.equal(detail.executionInventoryComplete, false);
+  assert.equal(detail.uncertainExecutions, 50);
+});
+
+test("071T.06 execution inventory truncation persists an owner-required decision", async () => {
+  const h = await runtime({ executions: uncertainExecutionFixtures(51) });
+  await h.service.cycle({ trigger: "test" });
+  const decision = (await h.store.listDecisions({ limit: 200 })).find(item => item.taskId === "execution-inventory");
+  assert.ok(decision);
+  assert.equal(decision.decision, "recovery_required");
+  assert.equal(decision.requiresOwner, true);
+  assert.equal(decision.applied, false);
+  assert.equal(decision.reason, "execution_inventory_truncated");
+});
+
+test("071T.07 execution inventory truncation persists one owner inbox alert", async () => {
+  const h = await runtime({ executions: uncertainExecutionFixtures(51) });
+  await h.service.cycle({ trigger: "test" });
+  const alerts = h.alerts.filter(item => item.title === "Execution inventory requires owner attention");
+  assert.equal(alerts.length, 1);
+  assert.equal(alerts[0].requiresOwner, true);
+  assert.equal(alerts[0].subsystem, "leases");
+  assert.match(alerts[0].fingerprint, /^execution_inventory_/);
+  const raised = await h.store.listEvents({ kind: "notification.raised", limit: 200 });
+  assert.ok(raised.some(item => JSON.parse(item.detail || "{}").fingerprint === alerts[0].fingerprint));
+});
+
+test("071T.08 repeated cycles deduplicate the execution inventory alert", async () => {
+  const h = await runtime({ executions: uncertainExecutionFixtures(51) });
+  await h.service.cycle({ trigger: "first" });
+  const first = h.alerts.filter(item => item.title === "Execution inventory requires owner attention");
+  assert.equal(first.length, 1);
+  await h.service.cycle({ trigger: "second" });
+  const second = h.alerts.filter(item => item.title === "Execution inventory requires owner attention");
+  assert.equal(second.length, 1);
+  const suppressed = await h.store.listEvents({ kind: "notification.suppressed", limit: 200 });
+  assert.ok(suppressed.some(item => JSON.parse(item.detail || "{}").fingerprint === first[0].fingerprint));
+});
+
+test("071T.09 failed execution queries stay unavailable and owner-visible", async () => {
+  const h = await runtime({
+    readerQuery: base => async (sql, params = []) => {
+      if (/habitat_ax_workforce_executions/i.test(sql)) throw new Error("execution ledger unavailable");
+      return base(sql, params);
+    }
+  });
+  const report = await h.service.cycle({ trigger: "test" });
+  assert.equal(report.operational.leases.state, "unavailable");
+  assert.equal(report.health.subsystems.find(item => item.id === "leases").state, "UNAVAILABLE");
+  const event = (await h.store.listEvents({ kind: "execution.inventory_incomplete" }))[0];
+  assert.ok(event);
+  assert.equal(eventDetail(event).failureReason, "execution_query_unavailable");
+  assert.ok((await h.store.listDecisions({ limit: 200 })).some(item => item.taskId === "execution-inventory" && item.reason === "execution_query_unavailable"));
+  assert.ok(h.alerts.some(item => item.title === "Execution inventory requires owner attention"));
+});
+
+test("071T.10 no uncertain execution is replayed, released or modified", async () => {
+  const h = await runtime({ executions: uncertainExecutionFixtures(51) });
+  const before = JSON.parse(JSON.stringify(h.db.prepare("SELECT idempotency_key, state, result_json, lease_id FROM habitat_ax_workforce_executions ORDER BY idempotency_key").all()));
+  const report = await h.service.cycle({ trigger: "test" });
+  const after = JSON.parse(JSON.stringify(h.db.prepare("SELECT idempotency_key, state, result_json, lease_id FROM habitat_ax_workforce_executions ORDER BY idempotency_key").all()));
+  assert.deepEqual(after, before);
+  assert.equal(after.length, 51);
+  assert.equal(after.every(row => row.state === "uncertain"), true);
+  assert.equal(report.counters.leasesRecovered, 0);
+});
