@@ -927,8 +927,13 @@ export function createSupervisorService({
       // ---------------------------------------------------------------- owner alerts
       const raisedRecent = await repository.listEvents({ kind: "notification.raised", limit: 200 });
       const cooldownStart = startedMs - bounds.alertCooldownMs;
+      // Only a delivered alert starts the cooldown. A failed inbox write must be retried on the next
+      // cycle, otherwise the owner never sees the alert and the suppression looks like success.
       const alreadyRaised = new Set(
-        (raisedRecent || []).filter(event => Date.parse(event.at) >= cooldownStart).map(event => event.fingerprint)
+        (raisedRecent || [])
+          .filter(event => Date.parse(event.at) >= cooldownStart)
+          .filter(event => (detailOf(event.detail) || {}).delivered === true)
+          .map(event => event.fingerprint)
       );
 
       const candidates = [];
@@ -993,6 +998,13 @@ export function createSupervisorService({
             requiresOwner: alert.requiresOwner === true
           }
         });
+        if (delivered?.ok !== true) {
+          await emit({
+            kind: "notification.delivery_failed", subsystem: "supervisor", severity: "critical",
+            fingerprint: alert.fingerprint, reason: "owner_alert_not_delivered", actor: "supervisor",
+            detail: { fingerprint: alert.fingerprint, code: delivered?.code || "notifier_failed" }
+          });
+        }
       }
 
       const finished = await repository.finishCycle({

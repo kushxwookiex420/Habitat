@@ -473,6 +473,7 @@ export function registerUniversalCommandRoutes(app, {
     missionId: mission.id,
     project: mission.project,
     objective: mission.objective,
+    priority: Number.isInteger(mission.priority) ? mission.priority : 0,
     status: mission.status,
     acceptanceCriteria: mission.acceptanceCriteria,
     approvals: (mission.approvals || []).map((item) => ({ id: item.id, kind: item.kind, status: item.status, reason: item.reason })),

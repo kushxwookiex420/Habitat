@@ -303,6 +303,50 @@ test("the scheduler never invents a timer or a recurring trigger", async () => {
   assert.equal(SCHEDULER_DEFAULTS.enabled, false);
 });
 
+test("supervision observes a failed maintenance pass and keeps the tick failed", async () => {
+  let supervision = null;
+  const { scheduler } = build({
+    runOnce: async () => ({ ok: false, code: "adapter_failed" }),
+    supervisor: async (options) => { supervision = options; return { ok: true, cycleId: "cyc_observed" }; }
+  });
+  await scheduler.configure({ enabled: true });
+  const result = await scheduler.tick({ trigger: "supervision-failure" });
+  assert.equal(result.ok, false, "the maintenance failure is not rewritten as success");
+  assert.equal(result.code, "adapter_failed");
+  assert.ok(supervision, "the supervisor saw the failed tick");
+  assert.equal(supervision.runId, result.runId);
+  assert.equal(result.supervision.cycleId, "cyc_observed");
+});
+
+test("supervision runs even when no mission advancer is mounted", async () => {
+  let supervision = 0;
+  const { scheduler } = build({
+    runOnce: async () => ({ ok: true }),
+    supervisor: async () => { supervision += 1; return { ok: true }; }
+  });
+  await scheduler.configure({ enabled: true });
+  const result = await scheduler.tick();
+  assert.equal(result.ok, true);
+  assert.equal(supervision, 1, "supervision is independent of mission advancement");
+  assert.equal(result.missions, null);
+});
+
+test("a failed mission pass is still observed by the supervisor", async () => {
+  let supervision = 0;
+  const missions = { advance: async () => ({ ok: false, code: "mission_schema_missing" }) };
+  const { scheduler } = build({
+    runOnce: async () => ({ ok: true }),
+    missions,
+    supervisor: async () => { supervision += 1; return { ok: true }; }
+  });
+  await scheduler.configure({ enabled: true });
+  const result = await scheduler.tick();
+  assert.equal(result.ok, false);
+  assert.equal(result.code, "mission_schema_missing");
+  assert.equal(supervision, 1);
+  assert.equal(result.missions.code, "mission_schema_missing");
+});
+
 test("scheduler propagates its abort signal, deadline and run ID into mission advancement", async () => {
   let received = null;
   const missions = {

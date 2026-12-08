@@ -438,14 +438,33 @@ export function createSchedulerService({
       const deadLetters = findings.filter(item => !item.safeAction);
       let notification = null;
       if (notifications && ownerAttention.length) {
+        const alert = {
+          type: "scheduler.tick",
+          severity: high.length ? "high" : "warning",
+          title: "Scheduler detected " + ownerAttention.length + " owner-attention finding(s)",
+          body: ownerAttention.slice(0, 5).map(item => item.title).join("; ") || "Review the recovery tab.",
+          dedupeKey: "scheduler:" + new Date(startedAtMs).toISOString().slice(0, 13)
+        };
         try {
-          notification = await notifications.notify({
-            type: "scheduler.tick",
-            severity: high.length ? "high" : "warning",
-            title: "Scheduler detected " + ownerAttention.length + " owner-attention finding(s)",
-            body: ownerAttention.slice(0, 5).map(item => item.title).join("; ") || "Review the recovery tab.",
-            dedupeKey: "scheduler:" + new Date(startedAtMs).toISOString().slice(0, 13)
-          });
+          // The durable notification service exposes `record`; older embedders injected a tiny
+          // `notify` facade. Prefer the real service and translate its severity vocabulary instead of
+          // calling a method the production store never had.
+          if (typeof notifications.notify === "function") {
+            notification = await notifications.notify(alert);
+          } else if (typeof notifications.record === "function") {
+            notification = await notifications.record({
+              type: "system.recovery",
+              severity: alert.severity === "high" ? "critical" : alert.severity,
+              title: alert.title,
+              body: alert.body,
+              dedupeKey: alert.dedupeKey
+            });
+          } else {
+            notification = { ok: false, code: "notifier_unavailable" };
+          }
+          if (notification?.ok === false) {
+            log.error?.("AX_SCHEDULER_NOTIFY_FAILED", clean(notification.code || "notifier_failed", 160));
+          }
         } catch (error) {
           log.error?.("AX_SCHEDULER_NOTIFY_FAILED", clean(error?.message, 160));
         }

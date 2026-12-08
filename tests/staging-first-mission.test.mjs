@@ -204,6 +204,14 @@ test("staging mission script authenticates and hard-gates identity before its fi
   assert.ok(identityCheck >= 0 && submit > identityCheck, "identity refusal must execute before mission POST");
 });
 
+test("first-mission workflow only submits, and says a separate tick is required", async () => {
+  const workflow = await readFile(new URL("../.github/workflows/staging-first-mission.yml", import.meta.url), "utf8");
+  assert.match(workflow, /node scripts\/staging-first-mission\.mjs --submit --out/);
+  assert.equal(workflow.includes("--all"), false, "a submit-only workflow must not wait for a tick it never sends");
+  assert.ok(workflow.includes("mission_id=\"$(jq -r '.missionId"));
+  assert.match(workflow, /separate owner-approved scheduler tick is required/i);
+});
+
 test("one-shot scheduler workflow has exactly one scheduler tick POST and a live staging preflight", async () => {
   const workflow = await readFile(new URL("../.github/workflows/staging-scheduler-tick.yml", import.meta.url), "utf8");
   const tickPosts = workflow.match(/-X POST "\$\{base\}\/ax\/command\/scheduler\/tick"/g) || [];

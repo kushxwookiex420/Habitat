@@ -7,8 +7,10 @@ name: Staging first verified mission (owner dispatch)
 # no shell execution by the worker, no write, no deploy, no migration, no scheduler tick, no provider
 # activation, no notification, no spend.
 #
-# This workflow only queues the mission. A separate owner dispatch of
-# staging-scheduler-tick.yml is required to advance it; polling is a separate read-only step.
+# This workflow only queues the mission. A separate owner dispatch of staging-scheduler-tick.yml is
+# required to advance it; polling is a separate read-only step. It never ticks and never waits for a
+# queued mission to reach a misleading timeout. It prints the durable mission id that the
+# owner-approved tick flow polls.
 #
 # Manual dispatch only, repository owner only, exact confirmation phrase. The staging database
 # identity is checked against production before any request; a match refuses.
@@ -66,13 +68,26 @@ jobs:
           echo "gate passed: owner dispatch, distinct nonproduction database, expected staging commit configured"
 
       - name: Submit one read-only mission (no scheduler tick)
+        id: submit_mission
         env:
           HABITAT_AX_COMMAND_TOKEN: ${{ secrets.HABITAT_AX_COMMAND_TOKEN }}
           HABITAT_EXPECTED_STAGING_COMMIT: ${{ vars.HABITAT_EXPECTED_STAGING_COMMIT }}
+          HABITAT_MISSION_IDEMPOTENCY_KEY: staging-first-mission-073-${{ github.run_id }}
           STAGING_BASE_URL: https://habitat-staging-e3ie.onrender.com
         run: |
           set -euo pipefail
           node scripts/staging-first-mission.mjs --submit --out .scratch/mission-056/first-mission.json
+          mission_id="$(jq -r '.missionId // empty' .scratch/mission-056/first-mission.json)"
+          if [ -z "${mission_id}" ]; then
+            echo "::error::the submission returned no mission id"
+            exit 1
+          fi
+          echo "mission_id=${mission_id}" >> "$GITHUB_OUTPUT"
+          {
+            echo "## Mission submitted, not yet executed"
+            echo ""
+            echo "Mission \`${mission_id}\` is durably queued. A separate owner-approved scheduler tick is required to execute it."
+          } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Upload the mission evidence
         if: always()

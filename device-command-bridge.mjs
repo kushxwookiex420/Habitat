@@ -366,7 +366,9 @@ export function registerDeviceCommandBridge(app, {
     const allowedActions = String(env.HABITAT_SUPERVISOR_RECOVERY_ACTIONS || "")
       .split(",").map(item => item.trim()).filter(Boolean);
     const operationalReader = createOperationalSignalReader({ query: supervisorQuery });
-    const leaseRecovery = createDurableLeaseRecovery({ query: supervisorQuery });
+    // Two independent gates protect recovery: the owner-raised autonomy level and this explicit apply
+    // flag. Constructing the executor while the flag is off made the second gate cosmetic for leases.
+    const leaseRecovery = applyEnabled ? createDurableLeaseRecovery({ query: supervisorQuery }) : null;
     supervisorRef = createSupervisorService({
       repository: createQuerySupervisorRepository({ query: supervisorQuery }),
       collectSignals: async () => {
@@ -390,7 +392,9 @@ export function registerDeviceCommandBridge(app, {
       notify: notifications
         ? async alert => notifications.record({
           type: "system.recovery",
+          severity: ["critical", "warning"].includes(alert.severity) ? alert.severity : "info",
           dedupeKey: "supervisor:" + String(alert.fingerprint || "alert"),
+          taskId: alert.taskId ? String(alert.taskId) : null,
           title: String(alert.title || "Supervisor alert").slice(0, 120),
           // Durable inbox record only. No push, SMS or email delivery is claimed or attempted.
           body: String([
@@ -460,7 +464,7 @@ export function registerDeviceCommandBridge(app, {
     : null;
 
   const schedulerCompat = boundedScheduler
-    ? createSchedulerCompat({ bounded: boundedScheduler, legacy: () => resolveScheduler(), log })
+    ? createSchedulerCompat({ bounded: boundedScheduler, legacy: () => resolveScheduler(), autoEnable: false, log })
     : null;
 
   /** The composed cockpit payload. Every field is owned by another module; nothing is re-derived. */

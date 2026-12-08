@@ -2,8 +2,33 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { createSchedulerService } from "../ax-scheduler.mjs";
 import { createMemorySchedulerRepository } from "../ax-scheduler-repository.mjs";
+import { createNotificationService } from "../ax-notifications.mjs";
 
 const NOW = Date.parse("2026-11-22T12:00:00.000Z");
+
+function memoryNotificationRepository() {
+  const rows = new Map();
+  return {
+    async create(notification) {
+      if (rows.has(notification.id)) return { ok: true, created: false, notification: rows.get(notification.id) };
+      rows.set(notification.id, notification);
+      return { ok: true, created: true, notification };
+    },
+    async list({ status = null, limit = 50 } = {}) {
+      return [...rows.values()]
+        .filter(row => !status || row.status === status)
+        .slice(0, limit);
+    },
+    async acknowledge({ id, by, now }) {
+      const row = rows.get(id);
+      if (!row) return { ok: false, code: "notification_not_found" };
+      row.status = "acknowledged";
+      row.acknowledgedAt = now;
+      row.acknowledgedBy = by;
+      return { ok: true, notification: row };
+    }
+  };
+}
 
 function scheduler(overrides = {}) {
   const ticks = createMemorySchedulerRepository();
@@ -237,6 +262,25 @@ test("mission and recovery lane failures are surfaced as owner-attention finding
   assert.equal(sent.length, 1);
   assert.match(sent[0].body, /Mission advancement did not run/);
   assert.match(sent[0].body, /Recovery scan did not complete/);
+});
+
+test("scheduler owner alerts reach the real durable notification service", async () => {
+  const repository = memoryNotificationRepository();
+  const notifications = createNotificationService({ repository, project: "habitat" });
+  const { service } = scheduler({
+    mission: async () => ({ ok: false, code: "mission_schema_missing" }),
+    notifications
+  });
+  const result = await service.tick({ trigger: "real-notification-store" });
+  assert.equal(result.status, "degraded");
+  const listed = await notifications.list({});
+  assert.equal(listed.ok, true);
+  assert.equal(listed.notifications.length, 1, "one inbox row was written through record()");
+  const note = listed.notifications[0];
+  assert.equal(note.type, "system.recovery");
+  assert.equal(note.severity, "warning", "mission unavailability maps to the inbox's warning severity");
+  assert.match(note.body, /Mission advancement did not run/);
+  assert.equal(note.status, "recorded");
 });
 
 test("a recent degraded tick is not reported healthy", async () => {

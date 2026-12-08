@@ -213,6 +213,30 @@ test("the same outage alerts once and is then suppressed", async () => {
   assert.equal(suppressed.length, 1);
 });
 
+test("a failed owner notification is retried instead of suppressing the alert", async () => {
+  const alerts = [];
+  let attempts = 0;
+  const signals = healthySignals({ schema: { checked: true, missing: ["habitat_ax_tick_runs"] } });
+  const { service, store } = harness({
+    signals,
+    notify: async alert => {
+      alerts.push(alert);
+      attempts += 1;
+      return attempts === 1
+        ? { ok: false, code: "notification_store_unavailable" }
+        : { ok: true, notification: { id: "ntf_retry" } };
+    }
+  });
+  await service.cycle({ trigger: "test" });
+  assert.equal(alerts.length, 1);
+  await service.cycle({ trigger: "test" });
+  assert.equal(alerts.length, 2, "an undelivered alert is attempted again on the next cycle");
+  const failed = await store.listEvents({ kind: "notification.delivery_failed" });
+  assert.equal(failed.length, 1);
+  const cycles = await store.latestCycles({ limit: 5 });
+  assert.ok(cycles.length >= 2);
+});
+
 test("an unfinished previous cycle is reaped as interrupted", async () => {
   const store = createMemorySupervisorRepository();
   await store.beginCycle({ cycleId: "cyc_dead", trigger: "test", autonomyLevel: 0, startedAt: at(NOW - 60 * 60 * 1000) });

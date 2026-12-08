@@ -549,6 +549,94 @@ test("no renewal timer remains after a terminal release", async () => {
   }
 });
 
+test("a scheduler abort stops an in-flight executor before verification", async () => {
+  let started = 0;
+  let aborted = false;
+  let verifierCalls = 0;
+  const stack = await missionStack({
+    executorOverrides: {
+      "eng.repo": async ({ signal }) => {
+        started += 1;
+        await new Promise((resolve) => signal.addEventListener("abort", resolve, { once: true }));
+        aborted = true;
+        return resultEvidence();
+      }
+    },
+    verifierOverride: async () => { verifierCalls += 1; return verifierEvidence(); }
+  });
+  try {
+    const missionId = await submit(stack.env, "scheduler-abort-in-flight");
+    const controller = new AbortController();
+    const running = stack.env.missions.execute(missionId, { signal: controller.signal });
+    await waitFor(() => started === 1, "executor start");
+    controller.abort("scheduler_deadline");
+    await waitFor(() => aborted, "executor cancellation");
+    const report = await running;
+    assert.notEqual(report.status, "completed");
+    const stored = await missionRecord(stack.env, missionId);
+    assert.equal(stored.tasks[0].status, "failed");
+    assert.equal(stored.tasks[0].error, "lease_lost");
+    assert.equal(stored.tasks[0].leaseLost.code, "scheduler_deadline");
+    assert.equal(verifierCalls, 0, "a cancelled owner never verifies");
+    assert.equal(stack.workforceHooks.finalizeCalls, 0, "a cancelled owner never finalizes");
+    assert.equal((await stack.env.missionStore.events(missionId)).some((event) => event.type === "task.verified"), false);
+  } finally {
+    await closeStack(stack);
+  }
+});
+
+test("reconciling an uncertain execution releases its active assignment", async () => {
+  const stack = await missionStack();
+  try {
+    const missionId = await submit(stack.env, "uncertain-assignment-release");
+    const agentId = stack.env.workforce.agents({ capability: "engineering" })[0]?.id;
+    assert.ok(agentId);
+    const taskKey = missionId + ".t1";
+    const assigned = await stack.env.workforce.assign({
+      taskId: taskKey,
+      agentId,
+      requires: ["engineering"],
+      workspaceKey: "mission/" + missionId + "/t1"
+    });
+    assert.equal(assigned.ok, true, JSON.stringify(assigned));
+    const lease = await stack.env.leases.acquire({
+      taskId: taskKey, missionId, workerId: agentId, requires: ["engineering"], attempt: 1, ttlMs: 5_000
+    });
+    assert.equal(lease.ok, true, JSON.stringify(lease));
+    const begun = await stack.env.leases.executionBegin({
+      missionId, taskId: taskKey, workerId: agentId, attempt: 1, leaseId: lease.leaseId
+    });
+    assert.equal(begun.ok, true, JSON.stringify(begun));
+    assert.equal((await stack.env.leases.executionComplete({
+      idempotencyKey: begun.idempotencyKey,
+      state: "succeeded",
+      result: { status: "completed", evidence: ["executor returned after the process died"] }
+    })).ok, true);
+
+    const record = await missionRecord(stack.env, missionId);
+    record.status = "running";
+    record.tasks[0].status = "running";
+    record.tasks[0].attempts = 1;
+    record.tasks[0].agentId = agentId;
+    record.tasks[0].assignmentId = assigned.assignmentId;
+    record.tasks[0].leaseId = lease.leaseId;
+    assert.equal((await stack.env.missionStore.save(record, record.version)).ok, true);
+
+    stack.tick.advance(6_000);
+    await stack.env.leases.recover();
+    await stack.env.missions.execute(missionId);
+
+    const stored = await missionRecord(stack.env, missionId);
+    assert.equal(stored.tasks[0].status, "failed");
+    assert.equal(stored.tasks[0].error, "outcome_uncertain");
+    assert.equal(stored.tasks[0].assignmentId, null);
+    const assignment = (await stack.env.workforce.assignments()).find((item) => item.id === assigned.assignmentId);
+    assert.notEqual(assignment?.state, "active", "uncertain work no longer holds a worker slot");
+  } finally {
+    await closeStack(stack);
+  }
+});
+
 test("an uncertain executor outcome is never invoked twice", async () => {
   let calls = 0;
   const stack = await missionStack({

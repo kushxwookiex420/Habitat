@@ -538,31 +538,42 @@ export function createBoundedScheduler({
       try {
         result = await Promise.race([
           Promise.resolve().then(async () => {
-            const report = await runOnce({
-              runId: id,
-              limits: facts.limits,
-              deadlineMs: nowMs() + facts.limits.maxTickDurationMs,
-              signal: controller.signal,
-              trigger
-            });
-            // A failed bounded run does not advance missions: the tick's own work did not complete, and
-            // starting more work on top of a known failure hides it.
-            if (!missions || report?.ok === false) return report;
+            let report;
             try {
-              missionReport = await missions.advance({
-                limit: Math.min(facts.limits.maxTasksPerTick, 10),
-                signal: controller.signal,
+              report = await runOnce({
+                runId: id,
+                limits: facts.limits,
                 deadlineMs: nowMs() + facts.limits.maxTickDurationMs,
-                runId: id
+                signal: controller.signal,
+                trigger
               });
             } catch (error) {
-              missionReport = { ok: false, code: "mission_pass_failed", error: clean(error?.message, 200) };
+              // A thrown maintenance pass is still a completed observation opportunity. The supervisor
+              // must see the failure instead of being skipped with the exception.
+              report = { ok: false, code: "run_threw", error: clean(error?.message, 200) };
             }
-            // A mission pass that could not even read its queue is a real fault, not "nothing to do".
-            if (missionReport && missionReport.ok === false) {
-              return { ...report, ok: false, code: missionReport.code || "mission_pass_failed", missions: missionReport };
+            let combined = report;
+            // A failed bounded run does not advance missions: the tick's own work did not complete, and
+            // starting more work on top of a known failure hides it.
+            if (missions && report?.ok !== false) {
+              try {
+                missionReport = await missions.advance({
+                  limit: Math.min(facts.limits.maxTasksPerTick, 10),
+                  signal: controller.signal,
+                  deadlineMs: nowMs() + facts.limits.maxTickDurationMs,
+                  runId: id
+                });
+              } catch (error) {
+                missionReport = { ok: false, code: "mission_pass_failed", error: clean(error?.message, 200) };
+              }
+              // A mission pass that could not even read its queue is a real fault, not "nothing to do".
+              if (missionReport && missionReport.ok === false) {
+                combined = { ...report, ok: false, code: missionReport.code || "mission_pass_failed", missions: missionReport };
+              }
             }
-            if (typeof supervisor === "function") {
+            // Supervision observes the system, including a failed maintenance or mission pass. It is
+            // independent of whether work advanced, but never runs after the tick was aborted.
+            if (typeof supervisor === "function" && !controller.signal.aborted) {
               try {
                 supervisionReport = await supervisor({
                   runId: id,
@@ -576,10 +587,13 @@ export function createBoundedScheduler({
               if (supervisionReport && supervisionReport.ok === false) {
                 // Mission work has already completed and was recorded. The tick is failed because
                 // supervision did not complete, not because the mission result is being rewritten.
-                return { ...report, ok: false, code: supervisionReport.code || "supervision_pass_failed", missions: missionReport, supervision: supervisionReport };
+                // A prior failure keeps its more specific code.
+                combined = combined?.ok === false
+                  ? { ...combined, supervision: supervisionReport }
+                  : { ...report, ok: false, code: supervisionReport.code || "supervision_pass_failed", missions: missionReport, supervision: supervisionReport };
               }
             }
-            return { ...report, missions: missionReport, supervision: supervisionReport };
+            return { ...combined, missions: missionReport, supervision: supervisionReport };
           }),
           deadline
         ]);

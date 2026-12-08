@@ -41,6 +41,13 @@ function list(value) {
   return Array.isArray(value) ? value : [];
 }
 
+/** Queue priority is an ordering hint only. It never grants authorization. */
+function missionPriority(value) {
+  const numeric = Number(value);
+  if (!Number.isInteger(numeric) || numeric < 0 || numeric > 100) return 0;
+  return numeric;
+}
+
 function stopReason(signal, deadlineMs) {
   if (signal?.aborted) return "advance_aborted";
   if (deadlineMs !== null && deadlineMs !== undefined && deadlineMs !== "") {
@@ -283,7 +290,12 @@ export function createMissionEngine({
     let timer = null;
     let renewals = 0;
     const abortFromExternal = () => {
-      if (!controller.signal.aborted) controller.abort(externalSignal?.reason || "mission_aborted");
+      // An external deadline/cancellation is ownership loss for this attempt: the executor may still be
+      // running, so the owner must not verify or finalize after it returns. The lease is left to expire
+      // unless a terminal release path proves the attempt can be closed safely.
+      const code = clean(externalSignal?.reason || "mission_aborted", 80);
+      if (!lost) lost = { ok: false, code, leaseId, workerId, error: "external_signal_aborted" };
+      halt(code);
     };
     if (externalSignal) {
       if (externalSignal.aborted) abortFromExternal();
@@ -452,6 +464,7 @@ export function createMissionEngine({
       id,
       project,
       objective,
+      priority: missionPriority(spec.priority),
       requirements: list(spec.requirements).map(item => clean(item, 400)).filter(Boolean),
       acceptanceCriteria: criteria.map((statement, index) => ({ id: "c" + (index + 1), statement, required: true })),
       constraints: list(spec.constraints).map(item => clean(item, 300)).filter(Boolean),
@@ -517,12 +530,18 @@ export function createMissionEngine({
           const started = executions.some((item) => item.state === "succeeded");
           const unknown = lease.state === "uncertain" || executions.some((item) => item.state === "uncertain") || started;
           if (unknown) {
+            const assignmentId = task.assignmentId;
             task.status = "failed";
             task.error = "outcome_uncertain";
             task.assignmentId = null;
+            // An uncertain execution is never replayed, but its capacity is still ours to clean up.
+            // Releasing the exact assignment only after the durable reason is known prevents a crashed
+            // worker from holding a slot forever without turning the unknown outcome into a retry.
+            await releaseAssignment(mission, task, assignmentId, "outcome_uncertain");
             await emit(mission.id, "task.outcome_uncertain", {
               taskId: task.id, leaseId: lease.leaseId, workerId: lease.workerId,
-              reason: started ? "operation_completed_without_result" : "lease_lost_without_outcome"
+              reason: started ? "operation_completed_without_result" : "lease_lost_without_outcome",
+              assignmentId
             });
             continue;
           }
@@ -754,7 +773,9 @@ export function createMissionEngine({
     return attempted;
   }
 
-  async function runTask(mission, task) {
+  async function runTask(mission, task, { signal = null, deadlineMs = null } = {}) {
+    const stopped = stopReason(signal, deadlineMs);
+    if (stopped) return { ok: false, interrupted: true, code: stopped, statePersisted: true };
     // Mandatory security gate: the persisted task is re-validated immediately before any executor can run.
     // A refusal is durable evidence and an audit event; nothing below this point executes.
     const gate = executionGate({ mission, task, now: now() });
@@ -973,7 +994,9 @@ export function createMissionEngine({
     }
 
     if (lease && typeof leases?.renew === "function" && typeof leases?.release === "function") {
-      leaseKeeper = startLeaseKeeper({ lease, workerId: agent.id });
+      // The scheduler's abort signal is merged into the lease keeper, so an in-flight executor cannot
+      // outlive a tick and finalize after the tick already reported interruption.
+      leaseKeeper = startLeaseKeeper({ lease, workerId: agent.id, externalSignal: signal });
     }
 
     try {
@@ -1020,7 +1043,7 @@ export function createMissionEngine({
 
       let implementation;
       try {
-        implementation = await execute({ mission, task, agent, signal: leaseKeeper?.signal || null });
+        implementation = await execute({ mission, task, agent, signal: leaseKeeper?.signal || signal || null });
       } catch (error) {
         // An executor that cannot say whether the outside world acted must never be retried automatically.
         const uncertain = error?.uncertain === true || error?.code === "outcome_uncertain";
@@ -1171,7 +1194,7 @@ export function createMissionEngine({
         try {
           verification = await verify({
             mission, task, agent: workforce.agent(verifier), implementation,
-            signal: leaseKeeper?.signal || null
+            signal: leaseKeeper?.signal || signal || null
           });
         } catch (error) {
           verification = { ok: false, evidence: ["verifier failed: " + clean(error?.message, 120)], tests: { ran: 0, passed: 0, failed: 1 } };
@@ -1479,7 +1502,7 @@ export function createMissionEngine({
       processed += 1;
       let taskResult;
       try {
-        taskResult = await runTask(mission, ready);
+        taskResult = await runTask(mission, ready, { signal, deadlineMs });
       } catch (error) {
         // An event failure after verified finalize must not turn completed work into a failed task.
         if (ready.status === "completed") {
@@ -1510,6 +1533,10 @@ export function createMissionEngine({
           processed,
           tasks: mission.tasks.map(task => ({ id: task.id, status: task.status, error: task.error }))
         };
+      }
+      if (taskResult?.interrupted) {
+        interrupted = taskResult.code || "advance_aborted";
+        break;
       }
       if (taskResult?.statePersisted === false) {
         return {
