@@ -124,6 +124,60 @@ export function createDurableWorkforce({ repository, adapters = [], now = () => 
     return outcome;
   }
 
+  /**
+   * Reconcile one task-owned release against the durable row. The in-memory engine may already
+   * have transitioned the assignment when a database write failed, so retries must persist that
+   * exact non-active record rather than treating an in-memory "not active" response as proof.
+   */
+  async function reconcileRelease({ assignmentId, taskId, reason = "mission_reconciliation" } = {}) {
+    await hydrate();
+    const id = String(assignmentId || "").trim();
+    const ownerTaskId = String(taskId || "").trim();
+    if (!id || !ownerTaskId) return { ok: false, code: "assignment_reconciliation_input_invalid" };
+
+    let durable = await repository.getAssignment(id);
+    if (!durable) return { ok: true, durableVerified: true, assignmentId: id, state: "missing" };
+    if (durable.taskId !== ownerTaskId) {
+      return { ok: false, code: "assignment_ownership_mismatch", assignmentId: id, ownerTaskId: durable.taskId };
+    }
+
+    let current = engine.assignments().find(item => item.id === id) || null;
+    if (durable.state !== "active") {
+      if (!current || current.state !== durable.state) {
+        await hydrate({ force: true });
+        current = engine.assignments().find(item => item.id === id) || null;
+      }
+      return { ok: true, durableVerified: true, assignmentId: id, state: durable.state };
+    }
+
+    if (!current || current.taskId !== ownerTaskId) {
+      return { ok: false, code: current ? "assignment_ownership_mismatch" : "assignment_not_loaded", assignmentId: id };
+    }
+
+    if (current.state === "active") {
+      const outcome = engine.release({ assignmentId: id, state: "released", reason: String(reason).slice(0, 120) });
+      if (!outcome.ok && outcome.code !== "assignment_not_active") {
+        return { ok: false, code: outcome.code || "assignment_release_failed", assignmentId: id };
+      }
+      current = engine.assignments().find(item => item.id === id) || current;
+    }
+    if (current.state === "active") {
+      return { ok: false, code: "assignment_still_active_in_memory", assignmentId: id };
+    }
+
+    // Always write the exact record after a durable-active read, even if memory already says
+    // released from a previous failed save. This is the essential retry path.
+    await repository.saveAssignment(current);
+    durable = await repository.getAssignment(id);
+    if (durable && durable.taskId !== ownerTaskId) {
+      return { ok: false, code: "assignment_ownership_mismatch", assignmentId: id, ownerTaskId: durable.taskId };
+    }
+    if (durable?.state === "active") {
+      return { ok: false, code: "assignment_release_not_durable", assignmentId: id };
+    }
+    return { ok: true, durableVerified: true, assignmentId: id, state: durable?.state || "missing" };
+  }
+
   async function retry(input) {
     await hydrate();
     const outcome = engine.retry(input);
@@ -164,6 +218,7 @@ export function createDurableWorkforce({ repository, adapters = [], now = () => 
     healthCheck,
     assign,
     release,
+    reconcileRelease,
     retry,
     handoff,
     finalize,
