@@ -88,7 +88,10 @@ export function createWorkforce({ log = console, now = () => new Date().toISOStr
     limits = {},
     workspace = {},
     availability = {},
-    revision = 1
+    revision = 1,
+    // Boot-time mirrors re-register the same identity. Preserve an existing worker's readiness health
+    // and acceptance instead of treating process start as a readiness decision.
+    preserveExistingState = false
   } = {}) {
     const checked = requireId(id, "agent_id_invalid");
     if (!checked.ok) return checked;
@@ -113,6 +116,7 @@ export function createWorkforce({ log = console, now = () => new Date().toISOStr
     const isolation = text(workspace?.isolation, 40) || "none";
     if (!["none", "git-worktree", "copy", "readonly"].includes(isolation)) return { ok: false, code: "workspace_isolation_invalid" };
 
+    const previous = preserveExistingState ? agentMap.get(checked.id) : null;
     agentMap.set(checked.id, {
       id: checked.id,
       name: text(name || id, 120),
@@ -122,8 +126,8 @@ export function createWorkforce({ log = console, now = () => new Date().toISOStr
       permissions: { allowed, denied },
       limits: { maxTaskCents, maxMinutes: Number.isFinite(limits?.maxMinutes) ? Number(limits.maxMinutes) : null },
       workspace: { isolation, root: text(workspace?.root, 300) || null, branchPattern: text(workspace?.branchPattern, 120) || null },
-      availability: { maxConcurrent, accepting: availability?.accepting !== false },
-      health: { status: "unknown", checkedAt: null, detail: null },
+      availability: { maxConcurrent, accepting: previous ? previous.availability?.accepting !== false : availability?.accepting !== false },
+      health: previous?.health || { status: "unknown", checkedAt: null, detail: null },
       revision,
       addedAt: now()
     });

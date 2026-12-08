@@ -178,6 +178,31 @@ test("a non-accepting worker remains non-accepting after restart", async () => {
   }
 });
 
+test("a durable non-accepting agent is not made accepting by restart", async () => {
+  const tick = clock();
+  const first = await harness({ tick });
+  const replaced = await first.runtime.workforce().replaceAgent("worker-engineering", {
+    availability: { accepting: false }
+  });
+  assert.equal(replaced.ok, true, JSON.stringify(replaced));
+  await first.close({ keepDb: true });
+
+  const second = await harness({ tick, db: first.db });
+  try {
+    const agent = second.runtime.workforce().agent("worker-engineering");
+    assert.equal(agent.availability.accepting, false);
+    const assigned = await second.runtime.workforce().assign({
+      taskId: "msn_state-durable.t1",
+      agentId: "worker-engineering",
+      requires: ["engineering"]
+    });
+    assert.equal(assigned.ok, false);
+    assert.equal(assigned.code, "agent_not_accepting");
+  } finally {
+    await second.close();
+  }
+});
+
 test("a deregistered worker is not revived by restart", async () => {
   const tick = clock();
   const first = await harness({ tick });
