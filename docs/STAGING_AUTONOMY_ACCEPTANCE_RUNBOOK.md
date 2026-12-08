@@ -191,7 +191,14 @@ Stop condition: do not rerun the workflow, do not submit a replacement mission, 
 
 ## Step 6 — Confirm task execution
 
-Poll the submitted mission to a terminal state.
+Download the `first-staging-mission` artifact from the single workflow run in Step 4. It contains the final poll report at `.scratch/mission-056/first-mission.json`; use that report's `missionId` as `MISSION_ID` for Steps 6–9 and 13. The workflow already polls the same submitted mission after its one tick; do not rerun the script or create another mission.
+
+```bash
+MISSION_ID="$(jq -r '.missionId // empty' .scratch/mission-056/first-mission.json)"
+test -n "$MISSION_ID"
+```
+
+Verify the terminal result from that artifact:
 
 ```bash
 node scripts/staging-first-mission.mjs --poll \
