@@ -158,8 +158,12 @@ async function preflight() {
 
   const d1 = await readWorkforce();
   if (!d1.asg0005) throw new Error("asg_0005 is missing");
-  if (d1.assignments.length !== 4) throw new Error(`assignment total changed: ${d1.assignments.length}`);
-  if (d1.active.length !== 3) throw new Error(`active assignment count changed: ${d1.active.length}`);
+  // The 4/3 baseline is a submission gate. Verify mode must still be able to read a mission after
+  // its own assignment row exists; it records the new counts rather than assuming they cannot change.
+  if (MODE === "submit") {
+    if (d1.assignments.length !== 4) throw new Error(`assignment total changed: ${d1.assignments.length}`);
+    if (d1.active.length !== 3) throw new Error(`active assignment count changed: ${d1.active.length}`);
+  }
 
   // An authenticated read of a deliberately absent mission proves the route requires and accepts
   // the owner credential without creating anything.
