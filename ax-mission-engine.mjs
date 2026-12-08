@@ -1366,6 +1366,39 @@ export function createMissionEngine({
         };
       }
     }
+    // A completion-event write can fail after the mission row is already durable. The mission is kept
+    // blocked with a persisted marker, so the next sweep retries the event instead of leaving a
+    // completed mission whose evidence can never be audited.
+    if (mission.completionEventPending) {
+      const pending = mission.completionEventPending;
+      const repaired = await emit(mission.id, "mission.completed", { tasks: pending.tasks ?? mission.tasks.length, repaired: true });
+      if (repaired.durable !== true) {
+        return {
+          ok: false,
+          blocked: true,
+          code: "mission_event_not_durable",
+          eventCode: repaired.code || null,
+          missionId: mission.id,
+          status: mission.status,
+          processed: 0
+        };
+      }
+      delete mission.completionEventPending;
+      mission.status = "completed";
+      const repairedSave = await persist(mission);
+      if (!repairedSave.ok) {
+        return {
+          ok: false,
+          blocked: true,
+          code: "mission_state_persist_failed",
+          persistenceCode: clean(repairedSave.code || "mission_save_failed", 80),
+          statePersisted: false,
+          missionId: mission.id,
+          status: mission.status,
+          processed: 0
+        };
+      }
+    }
     if (["completed", "rejected"].includes(mission.status)) return { ok: true, skipped: true, mission };
     if (mission.status === "approval_required") return { ok: true, skipped: true, code: "approval_pending", mission };
     // A release that still cannot be confirmed durably keeps the mission blocked. Do not start a new
@@ -1568,11 +1601,36 @@ export function createMissionEngine({
       };
     }
     if (mission.status === "approval_required") await emit(mission.id, "mission.approval_required", { approvals: mission.approvals.length });
-    if (mission.status === "completed") await emit(mission.id, "mission.completed", { tasks: mission.tasks.length });
+    const completionEvent = mission.status === "completed"
+      ? await emit(mission.id, "mission.completed", { tasks: mission.tasks.length })
+      : null;
     if (mission.status === "blocked") await emit(mission.id, "mission.blocked", { code: mission.tasks.find(task => task.status === "blocked")?.error || null });
     const interruptionEvent = interrupted
       ? await emit(mission.id, "mission.interrupted", { code: interrupted, runId: contextRunId, processed })
       : null;
+    if (completionEvent && completionEvent.durable !== true) {
+      log.error?.("MISSION_COMPLETION_EVENT_FAILED", completionEvent.code || "mission_event_append_failed");
+      // The row is durable but its completion evidence is not. Keep the mission visible to the next
+      // sweep as blocked, with the exact retry payload persisted beside it.
+      mission.completionEventPending = {
+        tasks: mission.tasks.length,
+        code: completionEvent.code || "mission_event_append_failed",
+        at: now()
+      };
+      mission.status = "blocked";
+      const pendingSaved = await persist(mission);
+      return {
+        ok: false,
+        blocked: true,
+        code: "mission_event_not_durable",
+        eventCode: completionEvent.code || null,
+        missionId: mission.id,
+        status: mission.status,
+        processed,
+        statePersisted: pendingSaved.ok === true,
+        tasks: mission.tasks.map(task => ({ id: task.id, status: task.status, error: task.error }))
+      };
+    }
     return {
       ok: !interrupted,
       missionId: mission.id,
@@ -1634,6 +1692,11 @@ export function createMissionEngine({
         interruptionEventDurable = result.interruptionEventDurable ?? null;
         statePersisted = result.statePersisted ?? null;
         if (result.blocked === true || result.statePersisted === false) blocked = result.code || "mission_state_persist_failed";
+        break;
+      }
+      if (result?.ok === false && !result.interrupted) {
+        blocked = result.code || "mission_execution_failed";
+        statePersisted = result.statePersisted ?? null;
         break;
       }
       if (result?.statePersisted === false || result?.blocked === true) {
