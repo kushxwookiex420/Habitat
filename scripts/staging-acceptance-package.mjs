@@ -34,7 +34,7 @@
  * still issues GET requests only and refuses every non-staging host.
  */
 
-import { spawnSync } from "node:child_process";
+import { spawnSync, execFileSync } from "node:child_process";
 import { mkdir, writeFile } from "node:fs/promises";
 import path from "node:path";
 
@@ -54,6 +54,14 @@ const STAGES = [
     timeout: 900_000,
     optional: SKIP_TESTS,
     skipReason: "--skip-tests"
+  },
+  {
+    id: "mission-064",
+    label: "Assignment release and recovery across every post-assignment failure",
+    kind: "adversarial",
+    infrastructure: "simulated-d1-real-runtime",
+    command: ["node", ["--test", "tests/mission-064-assignment-recovery.test.mjs"]],
+    timeout: 180_000
   },
   {
     id: "mission-042",
@@ -90,6 +98,22 @@ const STAGES = [
     command: ["node", ["scripts/mission-048-cancellation-acceptance.mjs"]],
     timeout: 300_000,
     evidence: ".scratch/mission-048/acceptance.json"
+  },
+  {
+    id: "mission-060",
+    label: "Mission 060 end-to-end real runtime, leases, replay and expiry recovery",
+    kind: "acceptance",
+    infrastructure: "simulated-d1-real-runtime",
+    command: ["node", ["--test", "tests/mission-060-autonomy-e2e.test.mjs"]],
+    timeout: 300_000
+  },
+  {
+    id: "notification-outbox",
+    label: "Durable notification outbox, dedupe, bounded retry and honest delivery",
+    kind: "unit",
+    infrastructure: "simulated",
+    command: ["node", ["--test", "tests/ax-notifications.test.mjs"]],
+    timeout: 180_000
   },
   {
     id: "mission-049",
@@ -193,6 +217,14 @@ const STAGES = [
   }
 ];
 
+function commitSha() {
+  try {
+    return execFileSync("git", ["rev-parse", "HEAD"], { cwd: ROOT, encoding: "utf8" }).trim();
+  } catch {
+    return null;
+  }
+}
+
 function tail(text, limit = 1200) {
   const value = String(text || "");
   return value.length > limit ? value.slice(value.length - limit) : value;
@@ -242,6 +274,7 @@ async function main() {
       exitCode: executed.status,
       durationMs,
       evidencePath: stage.evidence || null,
+      evidence,
       passed: evidence && Number.isFinite(evidence.passed) ? evidence.passed : null,
       failed: evidence && Number.isFinite(evidence.failed) ? evidence.failed : null,
       failure: ok ? null : tail((executed.stderr || "") + (executed.stdout || ""))
@@ -251,13 +284,41 @@ async function main() {
   }
 
   const failed = results.filter((result) => !result.ok && !result.skipped);
+  const liveStage = results.find((result) => result.id === "live-staging");
+  const liveEvidence = liveStage?.evidence || null;
+  const byId = (id) => results.find((result) => result.id === id) || null;
   const report = {
     at: NOW(),
-    command: "node scripts/staging-acceptance-package.mjs" + (SKIP_TESTS ? " --skip-tests" : ""),
+    command: "node scripts/staging-acceptance-package.mjs" + (SKIP_TESTS ? " --skip-tests" : "") + (LIVE ? " --live" : ""),
+    commit: commitSha(),
+    environment: {
+      identity: "local-sqlite-production-repositories",
+      liveStagingRequested: LIVE,
+      deployed: liveEvidence?.staging || null
+    },
     stages: results,
     passed: results.filter((result) => result.ok).length,
     failed: failed.length,
     skipped: results.filter((result) => result.skipped).length,
+    evidence: {
+      unit_suite: byId("unit-suite"),
+      adversarial: byId("mission-064"),
+      real_runtime: ["mission-060", "mission-042", "mission-047", "mission-064", "restart-persistence"]
+        .map((id) => byId(id)).filter(Boolean),
+      lifecycle_recovery: ["mission-042", "mission-060"].map((id) => byId(id)).filter(Boolean),
+      independent_verification: ["mission-058", "mission-060", "mission-042"].map((id) => byId(id)).filter(Boolean),
+      notifications: byId("notification-outbox"),
+      staging_preflight: liveStage || null,
+      live_verified_capabilities: liveEvidence?.summary?.VERIFIED_STAGING ?? null,
+      live_blocked_capabilities: liveEvidence?.blockers ?? null,
+      simulated_vs_live: {
+        local_stages: results.filter((result) => !result.skipped && result.infrastructure !== "live").length,
+        live_stages: results.filter((result) => !result.skipped && result.infrastructure === "live").length,
+        proven_live: liveEvidence?.summary?.VERIFIED_STAGING ?? 0,
+        live_blocked: liveEvidence?.summary?.BLOCKED ?? null,
+        live_degraded: liveEvidence?.summary?.DEGRADED ?? null
+      }
+    },
     infrastructure: {
       liveD1: null,
       liveStagingService: LIVE,
@@ -269,7 +330,7 @@ async function main() {
       externalCalls: false
     },
     note: LIVE
-      ? "The live stage reads the deployed staging service with GET requests only and classifies each capability from that response. Durable D1 writes are not performed by this command; they are proven separately by the owner-dispatched staging tick workflow, which reads its own record back."
+      ? "The live stage reads the deployed staging service with GET requests only and classifies each capability from that response. Durable D1 writes are not performed by this command; they are proven separately by the owner-dispatched staging mission, which reads its own record back."
       : "Persistence stages use SQLite behind the D1 query shape. Live Cloudflare D1 and live staging are NOT exercised by this command; pass --live to add the read-only staging classification."
   };
   await writeFile(path.join(LOG_DIR, "report.json"), JSON.stringify(report, null, 2) + "\n", "utf8");
