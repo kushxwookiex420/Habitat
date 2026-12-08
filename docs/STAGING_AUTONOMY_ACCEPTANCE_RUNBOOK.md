@@ -377,7 +377,7 @@ The restart/readback procedure below is a future acceptance step only. It requir
 Read the durable execution and event evidence:
 
 ```bash
-d1_json "SELECT idempotency_key, mission_id, task_id, worker_id, lease_id, state, updated_at FROM habitat_ax_workforce_executions WHERE mission_id IN ('${MISSION_ID}','${FAILURE_MISSION_ID}') ORDER BY updated_at" \
+d1_json "SELECT idempotency_key, mission_id, task_id, worker_id, lease_id, state, updated_at FROM habitat_ax_workforce_executions WHERE mission_id = '${MISSION_ID}' ORDER BY updated_at" \
   | tee "$EVIDENCE_DIR/executions.json"
 d1_json "SELECT event_id, kind, task_id, reason, detail FROM habitat_ax_operational_events WHERE reason LIKE '%uncertain%' ORDER BY at DESC LIMIT 50" \
   | tee "$EVIDENCE_DIR/uncertain-events.json"
@@ -412,9 +412,9 @@ Record one line per step in the evidence bundle:
 | 7. Independent verification | | `mission.json` | |
 | 8. Durable finalization | | `mission-readback.json` | |
 | 9. Lease and assignment release | | `leases.json`, `assignments.json` | |
-| 10. Controlled safe failure | | `failure-mission.json` | |
+| 10. Controlled safe failure (local CI) | | CI run and Mission 048 acceptance artifact | |
 | 11. Supervisor evidence, no recovery | | `supervisor-cycle.json`, `supervisor-after.json` | |
-| 12. Restart durability | | `supervisor-restart.json`, `mission-after-restart.json` | |
+| 12. Restart durability (deferred) | DEFERRED — separate owner approval required | none | Not part of first acceptance |
 | 13. Uncertain execution not replayed | | `executions.json`, `uncertain-events.json` | |
 
-The first live acceptance passes only when steps 1–9 and 11 are PASS, local step 10 evidence is green on the exact head, autonomy remained 0, no recovery was applied, no uncertain execution was replayed, and exactly one staging mission submission plus exactly one scheduler tick occurred. Step 12 remains deferred until separately approved. No production host, deployment, migration, recurring schedule, or external notification may be touched.
+The first live acceptance passes only when steps 1–9 and 11 are PASS, local step 10 evidence is green on the exact head, autonomy remained 0, no recovery was applied, no uncertain execution was replayed, and exactly one staging mission submission plus exactly one scheduler tick occurred. Step 12 remains DEFERRED until separately approved. Step 13 is a read-only check for the submitted mission and any pre-existing uncertain-execution owner-action evidence. No production host, deployment, migration, recurring schedule, or external notification may be touched.
