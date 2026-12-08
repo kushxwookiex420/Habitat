@@ -128,6 +128,7 @@ async function readWorkforce() {
     assignments,
     active: assignments.filter(item => item.state === "active"),
     asg0005: assignments.find(item => item.id === "asg_0005") || null,
+    workers: workforce.agents().map(worker => ({ id: worker.id, specialty: worker.specialty, adapterId: worker.adapterId, health: worker.health, activeAssignments: worker.activeAssignments })),
     counts: workforce.summarize(),
     d1: { stagingHint: STAGING_DB.slice(0, 8) + "…", productionDiffers: STAGING_DB !== PROD_DB }
   };
@@ -177,7 +178,7 @@ async function preflight() {
     workforce: status.json?.components?.workforce?.counts || null,
     missions: status.json?.components?.missions?.counts || null,
     authProbe: { http: authProbe.status, code: authProbe.json?.code || null },
-    d1: { ...d1.d1, assignmentTotal: d1.assignments.length, activeCount: d1.active.length, asg0005: pickAssignment(d1.asg0005), active: d1.active.map(pickAssignment) }
+    d1: { ...d1.d1, assignmentTotal: d1.assignments.length, activeCount: d1.active.length, asg0005: pickAssignment(d1.asg0005), active: d1.active.map(pickAssignment), assignments: d1.assignments.map(pickAssignment), workers: d1.workers }
   };
   return { snapshot, d1 };
 }
