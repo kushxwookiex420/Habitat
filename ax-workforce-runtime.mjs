@@ -561,7 +561,10 @@ export function createWorkforceRuntime({
     missionService: () => missionProvider,
     workforceV1: () => workforceV1,
     heartbeatWorkers,
-    shutdown: stopHeartbeatLoop,
+    shutdown: () => {
+      stopHeartbeatLoop();
+      try { missionProvider?.shutdown?.(); } catch { /* mission shutdown is best effort */ }
+    },
     missionStatus: () => ({
       ready: state.missionReady,
       error: state.missionError,

@@ -238,6 +238,12 @@ export function createMissionEngine({
   leases = null,
   maxAttempts = 2,
   maxTasksPerRun = 2,
+  // Lease continuity. The workforce default is a 60s lease; renewing every 20s leaves two whole
+  // renewal windows of slack while staying well inside the TTL. Tests can inject a scheduler and a
+  // shorter clock, but production never needs to wait for a full TTL to prove ownership survives.
+  leaseTtlMs = 60_000,
+  leaseRenewIntervalMs = 20_000,
+  leaseScheduler = null,
   now = () => new Date().toISOString(),
   log = console
 } = {}) {
@@ -245,6 +251,116 @@ export function createMissionEngine({
   if (!workforce || typeof workforce.assign !== "function") throw new Error("A mission engine needs the workforce.");
 
   const events = [];
+  const continuityTtlMs = Math.max(5_000, Math.min(30 * 60_000, Number(leaseTtlMs) || 60_000));
+  const continuityIntervalMs = Math.max(250, Math.min(continuityTtlMs - 1_000, Number(leaseRenewIntervalMs) || 20_000));
+  const timerApi = leaseScheduler || { setInterval, clearInterval };
+  const activeLeaseKeepers = new Set();
+
+  /** A lease lost while work is running is never silently retried. It is recorded for reconciliation. */
+  function markLeaseLost(task, loss, phase) {
+    task.leaseLost = {
+      leaseId: loss.leaseId || task.leaseId || null,
+      workerId: loss.workerId || task.workerId || null,
+      code: clean(loss.code || "lease_lost", 80),
+      phase: clean(phase, 40),
+      at: now()
+    };
+    task.evidence = [...new Set([...(task.evidence || []), "lease-lost:" + task.leaseLost.code + "@" + task.leaseLost.phase])].slice(0, 50);
+  }
+
+  /**
+   * One keeper per task attempt. It renews with the exact lease id and worker id, never starts a second
+   * renewal while one is in flight, is halted synchronously before release, and has no timer once the
+   * terminal release begins. A renewal refusal is terminal for this owner: the cooperative signal is
+   * aborted, and the engine must not finalize or verify under a lease it can no longer prove.
+   */
+  function startLeaseKeeper({ lease, workerId, externalSignal = null }) {
+    const leaseId = lease.leaseId;
+    const controller = new AbortController();
+    let halted = false;
+    let lost = null;
+    let inFlight = null;
+    let timer = null;
+    let renewals = 0;
+    const abortFromExternal = () => {
+      if (!controller.signal.aborted) controller.abort(externalSignal?.reason || "mission_aborted");
+    };
+    if (externalSignal) {
+      if (externalSignal.aborted) abortFromExternal();
+      else externalSignal.addEventListener("abort", abortFromExternal, { once: true });
+    }
+    function halt(reason = "lease_renewal_stopped") {
+      if (halted) return;
+      halted = true;
+      if (timer !== null) {
+        timerApi.clearInterval(timer);
+        timer = null;
+      }
+      if (!controller.signal.aborted) controller.abort(reason);
+    }
+    async function tryRenew() {
+      if (halted) return lost || { ok: false, code: "lease_renewal_stopped" };
+      if (lost) return lost;
+      if (inFlight) return inFlight;
+      const run = (async () => {
+        let result;
+        try {
+          result = await leases.renew({ leaseId, workerId, ttlMs: continuityTtlMs });
+        } catch (error) {
+          result = { ok: false, code: "lease_renewal_failed", error: String(error?.message || error).slice(0, 160) };
+        }
+        if (result?.ok === true) {
+          renewals += 1;
+          return result;
+        }
+        lost = {
+          ok: false,
+          code: clean(result?.code || "lease_renewal_failed", 80),
+          leaseId,
+          workerId,
+          error: result?.error || null
+        };
+        halt(lost.code);
+        return lost;
+      })();
+      inFlight = run;
+      try {
+        return await run;
+      } finally {
+        if (inFlight === run) inFlight = null;
+      }
+    }
+    timer = timerApi.setInterval(() => { void tryRenew(); }, continuityIntervalMs);
+    timer?.unref?.();
+    const keeper = {
+      leaseId,
+      workerId,
+      signal: controller.signal,
+      renewals: () => renewals,
+      lost: () => lost,
+      halted: () => halted,
+      halt: () => halt("engine_shutdown"),
+      async ensure() {
+        if (inFlight) await inFlight.catch(() => null);
+        if (lost) return lost;
+        if (halted) return { ok: false, code: "lease_renewal_stopped", leaseId, workerId };
+        return tryRenew();
+      },
+      async release({ state, reason }) {
+        halt("lease_terminal");
+        if (inFlight) await inFlight.catch(() => null);
+        if (lost) return lost;
+        try {
+          return await leases.release({ leaseId, workerId, state, reason });
+        } catch (error) {
+          return { ok: false, code: "lease_release_failed", error: String(error?.message || error).slice(0, 160) };
+        }
+      }
+    };
+    activeLeaseKeepers.add(keeper);
+    return keeper;
+  }
+
   async function emit(missionId, type, payload = {}) {
     const event = { missionId, type, at: now(), ...payload };
     events.push(event);
@@ -506,6 +622,77 @@ export function createMissionEngine({
     return markPending(released?.code || "assignment_release_failed");
   }
 
+  /**
+   * Close a task's exact lease through its keeper. A failed release is never treated as success: the
+   * durable row is read back, and only a non-active row or another owner's row can settle the attempt.
+   * The pending marker is persisted with the mission, so a storage outage cannot lose the cleanup.
+   */
+  async function releaseLease(mission, task, keeper, state, reason) {
+    if (!keeper) return { ok: true, skipped: true };
+    let result;
+    try {
+      result = await keeper.release({ state, reason: clean(reason, 200) || "task_exit" });
+    } catch (error) {
+      result = { ok: false, code: "lease_release_failed", error: String(error?.message || error).slice(0, 160) };
+    }
+    activeLeaseKeepers.delete(keeper);
+    if (result?.ok === true) {
+      delete task.leaseReleasePending;
+      return result;
+    }
+    let current = null;
+    let readFailed = false;
+    if (typeof leases.lease !== "function") {
+      readFailed = true;
+    } else {
+      try {
+        current = await leases.lease(keeper.leaseId);
+      } catch (error) {
+        readFailed = true;
+        result = { ...result, durableReadError: String(error?.message || error).slice(0, 160) };
+      }
+    }
+    if (readFailed) {
+      const code = clean(result?.code || "lease_release_read_failed", 80);
+      task.leaseReleasePending = {
+        leaseId: keeper.leaseId, workerId: keeper.workerId, state, reason: clean(reason, 200) || "task_exit",
+        code, at: now()
+      };
+      task.evidence = [...new Set([...(task.evidence || []), "release:pending:" + code + "@" + keeper.leaseId])].slice(0, 50);
+      await emit(mission.id, "task.lease_release_failed", {
+        taskId: task.id, leaseId: keeper.leaseId, workerId: keeper.workerId, code
+      });
+      return { ok: false, code, leaseId: keeper.leaseId };
+    }
+    if (!current || current.state !== "active") {
+      delete task.leaseReleasePending;
+      task.evidence = [...new Set([...(task.evidence || []), "lease-reconciled:" + (current?.state || "missing") + "@" + keeper.leaseId])].slice(0, 50);
+      return { ok: true, reconciled: true, observed: current?.state || "missing", code: result?.code || null };
+    }
+    const code = clean(result?.code || "lease_release_failed", 80);
+    if (String(current.workerId) !== String(keeper.workerId)) {
+      markLeaseLost(task, { ...result, code: "lease_ownership_changed", leaseId: keeper.leaseId, workerId: keeper.workerId }, "release");
+      task.leaseReleasePending = {
+        leaseId: keeper.leaseId, workerId: keeper.workerId, state, reason: clean(reason, 200) || "task_exit",
+        code: "lease_ownership_changed", at: now()
+      };
+      await emit(mission.id, "task.lease_release_failed", {
+        taskId: task.id, leaseId: keeper.leaseId, workerId: keeper.workerId, code: "lease_ownership_changed"
+      });
+      return { ok: false, code: "lease_ownership_changed", leaseId: keeper.leaseId };
+    }
+    task.leaseReleasePending = {
+      leaseId: keeper.leaseId, workerId: keeper.workerId, state, reason: clean(reason, 200) || "task_exit",
+      code, at: now()
+    };
+    task.evidence = [...new Set([...(task.evidence || []), "release:pending:" + code + "@" + keeper.leaseId])].slice(0, 50);
+    await emit(mission.id, "task.lease_release_failed", {
+      taskId: task.id, leaseId: keeper.leaseId, workerId: keeper.workerId, code
+    });
+    log.error?.("MISSION_LEASE_RELEASE_FAILED", JSON.stringify({ taskId: task.id, leaseId: keeper.leaseId, code }));
+    return { ok: false, code, leaseId: keeper.leaseId };
+  }
+
   /** Retry persisted release failures before any new work starts. Bounded to each task's own id. */
   async function retryPendingReleases(mission) {
     let attempted = false;
@@ -516,6 +703,52 @@ export function createMissionEngine({
       const outcome = await releaseAssignment(mission, task, pending.assignmentId, pending.code || "reconciliation_retry");
       if (outcome.ok) {
         await emit(mission.id, "task.assignment_released", { taskId: task.id, assignmentId: pending.assignmentId, reason: "reconciliation_retry" });
+      }
+    }
+    if (!leases || typeof leases.release !== "function") return attempted;
+    for (const task of mission.tasks || []) {
+      const pending = task.leaseReleasePending;
+      if (!pending?.leaseId || task.status === "running") continue;
+      attempted = true;
+      let current = null;
+      try {
+        current = await leases.lease(pending.leaseId);
+      } catch (error) {
+        pending.code = "lease_release_read_failed";
+        pending.at = now();
+        continue;
+      }
+      // Never release a row this attempt no longer owns.
+      if (current && current.state === "active" && String(current.workerId) !== String(pending.workerId)) {
+        pending.code = "lease_ownership_changed";
+        pending.at = now();
+        markLeaseLost(task, { code: "lease_ownership_changed", leaseId: pending.leaseId, workerId: pending.workerId }, "reconciliation");
+        await emit(mission.id, "task.lease_release_failed", {
+          taskId: task.id, leaseId: pending.leaseId, workerId: pending.workerId, code: "lease_ownership_changed"
+        });
+        continue;
+      }
+      let released = null;
+      if (!current || current.state !== "active") {
+        released = { ok: true, observed: current?.state || "missing" };
+      } else {
+        try {
+          released = await leases.release({
+            leaseId: pending.leaseId, workerId: pending.workerId,
+            state: pending.state || "released", reason: pending.reason || "reconciliation_retry"
+          });
+        } catch (error) {
+          released = { ok: false, code: "lease_release_failed" };
+        }
+      }
+      if (released?.ok === true || ["lease_not_active", "unknown_lease"].includes(released?.code)) {
+        delete task.leaseReleasePending;
+        await emit(mission.id, "task.lease_released", {
+          taskId: task.id, leaseId: pending.leaseId, workerId: pending.workerId, reason: "reconciliation_retry"
+        });
+      } else {
+        pending.code = clean(released?.code || "lease_release_failed", 80);
+        pending.at = now();
       }
     }
     return attempted;
@@ -658,7 +891,8 @@ export function createMissionEngine({
           missionId: mission.id,
           workerId: agent.id,
           requires: task.requires,
-          attempt: Math.max(1, task.attempts)
+          attempt: Math.max(1, task.attempts),
+          ttlMs: continuityTtlMs
         });
       } catch (error) {
         claimed = { ok: false, code: "lease_registry_unavailable" };
@@ -682,204 +916,352 @@ export function createMissionEngine({
       });
     }
 
-    // At-most-once: an attempt that already ran, is still running under another owner, or lost its outcome
-    // is refused here. This is what stops a retry from repeating a consequential external operation.
+    let leaseKeeper = null;
+    let leaseIntent = { state: "released", reason: "task_exit" };
+    let leaseFinished = false;
+    let leaseLostHandled = false;
     let execution = null;
-    if (leases && typeof leases.executionBegin === "function") {
-      let begun;
+
+    async function completeExecutionDurably(state, result) {
+      if (!execution || !leases || typeof leases.executionComplete !== "function") return { ok: true, skipped: true };
       try {
-        begun = await leases.executionBegin({
-          missionId: mission.id,
-          taskId: missionTaskKey(mission.id, task.id),
-          workerId: agent.id,
-          attempt: Math.max(1, task.attempts),
-          leaseId: lease?.leaseId || null
-        });
+        const completed = await leases.executionComplete({ idempotencyKey: execution.idempotencyKey, state, result });
+        if (completed?.ok === false) return { ok: false, code: clean(completed.code || "execution_persist_failed", 80) };
+        return { ok: true, completed: completed || null };
       } catch (error) {
-        begun = { ok: false, code: "execution_begin_failed" };
+        return { ok: false, code: "execution_persist_failed", error: String(error?.message || error).slice(0, 160) };
       }
-      if (!begun.ok) {
-        const terminal = ["outcome_uncertain", "execution_already_succeeded"].includes(begun.code);
-        task.status = terminal ? "failed" : "blocked";
-        task.error = begun.code;
-        await emit(mission.id, terminal ? "task.execution_refused_terminal" : "task.execution_refused", {
-          taskId: task.id, code: begun.code
-        });
-        if (lease) {
-          await leases.release({
-            leaseId: lease.leaseId, workerId: agent.id,
-            state: begun.code === "outcome_uncertain" ? "uncertain" : "released",
-            reason: begun.code
-          });
-        }
-        await releaseAssignment(mission, task, assignmentId, begun.code);
-        return;
-      }
-      execution = begun.execution;
-      // Hand the executor the key it must forward to any external provider, so the provider can deduplicate
-      // the same way Habitat's ledger does.
-      task.executionKey = begun.idempotencyKey;
     }
 
-    let implementation;
-    try {
-      implementation = await execute({ mission, task, agent });
-    } catch (error) {
-      // An executor that cannot say whether the outside world acted must never be retried automatically.
-      const uncertain = error?.uncertain === true || error?.code === "outcome_uncertain";
-      // An uncertain throw usually carries the provider reference the operator needs to look the operation up.
-      // Recording it now is what makes read-only reconciliation possible at all.
-      if (uncertain && execution && leases && typeof leases.recordOperation === "function") {
-        await leases.recordOperation({
-          idempotencyKey: execution.idempotencyKey,
-          missionId: mission.id,
-          taskId: missionTaskKey(mission.id, task.id),
-          workerId: agent.id,
-          provider: clean(error?.provider, 60) || null,
-          providerReference: clean(error?.providerReference || error?.providerRef, 200) || null,
-          state: "unknown"
-        });
-      }
-      if (execution) {
-        await leases.executionComplete({
-          idempotencyKey: execution.idempotencyKey,
-          state: uncertain ? "uncertain" : "failed",
-          result: { code: clean(error?.code, 80) || null, message: clean(error?.message, 200) || null }
-        });
-      }
-      if (uncertain) {
-        task.status = "failed";
-        task.error = "outcome_uncertain";
-        task.assignmentId = null;
-        if (lease) await leases.release({ leaseId: lease.leaseId, workerId: agent.id, state: "uncertain", reason: "outcome_uncertain" });
-        await emit(mission.id, "task.outcome_uncertain", { taskId: task.id, code: "outcome_uncertain" });
-        await releaseAssignment(mission, task, assignmentId, "outcome_uncertain");
-        return;
-      }
-      const retried = await workforce.retry({ assignmentId, maxAttempts, reason: clean(error?.message, 120) || "executor_failed" });
-      if (retried.ok) {
-        task.attempts += 1;
-        task.assignmentId = retried.assignment?.id || assignmentId;
-        task.status = "running";
-        task.error = "retrying";
-        if (lease) await leases.release({ leaseId: lease.leaseId, workerId: agent.id, state: "released", reason: "retry" });
-        await emit(mission.id, "task.retry", { taskId: task.id, attempts: task.attempts });
-        return;
+    /**
+     * Ownership was lost while the attempt was live. The old owner must not verify or finalize. The
+     * execution ledger records whether the outside operation is known to have happened; when it is not
+     * known, it is `uncertain`, and no later run may execute it again.
+     */
+    async function failLeaseLost(phase, { executionState = "uncertain", executionResult = null, executionSettled = false } = {}) {
+      if (leaseLostHandled) return { ok: false, code: "lease_lost", phase };
+      leaseLostHandled = true;
+      leaseFinished = true;
+      const loss = leaseKeeper?.lost() || { ok: false, code: "lease_lost", leaseId: lease?.leaseId, workerId: agent.id };
+      activeLeaseKeepers.delete(leaseKeeper);
+      markLeaseLost(task, loss, phase);
+      if (execution && !executionSettled) {
+        const settled = await completeExecutionDurably(
+          executionState,
+          executionResult || { reason: "lease_lost", phase, code: loss.code || "lease_lost" }
+        );
+        if (!settled.ok) {
+          task.evidence = [...new Set([...(task.evidence || []), "execution-persist-failed:" + settled.code])].slice(0, 50);
+        }
       }
       task.status = "failed";
-      task.error = "attempts_exhausted";
+      task.error = "lease_lost";
       task.assignmentId = null;
-      if (lease) await leases.release({ leaseId: lease.leaseId, workerId: agent.id, state: "released", reason: "attempts_exhausted" });
-      await emit(mission.id, "task.failed", { taskId: task.id, code: task.error });
+      // A renewal persistence failure leaves the row's current state unknown. Record a durable cleanup
+      // intent; a later reconciliation tick may release it, but only if this exact worker still owns it.
+      if (["lease_renewal_failed", "lease_renewal_refused", "lease_release_failed"].includes(loss.code)) {
+        task.leaseReleasePending = {
+          leaseId: lease?.leaseId || null, workerId: agent.id, state: "uncertain",
+          reason: "lease_lost", code: loss.code, at: now()
+        };
+      }
+      await emit(mission.id, "task.lease_lost", {
+        taskId: task.id, phase, code: loss.code || "lease_lost", leaseId: lease?.leaseId || null, workerId: agent.id
+      });
       await releaseAssignment(mission, task, assignmentId, task.error);
-      return;
+      return { ok: false, code: "lease_lost", phase, leaseLost: task.leaseLost };
     }
 
-    // The external operation has completed. Record the outcome before verification, so a verification
-    // failure cannot make the engine believe the operation never happened and repeat it.
-    if (execution) {
-      if (leases && typeof leases.recordOperation === "function") {
-        const provider = clean(implementation?.result?.provider || implementation?.provider, 60) || null;
-        const providerReference = clean(
-          implementation?.result?.providerReference || implementation?.result?.providerRef || implementation?.providerReference,
-          200
-        ) || null;
-        if (provider || providerReference) {
+    if (lease && typeof leases?.renew === "function" && typeof leases?.release === "function") {
+      leaseKeeper = startLeaseKeeper({ lease, workerId: agent.id });
+    }
+
+    try {
+      // At-most-once: an attempt that already ran, is still running under another owner, or lost its outcome
+      // is refused here. This is what stops a retry from repeating a consequential external operation.
+      if (leases && typeof leases.executionBegin === "function") {
+        let begun;
+        try {
+          begun = await leases.executionBegin({
+            missionId: mission.id,
+            taskId: missionTaskKey(mission.id, task.id),
+            workerId: agent.id,
+            attempt: Math.max(1, task.attempts),
+            leaseId: lease?.leaseId || null
+          });
+        } catch (error) {
+          begun = { ok: false, code: "execution_begin_failed" };
+        }
+        if (!begun.ok) {
+          const terminal = ["outcome_uncertain", "execution_already_succeeded"].includes(begun.code);
+          task.status = terminal ? "failed" : "blocked";
+          task.error = begun.code;
+          await emit(mission.id, terminal ? "task.execution_refused_terminal" : "task.execution_refused", {
+            taskId: task.id, code: begun.code
+          });
+          if (lease) {
+            const state = begun.code === "outcome_uncertain" ? "uncertain" : "released";
+            leaseIntent = { state, reason: begun.code };
+            await releaseLease(mission, task, leaseKeeper, state, begun.code);
+            leaseFinished = true;
+          }
+          await releaseAssignment(mission, task, assignmentId, begun.code);
+          return;
+        }
+        execution = begun.execution;
+        // Hand the executor the key it must forward to any external provider, so the provider can deduplicate
+        // the same way Habitat's ledger does.
+        task.executionKey = begun.idempotencyKey;
+        const beforeExecutor = await leaseKeeper?.ensure();
+        if (beforeExecutor && !beforeExecutor.ok) {
+          return failLeaseLost("before_executor", { executionState: "uncertain" });
+        }
+      }
+
+      let implementation;
+      try {
+        implementation = await execute({ mission, task, agent, signal: leaseKeeper?.signal || null });
+      } catch (error) {
+        // An executor that cannot say whether the outside world acted must never be retried automatically.
+        const uncertain = error?.uncertain === true || error?.code === "outcome_uncertain";
+        if (uncertain && execution && leases && typeof leases.recordOperation === "function") {
           await leases.recordOperation({
             idempotencyKey: execution.idempotencyKey,
             missionId: mission.id,
             taskId: missionTaskKey(mission.id, task.id),
             workerId: agent.id,
-            provider,
-            providerReference,
+            provider: clean(error?.provider, 60) || null,
+            providerReference: clean(error?.providerReference || error?.providerRef, 200) || null,
             state: "unknown"
           });
         }
+        // If ownership disappeared while the executor was running, its throw cannot establish the external
+        // outcome. The ledger is uncertain and the old owner never retries or finalizes.
+        if (leaseKeeper?.lost()) {
+          return failLeaseLost("executor_throw", { executionState: "uncertain" });
+        }
+        const settled = await completeExecutionDurably(
+          uncertain ? "uncertain" : "failed",
+          { code: clean(error?.code, 80) || null, message: clean(error?.message, 200) || null }
+        );
+        if (!settled.ok) {
+          task.status = "failed";
+          task.error = "execution_persistence_failed";
+          task.assignmentId = null;
+          task.evidence = [...new Set([...(task.evidence || []), "execution-persist-failed:" + settled.code])].slice(0, 50);
+          await emit(mission.id, "task.failed", { taskId: task.id, code: task.error });
+          leaseIntent = { state: "uncertain", reason: task.error };
+          await releaseLease(mission, task, leaseKeeper, "uncertain", task.error);
+          leaseFinished = true;
+          await releaseAssignment(mission, task, assignmentId, task.error);
+          return;
+        }
+        if (uncertain) {
+          task.status = "failed";
+          task.error = "outcome_uncertain";
+          task.assignmentId = null;
+          leaseIntent = { state: "uncertain", reason: "outcome_uncertain" };
+          await releaseLease(mission, task, leaseKeeper, "uncertain", "outcome_uncertain");
+          leaseFinished = true;
+          await emit(mission.id, "task.outcome_uncertain", { taskId: task.id, code: "outcome_uncertain" });
+          await releaseAssignment(mission, task, assignmentId, "outcome_uncertain");
+          return;
+        }
+
+        // A failed attempt may be retried, but only after its lease is durably closed. A release failure
+        // stops the retry: starting new work while the old worker still owns the task is exactly the
+        // capacity leak this mission is meant to remove.
+        leaseIntent = { state: "released", reason: "retry" };
+        const leaseReleased = await releaseLease(mission, task, leaseKeeper, "released", "retry");
+        leaseFinished = true;
+        if (!leaseReleased.ok) {
+          task.status = "failed";
+          task.error = "lease_release_pending";
+          task.assignmentId = null;
+          await emit(mission.id, "task.failed", { taskId: task.id, code: task.error });
+          await releaseAssignment(mission, task, assignmentId, task.error);
+          return;
+        }
+        const retried = await workforce.retry({ assignmentId, maxAttempts, reason: clean(error?.message, 120) || "executor_failed" });
+        if (retried.ok) {
+          task.attempts += 1;
+          task.assignmentId = retried.assignment?.id || assignmentId;
+          task.status = "running";
+          task.error = "retrying";
+          await emit(mission.id, "task.retry", { taskId: task.id, attempts: task.attempts });
+          return;
+        }
+        task.status = "failed";
+        task.error = "attempts_exhausted";
+        task.assignmentId = null;
+        await emit(mission.id, "task.failed", { taskId: task.id, code: task.error });
+        await releaseAssignment(mission, task, assignmentId, task.error);
+        return;
       }
-      await leases.executionComplete({
-        idempotencyKey: execution.idempotencyKey,
-        state: "succeeded",
-        result: {
+
+      // The external operation has completed. Record the outcome before verification, so a verification
+      // failure cannot make the engine believe the operation never happened and repeat it.
+      const afterExecutor = await leaseKeeper?.ensure();
+      if (afterExecutor && !afterExecutor.ok) {
+        return failLeaseLost("executor", {
+          executionState: "succeeded",
+          executionResult: {
+            status: implementation?.result?.status || "completed",
+            evidence: (implementation?.result?.evidence || implementation?.evidence || []).slice(0, 5)
+          }
+        });
+      }
+      if (execution) {
+        if (leases && typeof leases.recordOperation === "function") {
+          const provider = clean(implementation?.result?.provider || implementation?.provider, 60) || null;
+          const providerReference = clean(
+            implementation?.result?.providerReference || implementation?.result?.providerRef || implementation?.providerReference,
+            200
+          ) || null;
+          if (provider || providerReference) {
+            await leases.recordOperation({
+              idempotencyKey: execution.idempotencyKey,
+              missionId: mission.id,
+              taskId: missionTaskKey(mission.id, task.id),
+              workerId: agent.id,
+              provider,
+              providerReference,
+              state: "unknown"
+            });
+          }
+        }
+        const settled = await completeExecutionDurably("succeeded", {
           status: implementation?.result?.status || "completed",
           evidence: (implementation?.result?.evidence || implementation?.evidence || []).slice(0, 5)
+        });
+        if (!settled.ok) {
+          // The operation happened but its at-most-once record did not persist. The lease must close as
+          // uncertain, never as completed, so recovery treats the attempt as already consequential.
+          task.status = "failed";
+          task.error = "execution_persistence_failed";
+          task.assignmentId = null;
+          task.evidence = [...new Set([...(task.evidence || []), "execution-persist-failed:" + settled.code])].slice(0, 50);
+          await emit(mission.id, "task.failed", { taskId: task.id, code: task.error });
+          leaseIntent = { state: "uncertain", reason: task.error };
+          await releaseLease(mission, task, leaseKeeper, "uncertain", task.error);
+          leaseFinished = true;
+          await releaseAssignment(mission, task, assignmentId, task.error);
+          return;
         }
-      });
-    }
-
-    const verifier = pickVerifier(agent.id);
-    if (!verifier) {
-      task.status = "failed";
-      task.error = "no_independent_verifier";
-      await emit(mission.id, "task.failed", { taskId: task.id, code: task.error });
-      await releaseAssignment(mission, task, assignmentId, task.error);
-      return;
-    }
-    const verify = executors[workforce.agent(verifier)?.adapterId];
-    let verification = null;
-    if (typeof verify === "function") {
-      try {
-        verification = await verify({ mission, task, agent: workforce.agent(verifier), implementation });
-      } catch (error) {
-        verification = { ok: false, evidence: ["verifier failed: " + clean(error?.message, 120)], tests: { ran: 0, passed: 0, failed: 1 } };
       }
-    }
-    if (!verification) {
-      task.status = "failed";
-      task.error = "verification_unavailable";
-      // A task that cannot be verified must say so in the durable event stream too. Failing only in
-      // the mission record left the last event at `task.lease_acquired`, which reads like a crash.
-      await emit(mission.id, "task.failed", { taskId: task.id, code: task.error, verifierAgentId: verifier });
-      await releaseAssignment(mission, task, assignmentId, task.error);
-      return;
-    }
 
-    const result = implementation?.result || implementation || {};
-    let finalized;
-    try {
-      finalized = await workforce.finalize({
-        assignmentId,
-        result: {
-          status: result.status || "completed",
-          evidence: result.evidence || [],
-          changedFiles: result.changedFiles || [],
-          tests: result.tests || { ran: 0, passed: 0, failed: 0 },
-          costCents: result.costCents === undefined ? null : result.costCents
-        },
-        verifierAgentId: verifier,
-        verification: {
-          ok: verification.ok === true,
-          evidence: verification.evidence || [],
-          tests: verification.tests || { ran: 0, passed: 0, failed: 0 }
+      const beforeVerifier = await leaseKeeper?.ensure();
+      if (beforeVerifier && !beforeVerifier.ok) {
+        return failLeaseLost("before_verification", { executionSettled: true });
+      }
+      const verifier = pickVerifier(agent.id);
+      if (!verifier) {
+        task.status = "failed";
+        task.error = "no_independent_verifier";
+        leaseIntent = { state: "released", reason: task.error };
+        await releaseLease(mission, task, leaseKeeper, "released", task.error);
+        leaseFinished = true;
+        await emit(mission.id, "task.failed", { taskId: task.id, code: task.error });
+        await releaseAssignment(mission, task, assignmentId, task.error);
+        return;
+      }
+      const verify = executors[workforce.agent(verifier)?.adapterId];
+      let verification = null;
+      if (typeof verify === "function") {
+        try {
+          verification = await verify({
+            mission, task, agent: workforce.agent(verifier), implementation,
+            signal: leaseKeeper?.signal || null
+          });
+        } catch (error) {
+          verification = { ok: false, evidence: ["verifier failed: " + clean(error?.message, 120)], tests: { ran: 0, passed: 0, failed: 1 } };
         }
-      });
-    } catch (error) {
-      task.status = "failed";
-      task.error = "assignment_finalize_failed";
-      task.evidence = [...(task.evidence || []), "finalize:exception@" + clean(error?.message, 120)];
-      await emit(mission.id, "task.failed", { taskId: task.id, code: task.error });
-      if (lease) await leases.release({ leaseId: lease.leaseId, workerId: agent.id, state: "released", reason: task.error });
-      await releaseAssignment(mission, task, assignmentId, task.error);
-      return;
-    }
+      }
+      const afterVerifier = await leaseKeeper?.ensure();
+      if (afterVerifier && !afterVerifier.ok) {
+        return failLeaseLost("verification", { executionSettled: true });
+      }
+      if (!verification) {
+        task.status = "failed";
+        task.error = "verification_unavailable";
+        // A task that cannot be verified must say so in the durable event stream too. Failing only in
+        // the mission record left the last event at `task.lease_acquired`, which reads like a crash.
+        leaseIntent = { state: "released", reason: task.error };
+        await releaseLease(mission, task, leaseKeeper, "released", task.error);
+        leaseFinished = true;
+        await emit(mission.id, "task.failed", { taskId: task.id, code: task.error, verifierAgentId: verifier });
+        await releaseAssignment(mission, task, assignmentId, task.error);
+        return;
+      }
 
-    const record = finalized.result || null;
-    task.verifierAgentId = verifier;
-    task.evidence = record?.evidence || result.evidence || [];
-    task.verificationEvidence = record?.verificationEvidence || verification.evidence || [];
-    task.tests = record?.tests || result.tests || task.tests;
-    if (finalized.ok && record?.status === "verified") {
-      task.status = "completed";
-      task.error = null;
-      if (lease) await leases.release({ leaseId: lease.leaseId, workerId: agent.id, state: "completed", reason: "verified" });
-      await emit(mission.id, "task.verified", { taskId: task.id, agentId: agent.id, assignmentId: task.assignmentId, verifier, tests: task.tests });
-    } else {
-      task.status = "failed";
-      task.error = finalized.code || record?.code || "verification_failed";
-      // The operation ran; only its proof was refused. The lease closes, but the execution ledger keeps the
-      // success so a repair attempt cannot silently repeat the external call.
-      if (lease) await leases.release({ leaseId: lease.leaseId, workerId: agent.id, state: "released", reason: task.error });
-      await emit(mission.id, "task.failed", { taskId: task.id, code: task.error });
-      await releaseAssignment(mission, task, assignmentId, task.error);
+      // Ownership is re-proved immediately before the durable finalization. If another actor took or
+      // expired the lease, this owner stops here: it may not record a verified result under a grant it
+      // no longer holds.
+      const beforeFinalize = await leaseKeeper?.ensure();
+      if (beforeFinalize && !beforeFinalize.ok) {
+        return failLeaseLost("before_finalize", { executionSettled: true });
+      }
+      const result = implementation?.result || implementation || {};
+      let finalized;
+      try {
+        finalized = await workforce.finalize({
+          assignmentId,
+          result: {
+            status: result.status || "completed",
+            evidence: result.evidence || [],
+            changedFiles: result.changedFiles || [],
+            tests: result.tests || { ran: 0, passed: 0, failed: 0 },
+            costCents: result.costCents === undefined ? null : result.costCents
+          },
+          verifierAgentId: verifier,
+          verification: {
+            ok: verification.ok === true,
+            evidence: verification.evidence || [],
+            tests: verification.tests || { ran: 0, passed: 0, failed: 0 }
+          }
+        });
+      } catch (error) {
+        task.status = "failed";
+        task.error = "assignment_finalize_failed";
+        task.evidence = [...(task.evidence || []), "finalize:exception@" + clean(error?.message, 120)];
+        await emit(mission.id, "task.failed", { taskId: task.id, code: task.error });
+        leaseIntent = { state: "released", reason: task.error };
+        await releaseLease(mission, task, leaseKeeper, "released", task.error);
+        leaseFinished = true;
+        await releaseAssignment(mission, task, assignmentId, task.error);
+        return;
+      }
+
+      const record = finalized.result || null;
+      task.verifierAgentId = verifier;
+      task.evidence = record?.evidence || result.evidence || [];
+      task.verificationEvidence = record?.verificationEvidence || verification.evidence || [];
+      task.tests = record?.tests || result.tests || task.tests;
+      if (finalized.ok && record?.status === "verified") {
+        task.status = "completed";
+        task.error = null;
+        leaseIntent = { state: "completed", reason: "verified" };
+        await releaseLease(mission, task, leaseKeeper, "completed", "verified");
+        leaseFinished = true;
+        await emit(mission.id, "task.verified", { taskId: task.id, agentId: agent.id, assignmentId: task.assignmentId, verifier, tests: task.tests });
+      } else {
+        task.status = "failed";
+        task.error = finalized.code || record?.code || "verification_failed";
+        // The operation ran; only its proof was refused. The lease closes, but the execution ledger keeps the
+        // success so a repair attempt cannot silently repeat the external call.
+        leaseIntent = { state: "released", reason: task.error };
+        await releaseLease(mission, task, leaseKeeper, "released", task.error);
+        leaseFinished = true;
+        await emit(mission.id, "task.failed", { taskId: task.id, code: task.error });
+        await releaseAssignment(mission, task, assignmentId, task.error);
+      }
+    } finally {
+      if (leaseKeeper && !leaseFinished && !leaseLostHandled) {
+        const state = task.status === "completed" ? "completed" : leaseIntent.state;
+        await releaseLease(mission, task, leaseKeeper, state, leaseIntent.reason || "task_exit");
+      } else if (leaseKeeper) {
+        activeLeaseKeepers.delete(leaseKeeper);
+      }
     }
   }
 
@@ -938,7 +1320,7 @@ export function createMissionEngine({
   }
 
   function deriveStatus(mission) {
-    if (mission.tasks.some(task => task.assignmentReleasePending?.assignmentId)) return "blocked";
+    if (mission.tasks.some(task => task.assignmentReleasePending?.assignmentId || task.leaseReleasePending?.leaseId)) return "blocked";
     const blocked = mission.tasks.filter(task => task.status === "blocked");
     if (blocked.length) return "blocked";
     const failed = mission.tasks.filter(task => task.status === "failed");
@@ -988,15 +1370,19 @@ export function createMissionEngine({
     if (mission.status === "approval_required") return { ok: true, skipped: true, code: "approval_pending", mission };
     // A release that still cannot be confirmed durably keeps the mission blocked. Do not start a new
     // task on a capacity ledger that has not been reconciled.
-    if (mission.tasks.some(task => task.assignmentReleasePending?.assignmentId)) {
+    if (mission.tasks.some(task => task.assignmentReleasePending?.assignmentId || task.leaseReleasePending?.leaseId)) {
       return {
         ok: true,
         blocked: true,
-        code: "assignment_release_pending",
+        code: "release_pending",
         missionId: mission.id,
         status: mission.status,
         processed: 0,
-        tasks: mission.tasks.map(task => ({ id: task.id, status: task.status, error: task.error, assignmentReleasePending: task.assignmentReleasePending || null }))
+        tasks: mission.tasks.map(task => ({
+          id: task.id, status: task.status, error: task.error,
+          assignmentReleasePending: task.assignmentReleasePending || null,
+          leaseReleasePending: task.leaseReleasePending || null
+        }))
       };
     }
 
@@ -1466,9 +1852,21 @@ export function createMissionEngine({
     return { ok: true, ...counts };
   }
 
+  /** Halt every live renewal timer without releasing a lease still in use. A process shutdown must not
+   * turn an active external operation into a duplicate by freeing its ownership; the lease is left for
+   * normal expiry/recovery. */
+  function shutdown() {
+    for (const keeper of activeLeaseKeepers) {
+      keeper.halt();
+      activeLeaseKeepers.delete(keeper);
+    }
+    return { ok: true, halted: true };
+  }
+
   return Object.freeze({
     intake,
     execute,
+    shutdown,
     // One authoritative advancement contract. Scheduler ticks and explicit mission runs both enter here;
     // recover remains a compatibility alias, not a second progression implementation.
     advance,

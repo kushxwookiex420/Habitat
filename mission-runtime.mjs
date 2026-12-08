@@ -202,6 +202,9 @@ export async function createMissionService({
     // Expose the exact durable engine/store used by this service so the legacy HTTP mission surface
     // can project the same runtime instead of constructing a second, unconfigured engine.
     engine: missions,
+    // Stop every in-flight lease renewal timer without releasing a lease whose executor may still be
+    // running. Process shutdown must not turn live work into a duplicate by freeing ownership.
+    shutdown: () => missions.shutdown(),
     store,
     artifactStore,
     artifactVerifier,
