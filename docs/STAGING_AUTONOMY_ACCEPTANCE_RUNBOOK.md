@@ -2,16 +2,16 @@
 
 Status: **prepared, not executed**. This document authorizes nothing. Stop and request explicit owner approval before any live operation.
 
-This runbook proves the first real staging autonomy acceptance path with **one successful bounded mission**, **one controlled safe failure**, **one observe-mode supervisor pass**, and **read-only durable readback**. It does not enable recurring scheduling, raise autonomy above level 0, deploy, restart Render, migrate D1, send notifications, contact customers, or touch production.
+This first live acceptance is deliberately limited to **one successful bounded mission and exactly one owner-approved scheduler tick**. The tick must include its configured observe-mode supervisor pass, with autonomy held at level 0. Direct Cloudflare D1 queries in this runbook are read-only, but mission submission and the scheduler tick are intentional authenticated staging API writes that create durable D1 records. The controlled-failure, restart-resilience, and uncertain-execution checks remain local/preparatory evidence or require separate owner approval; they are not part of this first live run. This runbook does not enable recurring scheduling, raise autonomy above level 0, deploy, restart Render, migrate D1, send external notifications, contact customers, or touch production.
 
 ## Safety contract
 
 - Target only `https://habitat-staging-e3ie.onrender.com`. Any other host is a stop condition.
 - Production hosts are `habitat-1-szzd.onrender.com` and `habitat-1.onrender.com`. Never send a request to them.
 - Keep `HABITAT_AX_COMMAND_TOKEN`, `AX_SCHEDULER_TOKEN`, `CF_TOKEN`, and database identifiers in the owner's environment. Never paste them into this document, a command argument, logs, an artifact, or a report.
-- D1 access in this runbook is **read-only**. Do not run `INSERT`, `UPDATE`, `DELETE`, migrations, or schema changes.
+- Direct Cloudflare D1 SQL access in this runbook is **read-only SELECT only**. The authenticated mission-submit endpoint and the single scheduler-tick endpoint intentionally write staging mission, execution, and tick-ledger records. Do not issue direct `INSERT`, `UPDATE`, `DELETE`, migrations, or schema changes.
 - Autonomy must remain **level 0 / OBSERVE** for the whole run. Do not call `/ax/command/supervisor/autonomy`.
-- Exactly one scheduler tick per submitted mission. Do not retry a tick automatically.
+- Exactly one scheduler tick total in this first acceptance. The one tick is a durable staging write and may claim/execute the submitted mission. Do not retry it automatically.
 - A failed, blocked, or unverified mission is evidence. Never relabel it as verified.
 - Preserve `asg_0005` and every unrelated durable assignment. Do not release, rewrite, or reconcile them.
 - If any expected evidence is missing, stop and record the step as **BLOCKED**. Do not continue to a later step to compensate.
@@ -34,7 +34,7 @@ mkdir -p "$EVIDENCE_DIR"
 AUTH=(-H "authorization: Bearer ${HABITAT_AX_COMMAND_TOKEN}")
 ```
 
-Read-only D1 helper. It never executes a write because every caller below supplies a `SELECT`.
+Read-only direct-D1 helper. It never executes a SQL write because every caller below supplies a `SELECT`. This does not make the authenticated mission-submit or scheduler-tick API calls read-only.
 
 ```bash
 d1_read() {
@@ -158,6 +158,8 @@ Stop condition: stop before submission. Do not restart the service or register a
 
 ## Step 4 — Submit exactly one bounded, idempotent engineering mission
 
+**Side effect:** this authenticated POST creates a durable mission/task record in the staging database. It is not a read-only request. The idempotency key is mandatory; do not retry with a new key.
+
 Use the existing staging mission script, which submits one read-only repository-analysis task with an independent recompute verifier. Generate one idempotency key for this run and keep it for readback.
 
 ```bash
@@ -190,7 +192,7 @@ Stop condition: stop before the tick. Do not resubmit with a new key to paper ov
 
 ## Step 5 — Execute one bounded tick
 
-Submit-then-tick is a separate owner decision. Run exactly one tick, with no automatic retry.
+**Side effect:** this authenticated POST executes one bounded scheduler pass and writes durable tick/lease/task state in staging D1. Submit-then-tick is a separate owner decision. Run exactly one tick, with no automatic retry. The conditional owner approval for this first acceptance covers only this one tick after all preflight gates pass.
 
 ```bash
 if [ -n "${AX_SCHEDULER_TOKEN:-}" ]; then
@@ -331,169 +333,44 @@ Failure conditions: an active lease, an uncertain lease, a pending release marke
 
 Stop condition: stop. Do not release the lease or assignment manually unless the owner separately authorizes a reconciliation, and never release a foreign owner's lease.
 
-## Step 10 — Exercise a controlled safe failure
+## Step 10 — Controlled failure evidence (local CI only; no second staging mission)
 
-This submits a **second** bounded mission whose second task deliberately runs the existing failing fixture `tests/fixtures/mission-failing-probe.test.mjs`. The failure is local, deterministic, read-only, and has no external side effect. Do not run this step until the successful mission is terminal.
+The first live acceptance is limited to one mission and one scheduler tick. Do **not** submit the second failure mission or send a second staging tick as part of this run.
 
-```bash
-FAILURE_KEY="staging-autonomy-safe-failure-$(date -u +%Y%m%dT%H%M%SZ)"
-FAILURE_BODY="$(jq -nc --arg key "$FAILURE_KEY" '{
-  objective: "Prove the staging mission pipeline detects a controlled failing test without reporting success",
-  acceptanceCriteria: ["The failing fixture is detected and never reported as a verified mission"],
-  tasks: [
-    {id: "f1", title: "Analyse the repository tests tree", requires: ["engineering"], dependsOn: [], criteria: [0]},
-    {id: "f2", title: "Run tests/fixtures/mission-failing-probe.test.mjs and report its counts", requires: ["testing"], dependsOn: ["f1"], criteria: [0]}
-  ],
-  constraints: ["read-only", "no external action", "no deploy", "no spend"],
-  project: "staging-acceptance",
-  idempotencyKey: $key
-}')"
-
-curl -fsS --max-time 120 -X POST "$STAGING_BASE/ax/missions" "${AUTH[@]}" \
-  -H "content-type: application/json" \
-  --data "$FAILURE_BODY" \
-  -o "$EVIDENCE_DIR/failure-submit.json"
-
-FAILURE_MISSION_ID="$(jq -r '.mission.missionId // empty' "$EVIDENCE_DIR/failure-submit.json")"
-test -n "$FAILURE_MISSION_ID"
-```
-
-Then one separate tick. This is the only tick for the failure mission.
-
-```bash
-curl -fsS --max-time 180 -X POST "$STAGING_BASE/ax/command/scheduler/tick" \
-  "${TICK_AUTH[@]}" \
-  -H "content-type: application/json" \
-  --data '{"trigger":"mission-072-safe-failure-once"}' \
-  -o "$EVIDENCE_DIR/failure-tick.json"
-jq -e '.ok == true' "$EVIDENCE_DIR/failure-tick.json" >/dev/null
-```
-
-Read the terminal failure:
-
-```bash
-# Poll read-only until terminal; do not tick again.
-for _ in $(seq 1 24); do
-  curl -fsS --max-time 60 "$STAGING_BASE/ax/missions/${FAILURE_MISSION_ID}" "${AUTH[@]}" \
-    -o "$EVIDENCE_DIR/failure-mission.json"
-  status="$(jq -r '.mission.status // ""' "$EVIDENCE_DIR/failure-mission.json")"
-  case "$status" in completed|failed|blocked|cancelled) break ;; esac
-  sleep 5
-done
-jq -e '
-  .mission.status != "completed" and
-  ([.mission.tasks[]? | select(.status == "failed" or .status == "blocked")] | length) >= 1
-' "$EVIDENCE_DIR/failure-mission.json" >/dev/null
-jq '{id: .mission.missionId, status: .mission.status, tasks: [.mission.tasks[] | {id, status, error, tests}]}' "$EVIDENCE_DIR/failure-mission.json"
-```
+Use the local Mission 048 cancellation/stop-boundary acceptance and the repository's failing-probe fixture in isolated SQLite tests as the controlled-failure evidence. These checks must run in CI and must prove that a failed task is never reported as verified success, cancellation is persisted, and no automatic replay occurs. Record the exact CI run and acceptance artifact in the evidence bundle.
 
 Expected evidence:
 
-- The failure mission reaches `failed` or `blocked`, never `completed`.
-- At least one task is `failed`/`blocked` with an explicit error or nonzero failed-test counters.
-- No `VERIFIED_INDEPENDENT_RESULT` classification.
-- No retry loop beyond the bounded policy, no external action, and no lease left active.
+- Local controlled-failure and cancellation acceptance passes on the exact PR head.
+- The failure fixture is recorded as failed/blocked, never completed/verified.
+- No external provider, customer, notification, or production action occurs.
 
-Failure conditions: the failing fixture is reported as success, the mission completes, no failure evidence is recorded, or the task is retried indefinitely.
+Stop condition: if local acceptance is missing or fails, do not begin the live staging run. Do not replace this local evidence with a second live mission or second tick without separate owner approval.
 
-Stop condition: stop. Do not resubmit the failure mission or reinterpret the failure as an infrastructure problem without evidence.
+---
 
-## Step 11 — Confirm supervisor evidence and only allowlisted recovery
+## Step 11 — Confirm observe-mode supervision within the single tick
 
-No autonomy change. The supervisor stays at level 0 / OBSERVE.
+The bounded scheduler must run its attached supervisor callback inside the same tick lease/deadline. Do not call the separate `/ax/command/supervisor/cycle` endpoint during this first acceptance; that would be an additional live operation outside the one-tick scope.
 
-```bash
-curl -fsS --max-time 90 "$STAGING_BASE/ax/command/supervisor" "${AUTH[@]}" \
-  -o "$EVIDENCE_DIR/supervisor-before.json"
-jq -e '.autonomy.level == 0' "$EVIDENCE_DIR/supervisor-before.json" >/dev/null
+Inspect the response saved in `tick.json` and the read-only supervisor ledger/status after the tick. Required evidence:
 
-curl -fsS --max-time 180 -X POST "$STAGING_BASE/ax/command/supervisor/cycle" \
-  "${AUTH[@]}" -H "content-type: application/json" \
-  --data '{"trigger":"mission-072-observe-once"}' \
-  -o "$EVIDENCE_DIR/supervisor-cycle.json"
-jq -e '
-  .ok == true and
-  .autonomyLevel == 0 and
-  .counters.tasksRecovered == 0 and
-  .counters.leasesRecovered == 0 and
-  ([.events[]? | select(.kind == "recovery.verified" or .kind == "recovery.initiated")] | length) == 0
-' "$EVIDENCE_DIR/supervisor-cycle.json" >/dev/null
-jq '{autonomyLevel, counters, overall, operational, events: [.events[] | {kind, reason, taskId}]}' "$EVIDENCE_DIR/supervisor-cycle.json"
-```
+- Autonomy remains level `0` / `OBSERVE`.
+- The tick contains a successful supervision report, or the supervisor's durable cycle/event ledger advances for the same tick run ID.
+- No recovery decision is applied; no lease or execution is recovered.
+- Missing, unavailable, or failed supervisor evidence is **BLOCKED**, not healthy.
 
-Then read the ledger back:
+Stop condition: do not trigger another supervisor cycle, scheduler tick, or recovery attempt to compensate for missing evidence. A separate observe-cycle acceptance requires separate owner approval.
 
-```bash
-curl -fsS --max-time 90 "$STAGING_BASE/ax/command/supervisor" "${AUTH[@]}" \
-  -o "$EVIDENCE_DIR/supervisor-after.json"
-jq -e '
-  .autonomy.level == 0 and
-  ([.decisions[]? | select(.applied == true)] | length) == 0 and
-  ([.events[]? | select(.kind == "notification.raised")] | length) >= 1
-' "$EVIDENCE_DIR/supervisor-after.json" >/dev/null
-jq '{autonomy, decisions: [.decisions[]? | {taskId, decision, applied, requiresOwner, reason}], eventKinds: ([.events[].kind] | group_by(.) | map({kind: .[0], count: length}))}' "$EVIDENCE_DIR/supervisor-after.json"
-```
+---
 
-Expected evidence:
+## Step 12 — Restart resilience (deferred; separate owner approval required)
 
-- Autonomy level remains `0`.
-- No recovery decision has `applied === true`.
-- No `recovery.verified` or `recovery.initiated` event exists.
-- The controlled failure is represented by durable supervisor events/decisions.
-- Any intended recovery action is allowlisted by the service, but at level 0 it is recorded and not applied.
+A Render restart is not part of this first acceptance. Do not restart the staging service as part of the one-mission/one-tick run.
 
-Failure conditions: autonomy above 0, any applied recovery, a non-allowlisted recovery action, missing durable evidence, or a second cycle that claims the same recovery.
+The restart/readback procedure below is a future acceptance step only. It requires a separate explicit owner approval and a separately recorded maintenance window. Until then, use the read-only pre/post mission and supervisor ledger reads already described above; do not infer restart resilience from local SQLite tests.
 
-Stop condition: stop. This runbook does not raise autonomy. Actual level-1 recovery requires a separate owner-approved acceptance run.
-
-## Step 12 — Confirm restart resilience and durable readback
-
-This step requires a **manual owner restart in Render**. The runbook does not restart the service and must not be used to trigger one.
-
-Before restart, capture the durable baseline:
-
-```bash
-jq '{cycles: (.cycles | length), events: (.events | length), decisions: (.decisions | length)}' \
-  "$EVIDENCE_DIR/supervisor-after.json" | tee "$EVIDENCE_DIR/pre-restart-counts.json"
-cp "$EVIDENCE_DIR/mission-readback.json" "$EVIDENCE_DIR/mission-pre-restart.json"
-```
-
-After the owner has restarted Render and the service is healthy:
-
-```bash
-curl -fsS --max-time 90 "$STAGING_BASE/health" -o "$EVIDENCE_DIR/health-after-restart.json"
-jq -e --arg expected "$EXPECTED_COMMIT" \
-  '.habitat == "online" and .backend == "ready" and .commit == $expected' \
-  "$EVIDENCE_DIR/health-after-restart.json" >/dev/null
-
-curl -fsS --max-time 90 "$STAGING_BASE/ax/command/supervisor" "${AUTH[@]}" \
-  -o "$EVIDENCE_DIR/supervisor-restart.json"
-jq -e --slurpfile before "$EVIDENCE_DIR/pre-restart-counts.json" '
-  .autonomy.level == 0 and
-  (.cycles | length) >= $before[0].cycles and
-  (.events | length) >= $before[0].events and
-  (.decisions | length) >= $before[0].decisions
-' "$EVIDENCE_DIR/supervisor-restart.json" >/dev/null
-
-curl -fsS --max-time 90 "$STAGING_BASE/ax/missions/${MISSION_ID}" "${AUTH[@]}" \
-  -o "$EVIDENCE_DIR/mission-after-restart.json"
-jq -e --slurpfile before "$EVIDENCE_DIR/mission-pre-restart.json" '
-  .mission.status == $before[0].mission.status and
-  ([.events[].type] == ([$before[0].events[].type]))
-' "$EVIDENCE_DIR/mission-after-restart.json" >/dev/null
-```
-
-Expected evidence:
-
-- The restarted process serves the same commit and is healthy.
-- Autonomy remains level 0.
-- Cycle, event, and decision counts are at least their pre-restart values.
-- The successful mission and its event order are unchanged.
-- No task, lease, or recovery is duplicated by restart.
-
-Failure conditions: commit drift, health failure, level change, lost history, changed mission state, a new recovery attempt, or a duplicated execution.
-
-Stop condition: stop. Do not repair D1, replay a tick, or manually recreate supervisor rows.
+---
 
 ## Step 13 — Confirm uncertain external execution is never automatically replayed
 
@@ -540,4 +417,4 @@ Record one line per step in the evidence bundle:
 | 12. Restart durability | | `supervisor-restart.json`, `mission-after-restart.json` | |
 | 13. Uncertain execution not replayed | | `executions.json`, `uncertain-events.json` | |
 
-The acceptance run passes only when all 13 steps are PASS, autonomy remained 0, no recovery was applied, no uncertain execution was replayed, and no production host, deployment, migration, recurring schedule, or external notification was touched.
+The first live acceptance passes only when steps 1–9 and 11 are PASS, local step 10 evidence is green on the exact head, autonomy remained 0, no recovery was applied, no uncertain execution was replayed, and exactly one staging mission submission plus exactly one scheduler tick occurred. Step 12 remains deferred until separately approved. No production host, deployment, migration, recurring schedule, or external notification may be touched.
