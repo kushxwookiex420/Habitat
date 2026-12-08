@@ -319,15 +319,16 @@ test("a failed release is durable, blocks the mission and is reconciled on the n
 test("database save failure after in-memory release remains pending until durable retry and fresh hydration", async () => {
   const h = await harness({ withVerifier: false });
   try {
-    let failReleasedWrite = true;
-    const saveAssignment = h.workforceRepository.saveAssignment.bind(h.workforceRepository);
-    h.workforceRepository.saveAssignment = async (assignment) => {
-      if (failReleasedWrite && assignment.state === "released") {
-        failReleasedWrite = false;
-        throw new Error("injected database failure after in-memory release");
-      }
-      return saveAssignment(assignment);
-    };
+    // Inject the failure inside SQLite itself: the repository remains frozen and unchanged,
+    // while the engine has already mutated its in-memory assignment to released.
+    h.db.exec(`
+      CREATE TRIGGER fail_first_released_assignment
+      BEFORE INSERT ON habitat_ax_worker_assignments
+      WHEN NEW.state = 'released'
+      BEGIN
+        SELECT RAISE(FAIL, 'injected database failure after in-memory release');
+      END;
+    `);
     const missionId = await submit(h.engine, "m064-release-save-after-memory-mutation");
     await h.engine.advance({ missionId, limit: 5 });
     const blocked = (await h.engine.get(missionId)).record;
@@ -338,6 +339,7 @@ test("database save failure after in-memory release remains pending until durabl
     assert.equal(firstDurable.state, "active", "failed DB write must leave durable capacity occupied");
     assert.equal(h.workforce.assignments().find(item => item.id === assignmentId).state, "released",
       "test proves memory mutated before the database write failed");
+    h.db.exec("DROP TRIGGER fail_first_released_assignment");
     await h.engine.advance({ missionId, limit: 5 });
     const recovered = (await h.engine.get(missionId)).record;
     assert.equal(recovered.status, "failed");
