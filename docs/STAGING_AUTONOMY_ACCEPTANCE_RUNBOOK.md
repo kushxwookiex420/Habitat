@@ -141,7 +141,7 @@ jq -e --argjson now "$now_ms" '
     .state == "online" and
     (.accepting == 1 or .accepting == true) and
     (.heartbeat_at != null) and
-    (($now - (.heartbeat_at | fromdateiso8601 * 1000)) <= 180000)
+    (($now - ((.heartbeat_at | sub("\\.[0-9]+Z$"; "Z") | fromdateiso8601) * 1000)) <= 180000)
   )) | length) >= 2
 ' "$EVIDENCE_DIR/workers.json" >/dev/null
 ```
