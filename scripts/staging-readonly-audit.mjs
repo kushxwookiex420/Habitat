@@ -154,12 +154,19 @@ export function createD1Query({ accountId, databaseId, token, fetchImpl = fetch,
   return async function query(sql) {
     const guard = assertReadOnlySql(sql);
     if (!guard.ok) throw new Error("read_only_guard_refused:" + guard.code);
-    const response = await fetchImpl(endpoint, {
-      method: "POST",
-      headers: { authorization: "Bearer " + token, "content-type": "application/json" },
-      body: JSON.stringify({ sql }),
-      signal: AbortSignal.timeout(timeoutMs)
-    });
+    let response;
+    try {
+      response = await fetchImpl(endpoint, {
+        method: "POST",
+        headers: { authorization: "Bearer " + token, "content-type": "application/json" },
+        body: JSON.stringify({ sql }),
+        signal: AbortSignal.timeout(timeoutMs)
+      });
+    } catch {
+      // A transport error can quote the request URL, which contains the account and database ids.
+      // Only a bounded code reaches the caller, so nothing from the request can reach an artefact.
+      throw new Error("d1_unreachable");
+    }
     let body = null;
     try { body = await response.json(); } catch { body = null; }
     if (!response.ok || body?.success === false) {
@@ -175,7 +182,6 @@ export async function collectAudit({ query, identity = {}, now = () => new Date(
   if (typeof query !== "function") throw new TypeError("collectAudit needs a query function");
   const findings = [];
   const unreadable = [];
-  const sections = {};
 
   const run = async (name, sql = READ_ONLY_SQL[name]) => {
     try {

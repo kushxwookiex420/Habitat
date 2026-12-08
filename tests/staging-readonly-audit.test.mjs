@@ -6,6 +6,7 @@ import {
   READ_ONLY_SQL,
   assertReadOnlySql,
   collectAudit,
+  createD1Query,
   renderMarkdown,
   validateAuditGate,
   validateIdentity
@@ -224,6 +225,32 @@ test("12. the report never includes message contents, rows or secret values", as
   assert.equal(json.includes(TOKEN), false);
   assert.ok(markdown.includes("Read-only audit"));
   assert.ok(markdown.includes("Uncertain executions"));
+});
+
+test("a transport failure is a bounded code, never an endpoint, database id or token", async () => {
+  let calls = 0;
+  const query = createD1Query({
+    accountId: ACCOUNT,
+    databaseId: STAGING_ID,
+    token: TOKEN,
+    fetchImpl: async () => {
+      calls += 1;
+      throw new Error("connect failed for https://api.cloudflare.com/client/v4/accounts/" + ACCOUNT + "/d1/database/" + STAGING_ID + "/query");
+    }
+  });
+  await assert.rejects(() => query(READ_ONLY_SQL.schema), error => {
+    assert.equal(error.message, "d1_unreachable");
+    assert.equal(error.message.includes(STAGING_ID), false);
+    assert.equal(error.message.includes(ACCOUNT), false);
+    assert.equal(error.message.includes(TOKEN), false);
+    return true;
+  });
+  assert.equal(calls, 1);
+
+  // A refused statement is stopped before any request is made.
+  const guarded = createD1Query({ accountId: ACCOUNT, databaseId: STAGING_ID, token: TOKEN, fetchImpl: async () => { calls += 1; return { ok: true }; } });
+  await assert.rejects(() => guarded("DELETE FROM habitat_ax_missions"), /read_only_guard_refused/);
+  assert.equal(calls, 1, "no request was sent for a refused statement");
 });
 
 test("an unreadable control plane blocks instead of reporting healthy", async () => {
