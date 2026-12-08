@@ -287,6 +287,7 @@ async function verifyCompletion(missionId, mission, before) {
 async function verifyOnly(missionId) {
   const read = await request("/ax/missions/" + encodeURIComponent(missionId));
   if (read.status !== 200 || !read.json?.mission) throw new Error(`mission read HTTP ${read.status}`);
+  report.observed = { missionId, mission: read.json.mission, events: read.json.events || [] };
   return { missionId, mission: read.json.mission, events: read.json.events || [] };
 }
 
@@ -308,6 +309,7 @@ async function main() {
   }
 
   const submitted = await submitAndRun();
+  report.observed = { missionId: submitted.missionId, mission: submitted.mission, events: [] };
   report.proof = await verifyCompletion(submitted.missionId, submitted.mission, checked.d1);
   report.proof.events = (await request("/ax/missions/" + encodeURIComponent(submitted.missionId))).json?.events?.map(event => ({ at: event.at, type: event.type, taskId: event.taskId || null, code: event.code || null })) || [];
   report.outcome = { state: "VERIFIED", code: null };
