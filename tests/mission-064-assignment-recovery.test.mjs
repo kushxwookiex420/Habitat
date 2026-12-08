@@ -86,7 +86,7 @@ function task(id = "t1") {
 
 async function submit(engine, key, tasks = [task()]) {
   const submitted = await engine.intake({
-    objective: "Exercise a post-assignment failure path",
+    objective: "Exercise an assignment failure path",
     acceptanceCriteria: ["The failed task releases only its own assignment"],
     tasks
   }, { idempotencyKey: key });
@@ -321,6 +321,41 @@ test("a failed release is durable, blocks the mission and is reconciled on the n
     assert.equal((await h.engine.events(missionId)).some(e => e.type === "task.assignment_released"), true);
     await assertCapacity(h);
   } finally { h.db.close(); }
+});
+
+test("a failed completion event is surfaced and re-emitted on the next run", async () => {
+  let failures = 1;
+  const h = await harness({
+    wrapStore: (store) => ({
+      ...store,
+      async appendEvent(missionId, type, payload) {
+        if (type === "mission.completed" && failures > 0) {
+          failures -= 1;
+          throw new Error("event store unavailable");
+        }
+        return store.appendEvent(missionId, type, payload);
+      }
+    })
+  });
+  const missionId = await submit(h.engine, "m064-completion-event-fail");
+  const first = await h.engine.advance({ missionId, limit: 6 });
+  assert.equal(first.ok, false);
+  assert.equal(first.code, "mission_event_not_durable");
+  assert.equal(first.results[0].status, "blocked");
+  assert.equal(first.results[0].statePersisted, true);
+
+  const pending = (await h.engine.get(missionId)).record;
+  assert.equal(pending.status, "blocked");
+  assert.equal(pending.completionEventPending.tasks, 1);
+
+  const retried = await h.engine.advance({ missionId, limit: 1 });
+  assert.equal(retried.ok, true);
+  assert.equal(retried.results[0].skipped, true);
+  const completed = (await h.engine.get(missionId)).record;
+  assert.equal(completed.status, "completed");
+  assert.equal(completed.completionEventPending, undefined);
+  const events = await h.missionStore.events(missionId);
+  assert.equal(events.filter((event) => event.type === "mission.completed").length, 1);
 });
 
 test("a successful task keeps its completed assignment and repeated release is idempotent", async () => {
