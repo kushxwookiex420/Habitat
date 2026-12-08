@@ -11,7 +11,7 @@ test("a manual tick runs once without persisting scheduling enablement", async (
     async tick({ oneShot = false } = {}) {
       oneShotSeen = oneShot;
       return oneShot
-        ? { ok: true, ran: true, runId: "tick_manual", result: { status: "ok" }, supervision: { ok: true, cycleId: "cycle_manual" } }
+        ? { ok: true, ran: true, runId: "tick_manual", result: { status: "ok" }, supervision: { ok: true, cycleId: "cycle_manual", autonomyLevel: 0 } }
         : { ok: false, ran: false, code: "disabled" };
     },
     async status() { return { ok: true, enabled: false, intervalMs: 300_000 }; },
@@ -24,7 +24,7 @@ test("a manual tick runs once without persisting scheduling enablement", async (
   assert.equal(outcome.ran, true);
   assert.equal(outcome.bounded.oneShot, true);
   assert.equal(outcome.bounded.configuredOnDemand, false);
-  assert.deepEqual(outcome.bounded.supervision, { ok: true, cycleId: "cycle_manual" });
+  assert.deepEqual(outcome.bounded.supervision, { ok: true, cycleId: "cycle_manual", autonomyLevel: 0 });
   assert.equal(configured, 0, "the manual tick must not persist scheduling enablement");
   assert.equal((await compat.status()).enabled, false);
 });
