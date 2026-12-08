@@ -203,6 +203,9 @@ taskSweeper.start();
 let httpServer = null;
 const shutdown = createShutdownHandler({
   stopSweeper: () => taskSweeper.stop(),
+  // The workforce owns the persistent worker-heartbeat loop. Stop it through the one existing shutdown
+  // handler so a graceful Render shutdown cannot leave a timer attempting writes after teardown.
+  stopWorkforce: () => workforceRuntime.shutdown(),
   closeServer: () => httpServer?.close?.(),
   log: console
 });

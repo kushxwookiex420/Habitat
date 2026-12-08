@@ -1,6 +1,6 @@
 import { createWorkforceRepository, createD1WorkforceRepository, WORKFORCE_DDL } from "./d1-workforce-repository.mjs";
 import { createWorkforceV1Repository, createD1WorkforceV1Repository, WORKFORCE_V1_MIGRATION, WORKFORCE_V1_TABLE_NAMES } from "./d1-workforce-v1-repository.mjs";
-import { createWorkforceV1 } from "./ax-workforce-v1.mjs";
+import { createWorkforceV1, WORKFORCE_V1_LIMITS } from "./ax-workforce-v1.mjs";
 import { createD1RowQuery } from "./nexus-runtime.mjs";
 import { createDurableWorkforce } from "./ax-durable-workforce.mjs";
 import { createWorkforceIntake } from "./ax-workforce-intake.mjs";
@@ -166,7 +166,10 @@ export function createWorkforceRuntime({
   budgetCents = null,
   costPerTaskCents = 0,
   maxPerRun = 2,
-  maxConcurrent = 2
+  maxConcurrent = 2,
+  // The lease layer refuses a worker whose persisted heartbeat is stale. Boot registration proves the
+  // process was alive once, not that it is alive now; this interval keeps that proof current.
+  workerHeartbeatIntervalMs = WORKFORCE_V1_LIMITS.heartbeatIntervalMs
 } = {}) {
   const configuration = workforceConfiguration({ env });
   const state = {
@@ -183,7 +186,11 @@ export function createWorkforceRuntime({
     steps: 0,
     lastError: null,
     lastStepAt: null,
-    schemaCheckedAt: null
+    schemaCheckedAt: null,
+    heartbeatTimer: null,
+    heartbeatBeats: 0,
+    heartbeatAt: null,
+    heartbeatError: null
   };
   let durable = null;
   let workforceV1 = null;
@@ -191,6 +198,7 @@ export function createWorkforceRuntime({
   let intake = null;
   let runner = null;
   let initializing = null;
+  let heartbeatInFlight = false;
 
   function resolveQuery() {
     if (typeof query === "function") return query;
@@ -269,6 +277,9 @@ export function createWorkforceRuntime({
         const hydrated = await durable.hydrate({ force: true });
         await registerDefaultAgents(durable);
         if (workforceV1) await registerWorkers(workforceV1, durable);
+        // Registration only proves this process was alive at boot. Refresh every registered worker on a
+        // bounded interval so the lease guard sees current liveness, not a boot-time snapshot.
+        startHeartbeatLoop();
         const recovered = durable.assignments().filter(item => item.state === "active");
         state.recoveredAssignments = recovered.length;
         intake = createWorkforceIntake({ workforce: durable, now, budgetCents, costPerTaskCents });
@@ -298,6 +309,9 @@ export function createWorkforceRuntime({
             // before that, so re-seed it now: otherwise a mission worker has an agent record but no
             // lease identity, and every acquisition is refused as `worker_unknown`.
             if (workforceV1) await registerWorkers(workforceV1, durable);
+            // The mission service can take longer than the stale window to register its specialists.
+            // Beat immediately after re-seeding so the timer's first tick is not the first liveness proof.
+            await heartbeatWorkers();
           }
           state.missionReady = true;
           log.log?.("MISSION_RUNTIME_READY", JSON.stringify({ ...(missionProvider.status?.() || {}), leases: workforceV1 !== null }));
@@ -316,6 +330,7 @@ export function createWorkforceRuntime({
           leases: workforceV1 !== null
         }));
       } catch (error) {
+        stopHeartbeatLoop();
         state.status = "initialization_failed";
         state.lastError = safeMessage(error);
         log.error?.("WORKFORCE_INITIALIZATION_FAILED", state.lastError);
@@ -350,14 +365,21 @@ export function createWorkforceRuntime({
   }
 
   /**
-   * Mirror the registered agents into the lease layer. A worker is only revived on boot if it was not
-   * explicitly deregistered: starting a process is not owner consent to undo a deregistration.
+   * Mirror the registered agents into the lease layer. Boot is an identity refresh, not a readiness
+   * decision: a worker that was unavailable, draining, busy or non-accepting stays that way. Only a new
+   * worker gets the default state. A deregistered worker is never revived, and a failed state read is
+   * skipped rather than overwritten with a default.
    */
   async function registerWorkers(leases, workforce) {
     for (const agent of workforce.agents()) {
       try {
         const existing = await leases.worker(agent.id);
         if (existing.ok && existing.worker.state === "deregistered") continue;
+        if (!existing.ok && existing.code !== "worker_unknown") {
+          log.warn?.("WORKFORCE_V1_REGISTRATION_READ_FAILED", JSON.stringify({ workerId: agent.id, code: existing.code || "worker_read_failed" }));
+          continue;
+        }
+        const preserved = existing.ok ? existing.worker : null;
         const registered = await leases.registerWorker({
           id: agent.id,
           label: agent.name,
@@ -365,7 +387,8 @@ export function createWorkforceRuntime({
           adapterId: agent.adapterId,
           capabilities: agent.capabilities,
           maxConcurrent: agent.availability?.maxConcurrent || 1,
-          accepting: agent.availability?.accepting !== false,
+          accepting: preserved ? preserved.accepting === true : agent.availability?.accepting !== false,
+          state: preserved ? preserved.state : "online",
           trusted: true
         });
         if (!registered.ok) log.warn?.("WORKFORCE_V1_REGISTRATION_FAILED", JSON.stringify({ workerId: agent.id, code: registered.code }));
@@ -373,6 +396,57 @@ export function createWorkforceRuntime({
         log.warn?.("WORKFORCE_V1_REGISTRATION_FAILED", JSON.stringify({ workerId: agent.id, error: safeMessage(error) }));
       }
     }
+  }
+
+  /**
+   * Refresh the durable heartbeat of every registered worker through the lease layer. This is a real
+   * write: a failed save leaves the old heartbeat in place and is reported, never converted into health.
+   */
+  async function heartbeatWorkers() {
+    if (!workforceV1) return { ok: false, code: "workforce_leases_unavailable" };
+    if (heartbeatInFlight) return { ok: false, code: "worker_heartbeat_in_flight" };
+    heartbeatInFlight = true;
+    let attempted = 0;
+    let beaten = 0;
+    const failed = [];
+    try {
+      const registered = await workforceV1.workers();
+      for (const worker of registered) {
+        if (worker.state === "deregistered") continue;
+        attempted += 1;
+        try {
+          const result = await workforceV1.heartbeat({ id: worker.id, state: worker.state });
+          if (result.ok) beaten += 1;
+          else failed.push({ workerId: worker.id, code: result.code || "worker_heartbeat_failed" });
+        } catch (error) {
+          failed.push({ workerId: worker.id, code: "worker_heartbeat_failed", error: safeMessage(error) });
+        }
+      }
+      state.heartbeatBeats += beaten;
+      if (beaten > 0) state.heartbeatAt = now();
+      state.heartbeatError = failed.length ? failed.slice(0, 3).map(item => item.workerId + ":" + item.code).join(",") : null;
+      if (failed.length) log.warn?.("WORKFORCE_HEARTBEAT_FAILED", JSON.stringify({ attempted, beaten, failed }));
+      return { ok: failed.length === 0, attempted, beaten, failed, at: state.heartbeatAt };
+    } catch (error) {
+      state.heartbeatError = safeMessage(error);
+      log.warn?.("WORKFORCE_HEARTBEAT_FAILED", state.heartbeatError);
+      return { ok: false, code: "worker_heartbeat_failed", attempted, beaten, failed, error: state.heartbeatError };
+    } finally {
+      heartbeatInFlight = false;
+    }
+  }
+
+  function startHeartbeatLoop() {
+    if (state.heartbeatTimer || !workforceV1) return;
+    const interval = Math.max(1_000, Number(workerHeartbeatIntervalMs) || WORKFORCE_V1_LIMITS.heartbeatIntervalMs);
+    state.heartbeatTimer = setInterval(() => { void heartbeatWorkers(); }, interval);
+    state.heartbeatTimer.unref?.();
+  }
+
+  function stopHeartbeatLoop() {
+    if (!state.heartbeatTimer) return;
+    clearInterval(state.heartbeatTimer);
+    state.heartbeatTimer = null;
   }
 
   function availability() {
@@ -447,7 +521,14 @@ export function createWorkforceRuntime({
         migration: WORKFORCE_V1_MIGRATION,
         missing: state.leasesMissing,
         error: state.leasesError,
-        enforced: workforceV1 !== null
+        enforced: workforceV1 !== null,
+        liveness: {
+          timerRunning: state.heartbeatTimer !== null,
+          intervalMs: Math.max(1_000, Number(workerHeartbeatIntervalMs) || WORKFORCE_V1_LIMITS.heartbeatIntervalMs),
+          beats: state.heartbeatBeats,
+          lastBeatAt: state.heartbeatAt,
+          lastError: state.heartbeatError
+        }
       },
       counts: {
         agents: durable ? durable.agents().length : 0,
@@ -479,6 +560,8 @@ export function createWorkforceRuntime({
     workforce: () => durable,
     missionService: () => missionProvider,
     workforceV1: () => workforceV1,
+    heartbeatWorkers,
+    shutdown: stopHeartbeatLoop,
     missionStatus: () => ({
       ready: state.missionReady,
       error: state.missionError,

@@ -132,7 +132,10 @@ export async function createMissionService({
       adapterId: spec.adapterId,
       capabilities: spec.capabilities,
       permissions: { allowed: spec.capabilities, denied: ["deploy", "purchase", "publish", "credential"] },
-      availability: { maxConcurrent: 2 }
+      availability: { maxConcurrent: 2 },
+      // This loop runs on every boot. It must not turn a deliberately unavailable or non-accepting
+      // existing agent back into a ready one; explicit readiness remains a separate transition.
+      preserveExistingState: true
     });
     registered.agents.push({ id: spec.agentId, ok: outcome.ok, code: outcome.code || null });
   }
