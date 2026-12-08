@@ -88,7 +88,7 @@ a response body, an APK or a GitHub variable.
 | `HABITAT_PHOTON_OWNER_CHAT_ID` | outbound push | Numeric chat id that receives notification pushes. |
 | `HABITAT_PHOTON_PROJECT_ID` | spectrum | Spectrum Cloud project id. |
 | `HABITAT_PHOTON_PROJECT_SECRET` | spectrum | Spectrum Cloud project secret. |
-| `HABITAT_PHOTON_TELEGRAM_BASE_URL` | — | Defaults to `https://api.telegram.org`; only for a test double. |
+| `HABITAT_PHOTON_TELEGRAM_BASE_URL` | — | Defaults to `https://api.telegram.org`. Must be a bare HTTPS origin: no credentials, query, fragment or subpath. Plain `http` cannot be enabled by configuration. |
 
 Readiness reasons, in the order they are checked: `disabled_by_config`, `provider_not_supported`,
 `allowlist_malformed`, `sender_allowlist_missing`, `webhook_secret_missing`, `bot_token_missing`,
@@ -244,17 +244,39 @@ throws into the server.
 
 ### 8b. Transport security checks
 
-* **No plaintext token.** The bot token is part of the Bot API request path, so the transport refuses
-  any base URL that is not `https:`. Plain `http:` is accepted only for loopback (`127.0.0.1`,
-  `localhost`, `::1`) as a test double. An insecure origin makes the transport `unavailable` with
-  reason `insecure_base_url`, reports `chrome.insecureBaseUrl: true`, and never attempts a request —
-  the token is not merely rejected, it is never put on the wire.
-* **Bounded deliveries.** A webhook is rejected with `413 payload_too_large` when the declared
-  `content-length` exceeds 64 KiB, when a raw body exceeds 64 KiB, or when a parsed update serializes
-  beyond 64 KiB. Malformed JSON answers `400 invalid_json`; a non-object update answers
-  `400 invalid_update`. The route checks `content-length` before the adapter runs, and the adapter
-  re-checks before any inbox read, status callback, durable write or provider call. Text is capped at
-  3500 characters inside the message path as well.
+* **No plaintext token, no ambiguous URL.** The bot token is part of the Bot API request path, so the
+  only accepted base URL is a bare HTTPS origin. `isSecureTelegramOrigin()` rejects embedded
+  credentials (`https://user:pass@…`), any query string, any fragment, and any subpath — the
+  transport appends `/bot<token>/<method>` itself, so a path is a misconfiguration rather than
+  something to honour. Plain `http:` is refused from configuration entirely; it is reachable only
+  through the explicit `allowInsecureLoopback` constructor option, only for `127.0.0.1`, `localhost`
+  and `::1`, and only so tests can run without TLS. A rejected origin makes the transport
+  `unavailable` with reason `insecure_base_url`, reports `chrome.insecureBaseUrl: true`, and performs
+  no request at all — the token is never put on the wire.
+* **No redirects.** Every Bot API request is issued with `redirect: "error"`. A 301, 302, 303, 307 or
+  308 is a failed delivery: the redirect target is never contacted, because following one would
+  re-send the token-bearing URL to a host the owner never configured. Tests run the real `fetch`
+  against local redirectors for 301, 302, 307 and 308 and assert one request to the configured host
+  and zero to the target.
+* **Bounded deliveries — at the parser, not after it.** The parser facts, exactly: `server.mjs`
+  creates the app at line 60, registers the global parser at line 64 as
+  `express.json({ limit: "1mb", verify })` (1 MiB, and it stores `req.rawBody`), and the bridge mounts
+  its routes at line 379. So a size check inside the adapter runs **after** a body of up to 1 MiB has
+  already been parsed — it cannot protect parsing, and earlier revisions of this document should not
+  be read as claiming it did.
+
+  The fix is route-scoped and pre-parse: `server.mjs` now registers, immediately **before** the global
+  parser and only when `HABITAT_PHOTON_ENABLED` is true, `app.use("/ax/photon/webhook",
+  photonWebhookBody.raw)` (an `express.raw` with a 64 KiB limit) plus a guard that turns the parser's
+  own `entity.too.large` error into `413 { ok: false, code: "payload_too_large" }`. A disabled
+  deployment registers nothing here. body-parser marks the request as parsed, so the
+  global JSON parser then skips that path; every other route still uses the 1 MiB parser unchanged.
+  The route receives a Buffer (bounded to 64 KiB) and converts it, so invalid JSON answers
+  `400 invalid_json` and a non-object update answers `400 invalid_update`.
+
+  The adapter keeps its declared `content-length`, raw-body and parsed-size checks as defence in
+  depth — they are the bound for an embedding that does not go through `server.mjs` — but the
+  protection against parsing an oversized body is the raw parser above.
 * **Nothing secret is logged.** The transport writes no log line at all — not the token, the webhook
   secret, a sender id, or inbox content. The only log statement in the wiring names the provider when
   the webhook is mounted. Diagnostics are asserted, by test, to contain no configuration value, no
@@ -302,9 +324,17 @@ Additional coverage: 15 (webhook secret), 16 (Bot API request shape), 17 (config
 conversation refusals for `/inbox` and `/status`, with no inbox read and no reply), 21 (crash after the
 durable record: the retry is a duplicate, no second reply, outcome reported `unknown`), 22 (plaintext
 origin never sends the token), 23 (oversized and malformed webhook bodies), 24 (no secret, sender id or
-inbox content in logs or diagnostics), and `tests/ax-photon-bridge-wiring.test.mjs` (the route is
-authenticated and absent when disabled; an enabled webhook refuses an unverified delivery and an
+inbox content in logs or diagnostics), 25 (URL forms: credentials, query, fragment, subpath, plaintext
+and non-HTTPS schemes refused; subpath refused by the transport before use), 26 (301/302/307/308 are
+never followed, with real local redirectors), and `tests/ax-photon-bridge-wiring.test.mjs` (the route
+is authenticated and absent when disabled; an enabled webhook refuses an unverified delivery and an
 oversized one).
+
+`tests/ax-photon-webhook-limit.test.mjs` proves the body bound through the real Express middleware
+stack rather than a mocked request: an 80 KiB and a 64 KiB+1 byte delivery are answered 413 by the
+route-scoped raw parser before the route runs, a body at exactly 64 KiB arrives as a bounded Buffer,
+a 70 KiB body on another route is still accepted by the global 1 MiB parser, and the source order in
+`server.mjs` puts the webhook bound before the global parser.
 
 Full repository suite in this worktree, after `npm install` (the repository ships no lockfile):
 **2532 tests, 2532 pass, 0 fail**. The two route-count assertions in `tests/command-routes.test.mjs`

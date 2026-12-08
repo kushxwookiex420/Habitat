@@ -1240,8 +1240,17 @@ export function registerDeviceCommandBridge(app, {
           return res.status(413).json({ ok: false, code: "payload_too_large" });
         }
         let outcome;
+        // server.mjs bounds this path with a route-scoped raw parser, so the body arrives as a Buffer.
+        // A plain app or a test may hand over an already-parsed object; both shapes are accepted and
+        // the adapter re-applies its own size and shape checks either way.
+        let parsedBody = req.body ?? null;
+        let rawBody = null;
+        if (Buffer.isBuffer(parsedBody)) {
+          rawBody = parsedBody.toString("utf8");
+          try { parsedBody = JSON.parse(rawBody); } catch { parsedBody = null; }
+        }
         try {
-          outcome = await photon.handleWebhook({ headers: req.headers || {}, body: req.body ?? null });
+          outcome = await photon.handleWebhook({ headers: req.headers || {}, body: parsedBody, rawBody });
         } catch (error) {
           // A malformed delivery is answered, never allowed to escape as an unhandled rejection.
           console.error("PHOTON_WEBHOOK_FAILED", String(error?.message || error));

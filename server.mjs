@@ -1,5 +1,6 @@
 import { buildCapabilityStatus } from "./capability-status.mjs";
 import { registerDeviceCommandBridge } from "./device-command-bridge.mjs";
+import { photonWebhookMiddleware, readPhotonConfig } from "./ax-photon-communications.mjs";
 import { createDurableProviderRuntime } from "./ax-provider-runtime.mjs";
 import { projectDevicePresence, DEVICE_BRIDGE_HEARTBEAT_TTL_MS } from "./device-presence.mjs";
 import { claimTaskDispatch } from "./task-dispatch-guard.mjs";
@@ -61,6 +62,16 @@ const app = express();
 
 // The GitHub webhook route must verify X-Hub-Signature-256 against the exact bytes GitHub sent.
 // The parser receives that buffer before decoding, so keep it without reading the stream twice.
+// Mission 081-S3: the Photon webhook is the only unauthenticated route, and the global parser below
+// accepts 1 MiB. This route-scoped raw parser bounds that one path at 64 KiB *before* the body is
+// parsed, and the guard turns its own oversized-body error into a small JSON 413. Every other path
+// passes through untouched, and the global parser still runs for them exactly as before.
+const photonWebhookBody = photonWebhookMiddleware(express);
+if (readPhotonConfig(process.env).enabled) {
+  app.use("/ax/photon/webhook", photonWebhookBody.raw);
+  app.use(photonWebhookBody.guard);
+}
+
 app.use(express.json({
   limit: "1mb",
   verify: (req, _res, buffer) => { req.rawBody = buffer.toString("utf8"); }

@@ -1,5 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import http from "node:http";
 import { createMemoryMessageRepository } from "../d1-ax-message-repository.mjs";
 import { createMessageChannel } from "../ax-message-channel.mjs";
 import {
@@ -478,7 +479,8 @@ test("21. a crash after the durable record is visible and never replies twice", 
 test("22. a plaintext Telegram origin is unavailable and never transmits the token", async () => {
   assert.equal(isSecureTelegramOrigin("https://api.telegram.org"), true);
   assert.equal(isSecureTelegramOrigin("http://api.telegram.org"), false);
-  assert.equal(isSecureTelegramOrigin("http://127.0.0.1:8787"), true, "loopback is a test double only");
+  assert.equal(isSecureTelegramOrigin("http://127.0.0.1:8787"), false, "loopback http needs the explicit test flag");
+  assert.equal(isSecureTelegramOrigin("http://127.0.0.1:8787", { allowInsecureLoopback: true }), true);
   assert.equal(isSecureTelegramOrigin("ftp://api.telegram.org"), false);
   assert.equal(isSecureTelegramOrigin("not a url"), false);
 
@@ -582,4 +584,94 @@ test("24. no secret, sender id or inbox content reaches logs or diagnostics", as
     assert.equal(serialized.includes(forbidden), false, "diagnostics must not contain " + forbidden.slice(0, 10));
   }
   assert.equal(service.state().delivery.exactlyOnce, false);
+});
+
+test("25. only a plain HTTPS origin is accepted; every other URL form is refused", async () => {
+  assert.equal(isSecureTelegramOrigin("https://api.telegram.org"), true);
+  assert.equal(isSecureTelegramOrigin("https://api.telegram.org/"), true);
+  assert.equal(isSecureTelegramOrigin("https://api.telegram.org:443"), true);
+
+  for (const rejected of [
+    "https://user:pass@api.telegram.org",
+    "https://user@api.telegram.org",
+    "https://api.telegram.org?x=1",
+    "https://api.telegram.org/#frag",
+    "https://api.telegram.org/bot123456",
+    "https://api.telegram.org/v1/",
+    "https://evil.example/telegram",
+    "http://api.telegram.org",
+    "http://127.0.0.1:8787",
+    "ftp://api.telegram.org",
+    "javascript:alert(1)",
+    "",
+    "not a url"
+  ]) {
+    assert.equal(isSecureTelegramOrigin(rejected), false, "must refuse: " + rejected);
+  }
+  // The loopback escape hatch is loopback-only and never reaches a real host.
+  assert.equal(isSecureTelegramOrigin("http://127.0.0.1:8787", { allowInsecureLoopback: true }), true);
+  assert.equal(isSecureTelegramOrigin("http://api.telegram.org", { allowInsecureLoopback: true }), false);
+
+  // A subpath is refused by the transport itself, before any request or token use.
+  const subpath = createTelegramTransport({
+    token: "123456789:" + "A".repeat(32),
+    baseUrl: "https://api.telegram.org/v1",
+    fetchImpl: async () => { throw new Error("must not be called"); }
+  });
+  assert.equal(subpath.insecure, true);
+  const outcome = await subpath.send({ conversationId: "111", text: "hi" });
+  assert.equal(outcome.ok, false);
+  assert.equal(outcome.code, "insecure_base_url");
+});
+
+test("26. redirects are never followed, so the token cannot reach another host", async () => {
+  const captured = [];
+  const spy = createTelegramTransport({
+    token: "123456789:" + "A".repeat(32),
+    fetchImpl: async (url, init) => {
+      captured.push(init);
+      return { ok: true, status: 200, async json() { return { ok: true, result: { message_id: 1 } }; } };
+    }
+  });
+  await spy.send({ conversationId: "111", text: "hi" });
+  assert.equal(captured[0].redirect, "error", "the request fails instead of following a redirect");
+
+  let hits = 0;
+  let currentStatus = 301;
+  const target = http.createServer((_req, res) => {
+    hits += 1;
+    res.writeHead(200, { "content-type": "application/json" });
+    res.end("{\"ok\":true}");
+  });
+  await new Promise(resolve => target.listen(0, "127.0.0.1", resolve));
+  const targetUrl = "http://127.0.0.1:" + target.address().port;
+
+  let redirects = 0;
+  const redirector = http.createServer((req, res) => {
+    redirects += 1;
+    res.writeHead(currentStatus, { location: targetUrl + "/stolen" + req.url });
+    res.end();
+  });
+  await new Promise(resolve => redirector.listen(0, "127.0.0.1", resolve));
+  const base = "http://127.0.0.1:" + redirector.address().port;
+
+  try {
+    const transport = createTelegramTransport({
+      token: "123456789:" + "A".repeat(32),
+      baseUrl: base,
+      allowInsecureLoopback: true
+    });
+    for (const status of [301, 302, 307, 308]) {
+      currentStatus = status;
+      hits = 0;
+      redirects = 0;
+      const outcome = await transport.send({ conversationId: "111", text: "hello" });
+      assert.equal(outcome.ok, false, "a " + status + " redirect is a failed delivery");
+      assert.equal(redirects, 1, "exactly one request to the configured host");
+      assert.equal(hits, 0, "the redirect target is never contacted for " + status);
+    }
+  } finally {
+    await new Promise(resolve => redirector.close(resolve));
+    await new Promise(resolve => target.close(resolve));
+  }
 });

@@ -58,6 +58,12 @@ export const PHOTON_REFUSED_COMMANDS = Object.freeze([
   "/grant"
 ]);
 
+/**
+ * The hard byte cap for one inbound webhook. Exported so the server bootstrap can bound the body
+ * *before* the global JSON parser reads it, instead of checking a size after parsing.
+ */
+export const PHOTON_WEBHOOK_BODY_LIMIT = 64 * 1024;
+
 export const PHOTON_LIMITS = Object.freeze({
   inboundChars: 3500,
   outboundChars: 3500,
@@ -67,10 +73,10 @@ export const PHOTON_LIMITS = Object.freeze({
   inboxItems: 5,
   inboxBodyChars: 140,
   deliveryAttempts: 3,
-  // A Telegram update that carries one text message is a few hundred bytes. The cap is enforced by
-  // content-length before the adapter runs and again on the parsed body, so a hostile delivery is
-  // rejected before any inbox read, D1 write or provider call.
-  webhookMaxBytes: 64 * 1024
+  // A Telegram update that carries one text message is a few hundred bytes. Enforced by the
+  // route-scoped raw parser before parsing, by content-length in the adapter, and again on the parsed
+  // body, so a hostile delivery never reaches the inbox, D1 or a provider.
+  webhookMaxBytes: PHOTON_WEBHOOK_BODY_LIMIT
 });
 
 const TELEGRAM_SECRET_HEADER = "x-telegram-bot-api-secret-token";
@@ -92,12 +98,43 @@ function nowIso(clock) {
  * The bot token is part of the request path, so a plaintext origin would put it on the wire. Only
  * https is accepted; plain http survives solely for a loopback test double, never for a real host.
  */
-export function isSecureTelegramOrigin(value) {
+export function isSecureTelegramOrigin(value, { allowInsecureLoopback = false } = {}) {
   let parsed;
-  try { parsed = new URL(String(value || "")); } catch { return false; }
+  try { parsed = new URL(String(value ?? "")); } catch { return false; }
+  // The token already travels in the path, so any credential, query or fragment is a request shape
+  // the Bot API never needs and this transport refuses to construct.
+  if (parsed.username || parsed.password) return false;
+  if (parsed.search) return false;
+  if (parsed.hash) return false;
+  // Base-path policy: the transport appends `/bot<token>/<method>` to the origin root, so a subpath
+  // is a misconfiguration. Accepting one would silently send the token to a different endpoint.
+  if (parsed.pathname !== "/" && parsed.pathname !== "") return false;
   if (parsed.protocol === "https:") return true;
-  if (parsed.protocol !== "http:") return false;
+  // Plain http is test-only and loopback-only, and it is reachable only through an explicit
+  // constructor option. No environment variable can enable it.
+  if (!allowInsecureLoopback || parsed.protocol !== "http:") return false;
   return ["127.0.0.1", "localhost", "::1", "[::1]"].includes(parsed.hostname);
+}
+
+/**
+ * Route-scoped, pre-parse body bound for the Photon webhook.
+ *
+ * The server's global parser is `express.json({ limit: "1mb" })`, which runs before the bridge mounts
+ * any route, so a 64 KiB check inside the adapter could only ever inspect an already-parsed 1 MiB
+ * body. These two middlewares are registered ahead of that parser for this path only: the raw parser
+ * refuses anything over the cap before reading it, and the guard turns the parser's own failure into
+ * a small JSON 413. No other route is touched.
+ */
+export function photonWebhookMiddleware(express) {
+  const raw = express.raw({ type: () => true, limit: PHOTON_WEBHOOK_BODY_LIMIT });
+  const guard = (error, _req, res, next) => {
+    if (error && (error.type === "entity.too.large" || error.status === 413)) {
+      res.status(413).json({ ok: false, code: "payload_too_large" });
+      return;
+    }
+    next(error);
+  };
+  return { raw, guard };
 }
 
 /** Constant-time comparison that does not leak length through an early return. */
@@ -172,10 +209,16 @@ export function photonUnavailableReason(config, { spectrumInstalled = false } = 
  * `send` is the only function that performs network I/O, and it is only reachable after the
  * allowlist, the size check and the durable record have all succeeded.
  */
-export function createTelegramTransport({ token, baseUrl = "https://api.telegram.org", fetchImpl = fetch, timeoutMs = 10_000 } = {}) {
+export function createTelegramTransport({
+  token,
+  baseUrl = "https://api.telegram.org",
+  fetchImpl = fetch,
+  timeoutMs = 10_000,
+  allowInsecureLoopback = false
+} = {}) {
   const credential = String(token || "").trim();
   const root = String(baseUrl || "").replace(/\/+$/, "");
-  if (!isSecureTelegramOrigin(root)) {
+  if (!isSecureTelegramOrigin(root, { allowInsecureLoopback })) {
     // Fail closed without sending: an insecure origin means the token would be transmitted in
     // cleartext, so this transport reports the fault instead of ever attempting a request.
     return Object.freeze({
@@ -194,6 +237,9 @@ export function createTelegramTransport({ token, baseUrl = "https://api.telegram
         method: "POST",
         headers: { "content-type": "application/json" },
         body: JSON.stringify(payload),
+        // A redirect would re-send the token-bearing URL to whatever host it names, so the request
+        // fails instead of following one. The caller sees a failed delivery, never a second request.
+        redirect: "error",
         signal: AbortSignal.timeout(timeoutMs)
       });
     } catch (error) {
@@ -376,13 +422,18 @@ export function createPhotonCommunications({
   security = null,
   config = null,
   transportFactory = null,
+  allowInsecureLoopback = false,
   now = () => new Date().toISOString(),
   nowMs = () => Date.now(),
   log = console
 } = {}) {
   const settings = config || readPhotonConfig(env);
   const active = transport || (settings.provider === "telegram" && settings.telegramToken
-    ? createTelegramTransport({ token: settings.telegramToken, baseUrl: settings.telegramBaseUrl })
+    ? createTelegramTransport({
+      token: settings.telegramToken,
+      baseUrl: settings.telegramBaseUrl,
+      allowInsecureLoopback: allowInsecureLoopback === true
+    })
     : null);
   // An insecure base URL is a hard unavailable state, not a warning: the first message would put
   // the bot token on the wire in cleartext.
