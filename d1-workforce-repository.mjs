@@ -123,6 +123,17 @@ export function createWorkforceRepository({ query, now = () => new Date().toISOS
       return (rows || []).map(row => parse(row.record_json, null)).filter(Boolean);
     },
 
+    /** Read one assignment by exact id. The durable row, not the in-memory map, is the authority. */
+    async getAssignment(assignmentId) {
+      const id = String(assignmentId || "").trim();
+      if (!id) return null;
+      const rows = await query(
+        "SELECT record_json FROM habitat_ax_worker_assignments WHERE id = ? LIMIT 1",
+        [id]
+      );
+      return parse(rows?.[0]?.record_json, null);
+    },
+
     async saveResult(result) {
       const approvalState = APPROVAL_STATES.includes(result.approvalState)
         ? result.approvalState
