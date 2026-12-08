@@ -179,7 +179,10 @@ export function registerUniversalCommandRoutes(app, {
   networkProvider = null,
   // Mission 040: the autonomous supervisor. Absent, its routes answer 503 rather than inventing a
   // health verdict. It owns no timer and no task store of its own.
-  supervisorProvider = null
+  supervisorProvider = null,
+  // Mission 081: the Photon/Spectrum communications transport. It is a transport in front of the
+  // message channel above; this surface is read-only diagnostics and never carries a credential.
+  photonProvider = null
 } = {}) {
   // Two credentials, two permission sets. The bridge token is device-capable and predates this
   // work. The command token may only reach /ax/command, and it can never satisfy an owner action.
@@ -1133,6 +1136,21 @@ export function registerUniversalCommandRoutes(app, {
       answer: req.body?.answer,
       by: req.axRole === "command" ? "ax-command-token" : "ax-bridge-token"
     }));
+  }));
+
+  // Mission 081 — communications transport diagnostics. Readiness, allowed commands and refused
+  // verbs only: no token, no webhook secret, no sender id and no SDK handle is ever serialized.
+  route.get("/ax/command/photon", requireAx, serviceGuard(async (_req, res) => {
+    const provider = typeof photonProvider === "function" ? photonProvider() : null;
+    if (!provider) {
+      return res.status(503).json({
+        ok: false,
+        code: "photon_not_mounted",
+        error: "The Photon communications transport is not mounted on this service."
+      });
+    }
+    res.set("cache-control", "no-store");
+    res.json(provider);
   }));
 
   // ------------------------------------------------------------ NEXUS runtime surface

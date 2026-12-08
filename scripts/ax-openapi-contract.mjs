@@ -54,8 +54,8 @@ const EXCLUSIONS = Object.freeze([
     reason: "Habitat-native orchestration and operator views; the Action contract stays narrow"
   },
   {
-    test: key => / \/ax\/command\/(recovery|providers|diagnostics|scheduler|security|device)(\/|$)/.test(key),
-    reason: "operator diagnostics, recovery, scheduler and device control; never exposed to ChatGPT"
+    test: key => / \/ax\/command\/(recovery|providers|diagnostics|scheduler|security|device|photon)(\/|$)/.test(key),
+    reason: "operator diagnostics, recovery, scheduler, device control and messaging transport readiness; never exposed to ChatGPT"
   },
   {
     test: key => / \/ax\/command\/tasks\/:[^/]+\/(plan|checkpoint|approval|approve|deny|complete|fail|cancel|retry)$/.test(key),

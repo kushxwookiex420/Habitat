@@ -88,7 +88,7 @@ test("registers the complete command route surface without duplicate paths", () 
   const app = makeApp();
   mountTestApp(app, memoryRepository());
   const paths = [...app.routes.keys()];
-  assert.equal(paths.length, 115, "the previous 105 plus six mission-pipeline routes, three supervisor routes and the provider-gateway status route");
+  assert.equal(paths.length, 116, "the previous 105 plus six mission-pipeline routes, three supervisor routes, the provider-gateway status route and the Mission 081 photon diagnostics route");
   assert.equal(new Set(paths).size, paths.length);
   assert.ok(paths.includes("GET /ax/command/roles"));
   assert.ok(paths.includes("GET /ax/command/tools"));
@@ -99,6 +99,7 @@ test("registers the complete command route surface without duplicate paths", () 
   assert.ok(paths.includes("GET /ax/command/presence"));
   assert.ok(paths.includes("GET /ax/command/openapi.json"));
   assert.ok(paths.includes("GET /ax/command/provider/gateway"), "the durable provider gateway reports its status");
+  assert.ok(paths.includes("GET /ax/command/photon"), "the communications transport reports its readiness");
   assert.ok(paths.includes("POST /ax/command/runs"));
   assert.ok(paths.includes("GET /ax/command/runs"));
   assert.ok(paths.includes("GET /ax/command/runs/:id"));

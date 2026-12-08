@@ -55,6 +55,9 @@ import { createD1CostLedgerStoreFromEnv } from "./d1-ax-cost-ledger-repository.m
 import { detectSandbox } from "./nexus-sandbox.mjs";
 import { createD1AxMessageRepository } from "./d1-ax-message-repository.mjs";
 import { createMessageChannel } from "./ax-message-channel.mjs";
+// Mission 081: the optional Photon/Spectrum communications transport. It is a transport in front of
+// the one message channel below, not a second queue, and it imports no SDK at load time.
+import { createPhotonCommunications, readPhotonConfig } from "./ax-photon-communications.mjs";
 import { autonomousPolicy, dispatchObjective, runObjectiveAutonomy } from "./ax-objective-dispatch.mjs";
 import { createAxNetworkService } from "./ax-network-service.mjs";
 
@@ -301,6 +304,37 @@ export function registerDeviceCommandBridge(app, {
     project: memoryProject,
     log
   }) : null;
+  // Mission 081. Constructed unconditionally but inert: with HABITAT_PHOTON_ENABLED unset it holds no
+  // transport, imports no SDK, opens no connection and mounts no webhook. Its status is reported by
+  // GET /ax/command/photon, and the only inbound route it owns is the secret-verified webhook below.
+  const photonConfig = readPhotonConfig(env);
+  const photon = createPhotonCommunications({
+    env,
+    config: photonConfig,
+    channel: messages,
+    notifications,
+    security: securityEvents,
+    log,
+    // Read-only. The transport can report control state; it has no way to change it.
+    statusProvider: async () => {
+      let control = null;
+      try {
+        if (controls && typeof controls.snapshot === "function") control = (await controls.snapshot())?.state || null;
+        else if (controls && typeof controls.status === "function") control = (await controls.status())?.state || null;
+      } catch { control = null; }
+      let scheduler = null;
+      try {
+        if (boundedScheduler && typeof boundedScheduler.status === "function") scheduler = (await boundedScheduler.status())?.state || null;
+      } catch { scheduler = null; }
+      return {
+        commit: String(env.HABITAT_COMMIT || env.RENDER_GIT_COMMIT || "").slice(0, 12) || null,
+        environment: env.HABITAT_ENVIRONMENT || null,
+        control,
+        scheduler
+      };
+    },
+    inboxProvider: async ({ limit } = {}) => (messages ? messages.list({ limit: limit || 5 }) : [])
+  });
   let schedulerRef = null;
   // Assigned below, before any route or tick can call resolveScheduler(). Declaring it here lets the
   // legacy scheduler omit its mission callback exactly when the bounded scheduler owns advancement.
@@ -1192,6 +1226,25 @@ export function registerDeviceCommandBridge(app, {
   let workCycleRef = null;
   let recoveryRef = null;
   try {
+    // Mission 081 — the one unauthenticated route in this module, and it is mounted only when the
+    // owner enabled the transport. Authentication is the provider's secret header, verified inside
+    // the adapter in constant time; no field of the payload can authenticate itself.
+    if (photonConfig.enabled) {
+      app.post("/ax/photon/webhook", async (req, res) => {
+        res.set("cache-control", "no-store");
+        let outcome;
+        try {
+          outcome = await photon.handleWebhook({ headers: req.headers || {}, body: req.body ?? null });
+        } catch (error) {
+          // A malformed delivery is answered, never allowed to escape as an unhandled rejection.
+          console.error("PHOTON_WEBHOOK_FAILED", String(error?.message || error));
+          outcome = { status: 500, body: { ok: false, code: "webhook_failed" } };
+        }
+        res.status(outcome.status).json(outcome.body);
+      });
+      console.log("PHOTON_TRANSPORT: webhook mounted for provider " + photonConfig.provider);
+    }
+
     commandApi = registerUniversalCommandRoutes(app, {
       env,
       fetchImpl,
@@ -1211,6 +1264,8 @@ export function registerDeviceCommandBridge(app, {
       // Read-only gateway diagnostics. The provider gateway has no submit route here; the runtime's
       // execution gate remains authoritative even if one is added later.
       providerGateway: () => (providerRuntime ? providerRuntime.status() : null),
+      // Mission 081 communications transport. Absent or disabled, the route reports the reason.
+      photonProvider: () => photon.state(),
       // Queue depth for the admission gate, read from the same database and table as the queue.
       admissionQueueCount: async () => {
         if (!controlRowQuery) return null;
