@@ -281,14 +281,35 @@ export async function claimNextTask({ query, owner, leaseMs = 120000, now = () =
   const iso = new Date(at).toISOString();
   const lease = new Date(at + leaseMs).toISOString();
   const updated = await query(
-    "UPDATE habitat_ax_task_deliveries SET state = 'running', lease_owner = ?, lease_expires_at = ?, " +
-    "attempts = attempts + 1, updated_at = ? WHERE delivery_id = (" +
+    "UPDATE habitat_ax_task_deliveries SET state = 'acknowledged', lease_owner = ?, lease_expires_at = ?, " +
+    "updated_at = ? WHERE delivery_id = (" +
     "SELECT delivery_id FROM habitat_ax_task_deliveries WHERE state = 'queued' " +
-    "ORDER BY rowid LIMIT 1) AND state = 'queued' RETURNING delivery_id, attempts",
+    "ORDER BY rowid LIMIT 1) AND state = 'queued' RETURNING delivery_id",
     [String(owner), lease, iso]
   );
   if (!Array.isArray(updated) || updated.length !== 1) return { ok: false, code: "no_claimable_task" };
-  return { ok: true, taskId: updated[0].delivery_id, state: "running", attempts: Number(updated[0].attempts || 1), leaseExpiresAt: lease };
+  return { ok: true, taskId: updated[0].delivery_id, state: "acknowledged", leaseExpiresAt: lease };
+}
+
+/**
+ * Start is a separate, idempotency-safe transition after the worker has read back its acknowledgment.
+ * Only the authenticated lease owner may start, and the lease must still be live.
+ */
+export async function startTask({ query, taskId, owner, now = () => Date.now() } = {}) {
+  if (!taskId || !owner) return { ok: false, code: "start_arguments_required" };
+  const iso = new Date(Number(now())).toISOString();
+  const updated = await query(
+    "UPDATE habitat_ax_task_deliveries SET state = 'running', attempts = attempts + 1, updated_at = ? " +
+    "WHERE delivery_id = ? AND lease_owner = ? AND state = 'acknowledged' AND lease_expires_at > ? " +
+    "RETURNING delivery_id, attempts",
+    [iso, String(taskId), String(owner), iso]
+  );
+  if (!Array.isArray(updated) || updated.length !== 1) {
+    const current = await readTask({ query, taskId });
+    if (!current.ok) return current;
+    return { ok: false, code: "task_not_startable", state: current.task.state };
+  }
+  return { ok: true, taskId: String(taskId), state: "running", attempts: Number(updated[0].attempts || 1) };
 }
 
 /** Bounded, filtered listing for worker and cockpit discovery. */
