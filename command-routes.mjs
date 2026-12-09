@@ -1899,10 +1899,8 @@ export function registerUniversalCommandRoutes(app, {
   }));
 
   route.post("/ax/command/scheduler/tick", requireScheduler, serviceGuard(async (req, res) => {
-    const scheduler = resolveService(schedulerProvider);
-    if (!scheduler) return capabilityUnavailable(res, "scheduler_not_configured", "The scheduler contract is not mounted on this service.");
-    // Authentication says who calls. It does not authorize execution. This is checked before the tick
-    // so no recovery scan, approval expiry, mission advancement or autonomy pass can start.
+    // Authentication identifies the caller; it does not authorize execution. Refuse before
+    // resolving the provider because provider construction may initialize resources or have effects.
     const refusal = await executionRefusal(controls);
     if (refusal) {
       return res.status(409).json({
@@ -1913,6 +1911,8 @@ export function registerUniversalCommandRoutes(app, {
         error: refusal.error || "Execution is not authorized."
       });
     }
+    const scheduler = resolveService(schedulerProvider);
+    if (!scheduler) return capabilityUnavailable(res, "scheduler_not_configured", "The scheduler contract is not mounted on this service.");
     const outcome = await scheduler.tick({
       trigger: req.body?.trigger || (req.headers?.["x-scheduler-token"] ? "external" : "manual"),
       // An overrun blocks every later tick until an authenticated caller acknowledges it. The
