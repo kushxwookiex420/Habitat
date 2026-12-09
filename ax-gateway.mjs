@@ -588,6 +588,7 @@ export function registerAxGateway(app, {
 
   route("post", "/ax/v1/tasks/:id/complete", "tasks:write", async (req, res) => {
     const body = req.body || {};
+    const outcome = body.outcome === "failed" ? "failed" : "completed";
     const evidence = typeof body.evidence === "string" ? body.evidence : JSON.stringify(body.evidence || {});
     // A provider-backed task has a second durable ledger. Enforce the same fail-closed contract here
     // as in the worker, so no caller reaches completion without a terminal, durable execution.
@@ -602,7 +603,7 @@ export function registerAxGateway(app, {
       const executionId = body.executionId || parsed.executionId || null;
       let closed;
       try {
-        closed = await providerReconcile({ taskId: req.params.id, outcome: "completed", executionId });
+        closed = await providerReconcile({ taskId: req.params.id, outcome, executionId });
       } catch {
         closed = { ok: false, code: "execution_store_unavailable" };
       }
@@ -614,7 +615,7 @@ export function registerAxGateway(app, {
       query: repository.query,
       taskId: req.params.id,
       owner: taskOwner(req),
-      state: body.outcome === "failed" ? "failed" : "completed",
+      state: outcome,
       evidence,
       missionId: body.missionId,
       now: () => new Date(now()).toISOString()
