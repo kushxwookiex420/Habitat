@@ -112,7 +112,7 @@ export function buildShopifyStatus({ clientId, clientSecret, token, vaultReady, 
     tokenStorage: vaultReady === true ? "cloudflare-d1-aes-256-gcm" : "unavailable",
     connectedAt: token?.connected_at || null,
     note: !credentialsConfigured ? "Shopify client credentials are missing."
-      : !resolveShopifyRedirectUri() ? "A valid HTTPS Shopify callback URL is not configured for this deployment."
+      : !redirectUri ? "A valid HTTPS Shopify callback URL is not configured for this deployment."
       : vaultReady !== true ? "Durable encrypted token storage is unavailable."
       : !connected ? "Ready to authorize a Shopify store."
       : missingScopes.length ? "The saved Shopify authorization is missing required scopes: " + missingScopes.join(", ") + ". Enable these scopes in Shopify app settings, then reconnect Habitat."
