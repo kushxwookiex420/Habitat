@@ -594,7 +594,7 @@ export function registerAxGateway(app, {
     // as in the worker, so no caller reaches completion without a terminal, durable execution.
     const existing = await readTask({ query: repository.query, taskId: req.params.id });
     if (!existing.ok) return fail(res, req, 404, existing.code || "task_not_found");
-    if (/^\/habitat-task\s+agent\.run/i.test(String(existing.task?.directive || ""))) {
+    if (/^\/habitat-task\s+agent\.run/i.test(String(existing.task?.directive || "").trimStart())) {
       if (typeof providerReconcile !== "function") {
         return fail(res, req, 409, "provider_completion_requires_worker_reconciliation");
       }
