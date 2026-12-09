@@ -190,7 +190,7 @@ function flagEnabled(value) {
 // opinion. They never override a value the scheduler reported.
 const DEFAULT_TICK_INTERVAL_MS = 60_000;
 const FRESHNESS_MULTIPLIER = 2.5;
-const SCHEDULER_STATES = new Set(["healthy", "stale", "degraded", "failed", "never_run"]);
+const SCHEDULER_STATES = new Set(["healthy", "stale", "degraded", "failed", "never_run", "disabled", "paused", "stopped"]);
 
 function positiveNumber(value) {
   const number = Number(value);

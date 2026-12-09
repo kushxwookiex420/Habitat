@@ -126,6 +126,27 @@ test("bounded scheduler status overrides stale legacy history and remains truthf
   assert.equal(status.lastRunAt, null, "legacy history must not be presented as a bounded run");
 });
 
+test("bounded scheduler pause and stop states are preserved", () => {
+  for (const state of ["paused", "stopped"]) {
+    const status = buildSchedulerStatus({
+      nowMs: NOW,
+      observed: {
+        ok: true,
+        bounded: {
+          ok: true,
+          enabled: true,
+          state,
+          intervalMs: 300_000,
+          missedTicks: 0,
+          consecutiveFailures: 0,
+          lastRun: null
+        }
+      }
+    });
+    assert.equal(status.state, state);
+  }
+});
+
 test("bounded scheduler fresh run is healthy even when legacy scheduler history is stale", () => {
   const observed = {
     ok: true,
