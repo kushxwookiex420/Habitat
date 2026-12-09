@@ -744,6 +744,7 @@ export function createAgentProviderGateway({
     let verdict;
     try {
       verdict = await verifier.verify({
+        executionId: execution.executionId,
         task: { ...(execution.task || {}), id: execution.task?.id || execution.taskId },
         adapterName: execution.providerId,
         result: execution.result
