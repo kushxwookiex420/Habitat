@@ -81,7 +81,7 @@ function externalService({ readsBeforeOutcome = 0 } = {}) {
 }
 
 const verifier = {
-  verify: async () => ({ verified: true, verifierId: "verifier:independent", reason: null })
+  verify: async ({ task, executionId }) => ({ verified: true, durable: true, taskId: task?.id, executionId, verifierId: "verifier:independent", reason: null })
 };
 
 async function app({ store = true, service: provided = null } = {}) {
