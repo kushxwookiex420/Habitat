@@ -70,6 +70,7 @@ function gatewayFor(provider, options = {}) {
       assert.ok(result && Array.isArray(result.artifacts));
       return {
         verified: verifier.mode,
+        durable: true,
         verifierId: "verifier:independent",
         reason: verifier.mode ? "artifact matches" : "artifact does not match",
         taskId: task?.id
