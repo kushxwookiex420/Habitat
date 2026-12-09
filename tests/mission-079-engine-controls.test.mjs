@@ -64,6 +64,38 @@ const EXECUTORS = {
   "verifier-adapter": async () => ({ ok: true, evidence: ["independent verification"], tests: { ran: 1, passed: 1, failed: 0 } })
 };
 
+test("missing, throwing and malformed controls fail closed before any durable mission work", async () => {
+  const hostile = [
+    { controls: null, code: "control_unavailable" },
+    { controls: { async snapshot() { throw new Error("database unavailable"); } }, code: "control_unavailable" },
+    { controls: { async snapshot() { return { ok: false, code: "control_uninitialized" }; } }, code: "control_uninitialized" },
+    { controls: { async snapshot() { return { state: "running" }; } }, code: "control_unavailable" },
+    { controls: { async snapshot() { return { ok: true, state: "maintenance" }; } }, code: "control_state_unknown" }
+  ];
+  for (const item of hostile) {
+    const db = new DatabaseSync(":memory:");
+    const query = queryFrom(db);
+    const repository = createMissionRepository({ query, now });
+    await repository.initialize();
+    const calls = { get: 0, list: 0, save: 0, events: 0, recover: 0, assign: 0 };
+    const store = {
+      async get(...args) { calls.get += 1; return repository.get(...args); },
+      async list(...args) { calls.list += 1; return repository.list(...args); },
+      async save(...args) { calls.save += 1; return repository.save(...args); },
+      async appendEvent(...args) { calls.events += 1; return repository.appendEvent(...args); }
+    };
+    const workforce = { async assign() { calls.assign += 1; return { ok: false }; } };
+    const leases = { async recover() { calls.recover += 1; return { ok: true }; } };
+    const engine = createMissionEngine({ store, workforce, controls: item.controls, leases, now, log: quiet });
+    const advanced = await engine.advance();
+    assert.equal(advanced.code, item.code);
+    const executed = await engine.execute("must-not-be-read");
+    assert.equal(executed.code, item.code);
+    assert.deepEqual(calls, { get: 0, list: 0, save: 0, events: 0, recover: 0, assign: 0 });
+    db.close();
+  }
+});
+
 test("advance and execute refuse before mission reads, lease recovery, events or writes when controls are uninitialized", async () => {
   const db = new DatabaseSync(":memory:");
   const query = queryFrom(db);
