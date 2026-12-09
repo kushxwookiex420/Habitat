@@ -3,7 +3,8 @@ import assert from "node:assert/strict";
 import { DatabaseSync } from "node:sqlite";
 import { registerUniversalCommandRoutes } from "../command-routes.mjs";
 import { createD1CommandTaskRepository } from "../d1-command-task-repository.mjs";
-import { createD1Query, createNexusWorker, NEXUS_HEARTBEAT_TABLE_SQL } from "../nexus-runtime.mjs";
+import { createD1Query, createD1RowQuery, createNexusWorker, NEXUS_HEARTBEAT_TABLE_SQL } from "../nexus-runtime.mjs";
+import { enableTestExecutionControls } from "./helpers/enable-test-execution-controls.mjs";
 import { createD1AxRunRepository } from "../d1-ax-run-repository.mjs";
 import { READ_ONLY_ADAPTER_NAMES } from "../nexus-adapter-registration.mjs";
 import {
@@ -88,6 +89,7 @@ function harness({ replies = [], env = CREDS } = {}) {
     fetchImpl
   });
   const execute = async () => {
+    await enableTestExecutionControls({ query: createD1RowQuery({ accountId: CREDS.CLOUDFLARE_ACCOUNT_ID, databaseId: CREDS.HABITAT_D1_DATABASE_ID, apiToken: CREDS.HABITAT_D1_API_TOKEN, fetchImpl }) });
     const result = await runTick({ env: { ...env }, fetchImpl, log: quiet });
     return { claimed: result.report?.tick?.claimed || 0, ok: result.report?.tick?.ok };
   };
