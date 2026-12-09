@@ -6,10 +6,14 @@ import { runRecovery, RECOVERY_MODE } from "../scripts/nexus-recovery.mjs";
 import { createQuerySupervisorRepository } from "../ax-supervisor-repository.mjs";
 
 const NOW = "2026-12-09T20:00:00.000Z";
+const STAGING_DB = "0fdf1ac9-65a3-4e83-8042-f3fa52282068";
+const PRODUCTION_DB = "11111111-2222-4333-8444-555555555555";
 const ENV = {
   CLOUDFLARE_ACCOUNT_ID: "e43f2644d05e76ecbcf537d67480d607",
-  HABITAT_D1_DATABASE_ID: "0fdf1ac9-65a3-4e83-8042-f3fa52282068",
-  HABITAT_D1_API_TOKEN: "test-token"
+  HABITAT_D1_DATABASE_ID: STAGING_DB,
+  HABITAT_D1_API_TOKEN: "test-token",
+  HABITAT_EXPECTED_STAGING_D1_DATABASE_ID: STAGING_DB,
+  HABITAT_PRODUCTION_D1_DATABASE_ID: PRODUCTION_DB
 };
 const MIGRATIONS = [
   "0011_ax_missions.sql",
@@ -198,4 +202,131 @@ test("a failed recovery pass is reported as failure, not success", async () => {
   assert.equal(report.ok, false);
   assert.equal(report.code, "recovery_cycle_failed");
   assert.equal(report.exitCode, 1);
+});
+
+test("refuses a missing expected staging identity", async () => {
+  const db = openDb();
+  const env = { ...ENV };
+  delete env.HABITAT_EXPECTED_STAGING_D1_DATABASE_ID;
+  const report = await runRecovery({ env, query: queryFrom(db), now: () => new Date(NOW), log: { log() {}, warn() {}, error() {} } });
+  assert.equal(report.ok, false);
+  assert.equal(report.code, "recovery_configuration_incomplete");
+  assert.ok(report.missing.includes("HABITAT_EXPECTED_STAGING_D1_DATABASE_ID"));
+  assert.equal(report.exitCode, 3);
+});
+
+test("refuses a missing production identity", async () => {
+  const db = openDb();
+  const env = { ...ENV };
+  delete env.HABITAT_PRODUCTION_D1_DATABASE_ID;
+  const report = await runRecovery({ env, query: queryFrom(db), now: () => new Date(NOW), log: { log() {}, warn() {}, error() {} } });
+  assert.equal(report.ok, false);
+  assert.ok(report.missing.includes("HABITAT_PRODUCTION_D1_DATABASE_ID"));
+  assert.equal(report.exitCode, 3);
+});
+
+test("refuses a malformed database identity", async () => {
+  const db = openDb();
+  const report = await runRecovery({
+    env: { ...ENV, HABITAT_D1_DATABASE_ID: "not-a-uuid" },
+    query: queryFrom(db),
+    now: () => new Date(NOW),
+    log: { log() {}, warn() {}, error() {} }
+  });
+  assert.equal(report.ok, false);
+  assert.equal(report.code, "recovery_database_id_malformed");
+  assert.equal(report.exitCode, 3);
+});
+
+test("refuses a staging identity that equals production", async () => {
+  const db = openDb();
+  const report = await runRecovery({
+    env: { ...ENV, HABITAT_EXPECTED_STAGING_D1_DATABASE_ID: PRODUCTION_DB },
+    query: queryFrom(db),
+    now: () => new Date(NOW),
+    log: { log() {}, warn() {}, error() {} }
+  });
+  assert.equal(report.ok, false);
+  assert.equal(report.code, "recovery_staging_equals_production");
+  assert.equal(report.exitCode, 3);
+});
+
+test("refuses a target that is not the declared staging database", async () => {
+  const db = openDb();
+  const report = await runRecovery({
+    env: { ...ENV, HABITAT_D1_DATABASE_ID: "22222222-3333-4444-8555-666666666666" },
+    query: queryFrom(db),
+    now: () => new Date(NOW),
+    log: { log() {}, warn() {}, error() {} }
+  });
+  assert.equal(report.ok, false);
+  assert.equal(report.code, "recovery_staging_database_mismatch");
+  assert.equal(report.exitCode, 3);
+});
+
+test("a missing task table fails the pass and writes no cycle", async () => {
+  const db = openDb();
+  db.exec("DROP TABLE habitat_ax_task_deliveries");
+  const before = Number(db.prepare("SELECT COUNT(*) AS n FROM habitat_ax_supervisor_cycles").get().n);
+  const report = await run(db);
+  const after = Number(db.prepare("SELECT COUNT(*) AS n FROM habitat_ax_supervisor_cycles").get().n);
+  assert.equal(report.ok, false);
+  assert.equal(report.code, "recovery_task_read_failed");
+  assert.equal(report.reads.tasks.code, "schema_missing");
+  assert.equal(report.exitCode, 1);
+  assert.equal(after, before);
+});
+
+test("a missing mission table fails the pass", async () => {
+  const db = openDb();
+  db.exec("DROP TABLE habitat_ax_missions");
+  const report = await run(db);
+  assert.equal(report.ok, false);
+  assert.equal(report.code, "recovery_mission_read_failed");
+  assert.equal(report.reads.missions.code, "schema_missing");
+  assert.equal(report.exitCode, 1);
+});
+
+test("an unreachable D1 fails the pass instead of reporting an empty ledger", async () => {
+  const db = openDb();
+  const base = queryFrom(db);
+  const offline = async (sql, params = []) => {
+    if (/FROM habitat_ax_task_deliveries/i.test(sql)) throw new Error("fetch failed");
+    return base(sql, params);
+  };
+  const report = await runRecovery({ env: ENV, query: offline, now: () => new Date(NOW), log: { log() {}, warn() {}, error() {} } });
+  assert.equal(report.ok, false);
+  assert.equal(report.code, "recovery_task_read_failed");
+  assert.equal(report.reads.tasks.code, "store_unavailable");
+  assert.equal(report.exitCode, 1);
+});
+
+test("empty tables are reported as empty, not as failure", async () => {
+  const db = openDb();
+  const report = await run(db);
+  assert.equal(report.ok, true);
+  assert.equal(report.tasksScanned, 0);
+  assert.equal(report.decisions.length, 0);
+  assert.equal(report.reads.tasks.ok, true);
+  assert.equal(report.reads.missions.ok, true);
+  assert.equal(report.exitCode, 0);
+});
+
+test("the report contains no token or full database identifier", async () => {
+  const db = openDb();
+  const base = queryFrom(db);
+  const leaking = async (sql, params = []) => {
+    if (/FROM habitat_ax_task_deliveries/i.test(sql)) {
+      throw new Error("Bearer abcdefgh12345678 https://api.cloudflare.com/client/v4/accounts/x/d1/database/" + STAGING_DB);
+    }
+    return base(sql, params);
+  };
+  const report = await runRecovery({ env: ENV, query: leaking, now: () => new Date(NOW), log: { log() {}, warn() {}, error() {} } });
+  const text = JSON.stringify(report);
+  assert.equal(report.ok, false);
+  assert.equal(text.includes("test-token"), false);
+  assert.equal(text.includes(STAGING_DB), false);
+  assert.equal(text.includes(PRODUCTION_DB), false);
+  assert.equal(text.includes("abcdefgh12345678"), false);
+  assert.equal(text.includes("api.cloudflare.com"), false);
 });

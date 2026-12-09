@@ -172,16 +172,19 @@ export function createDurableProviderRuntime({
     if (verifier && typeof verifier.verify === "function") {
       return { verifier, info: { mode: "injected", verifierId: INDEPENDENT_VERIFIER_ID, ready: true } };
     }
+    // The durable store wins when it is available. A local directory is a development fallback,
+    // never a substitute for authoritative evidence, so it is only chosen when no durable store
+    // exists and it is never reported as durable.
+    if (durableStore) {
+      return {
+        verifier: createDurableArtifactVerifier({ store: durableStore, backend: durableStore.backend.raw, now, requireDurable: true }),
+        info: { mode: "durable-artifacts", verifierId: DURABLE_VERIFIER_ID, ready: true, durable: true }
+      };
+    }
     if (config.artifactsDir) {
       return {
         verifier: createTaskVerifier({ artifactsDir: config.artifactsDir, rootDir: process.cwd() }),
         info: { mode: "independent-artifacts", verifierId: INDEPENDENT_VERIFIER_ID, ready: true, durable: false }
-      };
-    }
-    if (durableStore) {
-      return {
-        verifier: createDurableArtifactVerifier({ store: durableStore, backend: durableStore.backend.raw, now }),
-        info: { mode: "durable-artifacts", verifierId: DURABLE_VERIFIER_ID, ready: true, durable: true }
       };
     }
     return { verifier: createRefusingVerifier("No durable artifact schema or contained artifact directory is configured, so no provider result can be independently verified."), info: { mode: "refuse_all", verifierId: "verifier:unavailable", ready: false } };

@@ -179,7 +179,10 @@ test("a restart during dispatch reconciles the ambiguous row instead of resubmit
   });
   const first = gateway({ provider: service.provider(), store: brokenStore });
   const dispatched = await first.gateway.submit(REQUEST);
-  assert.equal(dispatched.ok, true);
+  // The provider accepted the work but the bind write failed: the caller gets an explicit
+  // uncertain outcome, never a false success.
+  assert.equal(dispatched.ok, false);
+  assert.equal(dispatched.code, "dispatch_indeterminate");
   assert.equal(service.calls.submit, 1);
   assert.equal((await store.get(dispatched.executionId)).state, "dispatching");
 

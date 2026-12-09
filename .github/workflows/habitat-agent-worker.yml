@@ -1,0 +1,104 @@
+name: Habitat agent worker
+
+# Scheduled headless AX agent worker.
+#
+# One tick: claim a durable task delivery, execute it through the configured self-hosted provider,
+# report progress, verify the result independently and persist the outcome. It never approves,
+# deploys, migrates, restores or spends beyond the owner's provider account.
+#
+# IMPORTANT: GitHub only runs `schedule` for a workflow that exists on the repository default branch
+# (`main`). This file lives on the staging branch until the owner adds the same file to `main`. Until
+# then this workflow has no automatic trigger, and a manual dispatch is the only way to run it.
+#
+# It is also inert until the owner sets the provider secrets and a tasks:write token. Missing
+# configuration is reported as a refusal; the worker does not claim a task it cannot execute.
+#
+# Provider execution is owner-gated. The job runs only when the repository variable
+# HABITAT_PROVIDER_EXECUTION_ENABLED is exactly "true". The variable is unset by default, so both a
+# manual dispatch and a scheduled run skip the job. The CLI refuses independently when the flag is
+# absent, so a workflow edit alone cannot start a provider.
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: "*/15 * * * *"
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: habitat-agent-worker
+  cancel-in-progress: false
+
+jobs:
+  worker:
+    if: vars.HABITAT_PROVIDER_EXECUTION_ENABLED == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Check out the staging branch the deployed service runs
+        uses: actions/checkout@v4
+        with:
+          ref: staging/integration
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Install dependencies without project lifecycle hooks
+        run: npm install --ignore-scripts --no-audit --no-fund
+
+      - name: Refuse production and an incomplete staging identity
+        env:
+          BASE: ${{ secrets.HABITAT_BASE_URL }}
+          STAGING_HOST: ${{ vars.HABITAT_STAGING_HOST }}
+          PROD_HOST: ${{ vars.HABITAT_PRODUCTION_HOST }}
+          STAGING_DB: ${{ vars.HABITAT_STAGING_D1_DATABASE_ID }}
+          PROD_DB: ${{ vars.HABITAT_PRODUCTION_D1_DATABASE_ID }}
+          ACCOUNT: ${{ vars.CLOUDFLARE_ACCOUNT_ID }}
+        run: |
+          set -euo pipefail
+          expected_base="https://habitat-staging-e3ie.onrender.com"
+          base="${BASE%/}"
+          if [ "${base}" != "${expected_base}" ]; then
+            echo "::error::HABITAT_BASE_URL is not the exact staging service; refusing"
+            exit 1
+          fi
+          if [ -z "${STAGING_HOST}" ] || [ -z "${PROD_HOST}" ] || [ "${STAGING_HOST}" = "${PROD_HOST}" ]; then
+            echo "::error::staging and production host identities are missing or equal; refusing"
+            exit 1
+          fi
+          db="$(printf '%s' "${STAGING_DB}" | tr -d '[:space:]')"
+          prod="$(printf '%s' "${PROD_DB}" | tr -d '[:space:]')"
+          if [ -z "${db}" ] || [ -z "${prod}" ] || [ "${db}" = "${prod}" ]; then
+            echo "::error::staging database identity is missing or equals production; refusing"
+            exit 1
+          fi
+          if [ -z "$(printf '%s' "${ACCOUNT}" | tr -d '[:space:]')" ]; then
+            echo "::error::CLOUDFLARE_ACCOUNT_ID is required for the durable execution store"
+            exit 1
+          fi
+          echo "gate passed: https staging origin, distinct nonproduction database, account configured"
+
+      - name: Run one bounded agent tick
+        env:
+          HABITAT_BASE_URL: ${{ secrets.HABITAT_BASE_URL }}
+          HABITAT_WORKER_TOKEN: ${{ secrets.HABITAT_STAGING_TASKS_TOKEN }}
+          WORKER_ID: worker-${{ github.run_id }}-${{ github.run_attempt }}
+          HABITAT_PROVIDER_EXECUTION_ENABLED: ${{ vars.HABITAT_PROVIDER_EXECUTION_ENABLED || 'false' }}
+          HABITAT_AGENT_PROVIDER: openhands
+          HABITAT_OPENHANDS_BASE_URL: ${{ secrets.HABITAT_OPENHANDS_BASE_URL }}
+          HABITAT_OPENHANDS_API_KEY: ${{ secrets.HABITAT_OPENHANDS_API_KEY }}
+          HABITAT_AGENT_ARTIFACTS_DIR: ${{ runner.temp }}/agent-artifacts
+          CLOUDFLARE_ACCOUNT_ID: ${{ vars.CLOUDFLARE_ACCOUNT_ID }}
+          HABITAT_STAGING_HOST: ${{ vars.HABITAT_STAGING_HOST }}
+          HABITAT_PRODUCTION_HOST: ${{ vars.HABITAT_PRODUCTION_HOST }}
+          HABITAT_STAGING_D1_DATABASE_ID: ${{ vars.HABITAT_STAGING_D1_DATABASE_ID }}
+          HABITAT_EXPECTED_STAGING_D1_DATABASE_ID: ${{ vars.HABITAT_STAGING_D1_DATABASE_ID }}
+          HABITAT_PRODUCTION_D1_DATABASE_ID: ${{ vars.HABITAT_PRODUCTION_D1_DATABASE_ID }}
+          HABITAT_D1_API_TOKEN: ${{ secrets.HABITAT_D1_API_TOKEN }}
+        run: |
+          set -euo pipefail
+          mkdir -p "${HABITAT_AGENT_ARTIFACTS_DIR}"
+          node scripts/habitat-agent-worker.mjs 2>&1 | sed -E 's/(token|secret|authorization|api[_-]?key)[^ ]*/\1=[redacted]/Ig'

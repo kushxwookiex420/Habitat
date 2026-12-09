@@ -273,7 +273,9 @@ test("an ambiguous dispatching row is never resent after restart", async () => {
   });
   await runtime.initialize();
   const submitted = await runtime.gateway().submit(submitArgs);
-  assert.equal(submitted.ok, true);
+  // The bind failed, so the caller is told the dispatch is uncertain, not that it succeeded.
+  assert.equal(submitted.ok, false);
+  assert.equal(submitted.code, "dispatch_indeterminate");
   assert.equal(first.calls.submit, 1);
   const row = await store.get(submitted.executionId);
   assert.equal(row.state, "dispatching");

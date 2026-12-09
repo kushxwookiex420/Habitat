@@ -150,6 +150,9 @@ export function registerAxGateway(app, {
   enabled = gatewayEnabled(),
   repository = null,
   missionRuntime = null,
+  // Durable provider ledger reconciliation. A provider-backed task may not complete through the
+  // generic route unless this is attached and the ledger proves a terminal, durable execution.
+  providerReconcile = null,
   heartbeat = null,
   // Workforce v1 lease layer: an object, or a provider called per request so a lazily-initialised runtime
   // does not leave the routes permanently detached.
@@ -586,6 +589,27 @@ export function registerAxGateway(app, {
   route("post", "/ax/v1/tasks/:id/complete", "tasks:write", async (req, res) => {
     const body = req.body || {};
     const evidence = typeof body.evidence === "string" ? body.evidence : JSON.stringify(body.evidence || {});
+    // A provider-backed task has a second durable ledger. Enforce the same fail-closed contract here
+    // as in the worker, so no caller reaches completion without a terminal, durable execution.
+    const existing = await readTask({ query: repository.query, taskId: req.params.id });
+    if (!existing.ok) return fail(res, req, 404, existing.code || "task_not_found");
+    if (/^\/habitat-task\s+agent\.run/i.test(String(existing.task?.directive || ""))) {
+      if (typeof providerReconcile !== "function") {
+        return fail(res, req, 409, "provider_completion_requires_worker_reconciliation");
+      }
+      let parsed = {};
+      try { parsed = typeof body.evidence === "string" ? JSON.parse(body.evidence) : (body.evidence || {}); } catch { parsed = {}; }
+      const executionId = body.executionId || parsed.executionId || null;
+      let closed;
+      try {
+        closed = await providerReconcile({ taskId: req.params.id, outcome: "completed", executionId });
+      } catch {
+        closed = { ok: false, code: "execution_store_unavailable" };
+      }
+      if (!closed || closed.ok !== true || closed.durable !== true || closed.terminal !== true) {
+        return fail(res, req, 409, closed?.code || "provider_execution_not_terminal");
+      }
+    }
     const completed = await completeTask({
       query: repository.query,
       taskId: req.params.id,
@@ -704,7 +728,9 @@ export function registerAxGateway(app, {
     return ok(res, req, { missionId: req.params.id, status: decided.status, delivery: { received: true, executed: true, verified: decided.status === "completed" } });
   });
 
-  route("post", "/ax/v1/recover", "recovery:write", async (req, res) => {
+  // Advances missions, so it requires `missions:write`. The `recovery:write` scope alone is an
+  // observation scope and must not move a mission forward.
+  route("post", "/ax/v1/recover", "missions:write", async (req, res) => {
     if (!missionRuntime) return fail(res, req, 503, "missions_not_attached");
     const recovered = await missionRuntime.tick();
     if (!recovered.ok) return fail(res, req, 503, recovered.code || "recovery_failed");
