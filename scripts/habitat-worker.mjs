@@ -9,8 +9,8 @@ import { randomUUID } from "node:crypto";
 import { pathToFileURL } from "node:url";
 
 export function parseWorkerDirective(value) {
-  const text = String(value || "").replace(/^\\/habitat-task\\s*/i, "").trim();
-  const [kind = "", ...args] = text.split(/\\s+/);
+  const text = String(value || "").replace(/^\/habitat-task\s*/i, "").trim();
+  const [kind = "", ...args] = text.split(/\s+/);
   return { kind, args: args.join(" ") };
 }
 
@@ -22,12 +22,12 @@ export async function runRemoteWorker({
   baseUrl, token, workerId = "worker-unidentified", repo, fetchImpl = globalThis.fetch,
   now = () => new Date().toISOString(), nonce = randomUUID
 } = {}) {
-  const base = String(baseUrl || "").replace(/\\/$/, "");
+  const base = String(baseUrl || "").replace(/\/$/, "");
   const bearer = String(token || "");
   const repository = String(repo || "");
   if (!base || !bearer) return { ok: false, code: "worker_configuration_incomplete" };
-  if (!/^https:\\/\\//i.test(base)) return { ok: false, code: "worker_base_url_invalid" };
-  if (!/^[A-Za-z0-9_.-]+\\/[A-Za-z0-9_.-]+$/.test(repository)) return { ok: false, code: "worker_repository_invalid" };
+  if (!/^https:\/\//i.test(base)) return { ok: false, code: "worker_base_url_invalid" };
+  if (!/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(repository)) return { ok: false, code: "worker_repository_invalid" };
   if (typeof fetchImpl !== "function") return { ok: false, code: "worker_fetch_unavailable" };
 
   const request = async (method, path, body) => {
