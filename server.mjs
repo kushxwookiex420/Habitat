@@ -423,6 +423,14 @@ protectApiRoutes(app, "/chat", {
 protectApiRoutes(app, "/tasks", privateApi);
 protectApiRoutes(app, "/orchestrate", privateApi);
 protectApiRoutes(app, "/system-check", privateApi);
+protectApiRoutes(app, "/worker", privateApi);
+protectApiRoutes(app, "/workers", privateApi);
+protectApiRoutes(app, "/storage/check", privateApi);
+protectApiRoutes(app, "/device/status", privateApi);
+protectApiRoutes(app, "/diagnostics/provider", privateApi);
+protectApiRoutes(app, "/shopify", privateApi);
+protectApiRoutes(app, "/auth/tiktok", { ...privateApi, exemptPaths: ["/callback"] });
+protectApiRoutes(app, "/auth/shopify", { ...privateApi, exemptPaths: ["/callback"] });
 protectApiRoutes(app, "/product-demo", { ...privateApi, allowScheduler: true });
 protectApiRoutes(app, "/product-image-video", { ...privateApi, allowScheduler: true });
 
@@ -987,9 +995,8 @@ app.get("/health", (req, res) => {
   });
 });
 
-// /chat is unauthenticated: the installed Bridge sends no device credential on this route. Command
-// submission therefore gets a per-address budget. Execution being disabled does not make
-// unlimited durable writes harmless, so the bound applies even while NEXUS is off.
+// Authenticated command submissions also receive a per-address abuse budget. Execution
+// being disabled does not make unlimited durable writes harmless, so the bound applies while NEXUS is off.
 const AX_CHAT_COMMAND_LIMIT = 10;
 const AX_CHAT_COMMAND_WINDOW_MS = 10 * 60 * 1000;
 const axChatCommandHits = new Map();
