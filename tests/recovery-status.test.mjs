@@ -100,6 +100,62 @@ function serviceStatus(overrides = {}) {
   };
 }
 
+test("bounded scheduler status overrides stale legacy history and remains truthful", () => {
+  const observed = {
+    ok: true,
+    scheduler: serviceStatus({
+      lastStartAt: iso(NOW - 25 * 60_000),
+      lastSuccessAt: iso(NOW - 25 * 60_000),
+      status: "healthy",
+      tickIntervalMs: FRESH_INTERVAL_MS
+    }),
+    bounded: {
+      ok: true,
+      enabled: false,
+      state: "disabled",
+      intervalMs: 300_000,
+      missedTicks: 0,
+      consecutiveFailures: 0,
+      lastRun: null
+    }
+  };
+  const status = buildSchedulerStatus({ nowMs: NOW, observed });
+  assert.equal(status.state, "disabled");
+  assert.equal(status.enabled, false);
+  assert.equal(status.tickIntervalMs, 300_000);
+  assert.equal(status.lastRunAt, null, "legacy history must not be presented as a bounded run");
+});
+
+test("bounded scheduler fresh run is healthy even when legacy scheduler history is stale", () => {
+  const observed = {
+    ok: true,
+    scheduler: serviceStatus({
+      lastStartAt: iso(NOW - 25 * 60_000),
+      lastSuccessAt: iso(NOW - 25 * 60_000),
+      status: "stale"
+    }),
+    bounded: {
+      ok: true,
+      enabled: true,
+      state: "healthy",
+      intervalMs: 300_000,
+      missedTicks: 0,
+      consecutiveFailures: 0,
+      lastRun: {
+        startedAt: iso(NOW - 2_000),
+        finishedAt: iso(NOW - 1_000),
+        outcome: "ok",
+        code: null
+      }
+    }
+  };
+  const status = buildSchedulerStatus({ nowMs: NOW, observed });
+  assert.equal(status.state, "healthy");
+  assert.equal(status.enabled, true);
+  assert.equal(status.lastRunAt, iso(NOW - 1_000));
+  assert.equal(status.tickIntervalMs, 300_000);
+});
+
 test("a fresh successful tick is healthy, and a scheduler never enables execution", () => {
   const fresh = buildSchedulerStatus({ env: { NEXUS_RUNTIME_ENABLED: "false" }, nowMs: NOW, observed: serviceStatus() });
   assert.equal(fresh.state, "healthy");

@@ -211,6 +211,27 @@ function countOrNull(value) {
 function schedulerObservation(input) {
   if (!input || typeof input !== "object") return null;
   const inner = input.scheduler && typeof input.scheduler === "object" ? input.scheduler : input;
+  // The bounded scheduler is the authoritative recurring scheduler. Older deployments also expose
+  // a legacy scheduler record; it must not override a newer bounded disabled/healthy/stale verdict.
+  const bounded = (inner.bounded && typeof inner.bounded === "object" ? inner.bounded : null)
+    || (input.bounded && typeof input.bounded === "object" ? input.bounded : null);
+  if (bounded) {
+    const lastRun = bounded.lastRun && typeof bounded.lastRun === "object" ? bounded.lastRun : null;
+    const outcome = String(lastRun?.outcome || "").toLowerCase();
+    return {
+      ok: input.ok !== false && bounded.ok !== false,
+      configured: true,
+      enabled: bounded.enabled === true,
+      tickIntervalMs: positiveNumber(bounded.intervalMs) || DEFAULT_TICK_INTERVAL_MS,
+      lastRunAt: timestamp(lastRun?.finishedAt || lastRun?.startedAt),
+      lastStatus: outcome === "ok" ? "ok" : ["failed", "interrupted", "incomplete"].includes(outcome) ? "failed" : null,
+      missedTicks: countOrNull(bounded.missedTicks),
+      tickCount: lastRun ? 1 : 0,
+      failures: countOrNull(bounded.consecutiveFailures),
+      status: bounded.state,
+      code: text(lastRun?.code, 60)
+    };
+  }
   return {
     ...inner,
     ok: input.ok !== false,
