@@ -27,9 +27,7 @@ async function invoke(handlers, request) {
   return res;
 }
 
-test("manual scheduler refusal happens before scheduler provider resolution", async () => {
-  let providerResolutions = 0;
-  let schedulerTicks = 0;
+function mount(controls, counters) {
   const app = harness();
   registerUniversalCommandRoutes(app, {
     env: {
@@ -43,26 +41,62 @@ test("manual scheduler refusal happens before scheduler provider resolution", as
       async update() {},
       async list() { return []; }
     },
-    controls: { async snapshot() { return { ok: true, state: "paused" }; } },
+    controls,
     schedulerProvider: () => {
-      providerResolutions += 1;
-      return { async tick() { schedulerTicks += 1; return { ok: true }; } };
+      counters.providerResolutions += 1;
+      return {
+        async tick() {
+          counters.schedulerTicks += 1;
+          return { ok: true };
+        }
+      };
     }
   });
+  return app.routes.get("POST /ax/command/scheduler/tick");
+}
 
-  const handlers = app.routes.get("POST /ax/command/scheduler/tick");
-  assert.ok(handlers);
-  const response = await invoke(handlers, {
+function request() {
+  return {
     headers: {
       authorization: "Bearer scheduler-order-test-token",
       "x-scheduler-token": "scheduler-order-test-scheduler-token"
     },
     body: { trigger: "manual" },
     params: {}
-  });
+  };
+}
 
-  assert.equal(response.statusCode, 409);
-  assert.equal(response.body.code, "paused");
-  assert.equal(providerResolutions, 0, "provider must not be constructed or resolved on refusal");
-  assert.equal(schedulerTicks, 0, "scheduler must not be invoked on refusal");
+test("manual scheduler refusal happens before provider resolution for every non-running control state", async () => {
+  const hostileControls = [
+    undefined,
+    { async snapshot() { throw new Error("D1 unavailable"); } },
+    { async snapshot() { return { ok: false, code: "control_uninitialized" }; } },
+    { async snapshot() { return { state: "running" }; } },
+    { async snapshot() { return { ok: true, state: "paused" }; } },
+    { async snapshot() { return { ok: true, state: "stopped" }; } },
+    { async snapshot() { return { ok: true, state: "maintenance" }; } }
+  ];
+
+  for (const controls of hostileControls) {
+    const counters = { providerResolutions: 0, schedulerTicks: 0 };
+    const handlers = mount(controls, counters);
+    assert.ok(handlers);
+    const response = await invoke(handlers, request());
+
+    assert.equal(response.statusCode, 409);
+    assert.equal(response.body.ok, false);
+    assert.equal(counters.providerResolutions, 0, "provider must not be constructed or resolved on refusal");
+    assert.equal(counters.schedulerTicks, 0, "scheduler must not be invoked on refusal");
+  }
+});
+
+test("affirmative running control state permits provider resolution and one scheduler tick", async () => {
+  const counters = { providerResolutions: 0, schedulerTicks: 0 };
+  const handlers = mount({ async snapshot() { return { ok: true, state: "running" }; } }, counters);
+  const response = await invoke(handlers, request());
+
+  assert.equal(response.statusCode, 200);
+  assert.equal(response.body.ok, true);
+  assert.equal(counters.providerResolutions, 1);
+  assert.equal(counters.schedulerTicks, 1);
 });
