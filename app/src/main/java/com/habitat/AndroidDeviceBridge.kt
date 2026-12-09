@@ -67,6 +67,7 @@ class AndroidDeviceBridge(
         val token = readToken()?.trim().orEmpty()
         if (token.isBlank()) return emptyMap()
         return mapOf(
+            "Authorization" to "Bearer " + token,
             "x-habitat-device-id" to deviceId,
             "x-habitat-device-token" to token
         )
