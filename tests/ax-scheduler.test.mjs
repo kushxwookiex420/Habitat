@@ -61,7 +61,7 @@ test("missed ticks are surfaced, not hidden", async () => {
       tickCount: 5
     }
   });
-  const service = createSchedulerService({ ticks, now: () => new Date(NOW).toISOString(), nowMs: () => NOW, tickIntervalMs: 60_000 });
+  const service = createSchedulerService({ controls: { async snapshot() { return { ok: true, state: "running" }; } }, ticks, now: () => new Date(NOW).toISOString(), nowMs: () => NOW, tickIntervalMs: 60_000 });
   const status = await service.status();
   assert.equal(status.scheduler.missedTicks, 5);
   assert.equal(status.scheduler.status, "degraded");
@@ -93,7 +93,7 @@ test("an expired lease can be taken over; a live one cannot", async () => {
   const ticks = createMemorySchedulerRepository({
     state: { lease: { tickId: "old", owner: "cron", startedAt: "2026-11-22T11:00:00.000Z", expiresAt: "2026-11-22T11:01:00.000Z" } }
   });
-  const service = createSchedulerService({ ticks, now: () => new Date(NOW).toISOString(), nowMs: () => NOW });
+  const service = createSchedulerService({ controls: { async snapshot() { return { ok: true, state: "running" }; } }, ticks, now: () => new Date(NOW).toISOString(), nowMs: () => NOW });
   const outcome = await service.tick();
   assert.equal(outcome.ok, true, "an expired lease does not block forever");
 });
