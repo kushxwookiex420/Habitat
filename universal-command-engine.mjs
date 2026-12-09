@@ -563,7 +563,12 @@ function validateObjective(objective) {
       // Bound to this task and this attempt, so a verifier can prove the evidence belongs to the
       // execution it is looking at instead of trusting a string that merely starts with "nexus-".
       attempt: Number(task.attempts || 0),
-      evidenceDigest: evidenceDigest(task.id, task.attempts, delivered)
+      evidenceDigest: evidenceDigest(task.id, task.attempts, delivered),
+      // Preserve the provider execution identity so a later independent verifier can bind the
+      // materialized artifact manifest to the exact external execution after the task is reloaded.
+      ...(typeof result?.providerExecutionId === "string" && result.providerExecutionId.trim()
+        ? { providerExecutionId: result.providerExecutionId.trim().slice(0, 200) }
+        : {})
     };
     task.error = null;
     if (claim) {
