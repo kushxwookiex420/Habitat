@@ -143,18 +143,27 @@ test("autonomous objective work-cycle refuses before any work unless controls af
 });
 
 
-test("scheduler manual tick refuses before scheduler invocation when controls are missing", async () => {
-  let ticks = 0;
-  const app = mount({
-    controls: undefined,
-    scheduler: { async tick() { ticks += 1; return { ok: true }; } }
-  });
-  const result = await invoke(app, "POST /ax/command/scheduler/tick", {
-    headers: { "x-scheduler-token": "scheduler-test-token" },
-    body: { trigger: "manual" }
-  });
-  assert.equal(result.statusCode, 409);
-  assert.equal(result.body.ok, false);
-  assert.equal(result.body.code, "control_unavailable");
-  assert.equal(ticks, 0, "scheduler is not invoked before the execution-control gate");
+test("scheduler manual tick refuses before scheduler invocation for missing, unreadable, malformed, paused and stopped controls", async () => {
+  const hostileControls = [
+    undefined,
+    { async snapshot() { throw new Error("D1 unavailable"); } },
+    { async snapshot() { return { ok: false, code: "control_unavailable" }; } },
+    { async snapshot() { return { state: "running" }; } },
+    { async snapshot() { return { ok: true, state: "paused" }; } },
+    { async snapshot() { return { ok: true, state: "stopped" }; } }
+  ];
+  for (const controls of hostileControls) {
+    let ticks = 0;
+    const app = mount({
+      controls,
+      scheduler: { async tick() { ticks += 1; return { ok: true }; } }
+    });
+    const result = await invoke(app, "POST /ax/command/scheduler/tick", {
+      headers: { "x-scheduler-token": "scheduler-test-token" },
+      body: { trigger: "manual" }
+    });
+    assert.equal(result.statusCode, 409);
+    assert.equal(result.body.ok, false);
+    assert.equal(ticks, 0, "scheduler is not invoked before the execution-control gate");
+  }
 });
