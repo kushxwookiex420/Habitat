@@ -66,12 +66,13 @@ test("live identity requires staging marker, active database guard and exact exp
   assert.equal(validateStagingIdentity(status, "different").code, "deployed_commit_mismatch");
 });
 
-test("the recovery mission is two ordered read-only tasks so one tick cannot finish it", () => {
+test("the recovery mission is three chained read-only tasks so one tick cannot finish it", () => {
   const body = recoveryPayload();
-  assert.equal(body.tasks.length, 2, "one task per tick, so a single tick must stop at the checkpoint");
-  assert.deepEqual(body.tasks.map((task) => task.id), ["t1", "t2"]);
+  assert.equal(body.tasks.length, 3, "more tasks than one tick runs, so a tick stops with work still queued");
+  assert.deepEqual(body.tasks.map((task) => task.id), ["t1", "t2", "t3"]);
   assert.deepEqual(body.tasks[0].dependsOn, []);
   assert.deepEqual(body.tasks[1].dependsOn, ["t1"], "the second task must depend on the first");
+  assert.deepEqual(body.tasks[2].dependsOn, ["t2"], "the third task must depend on the second");
   for (const task of body.tasks) assert.deepEqual(task.requires, ["engineering"]);
   const covered = new Set(body.tasks.flatMap((task) => task.criteria));
   assert.equal(covered.size, body.acceptanceCriteria.length);
@@ -244,6 +245,7 @@ test("the recovery dispatch stays one tick and reads a checkpoint instead of jud
   assert.ok(workflow.includes("submit-recovery)"));
   assert.ok(workflow.includes("inputs.first_mission == 'submit-recovery'"), "only an explicit value reaches the recovery payload");
   assert.ok(workflow.includes("--snapshot --mission"), "the checkpoint is one read, not a follow");
+  assert.ok(workflow.includes("if: always() && inputs.first_mission == 'submit-recovery'"), "a timed-out tick still records the durable checkpoint");
   assert.ok(workflow.includes("--poll --mission \"${{ inputs.mission_id }}\""), "resume polls the named mission");
   assert.equal((workflow.match(/-X POST "\$\{base\}\/ax\/command\/scheduler\/tick"/g) || []).length, 1, "still exactly one tick");
   assert.equal(workflow.includes("schedule:"), false, "the recovery path must not add a schedule");

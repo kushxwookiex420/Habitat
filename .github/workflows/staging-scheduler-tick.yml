@@ -314,7 +314,7 @@ jobs:
       # A checkpoint, not a verdict: record the durable state exactly as one read returns it. A mission that
       # a single bounded tick cannot finish stays visibly incomplete here.
       - name: Record the recovery checkpoint (one read, no follow)
-        if: inputs.first_mission == 'submit-recovery'
+        if: always() && inputs.first_mission == 'submit-recovery'
         env:
           HABITAT_AX_COMMAND_TOKEN: ${{ secrets.HABITAT_AX_COMMAND_TOKEN }}
           HABITAT_EXPECTED_STAGING_COMMIT: ${{ vars.HABITAT_EXPECTED_STAGING_COMMIT }}
@@ -331,7 +331,7 @@ jobs:
           } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Resume a named mission after the tick and prove independent verification
-        if: inputs.mission_id != ''
+        if: always() && inputs.mission_id != ''
         env:
           HABITAT_AX_COMMAND_TOKEN: ${{ secrets.HABITAT_AX_COMMAND_TOKEN }}
           HABITAT_EXPECTED_STAGING_COMMIT: ${{ vars.HABITAT_EXPECTED_STAGING_COMMIT }}
