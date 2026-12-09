@@ -76,7 +76,11 @@ function sendError(res, status, error) {
   return res.status(status).json({ ok:false, error:String(error?.message || error).slice(0,500) });
 }
 
-export function registerProductDemoRenderer(app) {
+export function registerProductDemoRenderer(app, { requireService = null } = {}) {
+  // AUTH-001: rendering downloads external media and runs ffmpeg.
+  const guard = typeof requireService === "function"
+    ? requireService
+    : (_req, res) => res.status(503).json({ ok: false, error: "This surface needs a configured service credential; no render was started." });
   app.get("/product-demo/render/status", async (_req,res) => {
     const checks = {};
     for (const [name,file] of [["ffmpeg",ffmpegPath],["ffprobe",ffprobePath],["fontRegular",DEJAVU_REGULAR],["fontBold",DEJAVU_BOLD]]) {
@@ -100,7 +104,7 @@ export function registerProductDemoRenderer(app) {
     });
   });
 
-  app.post("/product-demo/render", async (req,res) => {
+  app.post("/product-demo/render", guard, async (req,res) => {
     const productName = safeText(req.body?.productName,120);
     const clips = Array.isArray(req.body?.clips) ? req.body.clips : [];
     const voiceover = safeText(req.body?.voiceover,4500);
@@ -232,7 +236,7 @@ export function registerProductDemoRenderer(app) {
     }
   });
 
-  app.get("/product-demo/render/:id/artifact", async (req,res) => {
+  app.get("/product-demo/render/:id/artifact", guard, async (req,res) => {
     const item=outputs.get(String(req.params.id||""));
     if(!item) return res.status(404).json({ok:false,error:"Rendered product demo is not available on this instance. Render again after a restart."});
     if(!item.verified) return res.status(403).json({ok:false,error:"Only Visual-QA-verified product demos can be retrieved."});

@@ -5,8 +5,9 @@ import { registerProductImageVideo, validatePublicImageUrl } from "../product-im
 function makeHarness() {
   const routes = new Map();
   const app = {
-    get(path, handler) { routes.set("GET " + path, handler); },
-    post(path, handler) { routes.set("POST " + path, handler); }
+    // Keep the last handler; a route now registers a credential guard in front of its handler.
+    get(path, ...handlers) { routes.set("GET " + path, handlers[handlers.length - 1]); },
+    post(path, ...handlers) { routes.set("POST " + path, handlers[handlers.length - 1]); }
   };
   registerProductImageVideo(app);
   const response = {

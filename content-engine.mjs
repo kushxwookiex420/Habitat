@@ -144,6 +144,16 @@ function cryptoRandomState() {
 
 export function registerContentEngine(app, deps) {
   const { nowIso, makeTaskId, taskStore, workerRegistry, brainChat, contentJobRepository, secretVault, getDispatchLeaseRepository } = deps;
+  // AUTH-001: the content service token may create and drive jobs. It may never approve or perform a
+  // publish. That needs a verified owner device, supplied by the server as marked middleware. When the
+  // server does not supply it, the three routes refuse instead of falling back to the service token.
+  const requireOwnerPublish = typeof deps.requireOwnerPublish === "function"
+    ? deps.requireOwnerPublish
+    : (_req, res) => res.status(503).json({
+        ok: false,
+        code: "owner_approval_unavailable",
+        error: "Owner approval is not configured on this service; no publish action was taken."
+      });
   // Every /content route below (and the TikTok publisher routes registered on the next line) is
   // behind the owner token. The guard fails closed, so an unconfigured deployment serves nothing.
   protectContentRoutes(app);
@@ -1033,7 +1043,7 @@ export function registerContentEngine(app, deps) {
     res.status(gate.status === "READY_TO_PUBLISH" ? 200 : 422).json({ ok: gate.status === "READY_TO_PUBLISH", gate, job });
   });
 
-  app.post("/content/jobs/:id/approve-publish", (req, res) => {
+  app.post("/content/jobs/:id/approve-publish", requireOwnerPublish, (req, res) => {
     const job = contentJobs.get(req.params.id);
     if (!job) return res.status(404).json({ ok:false, error:"content job not found" });
     if (job.stages.edit.status !== "completed")
@@ -1057,7 +1067,9 @@ export function registerContentEngine(app, deps) {
     job.stages.publish.status = "approved";
     job.stages.publish.result = {
       approvedAt: nowIso(),
-      approvedBy: "user",
+      // The identity comes from the verified owner proof, never from the request body.
+      approvedBy: String(req.ownerActor || "owner"),
+      approvedByDevice: String(req.ownerDeviceId || "").slice(0, 120) || null,
       platform: job.platform
     };
     job.updatedAt = nowIso();
@@ -1066,7 +1078,7 @@ export function registerContentEngine(app, deps) {
 
   // Publisher bridge: after Ax/user approval, Habitat can hand the verified artifact
   // to a connected external publisher. No upload is claimed unless the bridge confirms it.
-  app.post("/content/jobs/:id/publish", async (req, res) => {
+  app.post("/content/jobs/:id/publish", requireOwnerPublish, async (req, res) => {
     const job = contentJobs.get(req.params.id);
     if (!job) return res.status(404).json({ ok:false, error:"content job not found" });
     if (job.stages.publish.status !== "approved")
@@ -1149,7 +1161,7 @@ export function registerContentEngine(app, deps) {
     }
   });
 
-  app.post("/content/jobs/:id/upload-to-inbox", async (req, res) => {
+  app.post("/content/jobs/:id/upload-to-inbox", requireOwnerPublish, async (req, res) => {
     const job = contentJobs.get(req.params.id);
     if (!job) return res.status(404).json({ ok:false, error:"content job not found" });
     if (job.platform !== "tiktok") return res.status(400).json({ ok:false, error:"TikTok inbox upload is only available for TikTok jobs" });
@@ -1411,9 +1423,14 @@ export function registerContentEngine(app, deps) {
     // Internal stage calls stay on this instance and bypass Render edge request timeouts.
     const base = "http://127.0.0.1:" + String(process.env.PORT || 10000);
     const stages = [];
+    // AUTH-001: the internal stage calls carry the content service credential. Without it the prefix
+    // guard would refuse them, which is exactly what happened while this path was exempt.
+    const internalToken = String(process.env.HABITAT_CONTENT_API_TOKEN || "").trim();
     const call = async (path, body = {}) => {
       const response = await fetch(base + path, {
-        method:"POST", headers:{"content-type":"application/json"}, body:JSON.stringify(body),
+        method:"POST",
+        headers:{"content-type":"application/json", ...(internalToken ? { authorization: "Bearer " + internalToken } : {})},
+        body:JSON.stringify(body),
         signal:AbortSignal.timeout(15 * 60 * 1000)
       });
       let payload = {};

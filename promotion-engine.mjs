@@ -155,7 +155,11 @@ export function buildPromotionPlan(input = {}) {
   };
 }
 
-export function registerPromotionEngine(app) {
+export function registerPromotionEngine(app, { requireService = null } = {}) {
+  // AUTH-001: planning is compute and reveals supplier economics. It needs a caller credential.
+  const guard = typeof requireService === "function"
+    ? requireService
+    : (_req, res) => res.status(503).json({ ok: false, error: "This surface needs a configured service credential; no plan was built." });
   app.get("/promotion/status", (_req, res) => res.json({
     ok: true,
     feature: "multichannel-promotion-planner",
@@ -164,7 +168,7 @@ export function registerPromotionEngine(app) {
     autoPublishing: false,
     requiresHumanReview: true
   }));
-  app.post("/promotion/plan", (req, res) => {
+  app.post("/promotion/plan", guard, (req, res) => {
     try {
       return res.json(buildPromotionPlan(req.body || {}));
     } catch (error) {

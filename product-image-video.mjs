@@ -125,7 +125,11 @@ function buildAssOverlay({ productName, callToAction, price, durationSeconds }) 
   return lines.join("\n");
 }
 
-export function registerProductImageVideo(app) {
+export function registerProductImageVideo(app, { requireService = null } = {}) {
+  // AUTH-001: rendering downloads a catalog image and runs ffmpeg.
+  const guard = typeof requireService === "function"
+    ? requireService
+    : (_req, res) => res.status(503).json({ ok: false, error: "This surface needs a configured service credential; no render was started." });
   app.get("/product-image-video/status", async (_req, res) => {
     const checks = {};
     for (const [name, file] of [["ffmpeg", ffmpegPath], ["ffprobe", ffprobePath], ["fontRegular", DEJAVU_REGULAR], ["fontBold", DEJAVU_BOLD]]) {
@@ -153,7 +157,7 @@ export function registerProductImageVideo(app) {
     });
   });
 
-  app.post("/product-image-video/render", async (req, res) => {
+  app.post("/product-image-video/render", guard, async (req, res) => {
     const productName = safeText(req.body?.productName, 120);
     const imageUrl = safeText(req.body?.imageUrl, 1800);
     const callToAction = safeText(req.body?.callToAction || "Explore it at DropPilot", 90);
@@ -280,7 +284,7 @@ export function registerProductImageVideo(app) {
     }
   });
 
-  app.get("/product-image-video/:id/artifact", async (req, res) => {
+  app.get("/product-image-video/:id/artifact", guard, async (req, res) => {
     const item = outputs.get(String(req.params.id || ""));
     if (!item) return res.status(404).json({ ok: false, error: "Rendered product-picture video is unavailable on this instance. Render again after a restart." });
     if (!item.verified) return res.status(403).json({ ok: false, error: "Only Visual-QA-verified videos can be retrieved." });

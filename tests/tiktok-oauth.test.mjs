@@ -25,7 +25,9 @@ function fakeApp() {
   const routes = new Map();
   return {
     routes,
-    get(path, handler) { routes.set(path, handler); }
+    // Keep the last handler, as Express effectively does for the request chain; a route may now carry
+    // a credential middleware in front of its handler.
+    get(path, ...handlers) { routes.set(path, handlers[handlers.length - 1]); }
   };
 }
 
@@ -144,7 +146,9 @@ test("TikTok profile verification fails closed when the basic profile scope is a
     access_token: "private-access-token",
     scope: "video.upload,video.publish"
   });
-  registerTikTokOAuth(app, vault);
+  // AUTH-001: the profile route now requires a caller credential. The route test supplies the
+  // same middleware seam the server does; the credential itself is proved by the auth suite.
+  registerTikTokOAuth(app, vault, { requireRead: (req, res, next) => next() });
   const res = fakeResponse();
   await app.routes.get("/auth/tiktok/profile")({ headers: {}, query: {} }, res);
   assert.equal(res.statusCode, 403);

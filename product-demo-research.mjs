@@ -181,7 +181,12 @@ export function isProductRelevant(productName, brand, model, row) {
   return productTerms.length > 0 && overlap >= needed;
 }
 
-export function registerProductDemoResearch(app) {
+export function registerProductDemoResearch(app, { requireService = null } = {}) {
+  // AUTH-001: research makes outbound web requests and clip-plan is compute. Both need a caller
+  // credential; without one supplied by the server they fail closed.
+  const guard = typeof requireService === "function"
+    ? requireService
+    : (_req, res) => res.status(503).json({ ok: false, error: "This surface needs a configured service credential; no work was started." });
   app.get("/product-demo/status", (_req, res) => res.json({
     ok: true,
     feature: "product-demo-research",
@@ -192,7 +197,7 @@ export function registerProductDemoResearch(app) {
     rightsPolicy: "Search results are leads only; verify commercial reuse permission before editing or publishing."
   }));
 
-  app.post("/product-demo/research", async (req, res) => {
+  app.post("/product-demo/research", guard, async (req, res) => {
     const productName = clean(req.body?.productName, MAX_QUERY_LENGTH);
     const brand = clean(req.body?.brand, 100);
     const supplierUrl = clean(req.body?.supplierUrl, 500);
@@ -264,7 +269,7 @@ export function registerProductDemoResearch(app) {
     }
   });
 
-  app.post("/product-demo/clip-plan", (req, res) => {
+  app.post("/product-demo/clip-plan", guard, (req, res) => {
     const sourceUrl = clean(req.body?.sourceUrl, 1000);
     const durationSeconds = Number(req.body?.durationSeconds);
     const startSeconds = Number(req.body?.startSeconds);

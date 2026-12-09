@@ -5,6 +5,7 @@ import { createToolRegistry } from "./tool-registry.mjs";
 import { READ_ONLY_ADAPTER_NAMES } from "./nexus-adapter-registration.mjs";
 import { CONTAINED_ADAPTER_NAMES } from "./ax-artifact-adapter.mjs";
 import { applyRiskGate, attemptTimeoutFor, readQueueCounts } from "./nexus-control-plane.mjs";
+import { createDeviceGuards } from "./ax-owner-authority.mjs";
 
 /**
  * NEXUS RUNTIME — the executor behind habitat_command_tasks.
@@ -1064,11 +1065,11 @@ export function registerNexusRuntime(app, {
     return res.status(503).json({ ok: false, error: "The command engine is not available on this process." });
   }
 
-  app.get("/device/command/approvals", async (req, res) => {
+  const { requireOwnerIdentity, requireBridgeToken } = createDeviceGuards({ authorizeOwner, refuseDevice, env });
+
+  app.get("/device/command/approvals", requireOwnerIdentity, async (req, res) => {
     if (!store || !engine || !ready) return unavailable(res);
-    const owner = await authorizeOwner(req);
-    if (!owner.deviceId) return refuseDevice(res, owner.reason);
-    const { deviceId } = owner;
+    const { deviceId } = req.ownerIdentity;
     try {
       const list = await engine.list({ status: "needs_approval", limit: 50 });
       const tasks = (list?.tasks || []).map(task => {
@@ -1089,11 +1090,9 @@ export function registerNexusRuntime(app, {
     }
   });
 
-  app.post("/device/command/tasks/:id/approval", async (req, res) => {
+  app.post("/device/command/tasks/:id/approval", requireOwnerIdentity, async (req, res) => {
     if (!store || !engine || !ready) return unavailable(res);
-    const owner = await authorizeOwner(req);
-    if (!owner.deviceId) return refuseDevice(res, owner.reason);
-    const { deviceId } = owner;
+    const { deviceId } = req.ownerIdentity;
     const taskId = String(req.params?.id || "").trim();
     const approved = req.body?.approved;
     if (!taskId || typeof approved !== "boolean") {
@@ -1127,11 +1126,9 @@ export function registerNexusRuntime(app, {
     }
   });
 
-  app.post("/device/command/tasks/:id/cancel", async (req, res) => {
+  app.post("/device/command/tasks/:id/cancel", requireOwnerIdentity, async (req, res) => {
     if (!store || !engine || !ready) return unavailable(res);
-    const owner = await authorizeOwner(req);
-    if (!owner.deviceId) return refuseDevice(res, owner.reason);
-    const { deviceId } = owner;
+    const { deviceId } = req.ownerIdentity;
     const taskId = String(req.params?.id || "").trim();
     if (!taskId) return res.status(400).json({ ok: false, error: "taskId is required." });
     try {
@@ -1219,11 +1216,7 @@ export function registerNexusRuntime(app, {
     }
   }
 
-  app.get("/nexus/runtime", async (req, res) => {
-    const axToken = String(env.HABITAT_AX_BRIDGE_TOKEN || "");
-    if (!axToken || !same(bearer(req), axToken)) {
-      return res.status(401).json({ ok: false, error: "Ax bridge authentication required." });
-    }
+  app.get("/nexus/runtime", requireBridgeToken, async (req, res) => {
     try {
       const described = await describeRuntime();
       if (!described.ok) return unavailable(res);

@@ -8,6 +8,7 @@ import { applyMemoryImport, deriveMemoryCandidates } from "./ax-memory-import.mj
 import { buildMissionHistory, missionSummary } from "./mission-history.mjs";
 import { memoryInsights } from "./ax-memory-insights.mjs";
 import { auditPairingLifecycle, capabilityManifest, deriveDeviceState, pairingGuidance } from "./ax-device-capabilities.mjs";
+import { AUTH_LEVELS, authLevelOf, authNameOf, markAuth } from "./ax-route-policy.mjs";
 
 /**
  * The universal command API.
@@ -49,7 +50,7 @@ import { buildAxOpenApiSpec } from "./scripts/ax-openapi.mjs";
  * understand instead of guessing. Wrapping res.json means new routes cannot forget it.
  */
 function withEnvelope(handler) {
-  return (req, res, next) => {
+  const wrapped = (req, res, next) => {
     if (!res.__axEnvelope) {
       const send = res.json.bind(res);
       res.json = body => {
@@ -62,6 +63,10 @@ function withEnvelope(handler) {
     }
     return handler(req, res, next);
   };
+  // The route-table verifier must still see the credential proof after the envelope wrapper.
+  const level = authLevelOf(handler);
+  if (level) markAuth(wrapped, level, authNameOf(handler) || handler.name);
+  return wrapped;
 }
 
 function withEnvelopeList(handlers) {
@@ -368,7 +373,7 @@ export function registerUniversalCommandRoutes(app, {
     return { retryAfterMs: Math.max(0, rateWindowMs - (now - bucket.start)), limit: rateMax, windowMs: rateWindowMs };
   }
 
-  function requireAx(req, res, next) {
+  const requireAx = markAuth(function requireAx(req, res, next) {
     if (!anyAxToken) {
       return res.status(503).json({
         ok: false,
@@ -409,7 +414,7 @@ export function registerUniversalCommandRoutes(app, {
       });
     }
     return next();
-  }
+  }, AUTH_LEVELS.AUTHENTICATED, "requireAx");
 
   const guard = fn => async (req, res) => {
     try {
@@ -533,6 +538,11 @@ export function registerUniversalCommandRoutes(app, {
   }));
 
   route.post("/ax/missions/:missionId/approve", requireAx, serviceGuard(async (req, res) => {
+    // AUTH-001: an approval is an owner action. The Ax service token may ask; only a verified owner
+    // device may decide. Checked before the mission service is resolved, so a refused caller cannot
+    // reach the engine at all.
+    const deviceId = await authorizeOwnerAction(req, res, "Mission approval");
+    if (!deviceId) return undefined;
     const missions = resolveService(missionProvider);
     if (!missions || typeof missions.approve !== "function") return missionUnavailable(res);
     const missionId = String(req.params?.missionId || "");
@@ -545,9 +555,18 @@ export function registerUniversalCommandRoutes(app, {
       taskId: req.body?.taskId ? String(req.body.taskId) : null,
       approvalId: req.body?.approvalId ? String(req.body.approvalId) : null,
       attestation: req.body?.attestation && typeof req.body.attestation === "object" ? req.body.attestation : null,
-      reason: req.body?.reason ? String(req.body.reason).slice(0, 300) : null
+      reason: req.body?.reason ? String(req.body.reason).slice(0, 300) : null,
+      // `by` is part of the signed statement, so it stays the stable owner identity the client signs.
+      // The verified device is recorded separately in the audit trail below, never taken from the body.
+      by: "owner"
     });
     if (!outcome.ok) return res.status(409).json({ ok: false, code: outcome.code });
+    await recordAudit({
+      event: decision === "approve" ? "mission.approval.approved" : "mission.approval.rejected",
+      actorDeviceId: deviceId,
+      targetDeviceId: missionId,
+      detail: req.body?.reason ? String(req.body.reason).slice(0, 200) : null
+    });
     res.json({ ok: true, decision, mission: outcome.mission });
   }));
 
@@ -560,6 +579,9 @@ export function registerUniversalCommandRoutes(app, {
   }));
 
   route.post("/ax/missions/:missionId/revoke", requireAx, serviceGuard(async (req, res) => {
+    // Revoking a granted approval is the same owner decision in reverse: a service token is not enough.
+    const deviceId = await authorizeOwnerAction(req, res, "Mission revocation");
+    if (!deviceId) return undefined;
     const missions = resolveService(missionProvider);
     if (!missions || typeof missions.revoke !== "function") return missionUnavailable(res);
     const missionId = String(req.params?.missionId || "");
@@ -574,6 +596,7 @@ export function registerUniversalCommandRoutes(app, {
       by: "owner"
     });
     if (!outcome.ok) return res.status(409).json({ ok: false, code: outcome.code });
+    await recordAudit({ event: "mission.approval.revoked", actorDeviceId: deviceId, targetDeviceId: missionId });
     return res.json({ ok: true, revoked: outcome.revoked, mission: missionView(outcome.mission) });
   }));
 
@@ -1137,7 +1160,7 @@ export function registerUniversalCommandRoutes(app, {
   // A credential distinct from Ax's. The direction of a message is decided by which guard admitted
   // the call, so Ax cannot post as NEXUS and NEXUS cannot submit as Ax. When AX_NEXUS_TOKEN is
   // unset the surface fails closed with 503 instead of accepting the bridge token.
-  function requireNexus(req, res, next) {
+  const requireNexus = markAuth(function requireNexus(req, res, next) {
     if (!nexusToken) {
       return res.status(503).json({
         ok: false,
@@ -1152,7 +1175,7 @@ export function registerUniversalCommandRoutes(app, {
     }
     req.nexusRole = "nexus";
     return next();
-  }
+  }, AUTH_LEVELS.INTERNAL, "requireNexus");
 
   const nexusRoute = {
     get: (path, ...handlers) => app.get(path, ...withEnvelopeList(handlers)),
@@ -1850,7 +1873,7 @@ export function registerUniversalCommandRoutes(app, {
   }));
 
   // ------------------------------------------------------- security audit and scheduler contract
-  function requireScheduler(req, res, next) {
+  const requireScheduler = markAuth(function requireScheduler(req, res, next) {
     const manual = Boolean(anyAxToken) && axRole(req) !== null;
     const external = Boolean(schedulerToken) && safeEqual(String(req.headers?.["x-scheduler-token"] || ""), schedulerToken);
     if (!manual && !external) {
@@ -1858,7 +1881,7 @@ export function registerUniversalCommandRoutes(app, {
       return res.status(401).json({ ok: false, code: "scheduler_auth_required", error: "A scheduler token or Ax credential is required for a tick." });
     }
     next();
-  }
+  }, AUTH_LEVELS.AUTHENTICATED, "requireScheduler");
 
   route.get("/ax/command/security/events", requireAx, serviceGuard(async (req, res) => {
     const service = securityService();
