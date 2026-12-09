@@ -83,11 +83,7 @@ test("chat and legacy task APIs require owner or paired-device authorization", a
     ["GET", "/device/status"],
     ["GET", "/diagnostics/provider"],
     ["POST", "/worker/claude"],
-    ["GET", "/auth/tiktok"],
-    ["GET", "/auth/tiktok/status"],
     ["GET", "/auth/tiktok/profile"],
-    ["GET", "/auth/shopify?shop=example.myshopify.com"],
-    ["GET", "/auth/shopify/status?shop=example.myshopify.com"],
     ["GET", "/shopify/products?shop=example.myshopify.com"],
     ["GET", "/shopify/audit?shop=example.myshopify.com"]
   ];
@@ -99,6 +95,21 @@ test("chat and legacy task APIs require owner or paired-device authorization", a
     });
     assert.equal(response.status, 401, method + " " + path + " must reject anonymous callers before side effects");
   }
+
+  // Public workspace diagnostics are deliberately read-only and redacted. The OAuth
+  // initiation links remain usable for the public app-review flow; callback state/HMAC is checked.
+  const tiktokStatusResponse = await fetch(BASE + "/auth/tiktok/status");
+  assert.equal(tiktokStatusResponse.status, 200);
+  const tiktokStatus = await tiktokStatusResponse.json();
+  assert.equal(tiktokStatus.connected, false);
+  assert.equal(Object.hasOwn(tiktokStatus, "access_token"), false);
+  const shopifyStatusResponse = await fetch(BASE + "/auth/shopify/status?shop=example.myshopify.com");
+  assert.equal(shopifyStatusResponse.status, 200);
+  const shopifyStatus = await shopifyStatusResponse.json();
+  assert.equal(shopifyStatus.connected, false);
+  assert.equal(Object.hasOwn(shopifyStatus, "access_token"), false);
+  assert.equal((await fetch(BASE + "/auth/tiktok")).status, 503, "public OAuth start must fail closed without app credentials");
+  assert.equal((await fetch(BASE + "/auth/shopify?shop=example.myshopify.com")).status, 503, "public Shopify start must fail closed without app credentials");
 
   // OAuth provider callbacks cannot carry the app's bearer credential. They remain reachable,
   // but their own state/HMAC checks must reject requests without a valid callback.
