@@ -207,7 +207,10 @@ function harness({ env: envOverrides = {}, plan, openaiStatus = 200, execute = t
     })(),
     // A fake device verifier: proves owner gating without a live device store.
     verifyDevice: async (token, deviceId) => token === OWNER_TOKEN && deviceId === OWNER_DEVICE,
-    orchestratorProvider: () => ref.current
+    orchestratorProvider: () => ref.current,
+    // This suite tests the orchestrator integration; route-control refusal cases have their own
+    // adversarial test. Keep this fixture explicitly in the allowed state.
+    controls: { snapshot: async () => ({ ok: true, state: "running" }) }
   });
 
   ref.current = makeOrchestrator();
