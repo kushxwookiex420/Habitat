@@ -10122,7 +10122,7 @@
           "tasks"
         ],
         "operationId": "claimNextTask",
-        "summary": "Atomically claim the oldest queued task",
+        "summary": "Atomically acknowledge the oldest queued or expired acknowledgment",
         "parameters": [
           {
             "$ref": "#/components/parameters/nonce"
@@ -13831,13 +13831,70 @@
             }
           },
           "401": {
-            "description": "Unauthenticated"
+            "description": "Unauthenticated",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "ok"
+                  ],
+                  "properties": {
+                    "ok": {
+                      "type": "boolean"
+                    },
+                    "requestId": {
+                      "type": "string"
+                    }
+                  },
+                  "additionalProperties": true
+                }
+              }
+            }
           },
           "403": {
-            "description": "Missing tasks:write"
+            "description": "Missing tasks:write",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "ok"
+                  ],
+                  "properties": {
+                    "ok": {
+                      "type": "boolean"
+                    },
+                    "requestId": {
+                      "type": "string"
+                    }
+                  },
+                  "additionalProperties": true
+                }
+              }
+            }
           },
           "409": {
-            "description": "Task is not acknowledged by this live lease owner"
+            "description": "Task is not acknowledged by this live lease owner",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "ok"
+                  ],
+                  "properties": {
+                    "ok": {
+                      "type": "boolean"
+                    },
+                    "requestId": {
+                      "type": "string"
+                    }
+                  },
+                  "additionalProperties": true
+                }
+              }
+            }
           }
         }
       }
