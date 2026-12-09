@@ -261,9 +261,9 @@ async function run() {
     push("C", "a fresh scheduler process independently verifies the provider result and submits the dependant",
       resumedTick.ok === true && resumedTick.missions?.verified === 1 && resumedTick.missions?.submitted === 1 &&
       afterResume.find(task => task.taskKey === "collect")?.state === "verified" &&
-      afterResume.find(task => task.taskKey === "collect")?.result?.providerExecutionId === artifactRecord?.executionId &&
+      collectAfterResumeRecord?.result?.providerExecutionId === artifactRecord?.executionId &&
       afterResume.find(task => task.taskKey === "summarise")?.state === "queued" && Boolean(secondRow),
-      { resumedTick, afterResume });
+      { resumedTick, afterResume, persistedProviderExecutionId: collectAfterResumeRecord?.result?.providerExecutionId, artifactExecutionId: artifactRecord?.executionId });
 
     const workerTwo = child("worker", [s.dbPath, s.artifactsDir]);
     const finalTick = child("tick", [s.dbPath, s.artifactsDir, missionId]);
