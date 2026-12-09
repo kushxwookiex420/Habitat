@@ -61,7 +61,7 @@ export const SCOPE_DESCRIPTIONS = Object.freeze({
   "workforce:read": "Read workforce status, workers, leases, health, recovery history and mission-to-worker links.",
   "workforce:admin": "Owner-attested workforce administration: register or revoke a worker, issue, rotate or revoke a credential, and reconcile an uncertain attempt. Every call also needs an owner attestation.",
   "workforce:write": "Legacy workforce write scope. Worker heartbeats and leases are signed by worker credentials, not by this scope.",
-  "recovery:write": "Run bounded mission recovery (never approves or deploys).",
+  "recovery:write": "Deprecated: does not authorize mission advancement or the /ax/v1/recover tick; missions:write is required for that operation.",
   "events:write": "Acknowledge delivered heartbeat events; cannot submit or approve work.",
   "mcp:events": "Use the MCP Events endpoint: list events, subscribe and unsubscribe.",
   "tasks:write": "Claim, progress, renew, complete and read durable GitHub task deliveries.",
