@@ -17,7 +17,12 @@ function makeApp(authorizeRequest = null) {
     brainChat: async () => ({ choices: [{ message: { content: "{}" } }] }),
     contentJobRepository: null,
     secretVault: null,
-    authorizeRequest
+    authorizeRequest,
+    // AUTH-001: publish approval also needs a verified owner device. The server wires this to the
+    // device store; here it is the paired-device header so the confirmation logic stays reachable.
+    requireOwnerPublish: (req, res, next) => req.headers["x-habitat-device-token"] === "paired-token"
+      ? next()
+      : res.status(401).json({ ok: false, code: "owner_required" })
   });
   return app;
 }
@@ -225,6 +230,27 @@ test("publish endpoints require explicit confirmation even with an owner credent
       assert.equal(publish.status, 403);
       const explicit = await fetch(base + "/content/jobs/job-1/publish", { method:"POST", headers, body:JSON.stringify({ userConsent:true, confirmation:"publish" }) });
       assert.equal(explicit.status, 404, "correctly authorized/confirmed request reaches the job lookup");
+    }, authorizeRequest);
+  });
+});
+
+
+test("lower-privilege command credentials cannot approve or publish content", async () => {
+  await withToken(null, async () => {
+    const authorizeRequest = async () => ({ ok:true, actor:"ax:command", authorization:"ax_command" });
+    await withServer(async base => {
+      const create = await fetch(base + "/content/jobs", {
+        method:"POST",
+        headers:{ "content-type":"application/json", authorization:"Bearer command-token" },
+        body:JSON.stringify({ project:"test", objective:"command-scoped content draft" })
+      });
+      assert.equal(create.status, 200, "command identity may use ordinary private generation routes");
+      const response = await fetch(base + "/content/jobs/job-1/approve-publish", {
+        method:"POST",
+        headers:{ "content-type":"application/json", authorization:"Bearer command-token" },
+        body:JSON.stringify({ confirmation:"approve-publish", userConsent:true })
+      });
+      assert.equal(response.status, 403, "command identity must not cross the owner approval boundary");
     }, authorizeRequest);
   });
 });

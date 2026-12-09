@@ -502,13 +502,16 @@ export function createMcpEventsServer({
  * Express registration. Authentication is injected: the caller resolves a gateway client from the
  * bearer token and checks the `mcp:events` scope. One JSON-RPC POST endpoint, no session state.
  */
+import { AUTH_LEVELS, markAuth } from "./ax-route-policy.mjs";
+
 export function registerMcpEvents(app, {
   enabled = mcpEnabled(),
   server = null,
   authenticate = null,
   log = console
 } = {}) {
-  app.post("/mcp", async (req, res) => {
+  // AUTH-001: the scope + nonce check is middleware, so the registered route proves its own gate.
+  const requireMcpClient = markAuth(async function requireMcpClient(req, res, next) {
     if (!enabled) return res.status(503).json({ ok: false, code: "mcp_events_disabled" });
     if (!server || typeof server.handleRpc !== "function") return res.status(503).json({ ok: false, code: "mcp_events_not_configured" });
     if (typeof authenticate !== "function") return res.status(503).json({ ok: false, code: "mcp_events_auth_not_configured" });
@@ -521,9 +524,13 @@ export function registerMcpEvents(app, {
     if (!authenticated || (authenticated.ok === false && !authenticated.client)) {
       return res.status(authenticated?.status || 401).json({ jsonrpc: "2.0", id: null, error: { code: -32001, message: authenticated?.code || "Unauthorized" } });
     }
-    const client = authenticated.client || authenticated;
+    req.mcpClient = authenticated.client || authenticated;
+    return next();
+  }, AUTH_LEVELS.AUTHENTICATED, "mcpClientToken");
+
+  app.post("/mcp", requireMcpClient, async (req, res) => {
     const message = req.body;
-    const response = await server.handleRpc(message, { principal: client.id });
+    const response = await server.handleRpc(message, { principal: req.mcpClient.id });
     if (response === null) return res.status(202).end();
     return res.status(200).json(response);
   });

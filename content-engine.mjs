@@ -140,6 +140,21 @@ async function fetchOfficialViceCityClips(outDir, fs, path) {
 
 export function registerContentEngine(app, deps) {
   const { nowIso, makeTaskId, taskStore, workerRegistry, brainChat, contentJobRepository, secretVault, getDispatchLeaseRepository, authorizeRequest } = deps;
+  // AUTH-001: the content service token may create and drive jobs. It may never approve or perform a
+  // publish. That needs a verified owner device, supplied by the server as marked middleware. When the
+  // server does not supply it, the three routes refuse instead of falling back to the service token.
+  const requireOwnerPublish = typeof deps.requireOwnerPublish === "function"
+    ? deps.requireOwnerPublish
+    : (_req, res) => res.status(503).json({
+        ok: false,
+        code: "owner_approval_unavailable",
+        error: "Owner approval is not configured on this service; no publish action was taken."
+      });
+  // AUTH-001: the two stages that call a paid model take a slot from the same gate as every other
+  // model route. Without it, a content credential could spend unbounded provider credit.
+  const contentModelSlot = (route) => typeof deps.modelSlot === "function"
+    ? deps.modelSlot(route)
+    : (_req, _res, next) => next();
   // Every /content route below (and the TikTok publisher routes registered on the next line) is
   // behind owner, paired-device, or scheduler-scoped auth. Scheduler/content tokens cannot publish.
   protectContentRoutes(app, { authorize: authorizeRequest });
@@ -294,7 +309,7 @@ export function registerContentEngine(app, deps) {
   // Runs research + script generation using the connected brain. This is a planning/
   // intelligence stage; it does not claim live web evidence unless a research source
   // is supplied by a connected research tool.
-  app.post("/content/jobs/:id/research", async (req, res) => {
+  app.post("/content/jobs/:id/research", contentModelSlot("research"), async (req, res) => {
     const job = contentJobs.get(req.params.id);
     if (!job) return res.status(404).json({ ok:false, error:"content job not found" });
 
@@ -331,7 +346,7 @@ export function registerContentEngine(app, deps) {
     }
   });
 
-  app.post("/content/jobs/:id/script", async (req, res) => {
+  app.post("/content/jobs/:id/script", contentModelSlot("script"), async (req, res) => {
     const job = contentJobs.get(req.params.id);
     if (!job) return res.status(404).json({ ok:false, error:"content job not found" });
 
@@ -886,11 +901,12 @@ export function registerContentEngine(app, deps) {
     res.status(gate.status === "READY_TO_PUBLISH" ? 200 : 422).json({ ok: gate.status === "READY_TO_PUBLISH", gate, job });
   });
 
-  app.post("/content/jobs/:id/approve-publish", (req, res) => {
+  app.post("/content/jobs/:id/approve-publish", requireOwnerPublish, (req, res) => {
+    // Both gates stay: a verified owner device *and* an explicit confirmation in the body.
     if (req.body?.confirmation !== "approve-publish" || req.body?.userConsent !== true) {
       return res.status(403).json({ ok:false, error:"explicit owner approval confirmation required" });
     }
-    const approvalActor = String(req.habitatAuthorization?.actor || "unknown");
+    const approvalActor = String(req.ownerActor || req.habitatAuthorization?.actor || "unknown");
     const job = contentJobs.get(req.params.id);
     if (!job) return res.status(404).json({ ok:false, error:"content job not found" });
     if (job.stages.edit.status !== "completed")
@@ -914,7 +930,9 @@ export function registerContentEngine(app, deps) {
     job.stages.publish.status = "approved";
     job.stages.publish.result = {
       approvedAt: nowIso(),
+      // The identity comes from the verified owner proof, never from the request body.
       approvedBy: approvalActor,
+      approvedByDevice: String(req.ownerDeviceId || "").slice(0, 120) || null,
       platform: job.platform
     };
     job.updatedAt = nowIso();
@@ -923,7 +941,7 @@ export function registerContentEngine(app, deps) {
 
   // Publisher bridge: after Ax/user approval, Habitat can hand the verified artifact
   // to a connected external publisher. No upload is claimed unless the bridge confirms it.
-  app.post("/content/jobs/:id/publish", async (req, res) => {
+  app.post("/content/jobs/:id/publish", requireOwnerPublish, async (req, res) => {
     if (req.body?.confirmation !== "publish" || req.body?.userConsent !== true) {
       return res.status(403).json({ ok:false, error:"explicit owner publish confirmation required" });
     }
@@ -1009,7 +1027,7 @@ export function registerContentEngine(app, deps) {
     }
   });
 
-  app.post("/content/jobs/:id/upload-to-inbox", async (req, res) => {
+  app.post("/content/jobs/:id/upload-to-inbox", requireOwnerPublish, async (req, res) => {
     if (req.body?.confirmation !== "upload-to-inbox" || req.body?.userConsent !== true) {
       return res.status(403).json({ ok:false, error:"explicit owner inbox-upload confirmation required" });
     }
@@ -1274,9 +1292,21 @@ export function registerContentEngine(app, deps) {
     // Internal stage calls stay on this instance and bypass Render edge request timeouts.
     const base = "http://127.0.0.1:" + String(process.env.PORT || 10000);
     const stages = [];
+    // AUTH-001: the internal stage calls carry a service credential. Without one the prefix guard
+    // would refuse them, which is exactly what happened while this path was exempt.
+    // The content service identity authenticates every stage. The scheduler identity is forwarded too
+    // (PR #254) so the run endpoint still works when only that credential is configured; the guard
+    // honours it on `/content/autonomous-run` only, so off-path it is inert.
+    const internalToken = String(process.env.HABITAT_CONTENT_API_TOKEN || "").trim();
     const call = async (path, body = {}) => {
       const response = await fetch(base + path, {
-        method:"POST", headers:{"content-type":"application/json"}, body:JSON.stringify(body),
+        method:"POST",
+        headers:{
+          "content-type":"application/json",
+          ...(internalToken ? { authorization: "Bearer " + internalToken } : {}),
+          "x-habitat-scheduler-token":String(process.env.HABITAT_AUTONOMOUS_SCHEDULER_TOKEN || "").trim()
+        },
+        body:JSON.stringify(body),
         signal:AbortSignal.timeout(15 * 60 * 1000)
       });
       let payload = {};
