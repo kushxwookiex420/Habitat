@@ -59,6 +59,6 @@ test("every legacy task operation attaches the paired-device credential", () => 
   assert.notEqual(start, -1, "delegateTask must exist");
   const nextMethod = brain.indexOf("\n    fun ", start + 1);
   const delegate = brain.slice(start, nextMethod === -1 ? brain.length : nextMethod);
-  assert.match(delegate, /applyDeviceAuth\\(connection\\)/, "delegateTask must authenticate before writing to /tasks/:id/delegate");
+  assert.ok(delegate.includes("applyDeviceAuth(connection)"), "delegateTask must authenticate before writing to /tasks/:id/delegate");
   assert.ok(delegate.indexOf("applyDeviceAuth(connection)") < delegate.indexOf("connection.outputStream"), "auth headers must be set before the request body is sent");
 });
