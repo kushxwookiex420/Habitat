@@ -234,6 +234,22 @@ test("claim-next durably acknowledges the oldest task before either worker can s
   assert.equal((await readTask({ query, taskId: first })).task.state, "running");
 });
 
+test("claim-next reclaims an expired acknowledgment and fences the previous owner", async () => {
+  const { query } = db();
+  const taskId = await queuedTask(query, "delivery-expired-ack");
+  const firstTime = Date.parse("2026-12-09T12:00:00.000Z");
+  const first = await claimNextTask({ query, owner: "client-old", leaseMs: 1000, now: () => firstTime });
+  assert.equal(first.state, "acknowledged");
+  const beforeExpiry = await claimNextTask({ query, owner: "client-new", now: () => firstTime + 500 });
+  assert.equal(beforeExpiry.code, "no_claimable_task");
+  const reclaimed = await claimNextTask({ query, owner: "client-new", now: () => firstTime + 1001 });
+  assert.equal(reclaimed.ok, true);
+  assert.equal(reclaimed.taskId, taskId);
+  assert.equal(reclaimed.state, "acknowledged");
+  assert.equal((await startTask({ query, taskId, owner: "client-old", now: () => firstTime + 1002 })).code, "task_not_startable");
+  assert.equal((await startTask({ query, taskId, owner: "client-new", now: () => firstTime + 1002 })).ok, true);
+});
+
 test("start requires the authenticated lease owner, a live lease, and succeeds only once", async () => {
   const { query } = db();
   const taskId = await queuedTask(query, "delivery-start-owner");
