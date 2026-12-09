@@ -58,10 +58,10 @@ export function buildTikTokAuthorizationUrl({ clientKey, state, redirectUri = re
   return url.toString();
 }
 
-export function buildTikTokOAuthStatus({ clientKey, clientSecret, tokens, vaultReady }) {
+export function buildTikTokOAuthStatus({ clientKey, clientSecret, tokens, vaultReady, env = process.env }) {
   const credentialsConfigured = Boolean(String(clientKey || "").trim() && String(clientSecret || "").trim());
-  const tokenPresent = Boolean(tokens?.access_token || String(process.env.TIKTOK_ACCESS_TOKEN || "").trim());
-  const redirectUri = resolveTikTokRedirectUri();
+  const tokenPresent = Boolean(tokens?.access_token || String(env?.TIKTOK_ACCESS_TOKEN || "").trim());
+  const redirectUri = resolveTikTokRedirectUri(env);
   const grantedScopes = tokens?.scope ? String(tokens.scope).split(/[ ,]+/).filter(Boolean) : [];
   const missingScopes = tokenPresent
     ? TIKTOK_SCOPES.filter(scope => !grantedScopes.includes(scope))
@@ -173,13 +173,17 @@ export function registerTikTokOAuth(app, secretVault = null) {
     if (!vaultReady) {
       return res.status(503).type("text/plain").send("Habitat durable encrypted token storage is unavailable. TikTok connection was not started.");
     }
+    const redirectUri = resolveTikTokRedirectUri();
+    if (!redirectUri) {
+      return res.status(503).type("text/plain").send("A valid HTTPS TikTok callback URL is not configured for this deployment.");
+    }
 
     const state = crypto.randomBytes(32).toString("hex");
     const expiresAt = Date.now() + STATE_TTL_MS;
     try {
       await secretVault.set("tiktok_oauth_state:" + state, { state, expiresAt });
       writeStateCookie(res, state);
-      return res.redirect(302, buildTikTokAuthorizationUrl({ clientKey, state }));
+      return res.redirect(302, buildTikTokAuthorizationUrl({ clientKey, state, redirectUri }));
     } catch (error) {
       console.error("TIKTOK_OAUTH_STATE_SAVE_FAILED", String(error?.message || error));
       return res.status(503).type("text/plain").send("Habitat could not securely save the authorization state. Please retry after storage recovers.");
