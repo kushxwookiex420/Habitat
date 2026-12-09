@@ -904,6 +904,50 @@ export function createMissionEngine({
       return;
     }
 
+    // A process that dies mid-attempt leaves its ledger row `inflight` under a lease whose owner is gone.
+    // Refusing a second execution is right; leaving the task blocked forever is not. Before taking a lease,
+    // check whether any inflight attempt is backed by a live, unexpired lease. A lease that expired, was
+    // released or was abandoned held an attempt whose process is gone, so the attempt is settled as an
+    // uncertain outcome: durable evidence that the original action may have happened, and never a reason to
+    // run it again. The check runs before acquire() so a renewed lease cannot hide the dead owner.
+    if (leases && typeof leases.executionsFor === "function" && typeof leases.executionBegin === "function") {
+      const strandedKey = missionTaskKey(mission.id, task.id);
+      const rows = await leases.executionsFor({ missionId: mission.id, taskId: strandedKey });
+      const inflight = rows.filter(row => row.state === "inflight");
+      if (inflight.length > 0) {
+        let liveOwner = false;
+        for (const row of inflight) {
+          const held = row.leaseId && typeof leases.lease === "function" ? await leases.lease(row.leaseId) : null;
+          const active = Boolean(held) && held.state === "active" && Date.parse(held.expiresAt || "") > Date.parse(now());
+          if (active) { liveOwner = true; break; }
+        }
+        if (liveOwner) {
+          task.status = "blocked";
+          task.error = "execution_in_flight";
+          await emit(mission.id, "task.execution_refused", { taskId: task.id, code: "execution_in_flight" });
+          await releaseAssignment(mission, task, assignmentId, task.error);
+          return;
+        }
+        const stranded = inflight[inflight.length - 1];
+        if (typeof leases.executionComplete === "function" && stranded.idempotencyKey) {
+          await leases.executionComplete({
+            idempotencyKey: stranded.idempotencyKey,
+            state: "uncertain",
+            result: { reason: "process_lost_without_result" }
+          });
+        }
+        task.status = "failed";
+        task.error = "outcome_uncertain";
+        task.assignmentId = null;
+        await emit(mission.id, "task.outcome_uncertain", {
+          taskId: task.id, leaseId: stranded.leaseId || null, workerId: stranded.workerId || null,
+          reason: "process_lost_without_result"
+        });
+        await releaseAssignment(mission, task, assignmentId, task.error);
+        return;
+      }
+    }
+
     // Durable lease: the right to execute belongs to exactly one worker, and a worker that cannot prove it
     // is alive is refused. The approval gate above has already run, so a lease is never granted for work the
     // owner has not authorised.
