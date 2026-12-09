@@ -37,6 +37,8 @@ export function missionConfiguration({ env = process.env } = {}) {
 
 export function createMissionRuntime({
   env = process.env,
+  // Shared authoritative owner controls from the server composition root.
+  controls = null,
   repository = null,
   // Prefer the already-initialised workforce mission service so this HTTP surface shares its
   // durable engine, adapters, workforce and leases rather than constructing a second engine.
@@ -124,7 +126,7 @@ export function createMissionRuntime({
           state.lastError = "no workforce attached";
           return;
         }
-        engine = createMissionEngine({ store, workforce, executors: executors || undefined, verifierAgentId, ownerVerifier, leases, now, log, maxTasksPerRun });
+        engine = createMissionEngine({ store, workforce, controls, executors: executors || undefined, verifierAgentId, ownerVerifier, leases, now, log, maxTasksPerRun });
         state.initialized = true;
         state.status = "initialized";
         log.log?.("MISSIONS_INITIALIZED", JSON.stringify({ migration: MISSION_MIGRATION, counts: await engine.status() }));
