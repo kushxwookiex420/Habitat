@@ -129,6 +129,10 @@ export function createTaskVerifier({
         checks.push(check("artifact.manifest_read:" + taskId, false, String(error?.code || error).slice(0, 80)));
         continue;
       }
+      if (!manifest || typeof manifest !== "object" || Array.isArray(manifest)) {
+        checks.push(check("artifact.manifest_shape:" + taskId, false, "manifest must be a JSON object"));
+        continue;
+      }
       const artifact = matches.find(match => match[1] === String(manifest.artifact || ""));
       const manifestOwned = manifest.taskId === String(task.id) && String(manifest.artifact || "").startsWith(String(task.id) + "/");
       checks.push(check("artifact.manifest_task:" + taskId, manifestOwned, manifestOwned ? "manifest belongs to this task" : "manifest task or artifact path mismatch"));
