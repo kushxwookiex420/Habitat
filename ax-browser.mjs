@@ -291,11 +291,19 @@ export function createAxBrowser({
       return loaded;
     }
     const result = await adapter.act({ sessionId: action.sessionId, action: { kind: action.kind, selector: action.detail.selector, text: action.detail.text, y: action.detail.y } });
-    await repository.decideAction(action.id, {
-      decision: result?.ok ? "approved" : "failed",
-      decidedAt: now(),
-      error: result?.ok ? null : result?.code || "browser_action_failed"
-    });
+    let finalized;
+    try {
+      finalized = await repository.decideAction(action.id, {
+        decision: result?.ok ? "approved" : "failed",
+        decidedAt: now(),
+        error: result?.ok ? null : result?.code || "browser_action_failed"
+      });
+    } catch {
+      return { ok: false, status: 503, code: "browser_action_outcome_unrecorded", outcome: "uncertain", retryable: false };
+    }
+    if (!finalized?.ok) {
+      return { ok: false, status: 503, code: "browser_action_outcome_unrecorded", outcome: "uncertain", retryable: false };
+    }
     await repository.touchSession(action.sessionId, now());
     if (!result?.ok) return { ok: false, status: 502, code: result?.code || "browser_action_failed" };
     return { ok: true, approvalId: action.id, by, executed: true, observation: redactObservation(result.observation || {}) };
