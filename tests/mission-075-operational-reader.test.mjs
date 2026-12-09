@@ -180,3 +180,34 @@ test("scheduler policy query matches the bounded scheduler's authoritative DDL",
   assert.ok(queries.every(sql => /^SELECT/i.test(sql.trim())), "reader remains SELECT-only");
   db.close();
 });
+
+
+test("malformed scheduler policy is unknown, never defaulted into a plausible healthy configuration", async () => {
+  for (const policy of [
+    { enabled: 2, interval_ms: 60000, consecutive_failures: 0, lock_owner: null, lock_expires_at: null },
+    { enabled: 1, interval_ms: 0, consecutive_failures: 0, lock_owner: null, lock_expires_at: null },
+    { enabled: 1, interval_ms: 60000, consecutive_failures: "not-a-number", lock_owner: null, lock_expires_at: null },
+    { enabled: 1, interval_ms: 60000, consecutive_failures: 0, lock_owner: "owner-a", lock_expires_at: null }
+  ]) {
+    const handlers = healthyHandlers();
+    handlers["FROM habitat_ax_scheduler_state"] = [policy];
+    const { query } = fakeQuery(handlers);
+    const result = await createOperationalSignalReader({ query, now: quietNow }).collect();
+    assert.equal(result.scheduler.state.state, "unknown");
+    assert.equal(result.scheduler.state.reason, "scheduler_policy_invalid");
+    assert.equal(result.scheduler.signals.enabled, null);
+    assert.equal(result.scheduler.signals.consecutiveFailures, null);
+    assert.equal(operationalVerdict(result, null).ok, false);
+  }
+});
+
+test("a failed scheduler-policy read cannot be reported as disabled or healthy", async () => {
+  const handlers = healthyHandlers();
+  handlers["FROM habitat_ax_scheduler_state"] = () => { throw new Error("policy read failed"); };
+  const { query } = fakeQuery(handlers);
+  const result = await createOperationalSignalReader({ query, now: quietNow }).collect();
+  assert.equal(result.scheduler.state.state, "unknown");
+  assert.equal(result.scheduler.state.reason, "scheduler_policy_unavailable");
+  assert.equal(result.scheduler.signals.enabled, null);
+  assert.equal(operationalVerdict(result, null).ok, false);
+});
