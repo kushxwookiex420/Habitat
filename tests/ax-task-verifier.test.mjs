@@ -59,6 +59,28 @@ test("rejects an artifact produced for a different objective", async () => {
   assert.match(verdict.reason, /artifact\.objective/);
 });
 
+test("binds provider artifact records to the exact task and execution", async () => {
+  const env = await environment();
+  const task = { id: "cmd_provider_1", objective: "produce provider evidence" };
+  const record = { taskId: task.id, executionId: "exec_provider_1" };
+  const adapter = createContainedArtifactAdapter({ artifactsDir: env.artifactsDir })[CONTAINED_ARTIFACT_ADAPTER];
+  const written = await adapter({ ...task, input: { name: "provider-result.json", content: JSON.stringify(record) } });
+  const verifier = createTaskVerifier(env);
+  const accepted = await verifier.verify({
+    task,
+    adapterName: "agent.provider",
+    result: { ...written, providerExecutionId: "exec_provider_1" }
+  });
+  assert.equal(accepted.verified, true, accepted.reason);
+  const refused = await verifier.verify({
+    task,
+    adapterName: "agent.provider",
+    result: { ...written, providerExecutionId: "exec_other" }
+  });
+  assert.equal(refused.verified, false);
+  assert.match(refused.reason, /provider\.record_execution/);
+});
+
 test("re-hashes repo.file evidence and rejects a wrong digest", async () => {
   const env = await environment();
   const file = path.join(env.rootDir, "README.md");
