@@ -71,6 +71,8 @@ test("chat and legacy task APIs require owner or paired-device authorization", a
 
   const anonymousTasks = await fetch(BASE + "/tasks");
   assert.equal(anonymousTasks.status, 401, "legacy task listing must require authentication");
+  const ownerTasks = await fetch(BASE + "/tasks", { headers: { authorization: "Bearer " + BRIDGE } });
+  assert.notEqual(ownerTasks.status, 401, "owner credential must pass the legacy task API boundary");
 
   const status = await fetch(BASE + "/chat", {
     method: "POST",
