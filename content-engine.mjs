@@ -133,22 +133,17 @@ async function fetchOfficialViceCityClips(outDir, fs, path) {
   return paths;
 }
 
-function cryptoRandomState() {
-  return crypto.randomBytes(24).toString("hex");
-}
-
 // Habitat Content Engine
 // Ax-managed pipeline: research -> script -> edit -> approval -> publish -> analytics.
 // External publishing is approval-gated; this module never claims an upload happened
 // unless a connected publisher worker explicitly reports it.
 
 export function registerContentEngine(app, deps) {
-  const { nowIso, makeTaskId, taskStore, workerRegistry, brainChat, contentJobRepository, secretVault, getDispatchLeaseRepository } = deps;
+  const { nowIso, makeTaskId, taskStore, workerRegistry, brainChat, contentJobRepository, secretVault, getDispatchLeaseRepository, authorizeRequest } = deps;
   // Every /content route below (and the TikTok publisher routes registered on the next line) is
-  // behind the owner token. The guard fails closed, so an unconfigured deployment serves nothing.
-  protectContentRoutes(app);
+  // behind owner, paired-device, or scheduler-scoped auth. Scheduler/content tokens cannot publish.
+  protectContentRoutes(app, { authorize: authorizeRequest });
   const contentJobs = new Map();
-  const tiktokOAuthStates = new Map();
   registerTikTokPublisher(app, (id) => contentJobs.get(id), secretVault);
 
   // Persist each returned content-job state before acknowledging the API response.
@@ -189,148 +184,6 @@ export function registerContentEngine(app, deps) {
       console.error("CONTENT_JOB_RESTORE_FAILED", String(error?.message || error));
       return res.status(503).json({ ok:false, error:"content job could not be restored from durable storage" });
     }
-  });
-
-  // TikTok Login Kit (Web) connection flow.
-  // Secrets and tokens remain server-side; the browser only follows redirects.
-  app.get("/auth/tiktok", async (req, res) => {
-    const clientKey = String(process.env.TIKTOK_CLIENT_KEY || "").trim();
-    const clientSecret = String(process.env.TIKTOK_CLIENT_SECRET || "").trim();
-    if (!clientKey || !clientSecret) {
-      return res.status(503).send("<h1>Habitat TikTok connection is not configured</h1><p>Add TIKTOK_CLIENT_KEY and TIKTOK_CLIENT_SECRET to the Habitat-1 Render environment, then redeploy.</p>");
-    }
-
-    if (!secretVault) return res.status(503).send("<h1>Secure TikTok storage is not ready</h1><p>Habitat requires its encrypted D1 token vault before authorization.</p>");
-
-    const state = cryptoRandomState();
-    const stateRecord = { createdAt: Date.now() };
-    try { await secretVault.set("tiktok_oauth_state:" + state, stateRecord); }
-    catch (error) {
-      console.error("TIKTOK_OAUTH_STATE_PERSIST_FAILED", String(error?.message || error));
-      return res.status(503).send("<h1>TikTok connection temporarily unavailable</h1><p>Authorization state could not be saved securely.</p>");
-    }
-    tiktokOAuthStates.set(state, stateRecord);
-    // Bound in-memory state storage so abandoned login attempts cannot accumulate.
-    for (const [key, value] of tiktokOAuthStates) {
-      if (Date.now() - value.createdAt > 10 * 60 * 1000) tiktokOAuthStates.delete(key);
-    }
-
-    const redirectUri = String(
-      process.env.TIKTOK_REDIRECT_URI ||
-      "https://habitat-1-szzd.onrender.com/auth/tiktok/callback"
-    ).trim();
-
-    const params = new URLSearchParams({
-      client_key: clientKey,
-      response_type: "code",
-      scope: "user.info.basic,video.upload,video.publish",
-      redirect_uri: redirectUri,
-      state,
-      disable_auto_auth: "0"
-    });
-
-    return res.redirect("https://www.tiktok.com/v2/auth/authorize/?" + params.toString());
-  });
-
-  app.get("/auth/tiktok/callback", async (req, res) => {
-    const state = String(req.query?.state || "");
-    let stateRecord = null;
-    if (secretVault && state) {
-      try {
-        stateRecord = await secretVault.get("tiktok_oauth_state:" + state);
-        await secretVault.delete("tiktok_oauth_state:" + state);
-      } catch (error) {
-        console.error("TIKTOK_OAUTH_STATE_READ_FAILED", String(error?.message || error));
-        return res.status(503).send("<h1>TikTok connection temporarily unavailable</h1><p>Authorization state could not be verified securely.</p>");
-      }
-    }
-    tiktokOAuthStates.delete(state);
-
-    if (!secretVault || !stateRecord || Date.now() - stateRecord.createdAt > 10 * 60 * 1000) {
-      return res.status(400).send("<h1>TikTok connection failed</h1><p>Invalid or expired authorization state. Please start Connect TikTok again from Habitat.</p>");
-    }
-
-    if (req.query?.error) {
-      const message = String(req.query.error_description || req.query.error);
-      return res.status(400).send("<h1>TikTok connection cancelled</h1><p>" + message.replace(/[&<>]/g, c => ({ "&":"&amp;","<":"&lt;",">":"&gt;" }[c])) + "</p>");
-    }
-
-    const code = String(req.query?.code || "").trim();
-    if (!code) return res.status(400).send("<h1>TikTok connection failed</h1><p>No authorization code was returned by TikTok.</p>");
-
-    const clientKey = String(process.env.TIKTOK_CLIENT_KEY || "").trim();
-    const clientSecret = String(process.env.TIKTOK_CLIENT_SECRET || "").trim();
-    const redirectUri = String(
-      process.env.TIKTOK_REDIRECT_URI ||
-      "https://habitat-1-szzd.onrender.com/auth/tiktok/callback"
-    ).trim();
-
-    try {
-      const tokenResponse = await fetch("https://open.tiktokapis.com/v2/oauth/token/", {
-        method: "POST",
-        headers: { "Content-Type": "application/x-www-form-urlencoded" },
-        body: new URLSearchParams({
-          client_key: clientKey,
-          client_secret: clientSecret,
-          code,
-          grant_type: "authorization_code",
-          redirect_uri: redirectUri
-        })
-      });
-
-      const tokenText = await tokenResponse.text();
-      let tokenPayload = {};
-      try { tokenPayload = JSON.parse(tokenText); } catch {}
-
-      if (!tokenResponse.ok || !tokenPayload?.access_token) {
-        console.error("TIKTOK_OAUTH_TOKEN_EXCHANGE_FAILED", JSON.stringify({ httpStatus: tokenResponse.status, error: String(tokenPayload?.error || "unknown").slice(0, 80), logId: String(tokenPayload?.log_id || "").slice(0, 100) }));
-        return res.status(502).send("<h1>TikTok connection failed</h1><p>TikTok did not return an access token. Check the registered redirect URI and approved scopes in the TikTok Developer Portal.</p>");
-      }
-
-      const now = Date.now();
-      const tokenBundle = {
-        access_token: String(tokenPayload.access_token),
-        refresh_token: tokenPayload.refresh_token ? String(tokenPayload.refresh_token) : null,
-        access_token_expires_at: tokenPayload.expires_in ? String(now + Number(tokenPayload.expires_in) * 1000) : null,
-        refresh_token_expires_at: tokenPayload.refresh_expires_in ? String(now + Number(tokenPayload.refresh_expires_in) * 1000) : null,
-        open_id: tokenPayload.open_id ? String(tokenPayload.open_id) : null,
-        scope: tokenPayload.scope ? String(tokenPayload.scope) : null,
-        token_type: tokenPayload.token_type ? String(tokenPayload.token_type) : null
-      };
-      if (!secretVault) return res.status(503).send("<h1>TikTok token not saved</h1><p>Secure encrypted storage is not ready.</p>");
-      try { await secretVault.set("tiktok_tokens", tokenBundle); }
-      catch (error) {
-        console.error("TIKTOK_TOKEN_PERSIST_FAILED", String(error?.message || error));
-        return res.status(503).send("<h1>TikTok token not saved</h1><p>Authorization succeeded, but credentials could not be persisted securely. Please retry.</p>");
-      }
-      process.env.TIKTOK_ACCESS_TOKEN = tokenBundle.access_token;
-      if (tokenBundle.refresh_token) process.env.TIKTOK_REFRESH_TOKEN = tokenBundle.refresh_token;
-      if (tokenBundle.access_token_expires_at) process.env.TIKTOK_ACCESS_TOKEN_EXPIRES_AT = tokenBundle.access_token_expires_at;
-      if (tokenBundle.refresh_token_expires_at) process.env.TIKTOK_REFRESH_TOKEN_EXPIRES_AT = tokenBundle.refresh_token_expires_at;
-
-      return res.status(200).send(`<!doctype html><html><head><meta name="viewport" content="width=device-width,initial-scale=1"><title>Habitat — TikTok Connected</title><style>body{font-family:system-ui;background:#050914;color:#e9ffff;padding:32px;text-align:center}main{max-width:560px;margin:12vh auto;padding:28px;border:1px solid #164f5a;border-radius:20px;background:#08121c}a{display:inline-block;margin-top:20px;padding:13px 20px;border-radius:12px;background:#17d6c3;color:#041011;text-decoration:none;font-weight:700}</style></head><body><main><h1>✓ TikTok Connected</h1><p>Habitat is authorized to work with your TikTok account.</p><p>You can return to Habitat and continue the content workflow.</p><a href="https://kushxwookiex420.github.io/Habitat/">Return to Habitat</a></main></body></html>`);
-    } catch (error) {
-      console.error("TIKTOK_OAUTH_CALLBACK_ERROR", String(error?.message || error));
-      return res.status(502).send("<h1>TikTok connection failed</h1><p>Habitat could not complete the secure token exchange.</p>");
-    }
-  });
-
-  app.get("/auth/tiktok/status", (req, res) => {
-    // Report presence only; never expose credential values or lengths.
-    const clientKeyPresent = Boolean(String(process.env.TIKTOK_CLIENT_KEY || "").trim());
-    const clientSecretPresent = Boolean(String(process.env.TIKTOK_CLIENT_SECRET || "").trim());
-    const configured = clientKeyPresent && clientSecretPresent;
-    const connected = Boolean(String(process.env.TIKTOK_ACCESS_TOKEN || "").trim());
-    res.json({
-      ok: true,
-      configured,
-      clientKeyPresent,
-      clientSecretPresent,
-      connected,
-      redirectUri: String(process.env.TIKTOK_REDIRECT_URI || "https://habitat-1-szzd.onrender.com/auth/tiktok/callback"),
-      scopes: ["user.info.basic", "video.upload", "video.publish"],
-      tokenVaultReady: Boolean(secretVault)
-    });
   });
 
   const contentWorkers = [
@@ -1034,6 +887,10 @@ export function registerContentEngine(app, deps) {
   });
 
   app.post("/content/jobs/:id/approve-publish", (req, res) => {
+    if (req.body?.confirmation !== "approve-publish" || req.body?.userConsent !== true) {
+      return res.status(403).json({ ok:false, error:"explicit owner approval confirmation required" });
+    }
+    const approvalActor = String(req.habitatAuthorization?.actor || "unknown");
     const job = contentJobs.get(req.params.id);
     if (!job) return res.status(404).json({ ok:false, error:"content job not found" });
     if (job.stages.edit.status !== "completed")
@@ -1057,7 +914,7 @@ export function registerContentEngine(app, deps) {
     job.stages.publish.status = "approved";
     job.stages.publish.result = {
       approvedAt: nowIso(),
-      approvedBy: "user",
+      approvedBy: approvalActor,
       platform: job.platform
     };
     job.updatedAt = nowIso();
@@ -1067,6 +924,9 @@ export function registerContentEngine(app, deps) {
   // Publisher bridge: after Ax/user approval, Habitat can hand the verified artifact
   // to a connected external publisher. No upload is claimed unless the bridge confirms it.
   app.post("/content/jobs/:id/publish", async (req, res) => {
+    if (req.body?.confirmation !== "publish" || req.body?.userConsent !== true) {
+      return res.status(403).json({ ok:false, error:"explicit owner publish confirmation required" });
+    }
     const job = contentJobs.get(req.params.id);
     if (!job) return res.status(404).json({ ok:false, error:"content job not found" });
     if (job.stages.publish.status !== "approved")
@@ -1150,6 +1010,9 @@ export function registerContentEngine(app, deps) {
   });
 
   app.post("/content/jobs/:id/upload-to-inbox", async (req, res) => {
+    if (req.body?.confirmation !== "upload-to-inbox" || req.body?.userConsent !== true) {
+      return res.status(403).json({ ok:false, error:"explicit owner inbox-upload confirmation required" });
+    }
     const job = contentJobs.get(req.params.id);
     if (!job) return res.status(404).json({ ok:false, error:"content job not found" });
     if (job.platform !== "tiktok") return res.status(400).json({ ok:false, error:"TikTok inbox upload is only available for TikTok jobs" });

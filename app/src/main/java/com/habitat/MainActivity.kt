@@ -51,7 +51,6 @@ class MainActivity : Activity() {
         requestWindowFeature(Window.FEATURE_NO_TITLE)
         window.setFlags(WindowManager.LayoutParams.FLAG_FULLSCREEN, WindowManager.LayoutParams.FLAG_FULLSCREEN)
         window.navigationBarColor = Color.BLACK
-        brain = BrainAdapter(this)
         // The Activity never owns the background connection: HabitatBridgeService does. This instance
         // only polls while a screen is visible and may be stopped in onPause without dropping the link.
         deviceBridge = AndroidDeviceBridge(this, startForegroundService = false) { status ->
@@ -67,6 +66,7 @@ class MainActivity : Activity() {
                 }
             }
         }
+        brain = BrainAdapter(this, deviceBridge)
         lastTaskId = taskPrefs.getString("live_system_check_task_id", null)
 
         val root = FrameLayout(this)

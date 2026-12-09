@@ -11,6 +11,7 @@ import { createChatCommandAuthorizer } from "../command-auth.mjs";
 
 const BRIDGE = "bridge_test_token_0123456789";
 const COMMAND = "command_test_token_0123456789";
+const SCHEDULER = "scheduler_test_token_0123456789";
 const NOW = Date.parse("2026-11-23T20:00:00.000Z");
 const MESSAGE = "inspect the repository state";
 
@@ -27,7 +28,8 @@ function authorizer(options = {}) {
   return createChatCommandAuthorizer({
     env: {
       HABITAT_AX_BRIDGE_TOKEN: BRIDGE,
-      HABITAT_AX_COMMAND_TOKEN: COMMAND
+      HABITAT_AX_COMMAND_TOKEN: COMMAND,
+      HABITAT_AUTONOMOUS_SCHEDULER_TOKEN: SCHEDULER
     },
     deviceBridge: deviceBridge(),
     now: () => NOW,
@@ -36,8 +38,8 @@ function authorizer(options = {}) {
   });
 }
 
-function signed({ token = BRIDGE, ts = new Date(NOW).toISOString(), nonce = "nonce_0123456789", message = MESSAGE } = {}) {
-  const canonical = ["POST", "/chat", ts, nonce, createHash("sha256").update(message, "utf8").digest("hex")].join("\n");
+function signed({ token = BRIDGE, ts = new Date(NOW).toISOString(), nonce = "nonce_0123456789", message = MESSAGE, method = "POST", path = "/chat" } = {}) {
+  const canonical = [method, path, ts, nonce, createHash("sha256").update(message, "utf8").digest("hex")].join("\n");
   const signature = createHmac("sha256", token).update(canonical, "utf8").digest("base64");
   return {
     "x-habitat-timestamp": ts,
@@ -46,7 +48,7 @@ function signed({ token = BRIDGE, ts = new Date(NOW).toISOString(), nonce = "non
   };
 }
 
-const req = (headers = {}) => ({ headers, message: MESSAGE });
+const req = (headers = {}, extra = {}) => ({ headers, message: MESSAGE, ...extra });
 
 test("anonymous command submission is refused", async () => {
   const result = await authorizer().authorize(req());
@@ -105,6 +107,16 @@ test("a valid owner signature is accepted and attributed as signed", async () =>
   assert.equal(result.authorization, "owner_signature");
 });
 
+test("the replay cache fails closed at capacity instead of evicting live nonces", async () => {
+  const nonces = new Map(Array.from({ length: 5000 }, (_, index) => ["existing_nonce_" + index, NOW + 300000]));
+  const auth = authorizer({ nonces });
+  const result = await auth.authorize(req(signed({ nonce:"nonce_capacity_test_01" })));
+  assert.equal(result.ok, false);
+  assert.equal(result.code, "nonce_capacity");
+  assert.equal(nonces.has("nonce_capacity_test_01"), false);
+  assert.equal(nonces.has("existing_nonce_0"), true);
+});
+
 test("a replayed nonce is refused even with a valid signature", async () => {
   const auth = authorizer();
   const headers = signed({ nonce: "nonce_replay_test_01" });
@@ -148,4 +160,23 @@ test("signing fails closed when no bridge token is configured", async () => {
   }).authorize(req(signed()));
   assert.equal(result.ok, false);
   assert.equal(result.code, "signing_unavailable");
+});
+
+test("signed owner requests are bound to their HTTP method and path", async () => {
+  const headers = signed({ nonce: "nonce_path_binding_01", method: "POST", path: "/chat" });
+  const result = await authorizer().authorize(req(headers, { method: "POST", path: "/tasks" }));
+  assert.equal(result.ok, false);
+  assert.equal(result.code, "bad_signature");
+});
+
+test("scheduler credentials are accepted only for explicitly scheduler-scoped routes", async () => {
+  const auth = authorizer();
+  const allowed = await auth.authorize(req({ "x-habitat-scheduler-token": SCHEDULER }, { allowScheduler: true, method: "POST", path: "/content/jobs" }));
+  assert.equal(allowed.ok, true);
+  assert.equal(allowed.actor, "scheduler");
+  assert.equal(allowed.authorization, "scheduler_token");
+
+  const denied = await auth.authorize(req({ "x-habitat-scheduler-token": SCHEDULER }, { allowScheduler: false, method: "POST", path: "/tasks" }));
+  assert.equal(denied.ok, false);
+  assert.equal(denied.code, "missing_credential");
 });

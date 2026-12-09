@@ -1,26 +1,24 @@
 /**
- * Authentication for the `/content/*` surface.
+ * Authentication for private Habitat API surfaces.
  *
- * The content engine previously registered every route without a guard, so an anonymous caller could
- * enumerate jobs, create them and drive model/render stages on the production host. This module is the
- * single gate for that prefix: it is mounted before any content route is registered, so a new route
- * added later is protected by default instead of being forgotten.
+ * The content engine and other resource-producing routes must never become public by omission.
+ * A single guard is mounted before route registration; new routes under a protected prefix inherit it.
  *
- * Rules:
- *   - fail closed: without `HABITAT_CONTENT_API_TOKEN` every guarded route answers 503, never open;
- *   - constant-time comparison, and an empty supplied value never matches;
- *   - the token may arrive as `Authorization: Bearer <token>` or `x-habitat-content-token`;
- *   - `/content/autonomous-run` keeps its own, stronger scheduler-token check, so it is exempt here
- *     rather than being doubly gated with a different credential.
+ * Accepted identities:
+ * - owner Ax bridge/command bearer or paired-device credential via the shared command authorizer;
+ * - a scheduler-scoped credential for content generation and product research/rendering only;
+ * - an optional dedicated content API token for server-to-server automation.
  *
- * Nothing here reads or logs the token value.
+ * Scheduler/content tokens cannot approve or publish. Publishing requires an owner or paired-device
+ * credential and an explicit confirmation in the request body. Token values are never logged or returned.
  */
-
 import crypto from "node:crypto";
 
 export const CONTENT_TOKEN_ENV = "HABITAT_CONTENT_API_TOKEN";
 export const CONTENT_TOKEN_HEADER = "x-habitat-content-token";
 export const CONTENT_EXEMPT_PATHS = Object.freeze(["/autonomous-run"]);
+const PUBLISH_ACTION = new RegExp("/(?:approve-publish|publish|upload-to-inbox|publish-result|publish-status|analytics)(?:/|$)");
+const OWNER_ONLY_ACTION = new RegExp("/publisher/creator-info(?:/|$)");
 
 function safeEqual(supplied, expected) {
   const left = Buffer.from(String(supplied || ""));
@@ -30,30 +28,97 @@ function safeEqual(supplied, expected) {
 }
 
 export function suppliedContentToken(req) {
-  const header = String(req.get?.("authorization") || "");
-  if (header.startsWith("Bearer ")) {
-    const bearer = header.slice(7).trim();
+  const authorization = String(req.get?.("authorization") || "");
+  if (authorization.startsWith("Bearer ")) {
+    const bearer = authorization.slice(7).trim();
     if (bearer) return bearer;
   }
   return String(req.get?.(CONTENT_TOKEN_HEADER) || "").trim();
 }
 
-export function contentAuthGuard(req, res, next) {
-  // Mounted at `/content`, so `req.path` is relative to that prefix.
-  if (CONTENT_EXEMPT_PATHS.includes(String(req.path || ""))) return next();
+export function createPrivateApiGuard({
+  env = process.env,
+  authorize = null,
+  allowScheduler = false,
+  allowContentToken = false,
+  exemptPaths = [],
+  messageForRequest = null
+} = {}) {
+  return async function privateApiGuard(req, res, next) {
+    const relativePath = String(req.path || "");
+    if (exemptPaths.includes(relativePath)) return next();
 
-  const expected = String(process.env[CONTENT_TOKEN_ENV] || "").trim();
-  if (!expected) {
-    return res.status(503).json({ ok: false, error: "content api token is not configured" });
-  }
-  if (!safeEqual(suppliedContentToken(req), expected)) {
-    return res.status(401).json({ ok: false, error: "unauthorized content api request" });
-  }
-  return next();
+    const fullPath = String(req.originalUrl || req.url || relativePath).split("?")[0];
+    const publishAction = PUBLISH_ACTION.test(relativePath);
+    const ownerOnlyAction = OWNER_ONLY_ACTION.test(relativePath);
+
+    if (allowContentToken) {
+      const expected = String(env?.[CONTENT_TOKEN_ENV] || "").trim();
+      if (expected && safeEqual(suppliedContentToken(req), expected)) {
+        if (publishAction || ownerOnlyAction) {
+          return res.status(403).json({ ok: false, error: "owner or paired-device authorization is required" });
+        }
+        req.habitatAuthorization = { ok: true, actor: "content-api", authorization: "content_api_token" };
+        return next();
+      }
+    }
+
+    if (typeof authorize === "function") {
+      try {
+        const result = await authorize({
+          headers: req.headers,
+          message: typeof messageForRequest === "function"
+            ? String(messageForRequest(req) || String(req.method || "GET").toUpperCase() + " " + fullPath)
+            : String(req.method || "GET").toUpperCase() + " " + fullPath,
+          method: req.method,
+          path: fullPath,
+          allowScheduler: allowScheduler === true
+        });
+        if (result?.ok === true) {
+          if ((publishAction || ownerOnlyAction) && result.authorization === "scheduler_token") {
+            return res.status(403).json({ ok: false, error: "scheduler credentials cannot access owner-only publishing controls" });
+          }
+          req.habitatAuthorization = result;
+          return next();
+        }
+        return res.status(401).json({
+          ok: false,
+          error: "owner, paired-device, or authorized scheduler credential required",
+          code: result?.code || "unauthorized"
+        });
+      } catch (error) {
+        return res.status(503).json({ ok: false, error: "authorization service unavailable" });
+      }
+    }
+
+    const expected = allowContentToken ? String(env?.[CONTENT_TOKEN_ENV] || "").trim() : "";
+    if (!expected) {
+      return res.status(503).json({ ok: false, error: "private api authorization is not configured" });
+    }
+    return res.status(401).json({ ok: false, error: "unauthorized private api request" });
+  };
 }
 
-/** Mount the guard for the whole `/content` prefix. Safe to call from more than one registration. */
-export function protectContentRoutes(app) {
-  app.use("/content", contentAuthGuard);
+export function contentAuthGuard(req, res, next) {
+  return createPrivateApiGuard({
+    allowContentToken: true,
+    exemptPaths: [...CONTENT_EXEMPT_PATHS]
+  })(req, res, next);
+}
+
+/** Mount the guard for the whole /content prefix before any content or publisher route is registered. */
+export function protectContentRoutes(app, options = {}) {
+  app.use("/content", createPrivateApiGuard({
+    ...options,
+    allowScheduler: true,
+    allowContentToken: true,
+    exemptPaths: [...CONTENT_EXEMPT_PATHS]
+  }));
   return { protected: true, exempt: [...CONTENT_EXEMPT_PATHS], tokenEnv: CONTENT_TOKEN_ENV };
+}
+
+/** Mount a shared authorization boundary before registering a private route family. */
+export function protectApiRoutes(app, prefix, options = {}) {
+  app.use(prefix, createPrivateApiGuard(options));
+  return { protected: true, prefix, allowScheduler: options.allowScheduler === true };
 }
