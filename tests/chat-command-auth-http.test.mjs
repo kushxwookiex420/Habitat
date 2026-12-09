@@ -74,6 +74,48 @@ test("chat and legacy task APIs require owner or paired-device authorization", a
   const ownerTasks = await fetch(BASE + "/tasks", { headers: { authorization: "Bearer " + BRIDGE } });
   assert.notEqual(ownerTasks.status, 401, "owner credential must pass the legacy task API boundary");
 
+  // Every provider-backed or data-bearing legacy surface must refuse anonymous callers
+  // before it can read private records, call an external provider, or consume model resources.
+  const privateRequests = [
+    ["GET", "/workers"],
+    ["GET", "/workers/habitat-qa-worker"],
+    ["GET", "/storage/check"],
+    ["GET", "/device/status"],
+    ["GET", "/diagnostics/provider"],
+    ["POST", "/worker/claude"],
+    ["GET", "/auth/tiktok"],
+    ["GET", "/auth/tiktok/status"],
+    ["GET", "/auth/tiktok/profile"],
+    ["GET", "/auth/shopify?shop=example.myshopify.com"],
+    ["GET", "/auth/shopify/status?shop=example.myshopify.com"],
+    ["GET", "/shopify/products?shop=example.myshopify.com"],
+    ["GET", "/shopify/audit?shop=example.myshopify.com"]
+  ];
+  for (const [method, path] of privateRequests) {
+    const response = await fetch(BASE + path, {
+      method,
+      headers: method === "POST" ? { "content-type": "application/json" } : {},
+      ...(method === "POST" ? { body: JSON.stringify({ task: "must not run" }) } : {})
+    });
+    assert.equal(response.status, 401, method + " " + path + " must reject anonymous callers before side effects");
+  }
+
+  // OAuth provider callbacks cannot carry the app's bearer credential. They remain reachable,
+  // but their own state/HMAC checks must reject requests without a valid callback.
+  const tikTokCallback = await fetch(BASE + "/auth/tiktok/callback");
+  assert.equal(tikTokCallback.status, 400);
+  const shopifyCallback = await fetch(BASE + "/auth/shopify/callback");
+  assert.equal(shopifyCallback.status, 400);
+
+  const ownerWorkers = await fetch(BASE + "/workers", { headers: { authorization: "Bearer " + BRIDGE } });
+  assert.equal(ownerWorkers.status, 200, "owner credential must pass worker detail boundary");
+  const ownerWorkerProvider = await fetch(BASE + "/worker/claude", {
+    method: "POST",
+    headers: { "content-type": "application/json", authorization: "Bearer " + BRIDGE },
+    body: JSON.stringify({ task: "must fail before provider because no key is configured" })
+  });
+  assert.notEqual(ownerWorkerProvider.status, 401, "owner credential must pass provider worker boundary");
+
   const status = await fetch(BASE + "/chat", {
     method: "POST",
     headers: {
