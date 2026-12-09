@@ -234,6 +234,66 @@ test("a fully observed system can be operational without claiming verified artif
   assert.equal(model.ownerActionRequired, false);
 });
 
+test("live system status maps the top-level Nexus heartbeat and historical mission failures correctly", () => {
+  const status = {
+    ok: true,
+    generatedAt: NOW,
+    commit: "live-staging",
+    components: {
+      workers: {
+        execution: {
+          configured: true,
+          started: true,
+          canExecute: true,
+          heartbeatVerified: true,
+          liveWorkers: 1
+        }
+      },
+      missions: {
+        state: "initialized",
+        enabled: true,
+        configured: true,
+        initialized: true,
+        running: false,
+        lastError: null,
+        counts: {
+          total: 9,
+          byStatus: { approval_required: 1, blocked: 1, completed: 4, failed: 3 }
+        }
+      }
+    }
+  };
+
+  const observations = observationsFromSystemStatus(status);
+  const worker = evaluateSubsystem("nexus_worker", observations.nexus_worker);
+  const missions = evaluateSubsystem("mission_runtime", observations.mission_runtime);
+
+  assert.equal(worker.state, "HEALTHY");
+  assert.equal(worker.operational, true);
+  assert.equal(worker.evidence.heartbeatVerified, true);
+  assert.equal(missions.state, "HEALTHY");
+  assert.equal(missions.operational, true);
+  assert.equal(missions.evidence.counts.byStatus.failed, 3);
+});
+
+test("an explicitly failed mission runtime remains FAILED despite historical-count handling", () => {
+  const status = {
+    components: {
+      missions: {
+        state: "failed",
+        enabled: true,
+        configured: true,
+        initialized: true,
+        running: false,
+        lastError: "migration_unavailable",
+        counts: { total: 2, byStatus: { failed: 2 } }
+      }
+    }
+  };
+  const observations = observationsFromSystemStatus(status);
+  assert.equal(evaluateSubsystem("mission_runtime", observations.mission_runtime).state, "FAILED");
+});
+
 test("artifact observations distinguish a missing schema from a ready store", () => {
   const missing = artifactObservationsFromProviderStatus({
     artifacts: { durable: "unavailable", schema: { verified: false, missing: ["habitat_ax_artifact_objects"] } },

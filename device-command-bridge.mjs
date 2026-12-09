@@ -1680,7 +1680,9 @@ export function registerDeviceCommandBridge(app, {
     async schedulerStatus() {
       let scheduler = null;
       try {
-        scheduler = resolveScheduler();
+        // The compatibility facade owns the bounded scheduler's verdict and preserves legacy
+        // fields for callers that still consume them. Prefer it whenever the bounded scheduler is mounted.
+        scheduler = schedulerCompat || resolveScheduler();
       } catch (error) {
         return { ok: false, code: "scheduler_unavailable" };
       }
@@ -1690,14 +1692,28 @@ export function registerDeviceCommandBridge(app, {
         if (status?.ok === false) return { ok: false, code: status.code || "scheduler_status_unavailable" };
         // Execution control state is reported beside scheduler health, from the one durable row.
         const control = controls ? await controls.snapshot().catch(() => null) : null;
-        const bounded = boundedScheduler ? await boundedScheduler.status().catch(() => null) : null;
+        const bounded = status?.bounded || (boundedScheduler ? await boundedScheduler.status().catch(() => null) : null);
         return {
           ok: true,
-          scheduler: status?.scheduler || null,
-          // The bounded scheduler's own verdict (disabled by default) travels beside the legacy
-          // scheduler's, from its durable row, so /system/status never invents either.
+          // Pass the full compatibility snapshot when available: it contains the authoritative bounded
+          // state, interval and last-run evidence. The status projector will prefer that over legacy history.
+          scheduler: schedulerCompat ? status : (status?.scheduler || null),
           bounded: bounded && bounded.ok !== false
-            ? { enabled: bounded.enabled, state: bounded.state, stale: bounded.stale, missedTicks: bounded.missedTicks }
+            ? {
+                enabled: bounded.enabled,
+                state: bounded.state,
+                stale: bounded.stale,
+                missedTicks: bounded.missedTicks,
+                intervalMs: bounded.intervalMs,
+                lastRunAgeMs: bounded.lastRunAgeMs,
+                lastRun: bounded.lastRun ? {
+                  startedAt: bounded.lastRun.startedAt || null,
+                  finishedAt: bounded.lastRun.finishedAt || null,
+                  outcome: bounded.lastRun.outcome || null,
+                  code: bounded.lastRun.code || null
+                } : null,
+                consecutiveFailures: bounded.consecutiveFailures
+              }
             : null,
           control: control && control.ok !== false
             ? { state: control.state || null, limits: control.limits || null, scheduler: control.scheduler || null }
