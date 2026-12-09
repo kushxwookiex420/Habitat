@@ -110,6 +110,26 @@ test("AUTH-002: an invalid, unknown, or non-owner device is refused", async () =
   } finally { await h.close(); }
 });
 
+test("AUTH-002: a cryptographically valid device outside the owner allowlist is refused", async () => {
+  // This verifier deliberately accepts the stranger's credential. The configured owner list remains
+  // the harness default ([owner-1]), so the engine must reach and enforce the not_owner check.
+  const h = await setup({
+    verifyOwnerDevice: async (deviceId, token) => deviceId === "stranger" && token === "valid-stranger-token"
+  });
+  try {
+    const refused = await h.env.missions.revoke({
+      missionId: h.missionId,
+      taskId: "t2",
+      ownerDevice: { deviceId: "stranger", token: "valid-stranger-token" }
+    });
+    assert.equal(refused.ok, false);
+    assert.equal(refused.refused, true);
+    assert.equal(refused.code, "not_owner");
+    assert.equal((await approvalFor(h.env, h.missionId)).status, "pending");
+    assert.equal(h.calls.executed, 0);
+  } finally { await h.close(); }
+});
+
 test("AUTH-002: a verified owner device revokes the grant and the actor comes from the device", async () => {
   const h = await setup();
   try {
