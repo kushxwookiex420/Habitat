@@ -1431,6 +1431,8 @@ export function createMissionEngine({
     if (!loaded) return { ok: false, code: "mission_not_found" };
     const afterLoadStop = stopReason(signal, deadlineMs);
     if (afterLoadStop) return { ok: false, interrupted: true, code: afterLoadStop, missionId, runId: contextRunId, processed: 0 };
+    const afterLoadControlRefusal = await refuseUnlessRunning();
+    if (afterLoadControlRefusal) return { ...afterLoadControlRefusal, missionId, runId: contextRunId, processed: 0 };
     const mission = loaded.record;
     const retriedReleases = await retryPendingReleases(mission);
     if (retriedReleases) {
@@ -1765,6 +1767,8 @@ export function createMissionEngine({
     }
     const afterLeaseStop = stopReason(signal, deadlineMs);
     if (afterLeaseStop) return { ok: false, code: afterLeaseStop, interrupted: true, runId: contextRunId, recovered: 0, leaseRecovery, results: [] };
+    const afterRecoveryControlRefusal = await refuseUnlessRunning();
+    if (afterRecoveryControlRefusal) return { ...afterRecoveryControlRefusal, runId: contextRunId, recovered: 0, leaseRecovery, results: [] };
     const activeStatuses = ["running", "planned", "blocked", "failed"];
     const active = missionId
       ? [await store.get(missionId)].filter(Boolean).map(item => item.record || item).filter(mission => activeStatuses.includes(mission.status))
@@ -1777,6 +1781,12 @@ export function createMissionEngine({
     for (const mission of active.slice(0, limit)) {
       interrupted = stopReason(signal, deadlineMs);
       if (interrupted) break;
+      const missionAdmissionRefusal = await refuseUnlessRunning();
+      if (missionAdmissionRefusal) {
+        blocked = missionAdmissionRefusal.code;
+        results.push({ ...missionAdmissionRefusal, missionId: mission.id, processed: 0 });
+        break;
+      }
       await emit(mission.id, "mission.resumed", {
         status: mission.status,
         inFlight: (mission.tasks || []).filter(task => task.status === "running").length,
