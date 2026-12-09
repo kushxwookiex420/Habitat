@@ -60,6 +60,16 @@ test("TikTok authorization URL uses the registered callback and requested scopes
   assert.deepEqual(url.searchParams.get("scope").split(","), TIKTOK_SCOPES);
 });
 
+test("TikTok status refuses connect readiness when the callback URL is unsafe", () => {
+  const status = buildTikTokOAuthStatus({
+    clientKey:"client", clientSecret:"secret", tokens:null, vaultReady:true,
+    env:{ TIKTOK_REDIRECT_URI:"http://attacker.test/auth/tiktok/callback" }
+  });
+  assert.equal(status.canConnect, false);
+  assert.equal(status.redirectUri, "");
+  assert.match(status.note, /valid HTTPS TikTok callback URL/i);
+});
+
 test("TikTok status reports durable connection state without exposing tokens or secrets", () => {
   const status = buildTikTokOAuthStatus({
     clientKey: "private-client-key",
@@ -229,5 +239,27 @@ test("a public OAuth callback cannot replace an already-bound TikTok creator acc
     if (oldKey === undefined) delete process.env.TIKTOK_CLIENT_KEY; else process.env.TIKTOK_CLIENT_KEY = oldKey;
     if (oldSecret === undefined) delete process.env.TIKTOK_CLIENT_SECRET; else process.env.TIKTOK_CLIENT_SECRET = oldSecret;
     if (oldSwitch === undefined) delete process.env.HABITAT_ALLOW_TIKTOK_ACCOUNT_CHANGE; else process.env.HABITAT_ALLOW_TIKTOK_ACCOUNT_CHANGE = oldSwitch;
+  }
+});
+
+test("TikTok connect refuses an unsafe callback URL before writing OAuth state", async () => {
+  const oldKey = process.env.TIKTOK_CLIENT_KEY;
+  const oldSecret = process.env.TIKTOK_CLIENT_SECRET;
+  const oldRedirect = process.env.TIKTOK_REDIRECT_URI;
+  process.env.TIKTOK_CLIENT_KEY = "test-client-key";
+  process.env.TIKTOK_CLIENT_SECRET = "test-client-secret";
+  process.env.TIKTOK_REDIRECT_URI = "http://attacker.test/auth/tiktok/callback";
+  try {
+    const app = fakeApp();
+    const vault = fakeVault();
+    registerTikTokOAuth(app, vault);
+    const res = fakeResponse();
+    await app.routes.get("/auth/tiktok")({ headers:{}, query:{} }, res);
+    assert.equal(res.statusCode, 503);
+    assert.equal(vault.records.size, 0);
+  } finally {
+    if (oldKey === undefined) delete process.env.TIKTOK_CLIENT_KEY; else process.env.TIKTOK_CLIENT_KEY = oldKey;
+    if (oldSecret === undefined) delete process.env.TIKTOK_CLIENT_SECRET; else process.env.TIKTOK_CLIENT_SECRET = oldSecret;
+    if (oldRedirect === undefined) delete process.env.TIKTOK_REDIRECT_URI; else process.env.TIKTOK_REDIRECT_URI = oldRedirect;
   }
 });
