@@ -12,6 +12,7 @@ import {
   VERIFIED,
   classifyMission,
   missionPayload,
+  recoveryPayload,
   resolveOrigin,
   sameMissionReadback,
   validateStagingIdentity
@@ -63,6 +64,20 @@ test("live identity requires staging marker, active database guard and exact exp
   assert.equal(validateStagingIdentity({ ...status, components: { environment: { name: "staging", marked: true, databaseGuardActive: true, productionDatabaseRefused: true } } }, "abc123").code, "staging_identity_not_confirmed");
   assert.equal(validateStagingIdentity({ ...status, components: { environment: { name: "staging", marked: true, databaseGuardActive: true } } }, "abc123").code, "staging_identity_not_confirmed");
   assert.equal(validateStagingIdentity(status, "different").code, "deployed_commit_mismatch");
+});
+
+test("the recovery mission is two ordered read-only tasks so one tick cannot finish it", () => {
+  const body = recoveryPayload();
+  assert.equal(body.tasks.length, 2, "one task per tick, so a single tick must stop at the checkpoint");
+  assert.deepEqual(body.tasks.map((task) => task.id), ["t1", "t2"]);
+  assert.deepEqual(body.tasks[0].dependsOn, []);
+  assert.deepEqual(body.tasks[1].dependsOn, ["t1"], "the second task must depend on the first");
+  for (const task of body.tasks) assert.deepEqual(task.requires, ["engineering"]);
+  const covered = new Set(body.tasks.flatMap((task) => task.criteria));
+  assert.equal(covered.size, body.acceptanceCriteria.length);
+  assert.deepEqual(body.constraints, ["read-only", "no external action", "no deploy", "no spend"]);
+  assert.equal(body.project, "staging-recovery");
+  assert.equal(body.idempotencyKey, IDEMPOTENCY_KEY);
 });
 
 test("the mission asks for a mounted capability and is idempotent", () => {
@@ -220,6 +235,18 @@ test("one-shot scheduler workflow has exactly one scheduler tick POST and a live
   assert.ok(workflow.includes("Confirm the tick advanced the staging D1 scheduler row"));
   assert.ok(workflow.indexOf("Prove live staging identity and inspect staging D1 row") < workflow.indexOf("One scheduler tick"));
   assert.ok(workflow.indexOf("Confirm the tick advanced the staging D1 scheduler row") > workflow.indexOf("One scheduler tick"));
+});
+
+test("the recovery dispatch stays one tick and reads a checkpoint instead of judging it", async () => {
+  const workflow = await readFile(new URL("../.github/workflows/staging-scheduler-tick.yml", import.meta.url), "utf8");
+  assert.ok(workflow.includes("mission_id:"), "a named mission can be resumed after the tick");
+  assert.ok(workflow.includes("idempotency_key:"), "a fixed key can be replayed to prove idempotency");
+  assert.ok(workflow.includes("submit-recovery)"));
+  assert.ok(workflow.includes("inputs.first_mission == 'submit-recovery'"), "only an explicit value reaches the recovery payload");
+  assert.ok(workflow.includes("--snapshot --mission"), "the checkpoint is one read, not a follow");
+  assert.ok(workflow.includes("--poll --mission \"${{ inputs.mission_id }}\""), "resume polls the named mission");
+  assert.equal((workflow.match(/-X POST "\$\{base\}\/ax\/command\/scheduler\/tick"/g) || []).length, 1, "still exactly one tick");
+  assert.equal(workflow.includes("schedule:"), false, "the recovery path must not add a schedule");
 });
 
 test("a fresh dispatch key overrides the canonical first-mission key", () => {

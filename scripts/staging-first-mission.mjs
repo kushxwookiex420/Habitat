@@ -106,6 +106,41 @@ export function missionPayload() {
 }
 
 /**
+ * The recovery-proof mission. It is deliberately TWO tasks with a dependency and the same read-only work
+ * as the first mission. The bounded scheduler advances at most one task per tick, so one tick finishes
+ * t1 and leaves a durable, incomplete mission; only a later tick may recover and finish t2. Nothing here
+ * writes, deploys, spends or reaches the network beyond the staging service itself.
+ */
+export function recoveryPayload() {
+  return {
+    objective: "Analyse the repository tests tree in two ordered tasks to prove staging interruption recovery",
+    acceptanceCriteria: [
+      "The repository tests tree is analysed and its evidence is independently recomputed",
+      "The second task runs only after the first task is completed and verified"
+    ],
+    tasks: [
+      {
+        id: "t1",
+        title: "Analyse the repository tests tree (checkpoint task)",
+        requires: ["engineering"],
+        dependsOn: [],
+        criteria: [0]
+      },
+      {
+        id: "t2",
+        title: "Analyse the same repository tests tree after the checkpoint",
+        requires: ["engineering"],
+        dependsOn: ["t1"],
+        criteria: [1]
+      }
+    ],
+    constraints: ["read-only", "no external action", "no deploy", "no spend"],
+    project: "staging-recovery",
+    idempotencyKey: IDEMPOTENCY_KEY
+  };
+}
+
+/**
  * The verifier's own recomputation, not a suite count: a read-only analysis task runs no test suite
  * (`tests.ran` is 0 by design), so the durable proof is that the verifier re-derived the evidence
  * itself and it matched.
@@ -229,10 +264,11 @@ async function call(origin, pathname, { method = "GET", token = null, body = nul
 }
 
 function parseArgs(argv) {
-  const args = { phase: "all", mission: null, out: REPORT_PATH, timeoutMs: 240_000, pollMs: 5_000, base: process.env.STAGING_BASE_URL || DEFAULT_BASE };
+  const args = { phase: "all", mission: null, out: REPORT_PATH, timeoutMs: 240_000, pollMs: 5_000, recovery: false, base: process.env.STAGING_BASE_URL || DEFAULT_BASE };
   for (let index = 0; index < argv.length; index += 1) {
     const item = argv[index];
-    if (["--check", "--submit", "--poll", "--evidence", "--all"].includes(item)) args.phase = item.slice(2);
+    if (["--check", "--submit", "--poll", "--evidence", "--all", "--snapshot"].includes(item)) args.phase = item.slice(2);
+    else if (item === "--recovery") args.recovery = true;
     else if (item === "--mission") args.mission = argv[++index] || null;
     else if (item === "--out") args.out = argv[++index] || REPORT_PATH;
     else if (item === "--timeout") args.timeoutMs = Math.max(10_000, Number(argv[++index]) || 240_000);
@@ -296,8 +332,49 @@ export async function main(argv = process.argv.slice(2), env = process.env) {
     return report.staging.reachable ? 0 : 2;
   }
 
+  // One read of an existing mission, with no follow and no judgement. This is what a checkpoint looks
+  // like: the durable state is recorded as it is, even when the mission is still running.
+  if (args.phase === "snapshot") {
+    if (!args.mission) {
+      console.error("refused: --snapshot requires --mission <id>");
+      return 3;
+    }
+    report.missionId = args.mission;
+    const read = await call(target.origin, "/ax/missions/" + encodeURIComponent(args.mission), { token, timeoutMs: 60_000 });
+    if (!read.ok || !read.json?.mission) {
+      report.outcome = { state: BLOCKED, code: read.json?.code || read.error || "http_" + read.status, detail: "The mission could not be read." };
+      await write(report, args.out);
+      console.error("mission read failed: " + report.outcome.code);
+      return 1;
+    }
+    report.mission = read.json.mission;
+    report.events = Array.isArray(read.json.events) ? read.json.events : [];
+    report.outcome = {
+      state: "SNAPSHOT",
+      code: null,
+      detail: "One read of the durable mission state; nothing was submitted, ticked or changed.",
+      tasks: (report.mission.tasks || []).map((task) => ({
+        id: task.id,
+        status: task.status,
+        agentId: task.agentId || null,
+        assignmentId: task.assignmentId || null,
+        verifierAgentId: task.verifierAgentId || null,
+        evidenceCount: Array.isArray(task.evidence) ? task.evidence.length : 0,
+        error: task.error || null
+      }))
+    };
+    await write(report, args.out);
+    console.log("staging: " + target.origin + " @ " + (report.staging.commit || "unknown"));
+    console.log("mission: " + args.mission + " · status " + (report.mission.status || "unknown") + " · events " + report.events.length);
+    for (const task of report.outcome.tasks) {
+      console.log("  task " + task.id + " " + task.status + " agent=" + (task.agentId || "-") + " assignment=" + (task.assignmentId || "-") + " evidence=" + task.evidenceCount);
+    }
+    return 0;
+  }
+
   if (args.phase === "all" || args.phase === "submit") {
-    const submitted = await call(target.origin, "/ax/missions", { method: "POST", token, body: missionPayload(), timeoutMs: 120_000 });
+    const payload = args.recovery ? recoveryPayload() : missionPayload();
+    const submitted = await call(target.origin, "/ax/missions", { method: "POST", token, body: payload, timeoutMs: 120_000 });
     report.submit = { status: submitted.status, ok: submitted.ok, code: submitted.json?.code || null, replay: submitted.json?.replay === true, commandTaskId: submitted.json?.commandTaskId || null };
     if (!submitted.ok || !submitted.json?.mission?.missionId) {
       report.outcome = { state: BLOCKED, code: submitted.json?.code || submitted.error || "mission_submit_failed", detail: submitted.json?.error || null };
