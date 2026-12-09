@@ -378,3 +378,26 @@ test("requiring signatures refuses an unsigned backup outright", async () => {
   source.db.close();
   target.db.close();
 });
+
+
+test("owner attestation replay cache fails closed at capacity without evicting live nonces", () => {
+  const verifier = createOwnerAttestation({ secret: SECRET, now: () => NOW });
+  const firstFields = { ...signedFields, key: "policy:capacity:0" };
+  const first = verifier.sign(firstFields);
+  assert.equal(verifier.verify(firstFields, first.attestation).ok, true);
+
+  for (let index = 1; index < 5000; index += 1) {
+    const fields = { ...signedFields, key: "policy:capacity:" + index };
+    const signed = verifier.sign(fields);
+    assert.equal(verifier.verify(fields, signed.attestation).ok, true, "fresh nonce " + index + " is accepted");
+  }
+
+  const overflowFields = { ...signedFields, key: "policy:capacity:overflow" };
+  const overflow = verifier.sign(overflowFields);
+  const refused = verifier.verify(overflowFields, overflow.attestation);
+  assert.deepEqual(refused, { ok: false, code: "owner_attestation_replay_capacity_exceeded" });
+
+  const replay = verifier.verify(firstFields, first.attestation);
+  assert.deepEqual(replay, { ok: false, code: "owner_attestation_replayed" },
+    "the first unexpired nonce remains recorded after capacity is reached");
+});
