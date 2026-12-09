@@ -88,8 +88,9 @@ function queryFromRequest(req) {
   return req.query || {};
 }
 
-export function buildShopifyStatus({ clientId, clientSecret, token, vaultReady }) {
+export function buildShopifyStatus({ clientId, clientSecret, token, vaultReady, env = process.env }) {
   const credentialsConfigured = Boolean(String(clientId || "").trim() && String(clientSecret || "").trim());
+  const redirectUri = resolveShopifyRedirectUri(env);
   const connected = Boolean(token?.access_token && normalizeShopDomain(token?.shop));
   const grantedScopes = token?.scope ? String(token.scope).split(/[ ,]+/).filter(Boolean) : [];
   const missingScopes = connected ? SHOPIFY_SCOPES.filter(scope => !grantedScopes.includes(scope)) : [];
@@ -99,9 +100,9 @@ export function buildShopifyStatus({ clientId, clientSecret, token, vaultReady }
     configured: credentialsConfigured,
     credentialsConfigured,
     durableStorageReady: vaultReady === true,
-    canConnect: credentialsConfigured && vaultReady === true,
+    canConnect: credentialsConfigured && vaultReady === true && Boolean(redirectUri),
     connected,
-    redirectUri: resolveShopifyRedirectUri(),
+    redirectUri,
     shop: token?.shop || null,
     scopes: grantedScopes,
     requiredScopes: SHOPIFY_SCOPES,
@@ -146,11 +147,13 @@ export function registerShopifyOAuth(app, secretVault = null, { fetchImpl = fetc
     if (!clientId || !clientSecret) return res.status(503).type("text/plain").send("Shopify client credentials are missing from Habitat runtime configuration.");
     if (!shop) return res.status(400).type("text/plain").send("Provide your store's exact *.myshopify.com domain, for example store-name.myshopify.com.");
     if (!vaultReady) return res.status(503).type("text/plain").send("Habitat encrypted durable storage is unavailable; Shopify authorization was not started.");
+    const redirectUri = resolveShopifyRedirectUri();
+    if (!redirectUri) return res.status(503).type("text/plain").send("A valid HTTPS Shopify callback URL is not configured for this deployment.");
     const state = crypto.randomBytes(32).toString("hex");
     try {
       await secretVault.set("shopify_oauth_state:" + state, { state, shop, expiresAt: Date.now() + STATE_TTL_MS });
       setStateCookie(res, state);
-      return res.redirect(302, buildShopifyAuthorizationUrl({ shop, clientId, state }));
+      return res.redirect(302, buildShopifyAuthorizationUrl({ shop, clientId, state, redirectUri }));
     } catch (error) {
       console.error("SHOPIFY_STATE_SAVE_FAILED", String(error?.message || error));
       return res.status(503).type("text/plain").send("Habitat could not securely save Shopify authorization state. Please retry.");
