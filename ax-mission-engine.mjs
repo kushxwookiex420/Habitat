@@ -292,7 +292,20 @@ export function createMissionEngine({
    */
   async function controlRefusal() {
     const refusal = await executionRefusal(controls);
-    return refusal ? { code: String(refusal.code || "control_unavailable"), state: refusal.state ?? null } : null;
+    return refusal ? { code: String(refusal.code || "control_unavailable"), state: refusal.state ?? null, error: refusal.error || null } : null;
+  }
+
+  /** One refusal shape for the rechecks, so a caller can tell a control refusal from a task failure. */
+  function refusalResult(refusal, extra = {}) {
+    return {
+      ok: false,
+      refused: true,
+      blocked: true,
+      code: refusal.code,
+      controlState: refusal.state ?? null,
+      error: refusal.error ?? null,
+      ...extra
+    };
   }
 
   /** A lease lost while work is running is never silently retried. It is recorded for reconciliation. */
@@ -1439,6 +1452,11 @@ export function createMissionEngine({
     if (!loaded) return { ok: false, code: "mission_not_found" };
     const afterLoadStop = stopReason(signal, deadlineMs);
     if (afterLoadStop) return { ok: false, interrupted: true, code: afterLoadStop, missionId, runId: contextRunId, processed: 0 };
+    // Mission 079: a pause that lands during the read must stop before release reconciliation, the
+    // completion-event repair, persistence or any event. The read itself is already done; nothing new
+    // starts from here.
+    const afterLoadRefusal = await controlRefusal();
+    if (afterLoadRefusal) return refusalResult(afterLoadRefusal, { missionId, runId: contextRunId, processed: 0 });
     const mission = loaded.record;
     const retriedReleases = await retryPendingReleases(mission);
     if (retriedReleases) {
@@ -1458,6 +1476,10 @@ export function createMissionEngine({
         };
       }
     }
+    // Mission 079: release repair above may have done asynchronous work. Re-read the durable plane before
+    // the completion-event repair, which appends an event and writes the mission row.
+    const beforeRepairRefusal = await controlRefusal();
+    if (beforeRepairRefusal) return refusalResult(beforeRepairRefusal, { missionId, runId: contextRunId, processed: 0 });
     // A completion-event write can fail after the mission row is already durable. The mission is kept
     // blocked with a persisted marker, so the next sweep retries the event instead of leaving a
     // completed mission whose evidence can never be audited.
@@ -1511,6 +1533,10 @@ export function createMissionEngine({
       };
     }
 
+    // Mission 079: reconciliation is asynchronous and may have observed a pause. New tasks are admitted
+    // only after a fresh affirmative read; the pause itself never rewrites the settled task.
+    const beforeReconcileRefusal = await controlRefusal();
+    if (beforeReconcileRefusal) return refusalResult(beforeReconcileRefusal, { missionId, runId: contextRunId, processed: 0 });
     await reconcile(mission);
     const afterReconcileStop = stopReason(signal, deadlineMs);
     if (afterReconcileStop) {
@@ -1802,6 +1828,12 @@ export function createMissionEngine({
     }
     const afterLeaseStop = stopReason(signal, deadlineMs);
     if (afterLeaseStop) return { ok: false, code: afterLeaseStop, interrupted: true, runId: contextRunId, recovered: 0, leaseRecovery, results: [] };
+    // Mission 079: lease recovery is a durable write path. If the owner paused while it ran, no mission
+    // list, resume event or mission execution follows; the recovery itself is reported, not undone.
+    const afterRecoveryRefusal = await controlRefusal();
+    if (afterRecoveryRefusal) {
+      return refusalResult(afterRecoveryRefusal, { runId: contextRunId, recovered: 0, leaseRecovery, results: [] });
+    }
     const activeStatuses = ["running", "planned", "blocked", "failed"];
     const active = missionId
       ? [await store.get(missionId)].filter(Boolean).map(item => item.record || item).filter(mission => activeStatuses.includes(mission.status))

@@ -6,6 +6,10 @@ import { createExecutionControls, defaultControlRow } from "../ax-execution-cont
 import { buildMissionEnvironment } from "../mission-harness.mjs";
 import { createMissionRuntime } from "../ax-mission-runtime.mjs";
 import { createMissionService } from "../mission-runtime.mjs";
+import { createWorkforceRuntime } from "../ax-workforce-runtime.mjs";
+import { createWorkforceRepository } from "../d1-workforce-repository.mjs";
+import { createMissionRepository } from "../d1-mission-repository.mjs";
+import { createWorkforceV1Repository } from "../d1-workforce-v1-repository.mjs";
 
 /**
  * Mission 079 — engine-level enforcement of the execution-control boundary.
@@ -232,7 +236,7 @@ test("runTask refuses before mutations, assignment, lease, executor and verifier
   const controls = {
     async snapshot() {
       calls += 1;
-      return calls <= 2 ? { ok: true, state: "running", limits: {} } : { ok: true, state: "paused", limits: {} };
+      return calls <= 5 ? { ok: true, state: "running", limits: {} } : { ok: true, state: "paused", limits: {} };
     }
   };
   const env = await environment({ controls });
@@ -369,4 +373,183 @@ test("the runtime fallback engine and the mission service receive the same plane
   assert.equal((await plane.controls.pause({ by: "test-owner", reason: "identity" })).ok, true);
   assert.equal((await service.engine.advance({ limit: 1 })).code, "paused");
   env.close();
+});
+
+/* ───────────────── asynchronously landing pause, at each side-effect boundary ───────────────── */
+
+test("a pause during lease recovery blocks the next mission read, resume event and run", async () => {
+  const plane = await runningPlane();
+  let recovered = 0;
+  const env = await environment({
+    controls: plane.controls,
+    leases: {
+      recover: async () => {
+        const result = await plane.controls.pause({ by: "test-owner", reason: "during-recovery" });
+        assert.equal(result.ok, true, JSON.stringify(result));
+        recovered += 1;
+        return { ok: true, expired: 1, uncertain: 0 };
+      }
+    }
+  });
+  const submitted = await env.missions.intake(SPEC, { submittedBy: "test-owner", idempotencyKey: "m079-recovery" });
+  assert.equal(submitted.ok, true);
+  const spy = countingStore(env.missionStore);
+  const { createMissionEngine } = await import("../ax-mission-engine.mjs");
+  const engine = createMissionEngine({
+    store: spy.store,
+    workforce: env.workforce,
+    executors: env.executors,
+    leases: {
+      recover: async () => {
+        const result = await plane.controls.pause({ by: "test-owner", reason: "during-recovery" });
+        assert.equal(result.ok, true, JSON.stringify(result));
+        recovered += 1;
+        return { ok: true, expired: 1, uncertain: 0 };
+      }
+    },
+    controls: plane.controls,
+    log: quiet
+  });
+  const eventCount = await missionEvents(env.query);
+  const result = await engine.advance({ limit: 2 });
+  assert.equal(result.refused, true, JSON.stringify(result).slice(0, 300));
+  assert.equal(result.code, "paused");
+  assert.equal(recovered, 1, "recovery itself ran exactly once");
+  assert.equal(result.leaseRecovery?.ok, true, "the completed recovery is reported, not undone");
+  assert.equal(spy.counts.list + spy.counts.get, 0, "no mission list or mission read after the pause");
+  assert.equal(spy.counts.save, 0);
+  assert.equal(await missionEvents(env.query), eventCount, "no mission.resumed event");
+  env.close();
+});
+
+test("a pause during release reconciliation blocks completion repair and every new task", async () => {
+  const plane = await runningPlane();
+  const env = await environment({ controls: plane.controls });
+  const submitted = await env.missions.intake(SPEC, { submittedBy: "test-owner", idempotencyKey: "m079-release" });
+  assert.equal(submitted.ok, true);
+  const missionId = submitted.mission.id;
+  const stored = await env.missionStore.get(missionId);
+  const record = stored.record || stored;
+  record.tasks[0].assignmentReleasePending = { assignmentId: "asn_probe", code: "reconciliation_retry" };
+  record.tasks[0].assignmentId = "asn_probe";
+  const saved = await env.missionStore.save(record, record.version);
+  assert.equal(saved.ok !== false, true, JSON.stringify(saved));
+
+  // Pause exactly after the release repair has been persisted: the repair is legitimate settlement,
+  // and everything after it (completion repair, reconcile, run event, task admission) must not happen.
+  const spy = countingStore(env.missionStore);
+  let armed = false;
+  const pausingStore = {
+    ...spy.store,
+    async save(...args) {
+      const result = await spy.store.save(...args);
+      if (armed) {
+        armed = false;
+        const stopped = await plane.controls.pause({ by: "test-owner", reason: "during-release" });
+        assert.equal(stopped.ok, true, JSON.stringify(stopped));
+      }
+      return result;
+    }
+  };
+  const spyExecutors = countingExecutors(env.executors);
+  const { createMissionEngine } = await import("../ax-mission-engine.mjs");
+  const engine = createMissionEngine({
+    store: pausingStore,
+    workforce: env.workforce,
+    executors: spyExecutors.executors,
+    controls: plane.controls,
+    log: quiet
+  });
+  const eventCount = await missionEvents(env.query);
+  armed = true;
+  const result = await engine.execute(missionId, { maxTasks: 2 });
+  assert.equal(result.refused, true, JSON.stringify(result).slice(0, 300));
+  assert.equal(result.code, "paused");
+  assert.equal(spyExecutors.counts.computed, 0, "no executor started");
+  assert.equal(spyExecutors.counts.verified, 0, "no verifier started");
+  const after = (await env.missionStore.get(missionId)).record || (await env.missionStore.get(missionId));
+  const task = after.tasks.find(item => item.id === "t1");
+  assert.equal(task.assignmentReleasePending ?? null, null, "the settled release is durable");
+  assert.equal(task.status, "pending", "the task itself was not started or failed");
+  const types = (await env.query("SELECT type FROM habitat_ax_mission_events ORDER BY seq")).map(row => row.type);
+  assert.equal(types.includes("mission.run"), false, "no run event after the pause");
+  assert.equal(await missionEvents(env.query), eventCount + 1, "only the release settlement event");
+  env.close();
+});
+
+test("a pause during the mission list stops before mission.resumed and before any mission runs", async () => {
+  const plane = await runningPlane();
+  const env = await environment({ controls: plane.controls });
+  const submitted = await env.missions.intake(SPEC, { submittedBy: "test-owner", idempotencyKey: "m079-list" });
+  assert.equal(submitted.ok, true);
+  const spy = countingStore(env.missionStore);
+  let paused = false;
+  const pausingStore = {
+    ...spy.store,
+    async list(...args) {
+      const result = await spy.store.list(...args);
+      if (!paused) {
+        paused = true;
+        const stopped = await plane.controls.pause({ by: "test-owner", reason: "during-list" });
+        assert.equal(stopped.ok, true, JSON.stringify(stopped));
+      }
+      return result;
+    }
+  };
+  const spyExecutors = countingExecutors(env.executors);
+  const { createMissionEngine } = await import("../ax-mission-engine.mjs");
+  const engine = createMissionEngine({
+    store: pausingStore,
+    workforce: env.workforce,
+    executors: spyExecutors.executors,
+    controls: plane.controls,
+    log: quiet
+  });
+  const eventCount = await missionEvents(env.query);
+  const result = await engine.advance({ limit: 2 });
+  assert.equal(result.refused, undefined, "the loop reports a blocked mission admission, not an entry refusal");
+  assert.equal(result.ok, false);
+  assert.equal(result.blocked, true, JSON.stringify(result).slice(0, 300));
+  assert.equal(result.code, "paused");
+  assert.equal(spyExecutors.counts.computed, 0, "no mission ran");
+  const types = (await env.query("SELECT type FROM habitat_ax_mission_events ORDER BY seq")).map(row => row.type);
+  assert.equal(types.includes("mission.resumed"), false, "no resume event after the pause");
+  assert.equal(types.includes("mission.run"), false, "no mission ran");
+  assert.equal(await missionEvents(env.query), eventCount);
+  env.close();
+});
+
+test("the workforce runtime passes the same plane into the mission service engine", async () => {
+  const db = new DatabaseSync(":memory:");
+  const query = queryFrom(db);
+  await createWorkforceRepository({ query, now: () => new Date().toISOString() }).initialize();
+  await createMissionRepository({ query, now: () => new Date().toISOString() }).initialize();
+  await createWorkforceV1Repository({ query, now: () => new Date().toISOString() }).initialize();
+  let snapshots = 0;
+  const controls = {
+    async snapshot() {
+      snapshots += 1;
+      return { ok: true, state: "paused", limits: {} };
+    }
+  };
+  const runtime = createWorkforceRuntime({
+    controls,
+    env: {
+      HABITAT_WORKFORCE_ENABLED: "true",
+      CLOUDFLARE_ACCOUNT_ID: "test-account",
+      HABITAT_D1_DATABASE_ID: "test-database",
+      HABITAT_D1_API_TOKEN: "test-token"
+    },
+    query,
+    log: quiet
+  });
+  const initialized = await runtime.initialize();
+  assert.equal(initialized.state, "initialized", JSON.stringify(initialized));
+  const service = runtime.missionService();
+  assert.ok(service?.engine, "the shared mission service is mounted");
+  const result = await service.engine.advance();
+  assert.equal(result.code, "paused");
+  assert.equal(snapshots, 1, "the mission engine asked the injected plane exactly once");
+  runtime.shutdown?.();
+  db.close();
 });
