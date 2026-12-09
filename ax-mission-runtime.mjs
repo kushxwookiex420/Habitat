@@ -45,6 +45,9 @@ export function createMissionRuntime({
   executors = null,
   verifierAgentId = null,
   ownerVerifier = null,
+  // Owner-device verifier for engine-level revocation. The fallback engine below refuses a revocation
+  // without it; the shared mission service is already built with it by its runtime.
+  verifyOwnerDevice = null,
   // Durable leases (workforce v1), attached by the workforce runtime. Null keeps the previous behaviour.
   leases = null,
   // Mission 079: the one execution-control plane from the server root. It reaches every engine this
@@ -127,7 +130,12 @@ export function createMissionRuntime({
           state.lastError = "no workforce attached";
           return;
         }
-        engine = createMissionEngine({ store, workforce, executors: executors || undefined, verifierAgentId, ownerVerifier, leases, controls, now, log, maxTasksPerRun });
+        engine = createMissionEngine({
+          store, workforce, executors: executors || undefined, verifierAgentId, ownerVerifier, leases, controls,
+          verifyOwnerDevice,
+          ownerDeviceIds: [env.HABITAT_OWNER_DEVICE_ID, env.HABITAT_OWNER_DEVICE_IDS],
+          now, log, maxTasksPerRun
+        });
         state.initialized = true;
         state.status = "initialized";
         log.log?.("MISSIONS_INITIALIZED", JSON.stringify({ migration: MISSION_MIGRATION, counts: await engine.status() }));

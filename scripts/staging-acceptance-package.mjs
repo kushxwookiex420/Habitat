@@ -164,6 +164,14 @@ const STAGES = [
     timeout: 300_000
   },
   {
+    id: "auth-002-durable-revoke",
+    label: "Mission revocation needs a verified owner device at the durable boundary",
+    kind: "adversarial",
+    infrastructure: "simulated",
+    command: ["node", ["--test", "tests/durable-revoke-authority.test.mjs", "tests/authz-closure.test.mjs"]],
+    timeout: 300_000
+  },
+  {
     id: "production-refusal",
     label: "Staging guard refuses a production target",
     kind: "contract",

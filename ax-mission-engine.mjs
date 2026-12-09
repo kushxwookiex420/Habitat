@@ -260,6 +260,11 @@ export function createMissionEngine({
   executors = {},
   verifierAgentId = null,
   ownerVerifier = null,
+  // Revocation proof. The HTTP route verifies an owner device before it reaches this engine; the engine
+  // re-verifies the same proof at the durable boundary, so no other caller of this service object can
+  // revoke a grant with a `by` string alone. Missing configuration refuses; it never trusts the caller.
+  verifyOwnerDevice = null,
+  ownerDeviceIds = [],
   // Optional durable lease layer (workforce v1). When attached, no task executes without an exclusive,\n  // non-expired lease and a fresh entry in the at-most-once execution ledger. When absent the engine
   // behaves exactly as before: an in-memory assignment with no durable ownership claim.
   leases = null,
@@ -2331,10 +2336,40 @@ export function createMissionEngine({
    * Withdraw a grant before it is used. The approval record is kept (the audit trail matters), marked revoked,
    * and the execution gate refuses it with `approval_revoked`.
    */
-  async function revoke({ missionId, taskId = null, approvalId = null, by = "owner", reason = null } = {}) {
+  const ownerDevices = new Set(String(Array.isArray(ownerDeviceIds) ? ownerDeviceIds.join(",") : ownerDeviceIds || "")
+    .split(",")
+    .map((value) => clean(value, 120))
+    .filter(Boolean));
+
+  /**
+   * Verify an owner device at the durable boundary. `verifyOwnerDevice(deviceId, token)` must return
+   * strictly `true`; anything else is a refusal that changes no state. The verified id, never the
+   * caller's `by` value, becomes the recorded actor.
+   */
+  async function ownerRevocationProof(ownerDevice) {
+    if (!ownerDevice || typeof ownerDevice !== "object") return { ok: false, code: "owner_device_required" };
+    const deviceId = clean(ownerDevice.deviceId, 120);
+    const token = String(ownerDevice.token || "").trim();
+    if (!deviceId || !token) return { ok: false, code: "owner_device_required" };
+    if (ownerDevices.size === 0) return { ok: false, code: "owner_unconfigured" };
+    if (typeof verifyOwnerDevice !== "function") return { ok: false, code: "owner_verification_unavailable" };
+    let valid = false;
+    try {
+      valid = (await verifyOwnerDevice(deviceId, token)) === true;
+    } catch {
+      return { ok: false, code: "owner_verification_unavailable" };
+    }
+    if (!valid) return { ok: false, code: "owner_invalid" };
+    if (!ownerDevices.has(deviceId)) return { ok: false, code: "not_owner" };
+    return { ok: true, deviceId, actor: "owner:" + deviceId };
+  }
+
+  async function revoke({ missionId, taskId = null, approvalId = null, reason = null, ownerDevice = null } = {}) {
     const loaded = await store.get(missionId);
     if (!loaded) return { ok: false, code: "mission_not_found" };
     const mission = loaded.record;
+    const proof = await ownerRevocationProof(ownerDevice);
+    if (!proof.ok) return { ok: false, refused: true, code: proof.code };
     const selected = mission.approvals.filter((item) =>
       (approvalId && item.id === approvalId) || (taskId && item.taskId === taskId));
     if (selected.length === 0) return { ok: false, code: "approval_not_found" };
@@ -2342,7 +2377,8 @@ export function createMissionEngine({
       approval.status = "revoked";
       approval.decision = "revoked";
       approval.revokedAt = now();
-      approval.revokedBy = clean(by, 64) || "owner";
+      // The verified device is the only source of the actor. A body or argument cannot name it.
+      approval.revokedBy = proof.actor;
       approval.revokeReason = clean(reason, 200) || null;
     }
     const saved = await persist(mission);
@@ -2355,7 +2391,7 @@ export function createMissionEngine({
       } catch { /* mission state already refuses the grant */ }
     }
     await emit(mission.id, "mission.approval_revoked", {
-      taskId, approvalId, by: clean(by, 64) || "owner", reason: clean(reason, 200) || null
+      taskId, approvalId, by: proof.actor, reason: clean(reason, 200) || null
     });
     return { ok: true, revoked: selected.map((item) => item.id), mission };
   }

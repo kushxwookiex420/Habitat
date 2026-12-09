@@ -481,7 +481,10 @@ test("HTTP: expired, rejected, revoked, wrong-task and wrong-mission approvals a
     // Revoked after grant.
     const revoked = await deployMission();
     assert.equal((await decide(revoked, { decision: "approve", taskId: "d1" })).status, 200);
-    assert.equal((await env.missions.revoke({ missionId: revoked, taskId: "d1", reason: "withdrawn" })).ok, true);
+    assert.equal((await env.missions.revoke({
+      missionId: revoked, taskId: "d1", reason: "withdrawn",
+      ownerDevice: { deviceId: "owner-1", token: "owner-device-token-for-tests" }
+    })).ok, true);
     const revokedMission = await runAndRead(revoked);
     assert.equal(revokedMission.mission.tasks[0].error, "approval_revoked");
 
