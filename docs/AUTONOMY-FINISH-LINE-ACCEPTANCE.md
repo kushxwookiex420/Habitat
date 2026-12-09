@@ -148,6 +148,12 @@ Additional comparisons show PRs #196, #197, and #198 are stacked on separate mis
 
 These are **commit-graph counts, not proof that every unique commit represents a still-needed feature**. Equivalent changes may have been cherry-picked or rewritten. Each branch needs a file-level diff and test/dependency review before merge or closure. Do not mass-merge or mass-close the backlog. Classify each PR as: integrated, unique and required, superseded, duplicate, or obsolete; then reconcile its tests and branch base.
 
+### Migration 0032 read-only safety review
+
+The SQL in `migrations/0032_ax_artifacts.sql` was reviewed: it is additive (`CREATE TABLE` / `CREATE INDEX`) and contains no `DROP`, `DELETE`, or `UPDATE` statements. It creates the four durable artifact tables and three indexes required by the artifact store.
+
+The PR #248 workflow is manual-dispatch only, owner-only, pinned to `staging/integration`, requires the exact `apply-0032-staging` confirmation, checks that the staging D1 identity differs from production, requires a verified restore point, and runs post-migration table/index checks. The runner is constrained to the exact migration file. This is a **reviewed safety design**, not an applied migration. D1 remains unchanged until the owner explicitly approves and dispatches it.
+
 ### Updated readiness conclusion
 
 Habitat has a substantial tested control/recovery foundation, but it is **not ready for autonomous live execution**. The current live staging runtime still lacks provider adapters, a usable independent verifier, and durable artifact schema; the workforce has not executed a scheduler step; scheduler durable state still requires reconciliation; and no bounded live mission has passed acceptance. PR #250 adds important security protections but is not merged or deployed, and its Android build remains unverified.
