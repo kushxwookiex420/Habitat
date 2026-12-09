@@ -320,3 +320,35 @@ test("scheduler writes owner alerts through the durable notification service rec
   assert.equal(recorded[0].severity, "warning");
   assert.match(recorded[0].dedupeKey, /^scheduler:/);
 });
+
+test("failed durable owner notification degrades an otherwise successful tick", async () => {
+  const notifications = createNotificationService({
+    repository: {
+      async create() { throw new Error("notification_store_unavailable"); }
+    },
+    project: "habitat",
+    now: () => new Date(NOW).toISOString(),
+    log: { error() {} }
+  });
+  const { service, ticks } = scheduler({
+    approvalExpiry: async () => ({
+      ok:true,
+      expired:[],
+      expiringSoon:[{
+        id:"approval-soon",
+        kind:"purchase",
+        vendor:"staging-only-test",
+        amountCents:0,
+        currency:"USD",
+        expiresAt:new Date(NOW + 60_000).toISOString()
+      }],
+      failed:[]
+    }),
+    notifications,
+    log:{ error() {} }
+  });
+  const result = await service.tick({ trigger:"notification-write-failure" });
+  assert.equal(result.ok, true);
+  assert.equal(result.status, "degraded");
+  assert.equal((await ticks.status()).lastStatus, "degraded");
+});
