@@ -471,6 +471,7 @@ export function createSchedulerService({
       );
       const deadLetters = findings.filter(item => !item.safeAction);
       let notification = null;
+      let notificationFailed = false;
       if (ownerAttention.length && notifyOwner) {
         try {
           notification = await notifyOwner({
@@ -480,13 +481,20 @@ export function createSchedulerService({
             body: ownerAttention.slice(0, 5).map(item => item.title).join("; ") || "Review the recovery tab.",
             dedupeKey: "scheduler:" + new Date(startedAtMs).toISOString().slice(0, 13)
           });
+          if (notification?.ok === false) {
+            notificationFailed = true;
+            log.error?.("AX_SCHEDULER_NOTIFY_FAILED", clean(notification.code || "notification_record_failed", 160));
+          }
         } catch (error) {
+          notificationFailed = true;
           log.error?.("AX_SCHEDULER_NOTIFY_FAILED", clean(error?.message, 160));
         }
       } else if (ownerAttention.length && notifications) {
+        notificationFailed = true;
         log.error?.("AX_SCHEDULER_NOTIFY_UNAVAILABLE", "notification dependency has no notify or record method");
       }
-      const laneFailed = recoveryResult?.ok === false ||
+      const laneFailed = notificationFailed ||
+        recoveryResult?.ok === false ||
         missionResult?.ok === false ||
         autonomyResult?.ok === false ||
         approvalMonitor.report?.ok === false ||
