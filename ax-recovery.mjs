@@ -7,9 +7,10 @@ import { createHash } from "node:crypto";
  * from configuration alone. Findings become durable incidents, deduplicated by fingerprint.
  *
  * Recovery is deliberately narrow. Only reversible, non-destructive actions are in the allowlist:
- * re-reading a run, re-probing a subsystem, starting an already-configured scheduler, asking a phone
- * to check in, or notifying the owner. There is no path here to deploy, migrate, delete a row, change
- * a permission or reset a credential, and a caller cannot add one at request time.
+ * re-reading a run, re-probing a subsystem, asking a phone to check in, reloading incidents, or
+ * notifying the owner. Scheduler activation is not a safe recovery action. There is no path here to
+ * deploy, migrate, delete a row, change a permission or reset a credential, and a caller cannot add
+ * one at request time.
  */
 
 export const INCIDENT_SEVERITIES = Object.freeze(["info", "warning", "high", "critical"]);
