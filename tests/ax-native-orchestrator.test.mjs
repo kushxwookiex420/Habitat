@@ -129,13 +129,14 @@ async function invoke(app, key, req = {}) {
 
 const auth = { authorization: "Bearer " + COMMAND_TOKEN };
 
-function mount({ h, orchestrator = null, provider = null, env = CREDS }) {
+function mount({ h, orchestrator = null, provider = null, env = CREDS, controls = { snapshot: async () => ({ ok: true, state: "running" }) } }) {
   const app = makeApp();
   const commandApi = registerUniversalCommandRoutes(app, {
     env,
     fetchImpl: h.fetchImpl,
     repository: h.tasks,
-    orchestratorProvider: provider || (() => orchestrator)
+    orchestratorProvider: provider || (() => orchestrator),
+    controls
   });
   return { app, commandApi };
 }
@@ -369,6 +370,41 @@ test("redact removes credential shapes from a message", () => {
   const safe = redact(message);
   assert.equal(safe.includes(OPENAI_KEY), false);
   assert.match(safe, /\[redacted\]/);
+});
+
+test("the run route refuses every non-running or unreadable control snapshot before launching the agent", async () => {
+  for (const snapshot of [
+    { ok: true, state: "paused", code: "paused" },
+    { ok: true, state: "stopped", code: "stopped" },
+    { ok: true, state: "maintenance", code: "control_state_unknown" },
+    { ok: false, state: null, code: "control_unavailable" }
+  ]) {
+    const h = harness();
+    let launches = 0;
+    const orchestrator = {
+      enabled: true,
+      async initialize() {},
+      async runObjective() { launches += 1; return { ok: true, run: { id: "run_test" } }; }
+    };
+    const { app } = mount({ h, orchestrator, controls: { snapshot: async () => snapshot } });
+    const res = await invoke(app, "POST /ax/command/runs", { headers: auth, body: { objective: "test objective" } });
+    assert.equal(res.statusCode, 409, snapshot.state || snapshot.code);
+    assert.equal(res.body.code, snapshot.code || "control_state_unknown");
+    assert.equal(launches, 0, "refusal must happen before orchestrator launch");
+    assert.equal(h.modelRequests.length, 0, "refusal must happen before model planning");
+  }
+
+  const h = harness();
+  let launches = 0;
+  const orchestrator = {
+    enabled: true,
+    async initialize() {},
+    async runObjective() { launches += 1; return { ok: true, run: { id: "run_test" } }; }
+  };
+  const { app } = mount({ h, orchestrator, controls: { snapshot: async () => ({ ok: true, state: "running" }) } });
+  const res = await invoke(app, "POST /ax/command/runs", { headers: auth, body: { objective: "test objective" } });
+  assert.equal(res.statusCode, 201);
+  assert.equal(launches, 1);
 });
 
 // ---------------------------------------------------------------- availability
