@@ -1,5 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { runningControls } from "./helpers/running-controls.mjs";
 import { createMissionRuntime } from "../ax-mission-runtime.mjs";
 
 const quiet = { log() {}, warn() {}, error() {} };
@@ -41,7 +42,8 @@ function serviceHarness() {
 
 test("mission runtime exposes the attached operations coordinator without creating a second engine", async () => {
   const { service, calls } = serviceHarness();
-  const runtime = createMissionRuntime({ env, service, log: quiet });
+  const runtime = createMissionRuntime({
+    controls: runningControls(), env, service, log: quiet });
   const initialized = await runtime.initialize();
   assert.equal(initialized.initialized, true);
 
@@ -80,7 +82,8 @@ test("mission runtime exposes the attached operations coordinator without creati
 });
 
 test("mission runtime refuses operations while disabled", async () => {
-  const runtime = createMissionRuntime({ env: { ...env, HABITAT_MISSIONS_ENABLED: "false" }, service: serviceHarness().service, log: quiet });
+  const runtime = createMissionRuntime({
+    controls: runningControls(), env: { ...env, HABITAT_MISSIONS_ENABLED: "false" }, service: serviceHarness().service, log: quiet });
   const result = await runtime.operationsStatus();
   assert.equal(result.ok, false);
   assert.equal(result.code, "missions_disabled");

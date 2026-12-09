@@ -1,5 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { runningControls } from "./helpers/running-controls.mjs";
 import { DatabaseSync } from "node:sqlite";
 import { cp, mkdtemp, rm } from "node:fs/promises";
 import os from "node:os";
@@ -49,6 +50,7 @@ async function harness({ withLeases = true } = {}) {
   if (withLeases) await createWorkforceV1Repository({ query, now: () => new Date(NOW).toISOString() }).initialize();
 
   const runtime = createWorkforceRuntime({
+    controls: runningControls(),
     env: { HABITAT_WORKFORCE_ENABLED: "true", HABITAT_REPO_ROOT: root, ...CREDENTIALS },
     query,
     rootDir: root,

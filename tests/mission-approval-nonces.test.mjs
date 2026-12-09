@@ -8,6 +8,7 @@ import { createMissionRepository, NONCE_TABLE } from "../d1-mission-repository.m
 import { createMissionEngine } from "../ax-mission-engine.mjs";
 import { createOwnerAttestation } from "../ax-owner-attestation.mjs";
 import { buildMissionEnvironment } from "../mission-harness.mjs";
+import { runningControls } from "./helpers/running-controls.mjs";
 
 /**
  * Durable approval nonce registry (migration 0017). Uniqueness in the database, not an application check,
@@ -201,6 +202,7 @@ test("a failed mission write releases the nonce, and a failed release keeps it s
     const signed = { attestation: await signDecision(h.owner, h.env, missionId, signal) };
 
     const failing = createMissionEngine({
+    controls: runningControls(),
       store: { ...h.env.missionStore, save: async () => ({ ok: false, code: "mission_conflict" }) },
       workforce: h.env.workforce,
       executors: h.env.executors,
@@ -222,6 +224,7 @@ test("a failed mission write releases the nonce, and a failed release keeps it s
     const { missionId: secondId, signal: secondSignal } = await pendingMission(h.env, "rollback-2");
     const secondSigned = { attestation: await signDecision(h.owner, h.env, secondId, secondSignal) };
     const noRelease = createMissionEngine({
+    controls: runningControls(),
       store: {
         ...h.env.missionStore,
         save: async () => ({ ok: false, code: "mission_conflict" }),
@@ -249,6 +252,7 @@ test("two independent runtime instances cannot consume the same approval nonce",
     const secondStore = createMissionRepository({ query: sqliteQuery(secondDb) });
     assert.deepEqual(await secondStore.verifySchema(), { ok: true, missing: [], expected: 3 });
     const secondEngine = createMissionEngine({
+    controls: runningControls(),
       store: secondStore,
       workforce: first.env.workforce,
       executors: first.env.executors,

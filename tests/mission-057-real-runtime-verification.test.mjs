@@ -13,6 +13,7 @@ import { createWorkerExecutors, EXECUTOR_ADAPTERS } from "../worker-executors.mj
 import { createMissionExecutors } from "../mission-pipeline.mjs";
 import { createMissionEngine, selectVerifier } from "../ax-mission-engine.mjs";
 import { PRODUCTION_HOSTS, resolveOrigin } from "../scripts/staging-first-mission.mjs";
+import { runningControls } from "./helpers/running-controls.mjs";
 
 /**
  * Mission 057 — the real runtime composition, not a fixture.
@@ -53,6 +54,7 @@ async function realRuntime() {
   const file = path.join(dir, "runtime.sqlite");
   const { db, query } = await preparedDatabase(file);
   const runtime = createWorkforceRuntime({
+    controls: runningControls(),
     env: { HABITAT_WORKFORCE_ENABLED: "true", HABITAT_REPO_ROOT: ROOT, ...CREDENTIALS },
     query,
     rootDir: ROOT,
@@ -271,7 +273,8 @@ test("a workforce with no mounted verifier fails the task instead of completing 
   assert.equal(registeredAgent.ok, true, JSON.stringify(registeredAgent));
   assert.equal(workforce.agents().length, 1, JSON.stringify(workforce.agents()));
   const kit = createWorkerExecutors({ rootDir: ROOT, artifactsDir: path.join(ROOT, ".scratch", "mission-057-no-verifier") });
-  const engine = createMissionEngine({ store: missionStore, workforce, executors: createMissionExecutors({ kit }), now, log: quiet });
+  const engine = createMissionEngine({
+    controls: runningControls(), store: missionStore, workforce, executors: createMissionExecutors({ kit }), now, log: quiet });
   try {
     const intake = await engine.intake({
       objective: "Analyse the repository tests tree without a verifier",

@@ -1,5 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { runningControls } from "./helpers/running-controls.mjs";
 import { DatabaseSync } from "node:sqlite";
 import express from "express";
 import { createWorkforceRepository } from "../d1-workforce-repository.mjs";
@@ -67,6 +68,7 @@ async function harness({ gatewayEnabled = true, rateLimit = { windowMs: 60_000, 
     log: quiet
   });
   const missionRuntime = createMissionRuntime({
+    controls: runningControls(),
     env: { HABITAT_MISSIONS_ENABLED: "true", CLOUDFLARE_ACCOUNT_ID: "a", HABITAT_D1_DATABASE_ID: "d", HABITAT_D1_API_TOKEN: "t" },
     query,
     repository: missionStore,

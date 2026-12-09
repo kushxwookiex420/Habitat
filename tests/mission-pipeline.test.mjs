@@ -5,6 +5,7 @@ import path from "node:path";
 import { buildMissionEnvironment } from "../mission-harness.mjs";
 import { missionJobFor } from "../mission-pipeline.mjs";
 import { createMissionService } from "../mission-runtime.mjs";
+import { runningControls } from "./helpers/running-controls.mjs";
 
 const ROOT = process.cwd();
 const OBJECTIVE = "Assess the repository test tree and verify the priority policy suite passes";
@@ -30,6 +31,7 @@ test("runtime mission service verifies migration 0011 and never creates DDL", as
   const statements = [];
   await assert.rejects(
     createMissionService({
+    controls: runningControls(),
       workforce: { assign() {} },
       query: async (sql) => {
         statements.push(sql);

@@ -8,6 +8,7 @@ import { createDurableWorkforce } from "../ax-durable-workforce.mjs";
 import { createMissionEngine } from "../ax-mission-engine.mjs";
 import { createWorkOrderStore, WORK_ORDER_MIGRATION } from "../ax-work-order.mjs";
 import { createOperationsCoordinator, createWorkOrderSupervisor } from "../ax-operations.mjs";
+import { runningControls } from "./helpers/running-controls.mjs";
 
 const quiet = { log() {}, warn() {}, error() {} };
 const NOW = "2026-12-05T21:00:00.000Z";
@@ -73,7 +74,8 @@ async function harness() {
     capabilities: ["verification"], permissions: { allowed: ["verification"], denied: [] },
     availability: { maxConcurrent: 3 }
   });
-  const engine = createMissionEngine({ store: missionStore, workforce, verifierAgentId: "verifier.one", now, log: quiet, maxTasksPerRun: 3 });
+  const engine = createMissionEngine({
+    controls: runningControls(), store: missionStore, workforce, verifierAgentId: "verifier.one", now, log: quiet, maxTasksPerRun: 3 });
   const orders = createWorkOrderStore({ query, now, log: quiet });
   const ops = createOperationsCoordinator({ missions: engine, orders, now });
   const supervisor = createWorkOrderSupervisor({ orders, now, staleMs: 15 * 60 * 1000, maxRecoveries: 1 });

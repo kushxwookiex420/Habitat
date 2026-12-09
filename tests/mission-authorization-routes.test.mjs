@@ -9,6 +9,7 @@ import { createMissionEngine } from "../ax-mission-engine.mjs";
 import { createOwnerAttestation } from "../ax-owner-attestation.mjs";
 import { approvalSigningFields } from "../ax-mission-policy.mjs";
 import { buildMissionEnvironment } from "../mission-harness.mjs";
+import { runningControls } from "./helpers/running-controls.mjs";
 
 /**
  * Owner authorization interface, exercised over real HTTP with a real HMAC verifier. Executor spies count
@@ -361,6 +362,7 @@ test("auth routes: an unavailable shared replay store fails closed", async () =>
       consumeNonce: async () => { throw new Error("nonce registry unavailable"); }
     };
     const engine = createMissionEngine({
+    controls: runningControls(),
       store: failingStore,
       workforce: h.env.workforce,
       executors: h.env.executors,
