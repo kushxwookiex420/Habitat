@@ -45,7 +45,7 @@ function fakeAdapter() {
 
 const ownerVerifier = {
   verify(statement, attestation) {
-    if (attestation?.token === "owner-signed" && attestation?.statement === statement.statement) return { ok: true, keyId: "owner-1" };
+    if (/^owner-signed(?:-\\d+)?$/.test(attestation?.token || "") && attestation?.statement === statement.statement) return { ok: true, keyId: "owner-1" };
     return { ok: false, code: "owner_attestation_invalid" };
   }
 };
