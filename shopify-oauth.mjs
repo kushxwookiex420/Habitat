@@ -50,12 +50,13 @@ export function normalizeShopDomain(value) {
 
 export function buildShopifyAuthorizationUrl({ shop, clientId, state, redirectUri = resolveShopifyRedirectUri() }) {
   const domain = normalizeShopDomain(shop);
-  if (!redirectUri) throw new Error("A valid HTTPS Shopify callback URL is not configured.");
+  const validatedRedirectUri = resolveShopifyRedirectUri({ SHOPIFY_REDIRECT_URI: redirectUri });
+  if (!validatedRedirectUri) throw new Error("A valid HTTPS Shopify callback URL is not configured.");
   if (!domain) throw new Error("A valid *.myshopify.com shop domain is required.");
   const url = new URL(`https://${domain}/admin/oauth/authorize`);
   url.searchParams.set("client_id", String(clientId || "").trim());
   url.searchParams.set("scope", SHOPIFY_SCOPES.join(","));
-  url.searchParams.set("redirect_uri", redirectUri);
+  url.searchParams.set("redirect_uri", validatedRedirectUri);
   url.searchParams.set("state", String(state || ""));
   return url.toString();
 }
