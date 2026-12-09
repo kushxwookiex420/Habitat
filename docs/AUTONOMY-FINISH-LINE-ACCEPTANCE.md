@@ -204,4 +204,8 @@ The read-only review of the current security PR head identified two concrete int
 
 PR #252 is draft, unmerged, and not live-tested. Its exact-head workflow results were not yet available at this review. PR #250 is open/draft at head `376a406077a877c41cbb8dd0eae0a41e20d600f8`; AX PR checks succeeded, but its Habitat Build Test run was cancelled, so the full regression gate is not green. PR #251 remains open/draft at head `a0e71a0433493cce84a11276275de348ffddcd04` for the scheduler notification adapter fix.
 
+
+
+**Additional PR #252 review update — 2026-12-09 07:36 UTC:** the follow-up now also distinguishes the lower-privilege `HABITAT_AX_COMMAND_TOKEN` from the owner bridge credential. The command token is attributed as `ax_command`, not `owner:bridge`, and content approval/publish/inbox controls reject that identity. Regression tests were added for this privilege boundary. Exact PR #252 head: `a739e828d31926e6a2be59965cc5204e909f5070`. Exact-head CI has not yet reported results.
+
 **AUTH-001 remains incomplete.** PR #252 does not close: command-token versus owner privilege separation; owner-only authorization for legacy mission approve/revoke; bounded model/provider budgets and concurrency; or the full route-by-route P0/P1 audit matrix. No merge, deployment, D1 operation, environment change, provider call, phone action, publish, recurring schedule activation, or spend was performed.
