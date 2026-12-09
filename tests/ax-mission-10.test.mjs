@@ -7,6 +7,7 @@ import { createAgentRuntime } from "../ax-agents.mjs";
 import { createIncidentService, createRecoveryService } from "../ax-recovery.mjs";
 import { createMemoryIncidentRepository } from "../ax-incident-repository.mjs";
 import { createProviderCircuitBreaker } from "../ax-providers.mjs";
+import { runningControls } from "./helpers/running-controls.mjs";
 
 function makeApp() {
   const routes = new Map();
@@ -122,6 +123,7 @@ function build(overrides = {}) {
   };
   const app = makeApp();
   const mounted = registerUniversalCommandRoutes(app, {
+    controls: runningControls(),
     env: {
       HABITAT_AX_BRIDGE_TOKEN: AX_TOKEN,
       HABITAT_AX_COMMAND_TOKEN: COMMAND_TOKEN,
@@ -154,6 +156,7 @@ test("objective and agent routes fail closed without the Ax credential", async (
 
   const empty = makeApp();
   registerUniversalCommandRoutes(empty, {
+    controls: runningControls(),
     env: { HABITAT_AX_BRIDGE_TOKEN: AX_TOKEN },
     repository: commandRepository(),
     registry: registry()

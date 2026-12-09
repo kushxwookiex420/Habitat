@@ -75,7 +75,7 @@ function policyEnabled(db) {
 
 /* ─────────────────────────────────────────────────────────── the tick route ─────────────── */
 
-async function mountRoutes({ controls, scheduler }) {
+async function mountRoutes({ controls, scheduler, overrides = {} }) {
   const app = express();
   app.use(express.json());
   app.use(express.urlencoded({ extended: false }));
@@ -92,12 +92,21 @@ async function mountRoutes({ controls, scheduler }) {
     registry: null,
     controls,
     schedulerProvider: scheduler,
-    log: quiet
+    log: quiet,
+    ...overrides
   });
   const server = app.listen(0);
   await new Promise((resolve) => server.once("listening", resolve));
   const port = server.address().port;
   return {
+    post: async (path, body = {}) => {
+      const response = await fetch("http://127.0.0.1:" + port + path, {
+        method: "POST",
+        headers: { "content-type": "application/json", authorization: "Bearer " + TOKEN },
+        body: JSON.stringify(body)
+      });
+      return { status: response.status, body: await response.json() };
+    },
     tick: async (headers = { authorization: "Bearer " + TOKEN }) => {
       const response = await fetch("http://127.0.0.1:" + port + "/ax/command/scheduler/tick", {
         method: "POST",
@@ -339,4 +348,91 @@ test("the legacy fallback cannot execute while paused", async () => {
     assert.equal(result.degraded === true || result.bounded?.degraded === true, true, "the response says it degraded");
     assert.deepEqual(store.configured, []);
   } finally { plane.db.close(); }
+});
+
+/* ─────────────────────────── objectives dispatch / work and mission run ────────────────── */
+
+function downstream() {
+  const calls = { objectiveGet: 0, reserve: 0, orchestrator: 0, cycle: 0, missionGet: 0, missionRun: 0 };
+  const objective = { id: "obj_1", status: "executing", plan: {}, accountingOf: () => ({ remainingUsd: 1 }) };
+  const overrides = {
+    objectiveProvider: () => ({
+      async get() { calls.objectiveGet += 1; return objective; },
+      accountingOf: () => ({ remainingUsd: 1 }),
+      async reserveExecution() { calls.reserve += 1; return { ok: true, execution: {} }; },
+      async start() { return { ok: true }; }
+    }),
+    orchestratorProvider: () => ({
+      enabled: true,
+      budgetUsd: 0.05,
+      async runObjective() { calls.orchestrator += 1; return { ok: true, runId: "run_1" }; },
+      async getRun() { return null; }
+    }),
+    workProvider: () => ({ async run() { calls.cycle += 1; return { ok: true }; } }),
+    missionProvider: () => ({
+      async get(id) { calls.missionGet += 1; return { id, tasks: [] }; },
+      async run() { calls.missionRun += 1; return { ok: true, rounds: 1 }; }
+    })
+  };
+  return { calls, overrides };
+}
+
+const REFUSALS = [
+  ["missing", null, "control_unavailable"],
+  ["throwing", { async snapshot() { throw new Error("d1 down"); } }, "control_unavailable"],
+  ["malformed", { async snapshot() { return { ok: true, state: "permission", limits: {} }; } }, "control_state_unknown"],
+  ["paused", { async snapshot() { return { ok: true, state: "paused", limits: {} }; } }, "paused"],
+  ["stopped", { async snapshot() { return { ok: true, state: "stopped", limits: {} }; } }, "stopped"]
+];
+
+for (const [label, controls, code] of REFUSALS) {
+  test("objective dispatch refuses on a " + label + " control plane with no downstream call", async () => {
+    const { calls, overrides } = downstream();
+    const routes = await mountRoutes({ controls, scheduler: countingScheduler(), overrides });
+    try {
+      const result = await routes.post("/ax/command/objectives/obj_1/dispatch", { estimateUsd: 0.01 });
+      assert.equal(result.status, 409, JSON.stringify(result.body));
+      assert.equal(result.body.code, code);
+      assert.deepEqual(calls, { objectiveGet: 0, reserve: 0, orchestrator: 0, cycle: 0, missionGet: 0, missionRun: 0 });
+    } finally { await routes.close(); }
+  });
+
+  test("objective work refuses on a " + label + " control plane with no downstream call", async () => {
+    const { calls, overrides } = downstream();
+    const routes = await mountRoutes({ controls, scheduler: countingScheduler(), overrides });
+    try {
+      const result = await routes.post("/ax/command/objectives/obj_1/work", {});
+      assert.equal(result.status, 409, JSON.stringify(result.body));
+      assert.equal(result.body.code, code);
+      assert.equal(calls.cycle, 0);
+      assert.equal(calls.objectiveGet, 0);
+    } finally { await routes.close(); }
+  });
+
+  test("mission run refuses on a " + label + " control plane with no downstream call", async () => {
+    const { calls, overrides } = downstream();
+    const routes = await mountRoutes({ controls, scheduler: countingScheduler(), overrides });
+    try {
+      const result = await routes.post("/ax/missions/msn_1/run", { maxRounds: 1 });
+      assert.equal(result.status, 409, JSON.stringify(result.body));
+      assert.equal(result.body.code, code);
+      assert.equal(calls.missionGet, 0);
+      assert.equal(calls.missionRun, 0);
+    } finally { await routes.close(); }
+  });
+}
+
+test("an owner-resumed plane still runs the mission and the work cycle", async () => {
+  const plane = await runningPlane();
+  const { calls, overrides } = downstream();
+  const routes = await mountRoutes({ controls: plane.controls, scheduler: countingScheduler(), overrides });
+  try {
+    const mission = await routes.post("/ax/missions/msn_1/run", { maxRounds: 1 });
+    assert.equal(mission.status, 200, JSON.stringify(mission.body));
+    assert.equal(calls.missionRun, 1);
+
+    const work = await routes.post("/ax/command/objectives/obj_1/work", {});
+    assert.equal(work.status, 200, JSON.stringify(work.body));
+    assert.equal(calls.cycle, 1);
+  } finally { await routes.close(); plane.db.close(); }
 });

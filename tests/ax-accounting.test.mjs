@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import { createObjectiveService } from "../ax-objectives.mjs";
 import { createMemoryObjectiveRepository } from "../ax-objective-repository.mjs";
 import { registerUniversalCommandRoutes } from "../command-routes.mjs";
+import { runningControls } from "./helpers/running-controls.mjs";
 
 const AX_TOKEN = "ax-accounting-secret";
 const auth = { authorization: "Bearer " + AX_TOKEN };
@@ -137,6 +138,7 @@ test("two concurrent dispatches reserve once, share one run and charge once", as
   };
   const app = makeApp();
   registerUniversalCommandRoutes(app, {
+    controls: runningControls(),
     env: { HABITAT_AX_BRIDGE_TOKEN: AX_TOKEN },
     repository: {
       async initialize() { return { ok: true }; },
@@ -184,6 +186,7 @@ test("overspend after settlement is recorded and blocks the objective, never hid
   };
   const app = makeApp();
   registerUniversalCommandRoutes(app, {
+    controls: runningControls(),
     env: { HABITAT_AX_BRIDGE_TOKEN: AX_TOKEN },
     repository: { async initialize() { return { ok: true }; }, async create(t) { return t; }, async get() { return null; }, async update(_i, t) { return t; }, async list() { return []; } },
     registry: { get() { return null; }, approvalRequiredFor() { return { required: false, known: true }; }, summary() { return { ok: true, count: 0, tools: [] }; } },
@@ -209,6 +212,7 @@ test("a dispatch that never produced a durable run releases its reservation", as
   const objectives = createObjectiveService({ repository: createMemoryObjectiveRepository() });
   const app = makeApp();
   registerUniversalCommandRoutes(app, {
+    controls: runningControls(),
     env: { HABITAT_AX_BRIDGE_TOKEN: AX_TOKEN },
     repository: { async initialize() { return { ok: true }; }, async create(t) { return t; }, async get() { return null; }, async update(_i, t) { return t; }, async list() { return []; } },
     registry: { get() { return null; }, approvalRequiredFor() { return { required: false, known: true }; }, summary() { return { ok: true, count: 0, tools: [] }; } },
