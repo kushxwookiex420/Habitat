@@ -255,6 +255,8 @@ async function run() {
 
     const resumedTick = child("tick", [s.dbPath, s.artifactsDir, missionId]);
     const afterResume = await app.graph.tasks(missionId);
+    const collectAfterResumeRow = dbRows(s.dbPath, "SELECT record_json FROM habitat_command_tasks WHERE id = ?", [collectId])[0];
+    const collectAfterResumeRecord = collectAfterResumeRow ? JSON.parse(collectAfterResumeRow.record_json) : null;
     const secondRow = dbRows(s.dbPath, "SELECT id FROM habitat_command_tasks")[1];
     push("C", "a fresh scheduler process independently verifies the provider result and submits the dependant",
       resumedTick.ok === true && resumedTick.missions?.verified === 1 && resumedTick.missions?.submitted === 1 &&
