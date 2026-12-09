@@ -11,6 +11,8 @@
  * actions.
  */
 
+import { executionRefusal } from "./ax-execution-controls.mjs";
+
 export const SCHEDULER_LIMITS = Object.freeze({
   leaseMs: 90_000,
   tickIntervalMs: 60_000,
@@ -31,6 +33,7 @@ const IMPROVEMENT_SEVERITY = Object.freeze({ critical: "critical", high: "high",
 
 export function createSchedulerService({
   ticks,
+  controls = null,
   recovery = null,
   objectives = null,
   runs = null,
@@ -241,6 +244,10 @@ export function createSchedulerService({
   }
 
   async function tick({ trigger = "manual" } = {}) {
+    const refusal = await executionRefusal(controls);
+    if (refusal) {
+      return { ok: false, code: refusal.code, state: refusal.state, error: refusal.error, ran: false };
+    }
     const tickId = "tick_" + Math.random().toString(36).slice(2, 12);
     const startedAtMs = nowMs();
     const acquired = await ticks.acquire({

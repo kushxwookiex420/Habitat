@@ -26,6 +26,7 @@
  */
 
 import { randomUUID } from "node:crypto";
+import { executionRefusal } from "./ax-execution-controls.mjs";
 
 export const SCHEDULER_DEFAULTS = Object.freeze({
   enabled: false,
@@ -287,7 +288,7 @@ export function createBoundedScheduler({
 
   async function state() {
     const snapshot = await controls.snapshot();
-    if (!snapshot || snapshot.ok === false) {
+    if (!snapshot || typeof snapshot !== "object" || snapshot.ok !== true) {
       return { ok: false, code: snapshot?.code || "control_unavailable" };
     }
     const row = await schedulerStore.load();
@@ -393,9 +394,13 @@ export function createBoundedScheduler({
     }
     if (problems.length) return { ok: false, code: "invalid_configuration", problems };
 
+    if (policyPatch.enabled === true) {
+      const refusal = await executionRefusal(controls);
+      if (refusal) return { ok: false, code: refusal.code, state: refusal.state, error: refusal.error };
+    }
     if (Object.keys(policyPatch).length) {
-      // Enabling is only meaningful from a running control plane; a stopped system stays stopped
-      // even if the policy row says enabled.
+      // Enabling is only meaningful from an affirmatively running control plane; a stopped or
+      // unreadable system cannot have recurring scheduling activated through configuration.
       await schedulerStore.saveSettings({ ...policyPatch, nowIso: now() });
     }
     if (Object.keys(limitPatch).length) {

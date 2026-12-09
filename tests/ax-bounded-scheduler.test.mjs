@@ -70,24 +70,28 @@ test("the scheduler is disabled by default and runs nothing", async () => {
   assert.equal(status.state, "disabled");
 });
 
-test("a paused system refuses to start a tick even when the policy is enabled", async () => {
+test("a paused system cannot enable recurring scheduling or start a tick", async () => {
   const controls = fakeControls({ state: "paused" });
   const { scheduler } = build({ controls });
-  await scheduler.configure({ enabled: true });
+  const configured = await scheduler.configure({ enabled: true });
+  assert.equal(configured.ok, false);
+  assert.equal(configured.code, "paused");
   const result = await scheduler.tick();
-  assert.equal(result.code, "paused");
+  assert.equal(result.code, "disabled");
   assert.equal(result.ran, false);
-  assert.equal((await scheduler.status()).state, "paused");
+  assert.equal((await scheduler.status()).enabled, false);
 });
 
-test("a stopped system refuses to start and the refusal survives an enabled policy", async () => {
+test("a stopped system cannot enable recurring scheduling or start a tick", async () => {
   const controls = fakeControls({ state: "stopped" });
   const { scheduler } = build({ controls });
-  await scheduler.configure({ enabled: true });
+  const configured = await scheduler.configure({ enabled: true });
+  assert.equal(configured.ok, false);
+  assert.equal(configured.code, "stopped");
   const result = await scheduler.tick();
-  assert.equal(result.code, "stopped");
+  assert.equal(result.code, "disabled");
   assert.equal(result.ran, false);
-  assert.equal((await scheduler.status()).state, "stopped");
+  assert.equal((await scheduler.status()).enabled, false);
 });
 
 test("two concurrent ticks cannot overlap, and the loser gets an explicit code", async () => {
@@ -351,4 +355,18 @@ test("scheduler propagates its abort signal, deadline and run ID into mission ad
   const latest = await tickRuns.latest();
   assert.equal(latest.outcome, "interrupted");
   assert.equal(latest.runId, received.runId);
+});
+
+test("an unavailable or malformed control snapshot cannot enable recurring scheduling", async () => {
+  for (const controls of [
+    { async snapshot() { throw new Error("D1 unavailable"); } },
+    { async snapshot() { return { state: "running" }; } },
+    { async snapshot() { return { ok: false, code: "control_unavailable" }; } }
+  ]) {
+    const { scheduler } = build({ controls });
+    const result = await scheduler.configure({ enabled: true });
+    assert.equal(result.ok, false);
+    assert.equal(result.code, "control_unavailable");
+    assert.equal((await scheduler.status()).enabled, false);
+  }
 });

@@ -325,6 +325,7 @@ export function registerDeviceCommandBridge(app, {
     if (schedulerRef) return schedulerRef;
     schedulerRef = createSchedulerService({
       ticks: schedulerStore,
+      controls,
       recovery: resolveRecovery(),
       objectives,
       // Only a configured run store can prove a bound reservation is dead. When it is unavailable,

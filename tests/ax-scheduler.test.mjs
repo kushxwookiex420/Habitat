@@ -8,6 +8,7 @@ const NOW = Date.parse("2026-11-22T12:00:00.000Z");
 function scheduler(overrides = {}) {
   const ticks = createMemorySchedulerRepository();
   const service = createSchedulerService({
+    controls: { async snapshot() { return { ok: true, state: "running" }; } },
     ticks,
     now: () => new Date(NOW).toISOString(),
     nowMs: () => NOW,
@@ -60,7 +61,7 @@ test("missed ticks are surfaced, not hidden", async () => {
       tickCount: 5
     }
   });
-  const service = createSchedulerService({ ticks, now: () => new Date(NOW).toISOString(), nowMs: () => NOW, tickIntervalMs: 60_000 });
+  const service = createSchedulerService({ controls: { async snapshot() { return { ok: true, state: "running" }; } }, ticks, now: () => new Date(NOW).toISOString(), nowMs: () => NOW, tickIntervalMs: 60_000 });
   const status = await service.status();
   assert.equal(status.scheduler.missedTicks, 5);
   assert.equal(status.scheduler.status, "degraded");
@@ -72,6 +73,7 @@ test("a failed tick records failure and never advances last success", async () =
     state: { lastSuccessAt: "2026-11-22T11:59:00.000Z", lastStatus: "ok" }
   });
   const service = createSchedulerService({
+    controls: { async snapshot() { return { ok: true, state: "running" }; } },
     ticks,
     now: () => new Date(NOW).toISOString(),
     nowMs: () => NOW,
@@ -91,7 +93,7 @@ test("an expired lease can be taken over; a live one cannot", async () => {
   const ticks = createMemorySchedulerRepository({
     state: { lease: { tickId: "old", owner: "cron", startedAt: "2026-11-22T11:00:00.000Z", expiresAt: "2026-11-22T11:01:00.000Z" } }
   });
-  const service = createSchedulerService({ ticks, now: () => new Date(NOW).toISOString(), nowMs: () => NOW });
+  const service = createSchedulerService({ controls: { async snapshot() { return { ok: true, state: "running" }; } }, ticks, now: () => new Date(NOW).toISOString(), nowMs: () => NOW });
   const outcome = await service.tick();
   assert.equal(outcome.ok, true, "an expired lease does not block forever");
 });
@@ -140,6 +142,7 @@ test("a tick cannot report success when its durable completion CAS fails", async
     async complete() { return { ok: false, code: "lease_lost" }; }
   };
   const service = createSchedulerService({
+    controls: { async snapshot() { return { ok: true, state: "running" }; } },
     ticks,
     now: () => new Date(NOW).toISOString(),
     nowMs: () => NOW,
@@ -163,6 +166,7 @@ test("a failed tick reports when its failure record could not be persisted", asy
     async fail() { return { ok: false, code: "lease_lost" }; }
   };
   const service = createSchedulerService({
+    controls: { async snapshot() { return { ok: true, state: "running" }; } },
     ticks,
     now: () => new Date(NOW).toISOString(),
     nowMs: () => NOW,
@@ -249,6 +253,7 @@ test("a recent degraded tick is not reported healthy", async () => {
     }
   });
   const service = createSchedulerService({
+    controls: { async snapshot() { return { ok: true, state: "running" }; } },
     ticks,
     now: () => new Date(NOW).toISOString(),
     nowMs: () => NOW,

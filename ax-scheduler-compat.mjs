@@ -9,7 +9,8 @@
  * This adapter is the single translation point: it drives the bounded scheduler, passes the legacy
  * tick's own return value through unchanged, adds bounded metadata, and never reports `ok: true` for
  * a tick that did not execute. Readiness is enabled on demand through `configure`, which is
- * scheduling permission only - it does not touch executor permission, the worker or recovery.
+ * configuration is explicit and separately gated by the bounded scheduler's execution-control check;
+ * a manual tick never enables recurring scheduling.
  */
 
 export const SCHEDULER_COMPAT_VERSION = 1;
@@ -32,7 +33,7 @@ function isObject(value) {
  * @param {Function} options.legacy    () => legacy scheduler, used for status fields only
  * @param {boolean} [options.autoEnable] enable scheduling on demand; never execution
  */
-export function createSchedulerCompat({ bounded, legacy = null, autoEnable = true, intervalMs = 300_000, log = console } = {}) {
+export function createSchedulerCompat({ bounded, legacy = null, autoEnable = false, intervalMs = 300_000, log = console } = {}) {
   if (!bounded || typeof bounded.tick !== "function" || typeof bounded.status !== "function") {
     throw new Error("scheduler compat requires a bounded scheduler with tick and status.");
   }
@@ -53,12 +54,9 @@ export function createSchedulerCompat({ bounded, legacy = null, autoEnable = tru
    * there is still exactly one maintenance implementation.
    */
   async function tick({ trigger = "manual", acknowledgeOverrun = false } = {}) {
-    let outcome = await bounded.tick({ trigger, acknowledgeOverrun });
-    let configuredOnDemand = false;
-    if (outcome?.ok === false && outcome.code === "disabled" && await enableScheduling()) {
-      configuredOnDemand = true;
-      outcome = await bounded.tick({ trigger, acknowledgeOverrun });
-    }
+    const outcome = await bounded.tick({ trigger, acknowledgeOverrun });
+    // A manual or external tick is not consent to turn on recurring scheduling.
+    const configuredOnDemand = false;
 
     // The bounded scheduler owns the tick only where its durable ledger exists. Without migration
     // 0028 it refuses with `tick_ledger_unavailable`; falling back to the legacy scheduler keeps the
