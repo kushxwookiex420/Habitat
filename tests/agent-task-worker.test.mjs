@@ -94,6 +94,7 @@ function verifier({ verdict = true } = {}) {
       state.calls += 1;
       return {
         verified: state.verdict,
+        durable: true,
         verifierId: "verifier:independent",
         reason: state.verdict ? null : "recomputed evidence does not match"
       };
