@@ -1,4 +1,5 @@
 import { createHash, randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
+import { AUTH_LEVELS, markAuth } from "./ax-route-policy.mjs";
 import { createD1DeviceCommandRepository } from "./d1-device-command-repository.mjs";
 import { registerHomeBridgeConsole } from "./home-bridge-console.mjs";
 import { registerDeviceHabitat } from "./device-habitat.mjs";
@@ -777,12 +778,12 @@ export function registerDeviceCommandBridge(app, {
     cooldownMs: Number(env.AX_CIRCUIT_COOLDOWN_MS) || 60_000
   });
 
-  function requireAx(req, res, next) {
+  const requireAx = markAuth(function requireAx(req, res, next) {
     if (!axToken || !safeEqual(bearer(req), axToken)) {
       return res.status(401).json({ ok: false, error: "Ax bridge authentication required." });
     }
     next();
-  }
+  }, AUTH_LEVELS.AUTHENTICATED, "requireAx");
   function requireStore(_req, res, next) {
     if (!store || !ready) {
       return res.status(503).json({
@@ -792,7 +793,7 @@ export function registerDeviceCommandBridge(app, {
     }
     next();
   }
-  async function requireDevice(req, res, next) {
+  const requireDevice = markAuth(async function requireDevice(req, res, next) {
     const deviceId = String(req.query?.deviceId || req.body?.deviceId || "").trim();
     const token = bearer(req);
     try {
@@ -811,7 +812,7 @@ export function registerDeviceCommandBridge(app, {
       console.error("DEVICE_COMMAND_AUTH_FAILED", String(error?.message || error));
       return res.status(503).json({ ok: false, error: "Device authentication is temporarily unavailable." });
     }
-  }
+  }, AUTH_LEVELS.AUTHENTICATED, "requireDevice");
 
   let ready = false;
 

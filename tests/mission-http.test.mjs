@@ -17,6 +17,8 @@ import { runningControls } from "./helpers/running-controls.mjs";
  */
 
 const TOKEN = "mission_http_" + "t".repeat(28);
+const OWNER_DEVICE_ID = "owner-1";
+const OWNER_DEVICE_TOKEN = "owner-device-token-for-tests";
 const ROOT = process.cwd();
 
 function makeApp() {
@@ -42,7 +44,12 @@ async function startServer({ provider = null } = {}) {
     // The mission routes require the authoritative control plane (mission 078); refusal cases live in
     // tests/mission-078-scheduler-bypass.test.mjs.
     controls: runningControls(),
-    env: { HABITAT_AX_COMMAND_TOKEN: TOKEN },
+    // Mission approval needs the bridge credential plus the owner device. The command token is
+    // refused with 403 on purpose (asserted in tests/authz-closure.test.mjs).
+    env: { HABITAT_AX_BRIDGE_TOKEN: TOKEN, HABITAT_OWNER_DEVICE_IDS: OWNER_DEVICE_ID },
+    // AUTH-001: mission approval is an owner action. The server wires this to the D1 device store;
+    // the test uses the same seam with a deterministic verifier.
+    verifyDevice: async (token, deviceId) => token === OWNER_DEVICE_TOKEN && deviceId === OWNER_DEVICE_ID,
     missionProvider: () => provider
   });
 
@@ -115,6 +122,8 @@ async function call(base, method, path, { token = TOKEN, body = null } = {}) {
     method,
     headers: {
       ...(token ? { authorization: "Bearer " + token } : {}),
+      "x-owner-device-id": OWNER_DEVICE_ID,
+      "x-owner-device-token": OWNER_DEVICE_TOKEN,
       ...(body ? { "content-type": "application/json" } : {})
     },
     body: body ? JSON.stringify(body) : undefined

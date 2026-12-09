@@ -62,6 +62,17 @@ class AndroidDeviceBridge(
 
     fun isConfigured(): Boolean = !readToken().isNullOrBlank()
 
+    /** Returns the paired-device credential only to in-process API clients; never logs or persists it in plaintext. */
+    fun authHeaders(): Map<String, String> {
+        val token = readToken()?.trim().orEmpty()
+        if (token.isBlank()) return emptyMap()
+        return mapOf(
+            "Authorization" to "Bearer " + token,
+            "x-habitat-device-id" to deviceId,
+            "x-habitat-device-token" to token
+        )
+    }
+
     fun pair(code: String, onComplete: (Boolean, String) -> Unit) {
         val clean = code.trim()
         if (clean.length < 20 || clean.length > 128) {

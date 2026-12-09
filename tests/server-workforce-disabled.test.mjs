@@ -34,7 +34,7 @@ async function waitForHealth(port, timeoutMs = 30000) {
 
 test("the real server starts with the workforce disabled and existing routes still answer", async t => {
   const port = await freePort();
-  const env = { ...process.env, PORT: String(port), NEXUS_RUNTIME_ENABLED: "false" };
+  const env = { ...process.env, PORT: String(port), NEXUS_RUNTIME_ENABLED: "false", HABITAT_AX_BRIDGE_TOKEN: "server-test-owner-token" };
   delete env.HABITAT_WORKFORCE_ENABLED;
   delete env.CLOUDFLARE_ACCOUNT_ID;
   delete env.HABITAT_D1_DATABASE_ID;
@@ -63,10 +63,17 @@ test("the real server starts with the workforce disabled and existing routes sti
   assert.equal(status.components.missions.migration.appliedByRuntime, false);
   assert.match(status.report, /Missions: DISABLED/);
 
-  for (const route of ["/health", "/workers", "/capabilities", "/system/status", "/continuity/status"]) {
+  for (const route of ["/health", "/capabilities", "/system/status", "/continuity/status"]) {
     const response = await fetch("http://127.0.0.1:" + port + route);
     assert.equal(response.status, 200, route + " changed status");
   }
+
+  const anonymousWorkers = await fetch("http://127.0.0.1:" + port + "/workers");
+  assert.equal(anonymousWorkers.status, 401, "worker history must not be public");
+  const ownerWorkers = await fetch("http://127.0.0.1:" + port + "/workers", {
+    headers: { authorization: "Bearer server-test-owner-token" }
+  });
+  assert.equal(ownerWorkers.status, 200, "owner must retain worker inventory access");
 
   // The process never reached D1: with no credentials it reports memory-only storage.
   assert.match(output, /TASK_STORAGE: memory-only/);

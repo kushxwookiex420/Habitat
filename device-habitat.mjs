@@ -10,6 +10,8 @@
 // Every field that cannot be verified is reported as unavailable with a reason. There are no
 // invented numbers, no placeholder success states and no simulated sales.
 
+import { AUTH_LEVELS, markAuth } from "./ax-route-policy.mjs";
+
 import { createD1DeviceCommandRepository } from "./d1-device-command-repository.mjs";
 import { createHomeBridgeClient } from "./home-bridge-client.mjs";
 
@@ -59,7 +61,7 @@ export function registerDeviceHabitat(app, { env = process.env, fetchImpl = fetc
     return String(req.query?.deviceId || req.body?.deviceId || req.headers?.["x-device-id"] || "").trim();
   }
 
-  async function requireDevice(req, res, next) {
+  const requireDevice = markAuth(async function requireDevice(req, res, next) {
     if (!store) {
       return res.status(503).json({ ok: false, error: "Device dashboard is unavailable: this Habitat process has no device store configured." });
     }
@@ -77,7 +79,7 @@ export function registerDeviceHabitat(app, { env = process.env, fetchImpl = fetc
       console.error("DEVICE_HABITAT_AUTH_FAILED", String(error?.message || error));
       return res.status(503).json({ ok: false, error: "Device authentication is temporarily unavailable." });
     }
-  }
+  }, AUTH_LEVELS.AUTHENTICATED, "requireDevice");
 
   async function commits() {
     if (githubCache.data && Date.now() - githubCache.at < GITHUB_CACHE_MS) return githubCache.data;

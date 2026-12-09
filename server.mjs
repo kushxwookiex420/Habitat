@@ -7,6 +7,7 @@ import { createD1TaskRepository } from "./d1-task-repository.mjs";
 import { createD1DispatchLeaseRepository } from "./d1-dispatch-lease-repository.mjs";
 import { markInterruptedTask, prepareTaskRetry } from "./task-recovery.mjs";
 import { registerContentEngine } from "./content-engine.mjs";
+import { protectApiRoutes } from "./content-auth.mjs";
 import { registerProductDemoResearch } from "./product-demo-research.mjs";
 import { registerPromotionEngine } from "./promotion-engine.mjs";
 import { registerProductDemoRenderer } from "./product-demo-renderer.mjs";
@@ -48,6 +49,9 @@ import { databaseAllowed } from "./staging-guard.mjs";
 import { createExecutionControls } from "./ax-execution-controls.mjs";
 import { createQueryControlRepository } from "./ax-control-repository.mjs";
 import { createD1RowQuery } from "./nexus-runtime.mjs";
+import { AUTH_LEVELS, instrumentApp, markAuth, validateAuthConfiguration, verifyRouteTable } from "./ax-route-policy.mjs";
+import { createOwnerAuthority, createServiceAuthority } from "./ax-owner-authority.mjs";
+import { createModelGate, sendModelRefusal } from "./ax-model-guard.mjs";
 
 import express from "express";
 
@@ -61,6 +65,9 @@ if (!databaseCheck.ok) {
 }
 
 const app = express();
+// AUTH-001: record every registration as it happens, so the process can verify its own route table
+// against the authorization policy before it starts listening.
+instrumentApp(app);
 
 // The GitHub webhook route must verify X-Hub-Signature-256 against the exact bytes GitHub sent.
 // The parser receives that buffer before decoding, so keep it without reading the stream twice.
@@ -68,6 +75,33 @@ app.use(express.json({
   limit: "1mb",
   verify: (req, _res, buffer) => { req.rawBody = buffer.toString("utf8"); }
 }));
+
+// ---------------------------------------------------------------------------------------------
+// AUTH-001 credential authorities. One place decides who may call, so a new route cannot invent a
+// weaker check. The owner proof (paired device) is deliberately separate from every service token.
+// ---------------------------------------------------------------------------------------------
+const serviceAuthority = createServiceAuthority({ env: process.env });
+const requireService = serviceAuthority.requireService;
+const ownerAuthority = createOwnerAuthority({
+  env: process.env,
+  // Lazy: the bridge is constructed later in this module, but the closure runs per request.
+  verifyDevice: (deviceId, token) => deviceCommandBridge.verifyDevice({ deviceId, token })
+});
+const modelGate = createModelGate({ env: process.env });
+
+/** Request-scoped model budget slot. Released when the response finishes or closes. */
+function modelSlot(route) {
+  return function modelSlotMiddleware(req, res, next) {
+    const slot = modelGate.acquire({ actor: req.habitatActor || req.axRole || "service", route });
+    if (!slot.ok) return sendModelRefusal(res, slot);
+    res.once("finish", slot.release);
+    res.once("close", slot.release);
+    return next();
+  };
+}
+
+// Populated after the device bridge exists; the credential middleware reads it at request time.
+let chatCommandAuthorizer = null;
 
 // Mission 079: one authoritative execution-control plane for this process. The durable control row is
 // the only authority; the mission engine (through the workforce runtime) and the device command bridge
@@ -410,12 +444,60 @@ const deviceCommandBridge = registerDeviceCommandBridge(app, {
   missions: workforceRuntime.missions,
   missionTick: missionRuntime.advance
 });
-const chatCommandAuthorizer = createChatCommandAuthorizer({ env: process.env, deviceBridge: deviceCommandBridge });
+chatCommandAuthorizer = createChatCommandAuthorizer({ env: process.env, deviceBridge: deviceCommandBridge });
+
+// AUTH-001: /chat resolves its credential before any device command, poll, model call or task write.
+// The middleware never rejects on its own: one deterministic reply ("is Ax online?") stays public.
+const chatCredential = markAuth(async function chatCredential(req, res, next) {
+  const raw = String(req.body?.message || "").trim();
+  if (!raw || !chatCommandAuthorizer) {
+    req.chatAuth = { ok: false, code: raw ? "credential_service_unavailable" : "missing_message" };
+    return next();
+  }
+  // A signed request is bound to the parsed objective, exactly as before.
+  const subject = parseAxCommand(raw) || raw;
+  try {
+    // The /chat prefix guard runs earlier. When it has already proved the caller, reuse its decision so
+  // a signed nonce is consumed once, not twice.
+  req.chatAuth = req.habitatAuthorization || await chatCommandAuthorizer.authorize({ headers: req.headers, message: subject });
+  } catch (error) {
+    console.error("CHAT_AUTH_FAILED", String(error?.message || error).slice(0, 160));
+    req.chatAuth = { ok: false, code: "credential_service_unavailable" };
+  }
+  return next();
+}, AUTH_LEVELS.AUTHENTICATED, "chatCredential");
+
+// Private APIs are closed by default. Phone requests use the paired-device credential;
+// server-side content generation may use the scheduler-scoped credential, never publishing.
+const privateApi = { authorize: chatCommandAuthorizer.authorize };
+protectApiRoutes(app, "/chat", {
+  ...privateApi,
+  messageForRequest: req => String(req.body?.message || req.body?.text || "")
+});
+protectApiRoutes(app, "/tasks", privateApi);
+protectApiRoutes(app, "/orchestrate", privateApi);
+protectApiRoutes(app, "/system-check", privateApi);
+protectApiRoutes(app, "/worker", privateApi);
+protectApiRoutes(app, "/workers", privateApi);
+protectApiRoutes(app, "/storage/check", privateApi);
+protectApiRoutes(app, "/device/status", privateApi);
+protectApiRoutes(app, "/diagnostics/provider", privateApi);
+protectApiRoutes(app, "/shopify", privateApi);
+// OAuth start/status remain public for the provider app-review workspace. Start routes create
+// one-time state and require provider consent; status payloads are redacted. Profile and catalog
+// data are private and remain behind the owner/paired-device boundary.
+protectApiRoutes(app, "/auth/tiktok/profile", privateApi);
+protectApiRoutes(app, "/product-demo", { ...privateApi, allowScheduler: true });
+protectApiRoutes(app, "/product-image-video", { ...privateApi, allowScheduler: true });
+// Promotion planning spends provider credit, so it sits behind the same boundary (PR #254).
+protectApiRoutes(app, "/promotion", privateApi);
 
 registerPublicPages(app);
 // Operational control center. The page is public but carries no data; every value it shows comes
 // from an authenticated Ax route with a token the owner enters in the browser.
 registerControlCenter(app, { version: process.env.HABITAT_VERSION || "0.5.0" });
+// These families are authenticated by the `/product-demo`, `/product-image-video` and `/promotion`
+// mounts above. A device credential must pass those, so no second token check is added here.
 registerProductDemoResearch(app);
 registerPromotionEngine(app);
 registerProductDemoRenderer(app);
@@ -960,6 +1042,13 @@ app.get("/health", (req, res) => {
     // Public, non-sensitive pointers. Full probe-based diagnostics require the Ax credential at
     // GET /ax/command/diagnostics; this endpoint never claims a subsystem is healthy.
     version: process.env.HABITAT_VERSION || "0.5.0",
+    // AUTH-001: presence booleans only. No name is confirmed or denied here except by its boolean.
+    authorization: {
+      routePolicy: "enforced",
+      contentGuard: Boolean(String(process.env.HABITAT_CONTENT_API_TOKEN || "").trim()),
+      ownerApprovals: Boolean(String(process.env.HABITAT_OWNER_DEVICE_IDS || process.env.HABITAT_OWNER_DEVICE_ID || "").trim()),
+      serviceCredentials: Boolean(String(process.env.HABITAT_OPERATOR_TOKEN || process.env.HABITAT_AX_BRIDGE_TOKEN || "").trim())
+    },
     // Non-sensitive deployment identity. Render injects RENDER_GIT_COMMIT, so a verifier can
     // distinguish "the route is missing" from "this is an older build" without a credential.
     commit: process.env.RENDER_GIT_COMMIT || process.env.GIT_COMMIT || process.env.HABITAT_COMMIT || null,
@@ -973,9 +1062,8 @@ app.get("/health", (req, res) => {
   });
 });
 
-// /chat is unauthenticated: the installed Bridge sends no device credential on this route. Command
-// submission therefore gets a per-address budget. Execution being disabled does not make
-// unlimited durable writes harmless, so the bound applies even while NEXUS is off.
+// Authenticated command submissions also receive a per-address abuse budget. Execution
+// being disabled does not make unlimited durable writes harmless, so the bound applies while NEXUS is off.
 const AX_CHAT_COMMAND_LIMIT = 10;
 const AX_CHAT_COMMAND_WINDOW_MS = 10 * 60 * 1000;
 const axChatCommandHits = new Map();
@@ -996,7 +1084,7 @@ function allowAxChatCommand(address, now = Date.now()) {
   return true;
 }
 
-app.post("/chat", async (req, res) => {
+app.post("/chat", chatCredential, async (req, res) => {
   try {
     const message = String(
       req.body?.message || ""
@@ -1020,6 +1108,24 @@ app.post("/chat", async (req, res) => {
     const normalizedMessage = message.toLowerCase().replace(/[^a-z0-9? ]/g, " ").replace(/\s+/g, " ").trim();
     const isCoreStatusQuestion =
       /^(is ax (online|there)|are you (online|there)|ax (online|there)|are you up|status|habitat status|check status)[? ]*$/.test(normalizedMessage);
+
+    // AUTH-001: authorization comes before every effect. The only public reply is the deterministic
+    // "is Ax online" answer below; device commands, polling, model calls and task writes all need a
+    // proven credential, and a refusal happens before any of them start.
+    // Two deterministic replies stay public because they expose exactly what the public
+    // `/system/status` endpoint already exposes and start no work. Everything else needs a proof.
+    const publicStatusRead = isCoreStatusQuestion || isSystemStatusRequest(message);
+    const chatAuth = req.chatAuth || { ok: false, code: "missing_credential" };
+    if (!publicStatusRead && !chatAuth.ok) {
+      console.warn("CHAT_UNAUTHORIZED", JSON.stringify({ code: chatAuth.code }));
+      return res.status(401).json({
+        response: "AX AUTHORIZATION REQUIRED\nThis request needs the owner Ax credential or a paired-device credential. Nothing was queued, polled, executed or sent to a model.",
+        deterministic: true,
+        code: chatAuth.code,
+        authorized: false,
+        commandRouter: "unauthorized"
+      });
+    }
 
     // Explicit device.status requests must execute through the paired Android command
     // queue. Never ask the language model to pretend it ran a device command.
@@ -1081,7 +1187,14 @@ app.post("/chat", async (req, res) => {
     }
 
     if (/system\s*check/i.test(message)) {
-      const check = await runSystemCheck();
+      const checkSlot = modelGate.acquire({ actor: chatAuth.actor, route: "chat.system-check" });
+      if (!checkSlot.ok) return sendModelRefusal(res, checkSlot);
+      let check;
+      try {
+        check = await runSystemCheck();
+      } finally {
+        checkSlot.release();
+      }
       return res.json({
         response: check.report,
         // Report the model that answered the check, not the configured default.
@@ -1131,15 +1244,17 @@ app.post("/chat", async (req, res) => {
     // claimed, and the executor's real state is included in the answer.
     const axObjective = parseAxCommand(message);
     if (axObjective) {
-      // A command objective creates a durable task, so it needs a real credential. Status and
-      // ordinary conversation above stay public; this write does not.
-      const authorization = await chatCommandAuthorizer.authorize({ headers: req.headers, message: axObjective });
+      // The prefix guard has already authenticated this request before any model or task work, and
+      // `/chat` middleware resolved the same credential for the paths that the guard does not cover.
+      // Reuse that result: a second authorize call would consume the signed nonce twice.
+      // The command-specific rate limit below stays as a second, independent abuse control.
+      const authorization = req.habitatAuthorization || chatAuth;
       if (!authorization.ok) {
         console.warn("CHAT_COMMAND_UNAUTHORIZED", JSON.stringify({ code: authorization.code }));
         return res.status(401).json({
           response: "AX COMMAND AUTHORIZATION REQUIRED\n" +
             "Command submission needs the owner Ax credential or a paired-device credential. " +
-            "This request carried neither, so nothing was queued. Status and conversation still work.",
+            "This request carried neither, so nothing was queued.",
           deterministic: true,
           code: authorization.code,
           commandRouter: "unauthorized"
@@ -1492,11 +1607,18 @@ Be direct, natural, practical, detailed when the task warrants it, and honest ab
       });
     }
 
-    const response =
-      await brainChat({
+    // AUTH-001: a model call needs a slot from the bounded budget, in addition to the credential.
+    const chatSlot = modelGate.acquire({ actor: chatAuth.actor, route: "chat.model" });
+    if (!chatSlot.ok) return sendModelRefusal(res, chatSlot);
+    let response;
+    try {
+      response = await brainChat({
         model,
         messages
       });
+    } finally {
+      chatSlot.release();
+    }
 
     let output =
       response.choices?.[0]?.message?.content || "";
@@ -2236,7 +2358,7 @@ app.post("/tasks/:id/retry", async (req, res) => {
   }
 });
 
-app.post("/tasks/:id/delegate", async (req, res) => {
+app.post("/tasks/:id/delegate", modelSlot("tasks.delegate"), async (req, res) => {
   let task = taskStore.get(req.params.id);
   if (!task && taskRepository && taskStorageReady) {
     try {
@@ -2461,7 +2583,7 @@ app.post("/tasks/:id/delegate", async (req, res) => {
   }
 });
 
-app.post("/worker/claude", async (req, res) => {
+app.post("/worker/claude", modelSlot("worker.claude"), async (req, res) => {
   try {
     const task = String(req.body?.task || "").trim();
 
@@ -2534,7 +2656,7 @@ Mission:
 });
 
 
-app.post("/orchestrate/dropilot", async (req, res) => {
+app.post("/orchestrate/dropilot", modelSlot("orchestrate.dropilot"), async (req, res) => {
   try {
     const mission = String(req.body?.mission || "").trim();
     const storeContext = req.body?.storeContext || {};
@@ -2643,7 +2765,7 @@ app.post("/orchestrate/dropilot", async (req, res) => {
 });
 
 
-app.post("/orchestrate/vicecity", async (req, res) => {
+app.post("/orchestrate/vicecity", modelSlot("orchestrate.vicecity"), async (req, res) => {
   try {
     const mission = String(req.body?.mission || "").trim();
     const channelContext = req.body?.channelContext || {};
@@ -2702,7 +2824,10 @@ const secretVault = secretVaultConfigured ? createD1SecretVault({
 }) : null;
 registerTikTokOAuth(app, secretVault);
 registerShopifyOAuth(app, secretVault);
-const contentEngine = registerContentEngine(app, { nowIso, makeTaskId, taskStore, workerRegistry, brainChat, contentJobRepository, secretVault, getDispatchLeaseRepository: () => dispatchLeaseReady ? dispatchLeaseRepository : null });
+// Two layers on the content engine: the mount guard proves a caller (owner, paired device, scheduler
+// or content service token) and refuses owner-only actions to non-owner credentials; the publish
+// routes add a verified owner-device proof before any approval or upload.
+const contentEngine = registerContentEngine(app, { nowIso, makeTaskId, taskStore, workerRegistry, brainChat, contentJobRepository, secretVault, getDispatchLeaseRepository: () => dispatchLeaseReady ? dispatchLeaseRepository : null, authorizeRequest: chatCommandAuthorizer.authorize, requireOwnerPublish: ownerAuthority.requireOwner, modelSlot: (route) => modelSlot("content." + route) });
 
 /*
  * AX DIRECT VERIFICATION ENDPOINT
@@ -2711,7 +2836,7 @@ const contentEngine = registerContentEngine(app, { nowIso, makeTaskId, taskStore
  * and external diagnostics one canonical endpoint instead of relying on
  * simulated task/verifier output.
  */
-app.post("/system-check", async (req, res) => {
+app.post("/system-check", modelSlot("system.check"), async (req, res) => {
   try {
     const check = await runSystemCheck();
     return res.status(check.overall === "VERIFIED PASS" ? 200 : 503).json({
@@ -2731,6 +2856,35 @@ app.post("/system-check", async (req, res) => {
     });
   }
 });
+
+// ---------------------------------------------------------------------------------------------
+// AUTH-001 startup gate. Every registered route must be classified and must carry the proof its
+// policy requires. An unclassified route, or a sensitive route without its credential step, stops
+// the process here: a service that cannot describe its own authorization does not start.
+// ---------------------------------------------------------------------------------------------
+const routePolicy = verifyRouteTable(app.__axRouteRecords);
+const authConfiguration = validateAuthConfiguration(process.env);
+if (authConfiguration.missing.length) {
+  // Names only, never values. Optional entries are reported separately from required ones.
+  console.warn("AUTH_CONFIGURATION_INCOMPLETE", JSON.stringify({
+    requiredMissing: authConfiguration.requiredMissing,
+    optionalMissing: authConfiguration.optionalMissing
+  }));
+}
+if (!routePolicy.ok) {
+  console.error("AUTH_ROUTE_POLICY_VIOLATION", JSON.stringify(routePolicy.violations.slice(0, 25)));
+  process.exit(1);
+}
+console.log("AUTH_ROUTE_POLICY", JSON.stringify({
+  routes: routePolicy.routes.length,
+  sensitive: routePolicy.sensitive.length,
+  counts: routePolicy.counts,
+  violations: 0
+}));
+if (String(process.env.AX_ROUTE_POLICY_PROBE || "") === "1") {
+  console.log("AUTH_ROUTE_POLICY_PROBE", JSON.stringify({ ok: true, routes: routePolicy.routes, counts: routePolicy.counts }));
+  process.exit(0);
+}
 
 await initializeTaskStorage();
 if (secretVault) {
