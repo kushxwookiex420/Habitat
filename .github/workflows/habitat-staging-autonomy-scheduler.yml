@@ -1,0 +1,95 @@
+name: Habitat Staging Autonomy Scheduler
+
+# Staging-only scheduler trigger. No production, migration, deployment, or NEXUS worker calls.
+# Recurring ticks stay disabled until HABITAT_STAGING_AUTONOMY_TICK_ENABLED=true.
+on:
+  schedule:
+    - cron: "*/5 * * * *"
+  workflow_dispatch:
+    inputs:
+      confirm:
+        description: "Type STAGING_TICK to authorize one staging scheduler tick"
+        required: true
+        type: string
+        default: "status"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: habitat-staging-autonomy-scheduler
+  cancel-in-progress: false
+
+jobs:
+  scheduler:
+    name: One bounded staging scheduler tick
+    # Skip runner allocation while recurring execution is disabled; the in-job gate remains defense in depth.
+    if: ${{ github.event_name != 'schedule' || vars.HABITAT_STAGING_AUTONOMY_TICK_ENABLED == 'true' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 4
+    steps:
+      - name: Enforce staging-only target and explicit owner gate
+        id: gate
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          CONFIRM: ${{ inputs.confirm }}
+          ENABLED: ${{ vars.HABITAT_STAGING_AUTONOMY_TICK_ENABLED }}
+          AX_TOKEN: ${{ secrets.HABITAT_AX_COMMAND_TOKEN }}
+        run: |
+          set -euo pipefail
+          BASE="https://habitat-staging-e3ie.onrender.com"
+          [[ "$BASE" == "https://habitat-staging-e3ie.onrender.com" ]] || { echo "::error::Refusing non-staging target"; exit 1; }
+          if [[ "$EVENT_NAME" == "schedule" ]]; then
+            if [[ "$ENABLED" != "true" ]]; then
+              echo "execute=false" >> "$GITHUB_OUTPUT"
+              echo "Recurring staging scheduler remains disabled by owner gate." >> "$GITHUB_STEP_SUMMARY"
+              exit 0
+            fi
+          elif [[ "$EVENT_NAME" == "workflow_dispatch" ]]; then
+            if [[ "$CONFIRM" != "STAGING_TICK" || "$ENABLED" != "true" ]]; then
+              echo "execute=false" >> "$GITHUB_OUTPUT"
+              echo "No tick sent: require confirm=STAGING_TICK and HABITAT_STAGING_AUTONOMY_TICK_ENABLED=true." >> "$GITHUB_STEP_SUMMARY"
+              exit 0
+            fi
+          else
+            echo "::error::Unsupported event"; exit 1
+          fi
+          if [[ -z "${AX_TOKEN:-}" ]]; then echo "::error::HABITAT_AX_COMMAND_TOKEN is unavailable"; exit 1; fi
+          echo "execute=true" >> "$GITHUB_OUTPUT"
+          echo "Staging target and explicit owner gate passed." >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Read staging scheduler status
+        if: steps.gate.outputs.execute == 'true'
+        shell: bash
+        env:
+          AX_TOKEN: ${{ secrets.HABITAT_AX_COMMAND_TOKEN }}
+        run: |
+          set -euo pipefail
+          BASE="https://habitat-staging-e3ie.onrender.com"
+          code="$(curl --silent --show-error --max-time 45 -o /tmp/status.json -w '%{http_code}' "$BASE/ax/command/scheduler/status" -H "Authorization: Bearer $AX_TOKEN")"
+          echo "Status endpoint HTTP $code"
+          [[ "$code" == "200" ]] || { echo "::error::Status endpoint failed"; exit 1; }
+          jq '{ok, scheduler: (.scheduler // null), status: (.status // null)}' /tmp/status.json
+          jq -e '.ok == true' /tmp/status.json >/dev/null
+
+      - name: Send exactly one bounded staging scheduler tick
+        if: steps.gate.outputs.execute == 'true'
+        shell: bash
+        env:
+          AX_TOKEN: ${{ secrets.HABITAT_AX_COMMAND_TOKEN }}
+        run: |
+          set -euo pipefail
+          BASE="https://habitat-staging-e3ie.onrender.com"
+          code="$(curl --silent --show-error --max-time 120 -o /tmp/tick.json -w '%{http_code}' -X POST "$BASE/ax/command/scheduler/tick" -H "Authorization: Bearer $AX_TOKEN" -H "Content-Type: application/json" --data '{"trigger":"github-actions-staging-scheduler"}')"
+          echo "Tick endpoint HTTP $code"
+          jq '{ok, code, tickId, outcome, scheduler, findings, objectives}' /tmp/tick.json
+          [[ "$code" == "200" ]] || { echo "::error::Scheduler tick failed"; exit 1; }
+          jq -e '.ok == true' /tmp/tick.json >/dev/null
+          echo "Staging scheduler tick completed. Target: staging only." >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Summarize failed run without exposing credentials
+        if: failure()
+        shell: bash
+        run: |
+          echo "Staging scheduler tick failed. Inspect redacted logs and staging service health. No production action or automatic repair was attempted." >> "$GITHUB_STEP_SUMMARY"
