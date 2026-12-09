@@ -204,7 +204,11 @@ test("one authenticated tick claims, dispatches, proves progress and persists a 
   assert.equal(evidence.verifierId, "verifier:independent");
 
   const audit = await stack.repository.listAudit({ limit: 50 });
+  const acknowledged = audit.find((entry) => entry.path.endsWith("/claim-next") && entry.status === 200);
+  const started = audit.find((entry) => entry.path.endsWith("/start") && entry.status === 200);
   const completed = audit.find((entry) => entry.path.endsWith("/complete") && entry.status === 200);
+  assert.ok(acknowledged, "the acknowledgment went through the authenticated gateway route");
+  assert.ok(started, "execution started only through the separate authenticated start route");
   assert.ok(completed, "the completion went through the authenticated gateway route");
   assert.equal(audit.some((entry) => entry.outcome === "gateway_scope_required"), false);
   stack.db.close();

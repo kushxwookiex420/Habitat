@@ -11,7 +11,7 @@
  * - tools: allowlisted scopes, owner approval for consequential actions.
  * - watchdog: verifies the ledger lease, never the adapter’s claim.
  */
-import { claimNextTask, claimTask, completeTask, readTask, recordProgress, renewLease, sweepExpiredLeases } from "./ax-task-deliveries.mjs";
+import { claimNextTask, claimTask, completeTask, readTask, recordProgress, renewLease, startTask, sweepExpiredLeases } from "./ax-task-deliveries.mjs";
 
 export const RUN_STATES = ["queued", "admitted", "running", "waiting", "approval_required", "blocked", "recovering", "completed", "failed", "timed_out", "cancelled"];
 
@@ -186,6 +186,13 @@ export async function executeOnce({
   if (!claim.ok && claimTaskId) return { ok: false, status: "not_owner", code: claim.code || "task_not_claimable", taskId: claimTaskId };
   const threadId = claim.taskId;
   const { taskId } = claim;
+
+  // claim-next is a durable receipt acknowledgment, not an execution start. The runtime must
+  // prove the same lease owner still holds a live lease before it invokes any adapter.
+  if (!claimTaskId && !finishOwned && !resumeOwned) {
+    const started = await startTask({ query, taskId, owner: workerId, now: () => Date.parse(now()) });
+    if (!started.ok) return { ok: false, status: "not_owner", code: started.code || "task_not_startable", taskId };
+  }
 
   // Renew the lease while work is in flight. A failed renewal marks the execution lost, and every
   // later write is refused before it can touch the ledger or the checkpoint store.

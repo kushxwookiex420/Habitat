@@ -14,7 +14,8 @@ secret change or merge was performed while preparing it.
 | Issue | #149, open, "Milestone 020 — ChatGPT ↔ Habitat connection operational" |
 | PR | #262, open, draft, `mission/020-worker-transport-verified` → `staging/integration` |
 | Branch head | `2ac012c25585774b0863ba30c589330b3edc82c2` (4 commits above staging) |
-| Base | `staging/integration` at `167ccbca26cacf19637678770fd7b3e77d17422b` |
+| Base | `staging/integration` at `e5032aec5b6e06fc03a00c3cbb4701e7f9772a27` (PR #263, task acknowledgment split from start) |
+| Earlier base | `167ccbca26cacf19637678770fd7b3e77d17422b` (the base the PR opened against) |
 | Mergeability | `mergeable: true`, `mergeable_state: clean` |
 | AX PR checks | run [48367256379](https://github.com/kushxwookiex420/Habitat/actions/runs/48367256379) — success |
 | Habitat Build Test | run [48367256360](https://github.com/kushxwookiex420/Habitat/actions/runs/48367256360) — success |
@@ -72,30 +73,33 @@ This branch adds the missing transport, without giving it new authority:
 
 One bounded tick over the durable task-delivery contract:
 
-1. **Acknowledge** — `POST /ax/v1/tasks/claim-next` is the only thing that turns a receipt into a
-   running task. Until that call succeeds the worker reports `idle`; it never claims to have received
-   a delivery it did not claim.
-2. **Read and parse** — the claimed row is read back. Only the explicit directive
+1. **Acknowledge** — `POST /ax/v1/tasks/claim-next` records a durable acknowledgment and returns the
+   task id. The row is left in `acknowledged`. Until that call succeeds the worker reports `idle`; it
+   never claims to have received a delivery it did not claim.
+2. **Start** — `POST /ax/v1/tasks/:id/start` is a second authenticated transition by the same lease
+   owner. The worker reads the task back and requires `running` before it interprets the directive.
+   This is the contract PR #263 established: an acknowledgment is not permission to execute.
+3. **Read and parse** — the started row is read. Only the explicit directive
    `/habitat-task agent.run {json}` is executable. The JSON body carries `prompt`, an optional
    `scope` from the fixed capability ladder, an optional `provider` and an optional `artifactName`.
    Every other kind, malformed JSON, an empty prompt and an unknown scope are parked as `blocked`;
    task text never becomes a shell command.
-3. **Dispatch through the approved provider** — `createAgentProviderGateway` enforces the granted
+4. **Dispatch through the approved provider** — `createAgentProviderGateway` enforces the granted
    capability ladder, the configured flag, the kill switch, concurrency, resource limits and the
    execution gate. An unconfigured provider fails the task; it is never treated as a success.
-4. **Idempotency per delivery, not per attempt** — the key is `delivery:<taskId>`. A reclaimed lease
+5. **Idempotency per delivery, not per attempt** — the key is `delivery:<taskId>`. A reclaimed lease
    re-sends the same key, so a restarted worker adopts the recorded execution instead of starting a
    second one. Attempt numbers are deliberately excluded: they change on reclaim, and a key that
    changes with them would duplicate real external work after a crash.
-5. **Progress and renewal** — the worker writes progress notes through the authenticated route and
+6. **Progress and renewal** — the worker writes progress notes through the authenticated route and
    renews its lease while the provider runs. A renewal refused with `409` means the lease is gone;
    the worker stops without writing a terminal state.
-6. **Verification before completion** — a provider's `succeeded` is not a result. The worker fetches
+7. **Verification before completion** — a provider's `succeeded` is not a result. The worker fetches
    the result and calls the independent verifier. Only `verified === true` produces `completed`.
    Anything else is persisted as `failed` with `verification_refused` and the verifier's reason.
-7. **Read-back** — after completion the worker re-reads the task and reports `completed` only if the
+8. **Read-back** — after completion the worker re-reads the task and reports `completed` only if the
    durable state agrees. A mismatch is reported as `task_readback_mismatch`, not smoothed over.
-8. **Uncertain outcomes stay open** — an indeterminate dispatch, an unreachable provider, a
+9. **Uncertain outcomes stay open** — an indeterminate dispatch, an unreachable provider, a
    concurrency limit or a timeout leaves the ledger running. The lease sweep recovers it; nothing is
    marked complete to make a run look clean.
 
@@ -133,9 +137,9 @@ Local, on this branch:
   routes, the real nonce/scope/rate-limit middleware, a real sqlite copy of the 0025 task ledger and
   the 0031 provider-execution table. The external agent is a fixture; no host, account or key is used.
   Covered:
-  - authenticated claim → progress → dispatch → verification → durable completion, with the
-    authenticated client recorded as lease owner and the evidence carrying the execution id, provider
-    id and verifier id;
+     - authenticated acknowledgment → separate authenticated start → progress → dispatch →
+    verification → durable completion, with the authenticated client recorded as lease owner and the
+    evidence carrying the execution id, provider id and verifier id;
   - a failed provider execution persisted as `failed`, never `completed`;
   - a verifier refusal persisted as `failed`;
   - an ungranted scope refused before any external call;
@@ -237,9 +241,10 @@ Record for every step: UTC timestamp, task id, exact commit SHA, workflow run id
 4. **Deliver one task** — a directive comment `/habitat-task agent.run {"prompt":"...","scope":["research"]}`
    through the signed GitHub intake. Record the `taskId` and `state=queued`. The intake receipt is not
    execution; say so.
-5. **Let the schedule claim it** — do not dispatch the worker by hand. Wait for the scheduled run of
-   `habitat-agent-worker.yml`. Record the workflow run id, the worker's JSON line, `state=running`, the
-   lease owner and the attempt count. This is the acknowledgment. (The existing
+5. **Let the schedule claim and start it** — do not dispatch the worker by hand. Wait for the
+   scheduled run of `habitat-agent-worker.yml`. Record the workflow run id, the worker's JSON line and
+   the two transitions: `acknowledged` at claim time, then `running` only after the authenticated
+   start. Record the lease owner and the attempt count. (The existing
    `habitat-staging-nexus-worker.yml` is read-only and is not this step.)
 6. **Provider execution** — record the `executionId`, the provider id and the provider's own
    execution id. Confirm the progress note exists on the task.

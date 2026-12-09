@@ -56,6 +56,8 @@ jobs:
           node --check ax-agent-task-worker.mjs
           node --check scripts/habitat-worker.mjs
           node --check scripts/habitat-agent-worker.mjs
+          node --check ax-task-deliveries.mjs
+          node --check ax-gateway.mjs
 
       - name: Run the AX status, authorization and command tests
         run: |
@@ -73,8 +75,8 @@ jobs:
             tests/ax-autonomy-status.test.mjs \
             tests/ax-cockpit-payload.test.mjs
 
-      - name: Scheduled task worker transport tests
-        run: node --test tests/habitat-worker-transport.test.mjs
+      - name: Durable task acknowledgment and worker transport tests
+        run: node --test tests/habitat-worker-transport.test.mjs tests/ax-task-deliveries.test.mjs tests/ax-gateway.test.mjs
 
       # The provider-backed worker: real Express gateway routes, real sqlite task ledger, real
       # durable execution store. The external agent is a fixture; no host, account or key is used.

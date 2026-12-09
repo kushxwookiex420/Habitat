@@ -17,16 +17,21 @@ function response(status, body) {
 
 function harness({ directive = "ci.status " + SHA, runs = [{ name: "Build", head_sha: SHA, status: "completed", conclusion: "success" }], claimStatus = 200 } = {}) {
   const calls = [];
-  let state = "running";
+  let state = "queued";
   const fetchImpl = async (url, init = {}) => {
     calls.push({ url, init, body: init.body ? JSON.parse(init.body) : null });
     const parsed = new URL(url);
     if (parsed.origin === BASE) {
       if (parsed.pathname.endsWith("/tasks/claim-next")) {
-        return claimStatus === 200 ? response(200, { ok: true, taskId: "task-1", state: "running" }) : response(claimStatus, { error: "no_claimable_task" });
+        return claimStatus === 200 ? (state = "acknowledged", response(200, { ok: true, taskId: "task-1", state: "acknowledged" })) : response(claimStatus, { error: "no_claimable_task" });
       }
       if (parsed.pathname === "/ax/v1/tasks/task-1" && init.method === "GET") {
         return response(200, { ok: true, task: { delivery_id: "task-1", directive, state } });
+      }
+      if (parsed.pathname === "/ax/v1/tasks/task-1/start" && init.method === "POST") {
+        if (state !== "acknowledged") return response(409, { error: "task_not_startable" });
+        state = "running";
+        return response(200, { ok: true, state });
       }
       if (parsed.pathname.endsWith("/progress")) {
         state = calls.at(-1).body.blocked ? "blocked" : "running";
@@ -58,6 +63,12 @@ test("remote worker reads claimed task, records progress, completes with outcome
   assert.equal(h.state, "completed");
   const taskRead = h.calls.find(call => call.url.endsWith("/ax/v1/tasks/task-1") && call.init.method === "GET");
   assert.ok(taskRead);
+  const ackRead = h.calls.findIndex(call => call.url.endsWith("/ax/v1/tasks/task-1") && call.init.method === "GET");
+  const start = h.calls.findIndex(call => call.url.endsWith("/ax/v1/tasks/task-1/start"));
+  const runningRead = h.calls.findIndex((call, index) => index > start && call.url.endsWith("/ax/v1/tasks/task-1") && call.init.method === "GET");
+  const progressStart = h.calls.findIndex(call => call.url.endsWith("/progress"));
+  assert.ok(ackRead >= 0 && start > ackRead && runningRead > start && progressStart > runningRead,
+    "worker must read acknowledged, start, read running, then execute");
   const completion = h.calls.find(call => call.url.endsWith("/complete"));
   assert.equal(completion.body.outcome, "completed");
   assert.equal(Object.hasOwn(completion.body, "state"), false);

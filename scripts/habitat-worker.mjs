@@ -77,12 +77,22 @@ export async function runRemoteWorker({
   try {
     const response = await request("GET", taskPath);
     task = response.task;
-    if (!task || String(task.delivery_id || taskId) !== taskId) {
-      await progress("claimed task could not be independently read back", true);
-      return { ok: false, status: "blocked", taskId, code: "claimed_task_unreadable" };
+    if (!task || String(task.delivery_id || taskId) !== taskId || task.state !== "acknowledged") {
+      return { ok: false, status: task?.state || "unknown", taskId, code: "acknowledgment_readback_invalid" };
     }
   } catch (error) {
-    return { ok: false, status: "running", taskId, code: error.code || "task_read_failed" };
+    return { ok: false, status: "acknowledged", taskId, code: error.code || "task_read_failed" };
+  }
+
+  // Acknowledgment is durable receipt, not permission to execute. Start is a second authenticated
+  // transition and the worker verifies running before interpreting the persisted directive.
+  try {
+    await request("POST", taskPath + "/start", {});
+    const started = await readBack("running");
+    if (!started.ok) return { ok: false, status: "acknowledged", taskId, code: started.code };
+    task = started.task;
+  } catch (error) {
+    return { ok: false, status: "acknowledged", taskId, code: error.code || "task_start_failed" };
   }
 
   const { kind, args } = parseWorkerDirective(task.directive);

@@ -7,7 +7,7 @@
  */
 import { DatabaseSync } from "node:sqlite";
 import { readFileSync } from "node:fs";
-import { intakeGithubEvent, claimNextTask, claimTask, completeTask, readTask, recordProgress, renewLease, sweepExpiredLeases } from "../../ax-task-deliveries.mjs";
+import { intakeGithubEvent, claimNextTask, claimTask, completeTask, readTask, recordProgress, renewLease, startTask, sweepExpiredLeases } from "../../ax-task-deliveries.mjs";
 import { createSqliteCheckpoints } from "../../ax-checkpoint-store.mjs";
 
 const [phase, dbPath, workerId] = process.argv.slice(2);
@@ -30,9 +30,10 @@ if (phase === "a") {
     payload: { action: "created", repository: { full_name: "kushxwookiex420/Habitat" }, sender: { id: 332042516, login: "owner" }, issue: { number: 149 }, comment: { body: "/habitat-task runtime durable" } }
   });
   const claim = await claimNextTask({ query, owner: workerId, leaseMs: 1000 });
+  const started = await startTask({ query, taskId: claim.taskId, owner: workerId });
   await checkpoints.save({ threadId: claim.taskId, checkpointId: claim.taskId + ":start", owner: workerId, step: "load", state: { completed: [] } });
   await checkpoints.save({ threadId: claim.taskId, checkpointId: claim.taskId + ":obs:1", parentId: claim.taskId + ":start", owner: workerId, step: "observation", state: { completed: ["repo.read"], observation: { files: 3 } }, payload: { evidence: "repo.read done by worker-a" } });
-  out({ phase: "a", taskId: claim.taskId, claimed: claim.ok, lease: claim.leaseExpiresAt, steps: (await checkpoints.history(claim.taskId)).length });
+  out({ phase: "a", taskId: claim.taskId, claimed: claim.ok && started.ok, lease: claim.leaseExpiresAt, steps: (await checkpoints.history(claim.taskId)).length });
 } else if (phase === "r") {
   const taskId = (await query("SELECT delivery_id FROM habitat_ax_task_deliveries LIMIT 1"))[0].delivery_id;
   await new Promise((resolve) => setTimeout(resolve, 1500));

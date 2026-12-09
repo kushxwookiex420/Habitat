@@ -274,15 +274,26 @@ export async function runAgentTaskWorker({
 
   const read = await readBack(taskId);
   if (!read.ok || !read.task) {
-    await progress(taskId, "claimed task could not be read back", true);
-    return { ok: false, status: "blocked", taskId, code: "claimed_task_unreadable" };
+    return { ok: false, status: "acknowledged", taskId, code: "claimed_task_unreadable" };
   }
-  if (String(read.task.state) !== "running") {
-    // The claim was acknowledged but the ledger does not agree. Do not write anything.
-    return { ok: false, status: String(read.task.state || "unknown"), taskId, code: "claim_not_visible" };
+  // claim-next is a durable acknowledgment, not permission to execute. The ledger must say
+  // `acknowledged` before the separate start transition moves it to `running`.
+  if (String(read.task.state) !== "acknowledged") {
+    return { ok: false, status: String(read.task.state || "unknown"), taskId, code: "acknowledgment_readback_invalid" };
   }
 
-  const directive = parseAgentDirective(read.task.directive);
+  let started;
+  try {
+    await request("POST", taskPath(taskId) + "/start", {});
+    started = await readBack(taskId);
+  } catch (error) {
+    return { ok: false, status: "acknowledged", taskId, code: error.code || "task_start_failed" };
+  }
+  if (!started.ok || !started.task || String(started.task.state) !== "running") {
+    return { ok: false, status: "acknowledged", taskId, code: "task_start_not_visible" };
+  }
+
+  const directive = parseAgentDirective(started.task.directive);
   if (!directive.ok) {
     await progress(taskId, "unsupported task directive: " + directive.code, true);
     const verified = await readBack(taskId);

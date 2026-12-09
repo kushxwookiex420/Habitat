@@ -776,6 +776,7 @@ test("the OpenAPI contract documents every registered task route", async () => {
     "/ax/v1/github/events": ["post"],
     "/ax/v1/tasks": ["get"],
     "/ax/v1/tasks/claim-next": ["post"],
+    "/ax/v1/tasks/{id}/start": ["post"],
     "/ax/v1/tasks/{id}": ["get"],
     "/ax/v1/tasks/{id}/claim": ["post"],
     "/ax/v1/tasks/{id}/progress": ["post"],
@@ -787,6 +788,52 @@ test("the OpenAPI contract documents every registered task route", async () => {
     for (const method of methods) assert.ok(OPENAPI.paths[path][method], path + " " + method + " is documented");
   }
   assert.equal(OPENAPI.paths["/ax/v1/github/events"].post.parameters.length, 3);
+});
+
+test("claim-next acknowledges, then only its authenticated lease owner can start execution", async () => {
+  const { readFileSync } = await import("node:fs");
+  const h = await harness();
+  try {
+    h.db.exec(readFileSync(new URL("../migrations/0025_ax_task_deliveries.sql", import.meta.url), "utf8"));
+    await h.query(
+      "INSERT INTO habitat_ax_task_deliveries (delivery_id, source, github_delivery_id, actor_id, issue_number, kind, directive, state, created_at, updated_at) VALUES (?, 'github', ?, ?, ?, ?, ?, 'queued', ?, ?)",
+      ["tsk_gateway_start", "gateway-start-1", "332042516", 149, "directive", "test task", new Date(NOW).toISOString(), new Date(NOW).toISOString()]
+    );
+    const owner = await client(h, ["tasks:write"]);
+    const other = await client(h, ["tasks:write"]);
+    const post = (token, path) => fetch(h.base + path, {
+      method: "POST",
+      headers: { authorization: "Bearer " + token, "content-type": "application/json", ...nonce() },
+      body: "{}"
+    });
+    const claim = await post(owner.token, "/ax/v1/tasks/claim-next");
+    assert.equal(claim.status, 200);
+    const acknowledged = await claim.json();
+    assert.equal(acknowledged.taskId, "tsk_gateway_start");
+    assert.equal(acknowledged.state, "acknowledged");
+
+    const wrongOwner = await post(other.token, "/ax/v1/tasks/tsk_gateway_start/start");
+    assert.equal(wrongOwner.status, 409);
+
+    const start = await post(owner.token, "/ax/v1/tasks/tsk_gateway_start/start");
+    assert.equal(start.status, 200);
+    assert.equal((await start.json()).state, "running");
+
+    const replay = await post(owner.token, "/ax/v1/tasks/tsk_gateway_start/start");
+    assert.equal(replay.status, 409);
+
+    const read = await fetch(h.base + "/ax/v1/tasks/tsk_gateway_start", {
+      headers: { authorization: "Bearer " + owner.token }
+    });
+    assert.equal(read.status, 200);
+    const task = await read.json();
+    assert.equal(task.task.state, "running");
+    assert.equal(task.task.lease_owner, owner.clientId);
+    assert.equal(task.task.attempts, 1);
+  } finally {
+    h.server.close();
+    h.db.close();
+  }
 });
 
 test("the GitHub webhook documents signature auth instead of the global bearer", async () => {

@@ -5,7 +5,7 @@ import { readFileSync } from "node:fs";
 import { createHmac } from "node:crypto";
 import {
   authorizeGithubEvent, claimTask, completeTask, intakeGithubEvent, recordProgress,
-  sweepExpiredLeases, verifyGithubSignature, readTask, githubIntakeConfig, claimNextTask, listTasks, renewLease, TASK_MIGRATION, DIRECTIVE_MARKER
+  sweepExpiredLeases, verifyGithubSignature, readTask, githubIntakeConfig, claimNextTask, startTask, listTasks, renewLease, TASK_MIGRATION, DIRECTIVE_MARKER
 } from "../ax-task-deliveries.mjs";
 
 function db() {
@@ -213,17 +213,53 @@ test("a live lease can be renewed and the original owner keeps writing", async (
   assert.equal((await completeTask({ query, taskId, owner: "worker-b", state: "completed", now: () => new Date(at + 2000).toISOString() })).ok, false, "another owner cannot complete it");
 });
 
-test("claim-next takes the oldest queued task and never hands it to two workers", async () => {
+test("claim-next durably acknowledges the oldest task before either worker can start it", async () => {
   const { query } = db();
   const first = await queuedTask(query, "delivery-a");
   const second = await queuedTask(query, "delivery-b");
   const claimed = await claimNextTask({ query, owner: "worker-a" });
   assert.equal(claimed.ok, true);
   assert.equal(claimed.taskId, first, "oldest queued task wins");
+  assert.equal(claimed.state, "acknowledged");
+  assert.equal((await readTask({ query, taskId: first })).task.state, "acknowledged");
   const next = await claimNextTask({ query, owner: "worker-b" });
   assert.equal(next.taskId, second);
+  assert.equal(next.state, "acknowledged");
   const none = await claimNextTask({ query, owner: "worker-c" });
   assert.equal(none.code, "no_claimable_task");
+  const started = await startTask({ query, taskId: first, owner: "worker-a" });
+  assert.equal(started.ok, true);
+  assert.equal(started.state, "running");
+  assert.equal(started.attempts, 1);
+  assert.equal((await readTask({ query, taskId: first })).task.state, "running");
+});
+
+test("claim-next reclaims an expired acknowledgment and fences the previous owner", async () => {
+  const { query } = db();
+  const taskId = await queuedTask(query, "delivery-expired-ack");
+  const firstTime = Date.parse("2026-12-09T12:00:00.000Z");
+  const first = await claimNextTask({ query, owner: "client-old", leaseMs: 1000, now: () => firstTime });
+  assert.equal(first.state, "acknowledged");
+  const beforeExpiry = await claimNextTask({ query, owner: "client-new", now: () => firstTime + 500 });
+  assert.equal(beforeExpiry.code, "no_claimable_task");
+  const reclaimed = await claimNextTask({ query, owner: "client-new", now: () => firstTime + 1001 });
+  assert.equal(reclaimed.ok, true);
+  assert.equal(reclaimed.taskId, taskId);
+  assert.equal(reclaimed.state, "acknowledged");
+  assert.equal((await startTask({ query, taskId, owner: "client-old", now: () => firstTime + 1002 })).code, "task_not_startable");
+  assert.equal((await startTask({ query, taskId, owner: "client-new", now: () => firstTime + 1002 })).ok, true);
+});
+
+test("start requires the authenticated lease owner, a live lease, and succeeds only once", async () => {
+  const { query } = db();
+  const taskId = await queuedTask(query, "delivery-start-owner");
+  const claimed = await claimNextTask({ query, owner: "client-a", now: () => Date.parse("2026-12-09T12:00:00.000Z") });
+  assert.equal(claimed.taskId, taskId);
+  assert.equal((await startTask({ query, taskId, owner: "client-b", now: () => Date.parse("2026-12-09T12:00:01.000Z") })).code, "task_not_startable");
+  assert.equal((await startTask({ query, taskId, owner: "client-a", now: () => Date.parse("2026-12-09T12:03:00.000Z") })).code, "task_not_startable");
+  const started = await startTask({ query, taskId, owner: "client-a", now: () => Date.parse("2026-12-09T12:00:02.000Z") });
+  assert.equal(started.ok, true);
+  assert.equal((await startTask({ query, taskId, owner: "client-a", now: () => Date.parse("2026-12-09T12:00:03.000Z") })).code, "task_not_startable");
 });
 
 test("a blocked task is not silently handed out by claim-next", async () => {
