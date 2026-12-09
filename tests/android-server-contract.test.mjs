@@ -53,3 +53,12 @@ test("the worker fields the phone renders are the fields the catalog emits", () 
   // The origin is no longer a constant, so check the path the phone resolves, not the old name.
   assert.equal(brain.includes('"/workers/') || brain.includes("WORKERS_PATH"), true, "phone reads the workers path");
 });
+
+test("every legacy task operation attaches the paired-device credential", () => {
+  const start = brain.indexOf("fun delegateTask(");
+  assert.notEqual(start, -1, "delegateTask must exist");
+  const nextMethod = brain.indexOf("\n    fun ", start + 1);
+  const delegate = brain.slice(start, nextMethod === -1 ? brain.length : nextMethod);
+  assert.match(delegate, /applyDeviceAuth\\(connection\\)/, "delegateTask must authenticate before writing to /tasks/:id/delegate");
+  assert.ok(delegate.indexOf("applyDeviceAuth(connection)") < delegate.indexOf("connection.outputStream"), "auth headers must be set before the request body is sent");
+});
