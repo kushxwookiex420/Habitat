@@ -117,8 +117,25 @@ export function createAxBrowserRepositoryFromQuery({ query }) {
       const rows = await query("SELECT " + ACTION_COLUMNS + " FROM habitat_ax_browser_actions" + where + " ORDER BY created_at DESC LIMIT ?", [...params, Math.min(200, Number(limit) || 50)]);
       return (rows || []).map(actionRow);
     },
+    /**
+     * Atomically claim a pending approval before performing its consequential browser action. Only one
+     * concurrent caller can move the row from pending_approval to executing.
+     */
+    async claimAction(id, { claimedAt }) {
+      const rows = await query(
+        "UPDATE habitat_ax_browser_actions SET decision = 'executing', decided_at = ?, error = NULL WHERE id = ? AND decision = 'pending_approval' RETURNING id",
+        [claimedAt, id]
+      );
+      if (Array.isArray(rows) && rows.some(row => row?.id === id || Number(row?.changes) > 0)) return { ok: true };
+      const current = await this.getAction(id);
+      return { ok: false, code: current ? "browser_approval_not_pending" : "browser_approval_unknown" };
+    },
     async decideAction(id, { decision, decidedAt, error = null }) {
-      await query("UPDATE habitat_ax_browser_actions SET decision = ?, decided_at = ?, error = ? WHERE id = ?", [decision, decidedAt, error, id]);
+      const rows = await query(
+        "UPDATE habitat_ax_browser_actions SET decision = ?, decided_at = ?, error = ? WHERE id = ? AND decision = 'executing' RETURNING id",
+        [decision, decidedAt, error, id]
+      );
+      return { ok: Array.isArray(rows) && rows.some(row => row?.id === id || Number(row?.changes) > 0) };
     },
     async saveCapture(row) {
       if (row.dataBase64 && row.dataBase64.length > BROWSER_CAPTURE_MAX_BYTES * 2) throw new Error("browser_capture_too_large");
