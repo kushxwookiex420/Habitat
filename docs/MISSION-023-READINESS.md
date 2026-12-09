@@ -117,7 +117,7 @@ Reading: 20/20 implemented, 20/20 unit, 20/20 integration, 0/20 D1, 19/20 restar
 
 ## Staging deployment prerequisites
 
-1. `HABITAT_ENVIRONMENT=staging` set before deploy, or the service refuses to start.
+1. Set `HABITAT_ENVIRONMENT=staging` on staging and `HABITAT_ENVIRONMENT=production` on production before deploy; a database-backed service with no declared environment refuses to start.
 2. `HABITAT_D1_DATABASE_ID` is the staging database, not production.
 3. `HABITAT_PROVIDER_EXECUTION_ENABLED` is unset or `false`.
 4. The deployed commit equals the merged `staging/integration` head.
