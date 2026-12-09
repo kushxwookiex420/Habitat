@@ -149,6 +149,8 @@ export async function inspectWorkforceV1Schema({ query } = {}) {
 
 export function createWorkforceRuntime({
   env = process.env,
+  // Shared authoritative owner controls from the server composition root.
+  controls = null,
   query = null,
   repository = null,
   // Durable lease store (0018). Separate from the agent store so a deployment can run the workforce with
@@ -297,6 +299,7 @@ export function createWorkforceRuntime({
           if (!missionProvider) {
             missionProvider = await createMissionService({
               workforce: durable,
+              controls,
               leases: workforceV1,
               query: resolveQuery(),
               env,
