@@ -118,7 +118,7 @@ Exact PR head: `9c9a6471d3bf733742761b8d705fbcca06366fe6`.
 
 **TESTED on that exact head:** 2,530 total Node tests; 2,510 passed, 0 failed, 20 skipped. Application/pipeline checks, migration checks, OpenAPI checks, and AX status/authorization/command checks succeeded. **Android APK compilation is NOT TESTED**; the existing APK workflow is manual-dispatch/push-triggered and was not run for this PR.
 
-Before any production deployment of the new guards, the scheduled production content/product workflows must send the scheduler-scoped credential. The production Render environment has the `HABITAT_AUTONOMOUS_SCHEDULER_TOKEN` key; the staging environment does not. The `HABITAT_CONTENT_API_TOKEN` key is absent from both services. GitHub secret availability was not verified. No values were read or exposed.
+Before any production deployment of the new guards, the scheduled production content/product workflows must send the scheduler-scoped credential. The production Render environment has the `HABITAT_AUTONOMOUS_SCHEDULER_TOKEN` key; the staging environment does not. The `HABITAT_CONTENT_API_TOKEN` key is absent from both services. The staging environment also lacks `HABITAT_TOKEN_ENCRYPTION_KEY`, matching the startup log that the TikTok token vault is unavailable; production has that key. Staging D1 binding keys are present and runtime logs report D1 ready, but TikTok OAuth cannot be marked connected until an independent staging encryption key is configured. GitHub secret availability was not verified. No values were read or exposed.
 
 ### Migration and review queue
 
