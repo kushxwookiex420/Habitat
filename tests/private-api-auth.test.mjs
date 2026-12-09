@@ -101,7 +101,7 @@ test("server mounts authentication before every private route family", () => {
   for (const prefix of [
     "/chat", "/tasks", "/orchestrate", "/system-check", "/worker", "/workers",
     "/storage/check", "/device/status", "/diagnostics/provider", "/shopify",
-    "/auth/tiktok/profile", "/product-demo", "/product-image-video"
+    "/auth/tiktok/profile", "/product-demo", "/product-image-video", "/promotion"
   ]) {
     assert.ok(server.includes('protectApiRoutes(app, "' + prefix + '"'), prefix + " must be protected in server startup");
   }
