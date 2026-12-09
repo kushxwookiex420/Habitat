@@ -69,6 +69,16 @@ export function createSchedulerService({
 } = {}) {
   if (!ticks) throw new Error("The scheduler needs a durable tick repository.");
 
+  // The durable notification service exposes record(); older scheduler adapters expose notify().
+  // Accept either contract so the live D1 service and isolated test adapters share one path.
+  const notifyOwner = typeof notifications === "function"
+    ? notifications
+    : typeof notifications?.notify === "function"
+      ? notifications.notify.bind(notifications)
+      : typeof notifications?.record === "function"
+        ? notifications.record.bind(notifications)
+        : null;
+
   function unavailable() {
     return { ok: false, code: "scheduler_not_configured", error: "The scheduler is not mounted on this service." };
   }
@@ -461,9 +471,9 @@ export function createSchedulerService({
       );
       const deadLetters = findings.filter(item => !item.safeAction);
       let notification = null;
-      if (notifications && ownerAttention.length) {
+      if (ownerAttention.length && notifyOwner) {
         try {
-          notification = await notifications.notify({
+          notification = await notifyOwner({
             type: "scheduler.tick",
             severity: high.length ? "high" : "warning",
             title: "Scheduler detected " + ownerAttention.length + " owner-attention finding(s)",
@@ -473,6 +483,8 @@ export function createSchedulerService({
         } catch (error) {
           log.error?.("AX_SCHEDULER_NOTIFY_FAILED", clean(error?.message, 160));
         }
+      } else if (ownerAttention.length && notifications) {
+        log.error?.("AX_SCHEDULER_NOTIFY_UNAVAILABLE", "notification dependency has no notify or record method");
       }
       const laneFailed = recoveryResult?.ok === false ||
         missionResult?.ok === false ||
