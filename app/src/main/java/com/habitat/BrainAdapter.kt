@@ -619,6 +619,7 @@ class BrainAdapter(private val context: Context, private val deviceBridge: Andro
                 connection =
                     URL(habitatUrl("$TASKS_PATH/$taskId/delegate"))
                         .openConnection() as HttpURLConnection
+                applyDeviceAuth(connection)
 
                 connection.requestMethod = "POST"
                 connection.connectTimeout = 10000
