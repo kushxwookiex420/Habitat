@@ -309,6 +309,24 @@ test("closure is idempotent across a restart", async () => {
   stack.db.close();
 });
 
+test("reconciliation refuses a potentially truncated execution ledger", async () => {
+  const stack = await app();
+  const realList = stack.executionStore.listForTask.bind(stack.executionStore);
+  stack.executionStore.listForTask = async () => Array.from({ length: 500 }, (_, index) => ({
+    executionId: "exec_" + index,
+    taskId: TASK,
+    state: "succeeded",
+    verified: true,
+    verifierId: "verifier:independent",
+    result: { summary: "done", artifacts: [] }
+  }));
+  const outcome = await stack.gateway.reconcileTask({ taskId: TASK, outcome: "completed", executionId: "exec_0" });
+  assert.equal(outcome.ok, false);
+  assert.equal(outcome.code, "execution_ledger_overflow");
+  stack.executionStore.listForTask = realList;
+  stack.db.close();
+});
+
 test("the generic completion route refuses a provider task without durable verification", async () => {
   const stack = await app();
   const claimed = await claimNextTask({ query: stack.query, owner: stack.clientId, now: () => Date.now() });
