@@ -1,6 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import express from "express";
+import { readFileSync } from "node:fs";
 import { once } from "node:events";
 import { protectApiRoutes } from "../content-auth.mjs";
 
@@ -79,4 +80,14 @@ test("chat authorization receives the actual message and request path", async ()
     assert.equal(seen[0].method, "POST");
     assert.equal(seen[0].path, "/chat");
   });
+});
+
+test("server mounts authentication before every legacy provider and task route family", () => {
+  const server = readFileSync(new URL("../server.mjs", import.meta.url), "utf8");
+  for (const prefix of ["/chat", "/tasks", "/orchestrate", "/system-check", "/product-demo", "/product-image-video"]) {
+    assert.ok(server.includes('protectApiRoutes(app, "' + prefix + '"'), prefix + " must be protected in server startup");
+  }
+  const contentEngine = readFileSync(new URL("../content-engine.mjs", import.meta.url), "utf8");
+  assert.match(contentEngine, /protectContentRoutes\(app, \{ authorize: authorizeRequest \}\)/);
+  assert.match(server, /authorizeRequest: chatCommandAuthorizer\.authorize/);
 });
