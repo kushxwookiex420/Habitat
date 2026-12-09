@@ -12,6 +12,11 @@ name: Habitat agent worker
 #
 # It is also inert until the owner sets the provider secrets and a tasks:write token. Missing
 # configuration is reported as a refusal; the worker does not claim a task it cannot execute.
+#
+# Provider execution is owner-gated. The job runs only when the repository variable
+# HABITAT_PROVIDER_EXECUTION_ENABLED is exactly "true". The variable is unset by default, so both a
+# manual dispatch and a scheduled run skip the job. The CLI refuses independently when the flag is
+# absent, so a workflow edit alone cannot start a provider.
 
 on:
   workflow_dispatch:
@@ -28,6 +33,7 @@ concurrency:
 
 jobs:
   worker:
+    if: vars.HABITAT_PROVIDER_EXECUTION_ENABLED == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
@@ -74,7 +80,7 @@ jobs:
           HABITAT_BASE_URL: ${{ secrets.HABITAT_BASE_URL }}
           HABITAT_WORKER_TOKEN: ${{ secrets.HABITAT_STAGING_TASKS_TOKEN }}
           WORKER_ID: worker-${{ github.run_id }}-${{ github.run_attempt }}
-          HABITAT_PROVIDER_EXECUTION_ENABLED: "true"
+          HABITAT_PROVIDER_EXECUTION_ENABLED: ${{ vars.HABITAT_PROVIDER_EXECUTION_ENABLED || 'false' }}
           HABITAT_AGENT_PROVIDER: openhands
           HABITAT_OPENHANDS_BASE_URL: ${{ secrets.HABITAT_OPENHANDS_BASE_URL }}
           HABITAT_OPENHANDS_API_KEY: ${{ secrets.HABITAT_OPENHANDS_API_KEY }}
