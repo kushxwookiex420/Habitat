@@ -26,6 +26,7 @@
  */
 
 import { randomUUID } from "node:crypto";
+import { executionRefusal } from "./ax-execution-controls.mjs";
 
 export const SCHEDULER_DEFAULTS = Object.freeze({
   enabled: false,
