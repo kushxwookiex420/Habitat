@@ -80,9 +80,9 @@ function externalService({ state = "running", summary = "external inference", ar
 function independentVerifier() {
   const verifier = {
     calls: 0,
-    async verify() {
+    async verify({ task, executionId }) {
       verifier.calls += 1;
-      return { verified: true, verifierId: "verifier:independent" };
+      return { verified: true, durable: true, taskId: task?.id, executionId, verifierId: "verifier:independent" };
     }
   };
   return verifier;
