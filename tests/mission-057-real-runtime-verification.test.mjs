@@ -271,7 +271,7 @@ test("a workforce with no mounted verifier fails the task instead of completing 
   assert.equal(registeredAgent.ok, true, JSON.stringify(registeredAgent));
   assert.equal(workforce.agents().length, 1, JSON.stringify(workforce.agents()));
   const kit = createWorkerExecutors({ rootDir: ROOT, artifactsDir: path.join(ROOT, ".scratch", "mission-057-no-verifier") });
-  const engine = createMissionEngine({ store: missionStore, workforce, executors: createMissionExecutors({ kit }), now, log: quiet });
+  const engine = createMissionEngine({ controls: runningControls(), store: missionStore, workforce, executors: createMissionExecutors({ kit }), now, log: quiet });
   try {
     const intake = await engine.intake({
       objective: "Analyse the repository tests tree without a verifier",
