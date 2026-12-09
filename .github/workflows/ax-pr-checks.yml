@@ -98,6 +98,9 @@ jobs:
             tests/ax-scheduler-missions.test.mjs \
             tests/ax-agent-provider.test.mjs \
             tests/ax-provider-command-adapter.test.mjs \
+            tests/ax-task-verifier.test.mjs \
+            tests/mission-022-provider-closure.test.mjs \
+            tests/mission-023-completion-gate.test.mjs \
             tests/provider-execution-durability.test.mjs \
             tests/ax-provider-runtime.test.mjs \
             tests/scheduler-health.test.mjs \
@@ -111,7 +114,8 @@ jobs:
         run: |
           node --test \
             tests/sandbox-security-contract.test.mjs \
-            tests/staging-guard.test.mjs
+            tests/staging-guard.test.mjs \
+            tests/agent-worker-staging-guard.test.mjs
 
       - name: Acceptance suites
         run: |
