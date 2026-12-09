@@ -11,6 +11,7 @@ import { buildRecoveryStatus } from "../recovery-status.mjs";
 import { createD1CommandTaskRepository } from "../d1-command-task-repository.mjs";
 import { createQueryCheckpoints } from "../ax-checkpoint-d1.mjs";
 import { runTick } from "../scripts/nexus-tick.mjs";
+import { enableTestExecutionControls } from "./helpers/enable-test-execution-controls.mjs";
 
 /**
  * Durable tick-run ledger and its recovery status projection, exercised over in-memory SQLite behind
@@ -251,6 +252,7 @@ test("a tick records an ok run with its counters and closes it", async () => {
   await repository.initialize();
   await repository.create(queuedTask("cmd_run_ok"));
 
+  await enableTestExecutionControls({ query: d1.rowQuery });
   const { exitCode, report } = await runTick({ env: { ...CREDS }, fetchImpl: d1.fetchImpl, log: quiet, adapters: ADAPTERS });
 
   assert.equal(exitCode, 0, JSON.stringify(report));
@@ -282,6 +284,7 @@ test("a failed tick is recorded as failed", async () => {
     return d1.fetchImpl(url, init);
   };
 
+  await enableTestExecutionControls({ query: d1.rowQuery });
   const { exitCode, report } = await runTick({ env: { ...CREDS }, fetchImpl: failingFetch, log: quiet, adapters: ADAPTERS });
 
   assert.equal(exitCode, 1);
@@ -302,6 +305,7 @@ test("an unmigrated database reports the ledger missing and still executes work"
   await repository.initialize();
   await repository.create(queuedTask("cmd_no_ledger"));
 
+  await enableTestExecutionControls({ query: d1.rowQuery });
   const { exitCode, report } = await runTick({ env: { ...CREDS }, fetchImpl: d1.fetchImpl, log: quiet, adapters: ADAPTERS });
 
   assert.equal(exitCode, 0, JSON.stringify(report));
@@ -327,6 +331,7 @@ test("a ledger write failure is reported without changing the tick's outcome", a
     async finish() { throw new Error("ledger write unavailable"); }
   };
 
+  await enableTestExecutionControls({ query: d1.rowQuery });
   const { exitCode, report } = await runTick({ env: { ...CREDS }, fetchImpl: d1.fetchImpl, log: quiet, adapters: ADAPTERS, tickRuns });
 
   assert.equal(exitCode, 0);
@@ -349,6 +354,7 @@ test("checkpoint failure blocks completion while the tick itself is still record
     async save() { throw new Error("checkpoint write unavailable"); }
   };
 
+  await enableTestExecutionControls({ query: d1.rowQuery });
   const { report } = await runTick({ env: { ...CREDS }, fetchImpl: d1.fetchImpl, log: quiet, adapters: ADAPTERS, checkpoints });
 
   const stored = await repository.get("cmd_ckpt_blocks");
