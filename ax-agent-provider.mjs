@@ -753,7 +753,7 @@ export function createAgentProviderGateway({
       record({ event: "execution.verification_failed", executionId, providerId: execution.providerId, outcome: "verifier_error", detail: { error: clean(error?.message, 120) } });
       return refusal("verification_unavailable", { executionId });
     }
-    execution.verified = verdict?.verified === true;
+    execution.verified = verdict?.verified === true && verdict?.durable === true;
     execution.verifierId = clean(verdict?.verifierId, 120) || null;
     await persist(
       () => executionStore.saveVerification({ executionId: execution.executionId, verified: execution.verified, verifierId: execution.verifierId, at: now() }),
@@ -768,6 +768,7 @@ export function createAgentProviderGateway({
     });
     return {
       ok: true, executionId, verified: execution.verified,
+      durable: verdict?.durable === true,
       verifierId: execution.verifierId, reason: clean(verdict?.reason, 400)
     };
   }
