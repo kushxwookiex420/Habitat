@@ -82,12 +82,31 @@ test("chat authorization receives the actual message and request path", async ()
   });
 });
 
-test("server mounts authentication before every legacy provider and task route family", () => {
+test("OAuth callbacks remain reachable only through their own state and signature checks", async () => {
+  const app = express();
+  app.use(express.json());
+  protectApiRoutes(app, "/auth/shopify", { authorize: makeAuthorizer(), exemptPaths: ["/callback"] });
+  app.get("/auth/shopify/status", (_req, res) => res.json({ ok:true }));
+  app.get("/auth/shopify/callback", (_req, res) => res.status(400).json({ ok:false, error:"callback signature required" }));
+  await withServer(app, async base => {
+    const status = await fetch(base + "/auth/shopify/status");
+    assert.equal(status.status, 401);
+    const callback = await fetch(base + "/auth/shopify/callback");
+    assert.equal(callback.status, 400, "OAuth callback must reach its own signature/state validation");
+  });
+});
+
+test("server mounts authentication before every private route family", () => {
   const server = readFileSync(new URL("../server.mjs", import.meta.url), "utf8");
-  for (const prefix of ["/chat", "/tasks", "/orchestrate", "/system-check", "/product-demo", "/product-image-video"]) {
+  for (const prefix of [
+    "/chat", "/tasks", "/orchestrate", "/system-check", "/worker", "/workers",
+    "/storage/check", "/device/status", "/diagnostics/provider", "/shopify",
+    "/auth/tiktok", "/auth/shopify", "/product-demo", "/product-image-video"
+  ]) {
     assert.ok(server.includes('protectApiRoutes(app, "' + prefix + '"'), prefix + " must be protected in server startup");
   }
+  assert.match(server, /exemptPaths: \\["\\/callback"\\]/, "OAuth callbacks must be the only prefix exemptions");
   const contentEngine = readFileSync(new URL("../content-engine.mjs", import.meta.url), "utf8");
-  assert.match(contentEngine, /protectContentRoutes\(app, \{ authorize: authorizeRequest \}\)/);
-  assert.match(server, /authorizeRequest: chatCommandAuthorizer\.authorize/);
+  assert.match(contentEngine, /protectContentRoutes\\(app, \\{ authorize: authorizeRequest \\}\\)/);
+  assert.match(server, /authorizeRequest: chatCommandAuthorizer\\.authorize/);
 });
