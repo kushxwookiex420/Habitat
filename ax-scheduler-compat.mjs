@@ -9,7 +9,8 @@
  * This adapter is the single translation point: it drives the bounded scheduler, passes the legacy
  * tick's own return value through unchanged, adds bounded metadata, and never reports `ok: true` for
  * a tick that did not execute. Readiness is enabled on demand through `configure`, which is
- * scheduling permission only - it does not touch executor permission, the worker or recovery.
+ * configuration is explicit and separately gated by the bounded scheduler's execution-control check;
+ * a manual tick never enables recurring scheduling.
  */
 
 export const SCHEDULER_COMPAT_VERSION = 1;
