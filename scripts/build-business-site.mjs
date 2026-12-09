@@ -172,6 +172,9 @@ function styles(theme, layout) {
     ".muted{color:color-mix(in srgb,var(--ink) 62%,transparent);font-size:.92rem}",
     ".site-footer{padding:2rem 0 3rem;background:var(--surface)}",
     ".footer-inner p:last-child{margin-bottom:0}",
+    // Phone and email links inside running text were 17px tall on a phone: below a comfortable tap
+    // target. They stay inline in flow but get a full 44px hit area.
+    "a[href^='tel:'],a[href^='mailto:']{display:inline-flex;align-items:center;min-height:44px}",
     "@media (min-width:44rem){.hero-inner{grid-template-columns:1.4fr 1fr;align-items:start}.grid{grid-template-columns:repeat(2,minmax(0,1fr))}.about{grid-template-columns:1.2fr 1fr}}",
     "@media (min-width:64rem){" + (split ? ".hero-inner{grid-template-columns:1.15fr .85fr}.hero h1{font-size:clamp(3rem,5vw,4.6rem)}.grid{grid-template-columns:repeat(3,minmax(0,1fr))}" : ".grid{grid-template-columns:repeat(3,minmax(0,1fr))}") + "}",
     "@media (max-width:43.99rem){.nav-toggle{display:inline-block}.site-nav{display:none;width:100%;flex-direction:column;gap:.25rem;padding-bottom:.6rem}.site-nav[data-open='true']{display:flex}}",
