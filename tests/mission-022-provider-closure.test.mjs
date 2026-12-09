@@ -177,6 +177,7 @@ test("reconcileTask is read-only and accepts only a terminal durably verified ex
   assert.equal(row(db, submitted.executionId).state, "running");
 
   await store.saveState({ executionId: submitted.executionId, state: "succeeded" });
+  await store.saveResult({ executionId: submitted.executionId, summary: "durable result", artifacts: ["artifact:task/result.txt"] });
   await store.saveVerification({ executionId: submitted.executionId, verified: true, verifierId: "verifier:independent" });
   const verified = await gateway.reconcileTask({ taskId: REQUEST.taskId, outcome: "completed", executionId: submitted.executionId });
   assert.equal(verified.ok, true);
