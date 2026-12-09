@@ -4,6 +4,7 @@ import { DatabaseSync } from "node:sqlite";
 
 import { createDurableWorkforce } from "../ax-durable-workforce.mjs";
 import { createMissionEngine } from "../ax-mission-engine.mjs";
+import { runningControls } from "./helpers/running-controls.mjs";
 import { createWorkforceRepository } from "../d1-workforce-repository.mjs";
 import { createMissionRepository } from "../d1-mission-repository.mjs";
 
@@ -76,7 +77,7 @@ async function harness({ executors = workingExecutors(), leases = null, maxAttem
   }
   if (wrapWorkforce) workforce = wrapWorkforce(workforce);
   const store = wrapStore ? wrapStore(missionStore) : missionStore;
-  const engine = createMissionEngine({ store, workforce, executors, leases, maxAttempts, now, log: quiet });
+  const engine = createMissionEngine({ controls: runningControls(), store, workforce, executors, leases, maxAttempts, now, log: quiet });
   return { db, engine, missionStore, workforce, workforceRepository };
 }
 
