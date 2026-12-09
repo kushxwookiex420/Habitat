@@ -35,11 +35,25 @@ same execution. No refusal path sends `/complete`.
 
 ## P1 — alternate completion paths
 
-`ax-gateway.mjs` `/ax/v1/tasks/:id/complete` now reads the task. If its directive is
-`/habitat-task agent.run`, it calls the attached `providerReconcile` and refuses with 409 unless the
-ledger is terminal, durable and owned by that task. Without the hook it refuses with
-`provider_completion_requires_worker_reconciliation`. `server.mjs` attaches the real provider gateway
-lazily. Deterministic `ci.status` tasks have no `agent.run` directive and are unchanged.
+`ax-gateway.mjs` `/ax/v1/tasks/:id/complete` reads the task and applies the same durable verification
+proof as the worker. A completed `agent.run` task requires a named execution row owned by that task,
+state `succeeded`, `verified=true`, a non-empty verifier identity, and a terminal readback of every
+execution row for the task. Reconciliation is read-only: it never upgrades a running or unverified
+row to success. Failed task completion uses the requested failed outcome and still refuses while any
+provider execution is nonterminal. Without the hook the route refuses with
+`provider_completion_requires_worker_reconciliation`. Deterministic `ci.status` tasks are unchanged.
+
+## P1 — artifact provenance and worker activation
+
+The headless provider worker intentionally refuses with `agent_artifact_verifier_unconfigured` until
+a durable D1 artifact-manifest verifier is injected. Provider-reported filenames are not read as
+proof of task output. A future verifier must bind task ID, provider execution ID, objective digest,
+artifact digest and byte count to a durable manifest. This is a deliberate activation block, not a
+live-ready provider worker.
+
+The command-task file verifier also resolves real filesystem paths before reading, rejects traversal
+and symlink escapes, binds manifests to task/objective/artifact bytes, and checks the provider-result
+record against the exact execution ID carried through task persistence and checkpoint replay.
 
 ## P1 — lease and shutdown
 
@@ -99,15 +113,15 @@ Reading: 20/20 implemented, 20/20 unit, 20/20 integration, 0/20 D1, 19/20 restar
 | Defect | Severity |
 | --- | --- |
 | No stage is proven against the real D1 API in CI | High |
-| The `recovery:write` → `/ax/v1/recover` change needs a scope review for existing clients | Medium |
+| Existing `recovery:write` tokens no longer authorize `/ax/v1/recover`; clients need an explicitly issued `missions:write` scope for mission advancement | Medium |
 | `staging-guard` now requires `HABITAT_ENVIRONMENT` on every deployment | Medium (deployment) |
 | Checkpoints are not restart-tested | Medium |
 | No external notification transport | Low |
-| Local artifact store remains a development fallback | Low |
+| The headless provider worker remains disabled until a durable D1 artifact-manifest verifier is wired | Low |
 
 ## Staging deployment prerequisites
 
-1. `HABITAT_ENVIRONMENT=staging` set before deploy, or the service refuses to start.
+1. Set `HABITAT_ENVIRONMENT=staging` on staging and `HABITAT_ENVIRONMENT=production` on production before deploy; a database-backed service with no declared environment refuses to start.
 2. `HABITAT_D1_DATABASE_ID` is the staging database, not production.
 3. `HABITAT_PROVIDER_EXECUTION_ENABLED` is unset or `false`.
 4. The deployed commit equals the merged `staging/integration` head.

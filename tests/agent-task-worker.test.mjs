@@ -2,7 +2,6 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { DatabaseSync } from "node:sqlite";
-import { createHash } from "node:crypto";
 import express from "express";
 import { createGatewayRepository } from "../d1-gateway-repository.mjs";
 import { issueClientToken, registerAxGateway } from "../ax-gateway.mjs";
@@ -91,10 +90,13 @@ function verifier({ verdict = true } = {}) {
   const state = { calls: 0, verdict };
   return {
     state,
-    verify: async () => {
+    verify: async ({ task, executionId }) => {
       state.calls += 1;
       return {
         verified: state.verdict,
+        durable: true,
+        taskId: task?.id,
+        executionId,
         verifierId: "verifier:independent",
         reason: state.verdict ? null : "recomputed evidence does not match"
       };
@@ -440,32 +442,42 @@ test("the CLI refuses before claiming when the activation gate or provider is mi
     ...base, HABITAT_PROVIDER_EXECUTION_ENABLED: "true",
     HABITAT_OPENHANDS_BASE_URL: "https://agents.staging.example.test", HABITAT_OPENHANDS_API_KEY: "key"
   });
-  assert.equal(ready.ok, true, JSON.stringify(ready));
-  assert.equal(ready.providerId, "openhands");
-  assert.equal(ready.gateway.list()[0].configured, true);
+  assert.equal(ready.ok, false, JSON.stringify(ready));
+  assert.equal(ready.code, "agent_artifact_verifier_unconfigured");
 });
 
-test("the file artifact verifier re-reads bytes and refuses an empty or missing artifact", async () => {
+test("the file artifact verifier fails closed without a durable manifest adapter", async () => {
   const { createFileArtifactVerifier } = await import("../ax-agent-task-worker.mjs");
-  const files = new Map([["out/a.txt", "verified bytes"]]);
-  const verify = createFileArtifactVerifier({
-    readFileImpl: async (name) => {
-      if (!files.has(name)) {
-        const error = new Error("not found");
-        error.code = "ENOENT";
-        throw error;
-      }
-      return files.get(name);
-    },
-    resolvePath: (name) => name
+  const verifier = createFileArtifactVerifier();
+  assert.equal(verifier.ready, false);
+  const refused = await verifier.verify({
+    task: { id: "t1" },
+    executionId: "exec_t1",
+    result: { artifacts: ["/etc/passwd"] }
   });
-  const ok = await verify.verify({ task: { id: "t1" }, result: { artifacts: ["out/a.txt"] } });
-  assert.equal(ok.verified, true);
-  assert.equal(ok.checks[0].sha256, createHash("sha256").update("verified bytes").digest("hex"));
+  assert.equal(refused.verified, false);
+  assert.equal(refused.durable, false);
+  assert.equal(refused.reason, "durable_artifact_verifier_unconfigured");
+});
 
-  const missing = await verify.verify({ task: { id: "t1" }, result: { artifacts: ["out/missing.txt"] } });
-  assert.equal(missing.verified, false);
-  files.set("out/empty.txt", "");
-  const empty = await verify.verify({ task: { id: "t1" }, result: { artifacts: ["out/empty.txt"] } });
-  assert.equal(empty.verified, false);
+test("the file artifact verifier requires exact durable task and execution provenance", async () => {
+  const { createFileArtifactVerifier } = await import("../ax-agent-task-worker.mjs");
+  const verifier = createFileArtifactVerifier({
+    verifyArtifact: async ({ taskId, executionId, artifacts }) => ({
+      verified: true, durable: true, taskId, executionId, verifierId: "verifier:d1-manifest"
+    })
+  });
+  const accepted = await verifier.verify({
+    task: { id: "t1" }, executionId: "exec_t1", result: { artifacts: ["artifact:t1/result.txt"] }
+  });
+  assert.equal(accepted.verified, true);
+  const wrongTask = createFileArtifactVerifier({
+    verifyArtifact: async ({ executionId }) => ({
+      verified: true, durable: true, taskId: "other-task", executionId, verifierId: "verifier:d1-manifest"
+    })
+  });
+  const refused = await wrongTask.verify({
+    task: { id: "t1" }, executionId: "exec_t1", result: { artifacts: ["artifact:t1/result.txt"] }
+  });
+  assert.equal(refused.verified, false);
 });

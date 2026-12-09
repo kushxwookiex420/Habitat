@@ -47,9 +47,9 @@ let clock = Date.parse("2026-12-07T00:00:00.000Z");
 const verifier = {
   mode: false,
   calls: 0,
-  async verify() {
+  async verify({ task, executionId }) {
     verifier.calls += 1;
-    return { verified: verifier.mode, verifierId: "verifier:independent", reason: verifier.mode ? "matches" : "mismatch" };
+    return { verified: verifier.mode, durable: true, taskId: task?.id, executionId, verifierId: "verifier:independent", reason: verifier.mode ? "matches" : "mismatch" };
   }
 };
 

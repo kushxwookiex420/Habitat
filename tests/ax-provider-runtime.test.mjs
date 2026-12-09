@@ -80,8 +80,11 @@ function fixtureProvider({ state = "succeeded" } = {}) {
 }
 
 const verifier = {
-  verify: async ({ result }) => ({
+  verify: async ({ task, result, executionId }) => ({
     verified: result?.summary === "fixture result",
+    durable: true,
+    taskId: task?.id,
+    executionId,
     verifierId: "verifier:fixture-independent",
     reason: "re-derived from fixture bytes"
   })

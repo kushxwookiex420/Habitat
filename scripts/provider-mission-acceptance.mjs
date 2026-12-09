@@ -249,17 +249,21 @@ async function run() {
     push("B", "a fresh worker process executes the provider task and records verifiable bytes",
       workerOne.claimed === 1 && workerOne.completed === 1 && collectRow?.status === "done" &&
       artifactExists && artifactRecord?.provider === "local.fixture" &&
-      artifactRecord?.taskId === collectId && collectRecord?.result?.evidence?.length > 0,
+      artifactRecord?.taskId === collectId && collectRecord?.result?.evidence?.length > 0 &&
+      collectRecord?.result?.providerExecutionId === artifactRecord?.executionId,
       { workerOne, status: collectRow?.status, artifactExists, artifactRecord });
 
     const resumedTick = child("tick", [s.dbPath, s.artifactsDir, missionId]);
     const afterResume = await app.graph.tasks(missionId);
+    const collectAfterResumeRow = dbRows(s.dbPath, "SELECT record_json FROM habitat_command_tasks WHERE id = ?", [collectId])[0];
+    const collectAfterResumeRecord = collectAfterResumeRow ? JSON.parse(collectAfterResumeRow.record_json) : null;
     const secondRow = dbRows(s.dbPath, "SELECT id FROM habitat_command_tasks")[1];
     push("C", "a fresh scheduler process independently verifies the provider result and submits the dependant",
       resumedTick.ok === true && resumedTick.missions?.verified === 1 && resumedTick.missions?.submitted === 1 &&
       afterResume.find(task => task.taskKey === "collect")?.state === "verified" &&
+      collectAfterResumeRecord?.result?.providerExecutionId === artifactRecord?.executionId &&
       afterResume.find(task => task.taskKey === "summarise")?.state === "queued" && Boolean(secondRow),
-      { resumedTick, afterResume });
+      { resumedTick, afterResume, persistedProviderExecutionId: collectAfterResumeRecord?.result?.providerExecutionId, artifactExecutionId: artifactRecord?.executionId });
 
     const workerTwo = child("worker", [s.dbPath, s.artifactsDir]);
     const finalTick = child("tick", [s.dbPath, s.artifactsDir, missionId]);

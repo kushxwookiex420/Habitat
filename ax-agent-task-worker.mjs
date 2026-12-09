@@ -19,6 +19,18 @@
 import { randomUUID } from "node:crypto";
 
 export const AGENT_DIRECTIVE_KIND = "agent.run";
+
+/**
+ * True when a persisted directive asks for provider execution.
+ *
+ * The parser accepts the kind with or without the `/habitat-task` prefix, so this predicate must
+ * accept both forms too. A guard that only matched the prefixed form would let the completion route
+ * skip the durable execution check for a task the worker still sends to a provider.
+ */
+export function isProviderAgentDirective(value) {
+  const text = String(value || "").trim().replace(/^\/habitat-task\s*/i, "");
+  return new RegExp("^" + AGENT_DIRECTIVE_KIND.replace(".", "\\.") + "(\\s|$)", "i").test(text);
+}
 export const AGENT_SCOPES = Object.freeze([
   "research",
   "branch.create",
@@ -115,47 +127,43 @@ export function parseAgentDirective(value) {
  * A deployment that needs a different check passes its own verifier to the gateway instead.
  */
 export function createFileArtifactVerifier({
-  readFileImpl = null,
-  resolvePath = null,
+  verifyArtifact = null,
   verifierId = "verifier:file-artifacts",
   require = 1
 } = {}) {
   const needed = Math.max(1, Number(require) || 1);
+  const ready = typeof verifyArtifact === "function";
   return Object.freeze({
     verifierId,
-    async verify({ task, result } = {}) {
+    ready,
+    async verify({ task, executionId, result } = {}) {
+      const taskId = clean(task?.id, 200) || null;
+      const execution = clean(executionId, 200) || null;
       const artifacts = Array.isArray(result?.artifacts) ? result.artifacts : [];
-      if (artifacts.length < needed) {
-        return { verified: false, verifierId, reason: "artifacts_missing", expected: needed, actual: artifacts.length };
+      const refuse = (reason) => ({
+        verified: false, durable: false, verifierId, taskId, executionId: execution, reason
+      });
+      if (!ready) return refuse("durable_artifact_verifier_unconfigured");
+      if (!taskId || !execution) return refuse("artifact_identity_missing");
+      if (artifacts.length < needed || artifacts.length > MAX_ARTIFACTS) return refuse("artifact_count_invalid");
+      try {
+        const verdict = await verifyArtifact({ task, taskId, executionId: execution, result, artifacts });
+        const bound = verdict?.verified === true &&
+          verdict?.durable === true &&
+          verdict?.taskId === taskId &&
+          verdict?.executionId === execution &&
+          Boolean(clean(verdict?.verifierId, 120));
+        return {
+          verified: bound,
+          durable: verdict?.durable === true,
+          verifierId: clean(verdict?.verifierId, 120) || verifierId,
+          taskId: clean(verdict?.taskId, 200) || null,
+          executionId: clean(verdict?.executionId, 200) || null,
+          reason: bound ? null : clean(verdict?.reason, 240) || "artifact_provenance_mismatch"
+        };
+      } catch {
+        return refuse("artifact_verification_unavailable");
       }
-      const fs = readFileImpl ? null : await import("node:fs/promises");
-      const read = readFileImpl || fs.readFile;
-      const pathModule = resolvePath ? null : await import("node:path");
-      const resolve = resolvePath || pathModule.resolve;
-      const checks = [];
-      for (const artifact of artifacts.slice(0, MAX_ARTIFACTS)) {
-        const name = clean(artifact, 400);
-        if (!name) {
-          checks.push({ name: "(blank)", ok: false, code: "artifact_name_invalid" });
-          continue;
-        }
-        try {
-          const bytes = await read(resolve(name));
-          const content = Buffer.isBuffer(bytes) ? bytes : Buffer.from(String(bytes));
-          const digest = (await import("node:crypto")).createHash("sha256").update(content).digest("hex");
-          checks.push({ name, ok: content.length > 0, bytes: content.length, sha256: digest });
-        } catch (error) {
-          checks.push({ name, ok: false, code: clean(error?.code || error?.message, 60) || "artifact_unreadable" });
-        }
-      }
-      const failed = checks.filter((check) => check.ok !== true);
-      return {
-        verified: failed.length === 0,
-        verifierId,
-        taskId: clean(task?.id, 200) || null,
-        reason: failed.length === 0 ? null : "artifact_verification_failed",
-        checks
-      };
     }
   });
 }

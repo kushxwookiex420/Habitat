@@ -6,9 +6,10 @@ name: Habitat agent worker
 # report progress, verify the result independently and persist the outcome. It never approves,
 # deploys, migrates, restores or spends beyond the owner's provider account.
 #
-# IMPORTANT: GitHub only runs `schedule` for a workflow that exists on the repository default branch
-# (`main`). This file lives on the staging branch until the owner adds the same file to `main`. Until
-# then this workflow has no automatic trigger, and a manual dispatch is the only way to run it.
+# IMPORTANT: GitHub only accepts `workflow_dispatch` and `schedule` for a workflow file that
+# exists on the repository default branch (`main`). This PR targets staging/integration, so this
+# workflow cannot be manually dispatched or scheduled until a separately approved change adds it to
+# main. Do not infer that merging this PR activates the workflow.
 #
 # It is also inert until the owner sets the provider secrets and a tasks:write token. Missing
 # configuration is reported as a refusal; the worker does not claim a task it cannot execute.

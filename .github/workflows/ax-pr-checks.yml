@@ -51,6 +51,11 @@ jobs:
           node --check device-command-bridge.mjs
           node --check scripts/scheduler-health.mjs
           node --check ax-provider-runtime.mjs
+          node --check ax-agent-provider.mjs
+          node --check ax-task-verifier.mjs
+          node --check universal-command-engine.mjs
+          node --check nexus-runtime.mjs
+          node --check ax-recovery.mjs
           node --check d1-artifact-store.mjs
           node --check ax-durable-artifact-verifier.mjs
           node --check ax-agent-task-worker.mjs
@@ -59,6 +64,7 @@ jobs:
           node --check ax-task-deliveries.mjs
           node --check ax-gateway.mjs
           node --check scripts/ax-gateway-client.mjs
+          node --check scripts/mission-024-d1-acceptance.mjs
 
       - name: Run the AX status, authorization and command tests
         run: |
@@ -93,6 +99,10 @@ jobs:
             tests/ax-scheduler-missions.test.mjs \
             tests/ax-agent-provider.test.mjs \
             tests/ax-provider-command-adapter.test.mjs \
+            tests/ax-task-verifier.test.mjs \
+            tests/mission-022-provider-closure.test.mjs \
+            tests/mission-023-completion-gate.test.mjs \
+            tests/mission-024-completion-provenance.test.mjs \
             tests/provider-execution-durability.test.mjs \
             tests/ax-provider-runtime.test.mjs \
             tests/scheduler-health.test.mjs \
@@ -106,7 +116,9 @@ jobs:
         run: |
           node --test \
             tests/sandbox-security-contract.test.mjs \
-            tests/staging-guard.test.mjs
+            tests/staging-guard.test.mjs \
+            tests/agent-worker-staging-guard.test.mjs \
+            tests/mission-024-d1-acceptance.test.mjs
 
       - name: Acceptance suites
         run: |
