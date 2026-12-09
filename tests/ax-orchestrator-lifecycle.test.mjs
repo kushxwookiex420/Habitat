@@ -135,7 +135,7 @@ async function setup({ replies = [], envOverrides = {}, failRunWrites = false } 
 
   await tasks.initialize();
   await runs.initialize();
-  await enableTestExecutionControls({ query: createD1RowQuery({ accountId: CREDS.CLOUDFLARE_ACCOUNT_ID, databaseId: CREDS.HABITAT_D1_DATABASE_ID, apiToken: CREDS.HABITAT_D1_API_TOKEN, fetchImpl }) });
+  const controls = await enableTestExecutionControls({ query: createD1RowQuery({ accountId: CREDS.CLOUDFLARE_ACCOUNT_ID, databaseId: CREDS.HABITAT_D1_DATABASE_ID, apiToken: CREDS.HABITAT_D1_API_TOKEN, fetchImpl }) });
 
   const app = makeApp();
   const state = { orchestrator: null };
@@ -143,6 +143,7 @@ async function setup({ replies = [], envOverrides = {}, failRunWrites = false } 
     env: cfg,
     fetchImpl,
     repository: tasks,
+    controls,
     orchestratorProvider: () => state.orchestrator
   });
 
