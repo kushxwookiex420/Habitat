@@ -266,7 +266,7 @@ test("the worker does not complete a task when execution closure fails", async (
 });
 
 test("the worker completes only after the execution row is closed", async () => {
-  const { result, api, gateway } = await runWorker({ closure: { ok: true, closed: 1 } });
+  const { result, api, gateway } = await runWorker({ closure: { ok: true, durable: true, terminal: true, closed: 1 } });
   assert.equal(result.ok, true);
   assert.equal(result.status, "completed");
   assert.equal(gateway.calls.reconcile, 1);

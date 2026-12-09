@@ -407,6 +407,15 @@ registerAxGateway(app, {
   enabled: gatewayEnabled(),
   repository: gatewayRepository,
   missionRuntime,
+  // Lazy on purpose: the provider runtime is constructed later in this module. A provider-backed
+  // task cannot complete through the generic route unless its durable ledger is terminal.
+  providerReconcile: (args) => {
+    const agentGateway = providerRuntime.gateway();
+    if (!agentGateway || typeof agentGateway.reconcileTask !== "function") {
+      return Promise.resolve({ ok: false, code: "provider_reconcile_unavailable" });
+    }
+    return agentGateway.reconcileTask(args);
+  },
   heartbeat: heartbeatMonitor,
   // Resolved per request: the workforce runtime attaches the lease layer during its own initialisation,
   // which happens after this registration.

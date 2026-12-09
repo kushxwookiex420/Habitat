@@ -46,7 +46,7 @@ Two modules supervise. They answer different questions and persist different row
 | Transport | gateway HTTP: claim-next, GET, start, progress, complete, read-back | gateway HTTP plus provider gateway | direct ledger calls |
 | Claim | `POST /ax/v1/tasks/claim-next` | same | `claimNextTask` |
 | Explicit start | yes, then reads back `running` | yes, then reads back `running` | no separate start |
-| Lease renewal | no | no | yes (`renewLease`) |
+| Lease renewal | no | yes, every heartbeat; tested, not live-verified | yes (`renewLease`) |
 | Checkpoints | no | no | no |
 | Artifacts | no | yes, file verifier plus durable execution store | no |
 | Independent verification | no; evidence string only | yes, verifier must return verified | self-check of its own evidence |
@@ -61,17 +61,17 @@ Two modules supervise. They answer different questions and persist different row
 | Task ownership | gateway lease owner; both workers pass a stable `workerId` | implemented |
 | Explicit start | both remote workers call `/start` and read back `running` | implemented |
 | Lease acquisition | gateway `claim-next` | implemented |
-| Lease renewal | `ax-task-deliveries.renewLease` exists but **no remote worker calls it** | gap |
+| Lease renewal | the agent worker renews on every heartbeat and stops on a 409; tested for long poll, transient failure, lost lease and shutdown | implemented, not live-verified |
 | Checkpoint persistence | nexus worker only; task workers do not write checkpoints | gap for task path |
 | Artifact persistence | agent worker only, through the provider execution store and artifact verifier | implemented for provider path |
 | Independent verification | agent worker only | implemented for provider path |
 | Completion | both remote workers complete after read-back | implemented |
-| Graceful shutdown | none of the three handles SIGTERM mid-task | gap |
+| Graceful shutdown | the agent worker aborts on SIGTERM or SIGINT and leaves the execution for lease recovery; the deterministic worker has no mid-task stop | implemented for the provider path |
 | Restart and uncertain execution | agent worker adopts a durable execution; deterministic worker relies on the lease | implemented for provider path |
 
 The authoritative provider path is `scripts/habitat-agent-worker.mjs` calling
 `runAgentTaskWorker`. The authoritative deterministic path is `scripts/habitat-worker.mjs`.
-`ax-task-worker.mjs` is test-only today; it is the only worker that renews a lease.
+`ax-task-worker.mjs` is test-only today.
 
 ## 3. Callers at risk if a legacy path is removed
 
@@ -89,7 +89,5 @@ The authoritative provider path is `scripts/habitat-agent-worker.mjs` calling
 2. Keep both remote workers. They have different capabilities and different gates. Document the
    choice in the runbook rather than deleting one.
 3. Do not delete `ax-task-worker.mjs` until its two test callers move to the remote transport.
-4. Do not route the recovery-only pass through `ax-recovery.mjs`; its allowlist can start the
-   scheduler.
-5. Add lease renewal to the remote workers before a long provider run. Today a task that outlives
-   its lease can be reclaimed while the worker still runs.
+4. Do not route the recovery-only pass through `ax-recovery.mjs`. `start_scheduler` is no longer a
+   safe action, and `/ax/v1/recover` now needs `missions:write`.

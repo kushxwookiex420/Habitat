@@ -284,6 +284,18 @@ export function createProviderExecutionStore({ query, now = () => new Date().toI
       return (rows || []).map(parseRow);
     },
 
+    /** Every execution row for one task, newest last. Used for a terminal-ledger readback. */
+    async listForTask({ taskId, limit = 200 } = {}) {
+      const id = String(taskId || "");
+      if (!id) throw new Error("listForTask needs a task id");
+      const bounded = Math.max(1, Math.min(500, Number(limit) || 200));
+      const rows = await query(
+        "SELECT * FROM " + PROVIDER_EXECUTION_TABLE + " WHERE task_id = ? ORDER BY submitted_at ASC LIMIT ?",
+        [id, bounded]
+      );
+      return (rows || []).map(parseRow);
+    },
+
     async counts() {
       const rows = await query(
         "SELECT (SELECT COUNT(*) FROM " + PROVIDER_EXECUTION_TABLE + ") AS total, " +

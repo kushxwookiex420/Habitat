@@ -130,6 +130,8 @@ async function app({ service = externalService(), check = verifier(), store = tr
     rateLimit: { windowMs: 60_000, max: 5_000 },
     now: () => Date.now(),
     log: quiet,
+    // The generic completion route enforces the provider ledger contract too.
+    providerReconcile: (args) => gateway.reconcileTask(args),
     statusProvider: async () => ({ version: "test", commit: "test", components: { identity: { state: "persistent", name: "Ax" } } })
   });
   const server = await new Promise((resolve) => {

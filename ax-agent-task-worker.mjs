@@ -188,7 +188,10 @@ export async function runAgentTaskWorker({
   leaseMs = 120000,
   maxExecutionMs = 10 * 60_000,
   heartbeatEveryMs = 30_000,
-  maxProgressNotes = 40
+  maxProgressNotes = 40,
+  // Optional graceful-shutdown signal. Aborting does not touch the ledger: the execution keeps its
+  // durable row and the lease sweep recovers it, so a restart adopts the same execution.
+  signal = null
 } = {}) {
   const target = evaluateWorkerBaseUrl(baseUrl);
   if (!target.ok) return { ok: false, code: target.code };
@@ -372,6 +375,10 @@ export async function runAgentTaskWorker({
 
   let terminal = null;
   for (;;) {
+    if (signal && signal.aborted) {
+      await progress(taskId, "shutdown requested; execution stays running for lease recovery");
+      return { ok: false, status: "running", taskId, executionId, code: "worker_shutdown" };
+    }
     if (leaseLost) {
       return { ok: false, status: "running", taskId, executionId, code: "lease_lost" };
     }
@@ -466,20 +473,26 @@ export async function runAgentTaskWorker({
     summary: clean(result.summary, 400) || null,
     artifacts: (Array.isArray(result.artifacts) ? result.artifacts : []).slice(0, MAX_ARTIFACTS).map((item) => clean(item, 200))
   };
-  // A task may not report success while its durable execution row is still non-terminal. Close the
-  // row first; if that fails, leave the task running and let the lease recover it.
-  if (typeof gateway.reconcileTask === "function") {
-    let closure;
-    try {
-      closure = await gateway.reconcileTask({ taskId, outcome: "completed" });
-    } catch (error) {
-      closure = { ok: false, code: clean(error?.code || error?.message, 80) || "execution_closure_failed" };
-    }
-    if (!closure || closure.ok !== true) {
-      await progress(taskId, "durable execution closure is inconsistent: " + String(closure?.code || "unknown"));
-      return { ok: false, status: "running", taskId, executionId, code: String(closure?.code || "execution_closure_failed") };
-    }
+  // Fail closed. A task may not report success unless the durable execution ledger proves that
+  // every execution for this task is terminal, durably written and owned by this task. Each refusal
+  // below returns before the completion request, so no `/complete` call is made.
+  if (typeof gateway.reconcileTask !== "function") {
+    await progress(taskId, "provider execution ledger is not attached; completion refused");
+    return { ok: false, status: "running", taskId, executionId, code: "execution_ledger_unavailable" };
   }
+  let closure;
+  try {
+    closure = await gateway.reconcileTask({ taskId, outcome: "completed", executionId });
+  } catch (error) {
+    closure = { ok: false, code: clean(error?.code || error?.message, 80) || "execution_closure_failed" };
+  }
+  const refusal = (code) => {
+    progress(taskId, "durable execution closure is inconsistent: " + code).catch(() => {});
+    return { ok: false, status: "running", taskId, executionId, code };
+  };
+  if (!closure || closure.ok !== true) return refusal(String(closure?.code || "execution_closure_failed"));
+  if (closure.durable !== true) return refusal("execution_ledger_not_durable");
+  if (closure.terminal !== true) return refusal("execution_ledger_not_terminal");
   const completed = await complete(taskId, "completed", evidence);
   if (!completed.ok) {
     return { ok: false, status: "running", taskId, executionId, code: completed.code };

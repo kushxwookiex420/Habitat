@@ -162,13 +162,20 @@ export async function main(env = process.env) {
     console.log(JSON.stringify({ ok: false, status: "refused", code: config.code, missing: config.missing || [] }));
     return 2;
   }
+  // A graceful stop leaves the execution row and its lease intact, so the next run adopts it instead
+  // of dispatching a second execution.
+  const shutdown = new AbortController();
+  const stop = () => shutdown.abort();
+  process.once("SIGTERM", stop);
+  process.once("SIGINT", stop);
   const result = await runAgentTaskWorker({
     baseUrl: config.baseUrl,
     token: config.token,
     workerId: config.workerId,
     gateway: config.gateway,
     providerId: config.providerId,
-    maxExecutionMs: config.maxExecutionMs
+    maxExecutionMs: config.maxExecutionMs,
+    signal: shutdown.signal
   });
   console.log(JSON.stringify(result));
   if (result.status === "idle") return 0;
