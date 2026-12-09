@@ -85,7 +85,7 @@ export function createTaskVerifier({
     return readFileImpl(realTarget);
   }
 
-  async function verifyArtifact(task, evidence) {
+  async function verifyArtifact(task, evidence, adapterName, result) {
     const checks = [];
     const matches = evidence.map(entry => ARTIFACT_EVIDENCE.exec(entry)).filter(Boolean);
     checks.push(check("artifact.evidence_present", matches.length > 0, matches.length + " artifact evidence entries"));
@@ -139,6 +139,22 @@ export function createTaskVerifier({
       checks.push(check("artifact.manifest_digest:" + taskId, manifestDigest, manifestDigest ? "manifest digest matches artifact bytes" : "manifest digest does not match artifact evidence"));
       const manifestBytes = Boolean(artifact && artifactRead && Number(manifest.bytes) === Number(artifact[3]) && Number(manifest.bytes) === artifactRead.length);
       checks.push(check("artifact.manifest_bytes:" + taskId, manifestBytes, manifestBytes ? "manifest byte count matches" : "manifest byte count mismatch"));
+    }
+    if (adapterName === "agent.provider") {
+      const executionId = String(result?.providerExecutionId || "");
+      const candidate = [...verifiedArtifacts.entries()].find(([name]) => name.startsWith(String(task.id) + "/"));
+      let record = null;
+      if (candidate) {
+        try {
+          record = JSON.parse(candidate[1].bytes.toString("utf8"));
+        } catch {
+          record = null;
+        }
+      }
+      const taskMatches = record?.taskId === String(task.id);
+      checks.push(check("provider.record_task", taskMatches, taskMatches ? "provider record belongs to this task" : "provider record task mismatch"));
+      const executionMatches = Boolean(executionId) && record?.executionId === executionId;
+      checks.push(check("provider.record_execution", executionMatches, executionMatches ? "provider record belongs to this execution" : "provider record execution mismatch"));
     }
     return checks;
   }
@@ -197,7 +213,7 @@ export function createTaskVerifier({
     let capability = "evidence_only";
     if (adapterName === CONTAINED_ARTIFACT_ADAPTER || evidence.some(entry => ARTIFACT_EVIDENCE.test(entry))) {
       capability = "output";
-      checks.push(...await verifyArtifact(task, evidence));
+      checks.push(...await verifyArtifact(task, evidence, adapterName, result));
     }
     checks.push(...await verifyRepoEvidence(evidence));
 
