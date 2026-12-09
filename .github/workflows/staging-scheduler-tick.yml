@@ -40,6 +40,11 @@ on:
         required: false
         default: ""
         type: string
+      acknowledge_overrun:
+        description: "Optional. Set true only after inspecting a tick that overran its bound. The scheduler refuses all later ticks until an owner acknowledges the overrun; this records the acknowledgement and lets one tick run."
+        required: false
+        default: false
+        type: boolean
 
 permissions:
   contents: read
@@ -236,6 +241,7 @@ jobs:
           HABITAT_BASE_URL: ${{ vars.HABITAT_BASE_URL }}
           AX_SCHEDULER_TOKEN: ${{ secrets.AX_SCHEDULER_TOKEN }}
           HABITAT_AX_COMMAND_TOKEN: ${{ secrets.HABITAT_AX_COMMAND_TOKEN }}
+          ACK_OVERRUN: ${{ inputs.acknowledge_overrun || false }}
         run: |
           set -euo pipefail
           base="${HABITAT_BASE_URL%/}"
@@ -244,10 +250,11 @@ jobs:
           else
             auth=(-H "Authorization: Bearer ${HABITAT_AX_COMMAND_TOKEN}")
           fi
+          body="$(jq -nc --arg trigger github-actions-manual --argjson ack "${ACK_OVERRUN}" '{trigger:$trigger, acknowledgeOverrun:$ack}')"
           response="$(curl -sS --max-time 120 -X POST "${base}/ax/command/scheduler/tick" \
             "${auth[@]}" \
             -H "Content-Type: application/json" \
-            --data '{"trigger":"github-actions-manual"}')"
+            --data "${body}")"
           printf '%s\n' "${response}" | jq .
           printf '%s\n' "${response}" | jq -e '.ok == true' > /dev/null
           {

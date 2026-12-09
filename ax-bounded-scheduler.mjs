@@ -420,7 +420,7 @@ export function createBoundedScheduler({
    * Every refusal is explicit and machine-readable. Nothing runs because a timer fired: this method
    * is called by an authorized trigger, and the system must be running, enabled and unlocked.
    */
-  async function tick({ trigger = "manual", runId = null } = {}) {
+  async function tick({ trigger = "manual", runId = null, acknowledgeOverrun = false } = {}) {
     let facts;
     try {
       facts = await state();
@@ -445,16 +445,30 @@ export function createBoundedScheduler({
     if (previous?.startedAt && previous?.finishedAt) {
       const duration = Date.parse(previous.finishedAt) - Date.parse(previous.startedAt);
       if (Number.isFinite(duration) && duration > facts.limits.maxTickDurationMs) {
+        // The overrun verdict stands until an operator allows the next run. Without this explicit,
+        // audited acknowledgement one over-budget tick wedged the scheduler for good: every later tick
+        // was refused for the same previous run, and no owner-triggered path existed to clear it.
+        if (acknowledgeOverrun !== true) {
+          if (typeof controls.audit === "function") {
+            await controls.audit({
+              event: "scheduler.duration_exceeded",
+              actor: "bounded-scheduler",
+              subject: "scheduler",
+              detail: "previous run " + duration + "ms exceeded " + facts.limits.maxTickDurationMs + "ms",
+              outcome: "refused"
+            });
+          }
+          return { ok: false, ran: false, code: "duration_exceeded", trigger, previousRunId: previous.runId };
+        }
         if (typeof controls.audit === "function") {
           await controls.audit({
-            event: "scheduler.duration_exceeded",
-            actor: "bounded-scheduler",
+            event: "scheduler.duration_exceeded_acknowledged",
+            actor: clean(trigger, 80) || "owner",
             subject: "scheduler",
-            detail: "previous run " + duration + "ms exceeded " + facts.limits.maxTickDurationMs + "ms",
-            outcome: "refused"
+            detail: "previous run " + duration + "ms exceeded " + facts.limits.maxTickDurationMs + "ms; the caller acknowledged it",
+            outcome: "allowed"
           });
         }
-        return { ok: false, ran: false, code: "duration_exceeded", trigger, previousRunId: previous.runId };
       }
     }
 

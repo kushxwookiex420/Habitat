@@ -1609,6 +1609,11 @@ export function createMissionEngine({
 
     interrupted = interrupted || stopReason(signal, deadlineMs);
     mission.status = deriveStatus(mission);
+    // A deadline that fires after the last task verified is not an interruption of work: everything this
+    // run owed is done. Emitting mission.interrupted after mission.completed would contradict the durable
+    // result and let an audit read a completed mission as cut short (staging mission
+    // msn_29613eb338cb95f2f7300d34 recorded exactly that).
+    if (interrupted && mission.status === "completed") interrupted = null;
     const gaps = mission.status === "verification_failed" ? acceptanceGaps(mission) : [];
     const finalSaved = await persist(mission);
     if (!finalSaved.ok) {
@@ -1711,7 +1716,11 @@ export function createMissionEngine({
         leaseRecovery: leaseRecovery ? { expired: leaseRecovery.expired || 0, uncertain: leaseRecovery.uncertain || 0 } : null,
         runId: contextRunId
       });
-      const result = await execute(mission.id, { signal, deadlineMs, runId: contextRunId });
+      // `limit` is the caller's task budget (the bounded scheduler's maxTasksPerTick). Passing it as
+      // maxTasks is what makes the budget real: without it a single tick ran every task up to the
+      // engine's own maxTasksPerRun, overran its 60s bound, and left the scheduler refusing all later
+      // ticks. One mission per entry, at most `limit` tasks.
+      const result = await execute(mission.id, { maxTasks: limit, signal, deadlineMs, runId: contextRunId });
       results.push(result);
       if (result?.interrupted) {
         interrupted = result.code || "advance_aborted";
