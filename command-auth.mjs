@@ -115,9 +115,11 @@ export function createChatCommandAuthorizer({
 
       const token = bearer(request);
       if (token) {
-        if ((bridgeToken && safeEqual(token, bridgeToken)) ||
-            (commandToken && safeEqual(token, commandToken))) {
+        if (bridgeToken && safeEqual(token, bridgeToken)) {
           return { ok: true, actor: "owner:bridge", authorization: "ax_bridge" };
+        }
+        if (commandToken && safeEqual(token, commandToken)) {
+          return { ok: true, actor: "ax:command", authorization: "ax_command" };
         }
       }
 
