@@ -14,12 +14,53 @@ import { createMemoryControlRepository } from "../ax-control-repository.mjs";
 const AT = "2026-12-06T00:00:00.000Z";
 
 function harness({ nowMs = () => Date.parse(AT) } = {}) {
-  const repository = createMemoryControlRepository();
+  // Most behavior tests intentionally begin from an explicitly provisioned running row.
+  const repository = createMemoryControlRepository({ state: { ...defaultControlRow(AT), state: "running" } });
   const controls = createExecutionControls({ repository, now: () => AT, nowMs });
   return { repository, controls };
 }
 
-test("defaults are running with the documented bounded limits", async () => {
+test("new control rows default paused; snapshots never create missing state", async () => {
+  assert.equal(defaultControlRow(AT).state, "paused");
+  const base = createMemoryControlRepository();
+  let writes = 0;
+  const repository = {
+    ...base,
+    async saveSingleton(...args) {
+      writes += 1;
+      return base.saveSingleton(...args);
+    }
+  };
+  const controls = createExecutionControls({ repository, now: () => AT });
+  const snapshot = await controls.snapshot();
+  assert.equal(snapshot.ok, false);
+  assert.equal(snapshot.code, "control_uninitialized");
+  assert.equal(snapshot.state, null);
+  assert.equal(writes, 0, "snapshot is strictly read-only");
+  assert.equal(await base.loadSingleton(), null);
+});
+
+test("only an explicit owner resume establishes the initial running state", async () => {
+  const repository = createMemoryControlRepository();
+  const controls = createExecutionControls({ repository, now: () => AT });
+  const before = await controls.snapshot();
+  assert.equal(before.code, "control_uninitialized");
+  const resumed = await controls.resume({ by: "owner" });
+  assert.equal(resumed.ok, true);
+  assert.equal(resumed.state, "running");
+  assert.equal((await controls.snapshot()).state, "running");
+});
+
+test("unknown persisted control states refuse snapshots, admissions, claims and task execution", async () => {
+  const repository = createMemoryControlRepository({ state: { ...defaultControlRow(AT), state: "maintenance" } });
+  const controls = createExecutionControls({ repository, now: () => AT });
+  assert.equal((await controls.snapshot()).code, "control_state_unknown");
+  assert.equal((await controls.gateClaim({ queueSize: 0, runningCount: 0 })).code, "control_state_unknown");
+  assert.equal((await controls.gateAdmission({ queueSize: 0 })).code, "control_state_unknown");
+  assert.equal((await controls.gateTask({ task: { id: "cmd_unknown", adapter: "runtime.health" } })).code, "control_state_unknown");
+});
+
+test("provisioned running controls retain bounded limits and a disabled scheduler", async () => {
   const { controls } = harness();
   const snapshot = await controls.snapshot();
   assert.equal(snapshot.ok, true);
@@ -29,7 +70,6 @@ test("defaults are running with the documented bounded limits", async () => {
   assert.equal(snapshot.scheduler.enabled, false, "the scheduler is disabled by default");
   assert.deepEqual(CONTROL_STATES, ["running", "paused", "stopped"]);
   assert.deepEqual(Object.keys(LIMIT_BOUNDS).sort(), Object.keys(DEFAULT_LIMITS).sort());
-  assert.equal(defaultControlRow(AT).state, "running");
 });
 
 test("pause on an idle queue blocks claims and resume restores them", async () => {
@@ -297,6 +337,10 @@ test("initialize creates the additive schema and is safe to repeat", async () =>
   assert.equal(before.ok, false);
   assert.equal(before.code, "control_unavailable");
   assert.equal((await fresh.initialize()).ok, true);
+  const uninitialized = await fresh.gateClaim({ queueSize: 0, runningCount: 0 });
+  assert.equal(uninitialized.ok, false);
+  assert.equal(uninitialized.code, "control_uninitialized", "schema initialization does not create permission");
+  assert.equal((await fresh.resume({ by: "owner" })).state, "running");
   assert.equal((await fresh.gateClaim({ queueSize: 0, runningCount: 0 })).ok, true);
 });
 
@@ -307,4 +351,23 @@ test("scheduler configuration rides the same control row", async () => {
   assert.equal(updated.scheduler.enabled, true);
   assert.equal(updated.scheduler.intervalMs, 600000);
   assert.equal((await controls.snapshot()).scheduler.enabled, true);
+});
+
+
+test("all execution gates are read-only and refuse an uninitialized control row", async () => {
+  const base = createMemoryControlRepository();
+  let writes = 0;
+  const repository = {
+    ...base,
+    async saveSingleton(...args) {
+      writes += 1;
+      return base.saveSingleton(...args);
+    }
+  };
+  const controls = createExecutionControls({ repository, now: () => AT });
+  assert.equal((await controls.gateClaim({ queueSize: 0, runningCount: 0 })).code, "control_uninitialized");
+  assert.equal((await controls.gateAdmission({ queueSize: 0 })).code, "control_uninitialized");
+  assert.equal((await controls.gateTask({ task: { id: "cmd_uninitialized", adapter: "runtime.health" } })).code, "control_uninitialized");
+  assert.equal(writes, 0, "authorization checks must not create control state");
+  assert.equal(await base.loadSingleton(), null);
 });

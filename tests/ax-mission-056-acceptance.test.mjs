@@ -168,6 +168,7 @@ test("admission is validated, durable and idempotent; a reused key is one task",
 test("a fenced claim executes exactly once and the durable tick ledger records it", async () => {
   const d1 = makeD1();
   await d1.init();
+  await d1.controls.resume({ by: "test-owner" });
   await d1.repository.create(task("cmd_claim"));
 
   let observed = null;
@@ -214,6 +215,7 @@ test("a fenced claim executes exactly once and the durable tick ledger records i
 test("concurrency and duration limits are enforced at the execution boundary", async () => {
   const d1 = makeD1();
   await d1.init();
+  await d1.controls.resume({ by: "test-owner" });
   await d1.controls.setLimits({ maxConcurrentTasks: 1, maxQueueSize: 100 });
 
   const working = task("cmd_working", { status: "working" });
@@ -233,6 +235,7 @@ test("concurrency and duration limits are enforced at the execution boundary", a
   // A hung adapter is bounded by the durable limit, not only by worker configuration.
   const d1b = makeD1();
   await d1b.init();
+  await d1b.controls.resume({ by: "test-owner" });
   // 120ms is below the durable bound's 1s minimum and is refused; 1s is the smallest enforceable
   // attempt ceiling, and it must win over a much larger worker-configured timeout.
   const tooSmall = await d1b.controls.setLimits({ maxTaskDurationMs: 120 });
@@ -257,6 +260,7 @@ test("concurrency and duration limits are enforced at the execution boundary", a
 test("the queue cap is enforced at admission and never deadlocks the drain", async () => {
   const d1 = makeD1();
   await d1.init();
+  await d1.controls.resume({ by: "test-owner" });
   await d1.controls.setLimits({ maxQueueSize: 1, maxConcurrentTasks: 5 });
   await d1.repository.create(task("cmd_cap"));
 
@@ -293,6 +297,7 @@ test("risk classes fail closed and consequential work is parked until approval",
 
   const d1 = makeD1();
   await d1.init();
+  await d1.controls.resume({ by: "test-owner" });
   await d1.repository.create(task("cmd_publish", { adapter: "publish.demo" }));
   let calls = 0;
   const worker = workerOver(d1, {
@@ -323,6 +328,7 @@ test("risk classes fail closed and consequential work is parked until approval",
 test("a verified checkpoint is durable and resumption does not re-run the adapter", async () => {
   const d1 = makeD1();
   await d1.init();
+  await d1.controls.resume({ by: "test-owner" });
   const checkpoints = createQueryCheckpoints({ query: d1.rowQuery });
   (await checkpoints.verify()).ok;
 
@@ -388,6 +394,7 @@ test("recovery requeues only expired leases and leaves a live lease alone", asyn
 test("two workers racing one task execute it exactly once", async () => {
   const d1 = makeD1();
   await d1.init();
+  await d1.controls.resume({ by: "test-owner" });
   await d1.repository.create(task("cmd_race"));
 
   let calls = 0;
@@ -524,6 +531,7 @@ async function invoke(app, key, req = {}) {
 test("protected control operations refuse missing, invalid and non-owner credentials", async () => {
   const d1 = makeD1();
   await d1.init();
+  await d1.controls.resume({ by: "test-owner" });
   const engine = engineOver(d1);
   const base = { controls: d1.controls, engine, taskRepository: d1.repository, log: quiet };
 
@@ -600,6 +608,7 @@ test("a declared production database id stops the tick before any claim", async 
 test("a failing persistence write fails closed, never reports healthy", async () => {
   const d1 = makeD1();
   await d1.init();
+  await d1.controls.resume({ by: "test-owner" });
   await d1.repository.create(task("cmd_fault"));
   d1.fail(sql => sql.includes("SET status = 'working'"));
 
@@ -628,6 +637,7 @@ test("an unreadable control plane refuses the tick instead of executing", async 
 test("the bounded scheduler is disabled by default and refuses overlapping ticks", async () => {
   const d1 = makeD1();
   await d1.init();
+  await d1.controls.resume({ by: "test-owner" });
   const tickRuns = createMemoryTickRuns();
   let runs = 0;
   let release;
@@ -674,6 +684,7 @@ test("the bounded scheduler is disabled by default and refuses overlapping ticks
 test("the cockpit projects durable state and never turns unknown into healthy", async () => {
   const d1 = makeD1();
   await d1.init();
+  await d1.controls.resume({ by: "test-owner" });
   await d1.repository.create(task("cmd_cockpit"));
   await runTick({ env: tickEnv(), fetchImpl: d1.fetchImpl, log: quiet });
 

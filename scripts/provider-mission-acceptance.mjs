@@ -112,7 +112,7 @@ function localProvider() {
   };
 }
 
-function stack({ dbPath, artifactsDir, scope = DEFAULT_SCOPE }) {
+async function stack({ dbPath, artifactsDir, scope = DEFAULT_SCOPE }) {
   const database = openDb(dbPath);
   const fetchImpl = d1Fetch(database);
   const repository = createD1CommandTaskRepository({ accountId: ACCOUNT, databaseId: DATABASE, apiToken: TOKEN, fetchImpl });
@@ -152,6 +152,9 @@ function stack({ dbPath, artifactsDir, scope = DEFAULT_SCOPE }) {
   });
   const advancer = createMissionAdvancer({ runtime, missions: missionRepository, graph, limit: 1, retries: 2, log: QUIET });
   const controls = createExecutionControls({ repository: createQueryControlRepository({ query }) });
+  // Test fixture: provision schema, then explicitly owner-resume the safe paused first row.
+  await controls.initialize();
+  await controls.resume({ by: "owner" });
   const scheduler = createBoundedScheduler({
     controls,
     tickRuns: createQueryTickRuns({ query }),
@@ -220,7 +223,7 @@ async function run() {
   // ---- A-E: an approved provider drives every task to a verified mission -----------------------
   {
     const s = await track("main");
-    const app = stack(s);
+    const app = await stack(s);
     const objective = "Have the approved agent summarise the provider report safely";
     const missionId = await createMission(app.missions, objective);
     await app.graph.admit({ missionId, objective, tasks: plan });
@@ -277,7 +280,7 @@ async function run() {
   // ---- F: an ungranted capability is refused at dispatch, so the task fails closed ---------------
   {
     const s = await track("denied");
-    const app = stack({ ...s, scope: ["research", "staging.validate"] });
+    const app = await stack({ ...s, scope: ["research", "staging.validate"] });
     const objective = "Attempt a staging validation with an ungranted scope";
     const missionId = await createMission(app.missions, objective);
     await app.graph.admit({ missionId, objective, tasks: [{ id: "validate", capability: "artifact.read" }] });
@@ -300,7 +303,7 @@ async function run() {
   // ---- G: provider output that is altered after completion cannot be verified -------------------
   {
     const s = await track("tampered");
-    const app = stack(s);
+    const app = await stack(s);
     const objective = "Produce a report that will be altered before mission verification";
     const missionId = await createMission(app.missions, objective);
     await app.graph.admit({ missionId, objective, tasks: [{ id: "collect", capability: "artifact.read" }] });
@@ -329,7 +332,7 @@ async function run() {
 }
 
 async function childTick(dbPath, artifactsDir) {
-  const app = stack({ dbPath, artifactsDir });
+  const app = await stack({ dbPath, artifactsDir });
   const result = await app.scheduler.tick({ trigger: "child" });
   console.log(JSON.stringify({
     ok: result.ok,
@@ -346,7 +349,7 @@ async function childTick(dbPath, artifactsDir) {
 }
 
 async function childWorker(dbPath, artifactsDir) {
-  const app = stack({ dbPath, artifactsDir });
+  const app = await stack({ dbPath, artifactsDir });
   const result = await app.worker().tick();
   console.log(JSON.stringify({ pid: process.pid, claimed: result.claimed, completed: result.completed, failed: result.failed }));
 }

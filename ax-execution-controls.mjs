@@ -107,7 +107,7 @@ function eventIdFor(dedupeKey) {
 export function defaultControlRow(nowIso) {
   return {
     id: "global",
-    state: "running",
+    state: "paused",
     pausedAt: null,
     pausedBy: null,
     pauseReason: null,
@@ -210,10 +210,15 @@ export function createExecutionControls({ repository, now = () => new Date().toI
 
   async function snapshot() {
     try {
+      // Observation must never manufacture permission. A missing singleton is uninitialized,
+      // not a healthy running control plane. Only an explicit owner transition (resume/reset)
+      // may establish the initial running state from the safe paused default.
       const row = await loadRow({ create: false });
       if (!row) {
-        const created = await loadRow({ create: true });
-        return publicView(created);
+        return { ok: false, code: "control_uninitialized", state: null };
+      }
+      if (!CONTROL_STATES.includes(row.state)) {
+        return { ok: false, code: "control_state_unknown", state: row.state ?? null };
       }
       return publicView(row);
     } catch (error) {
@@ -350,10 +355,12 @@ export function createExecutionControls({ repository, now = () => new Date().toI
   async function gateClaim({ queueSize = 0, runningCount = 0 } = {}) {
     let row;
     try {
-      row = await loadRow({ create: true });
+      row = await loadRow({ create: false });
     } catch (error) {
       return { ok: false, code: "control_unavailable", error: clean(error?.message || error, 160) };
     }
+    if (!row) return { ok: false, code: "control_uninitialized", state: null };
+    if (!CONTROL_STATES.includes(row.state)) return { ok: false, code: "control_state_unknown", state: row.state ?? null };
     if (row.state === "stopped") return { ok: false, code: "stopped", state: row.state };
     if (row.state === "paused") return { ok: false, code: "paused", state: row.state };
     if (Number(runningCount) >= row.limits.maxConcurrentTasks) {
@@ -370,10 +377,12 @@ export function createExecutionControls({ repository, now = () => new Date().toI
   async function gateAdmission({ queueSize = null } = {}) {
     let row;
     try {
-      row = await loadRow({ create: true });
+      row = await loadRow({ create: false });
     } catch (error) {
       return { ok: false, code: "control_unavailable", error: clean(error?.message || error, 160) };
     }
+    if (!row) return { ok: false, code: "control_uninitialized", state: null };
+    if (!CONTROL_STATES.includes(row.state)) return { ok: false, code: "control_state_unknown", state: row.state ?? null };
     const size = queueSize === null || queueSize === undefined ? NaN : Number(queueSize);
     if (!Number.isFinite(size)) return { ok: false, code: "queue_state_unavailable", state: row.state };
     if (size >= row.limits.maxQueueSize) {
@@ -389,11 +398,15 @@ export function createExecutionControls({ repository, now = () => new Date().toI
   async function gateTask({ task = {}, approvals = null } = {}) {
     let row;
     try {
-      row = await loadRow({ create: true });
+      row = await loadRow({ create: false });
     } catch (error) {
       return { ok: false, code: "control_unavailable", riskClass: riskClassForTask(task), requiresApproval: false };
     }
     const decision = canExecuteWithoutApproval(task, { approvals });
+    if (!row) return { ok: false, code: "control_uninitialized", state: null, riskClass: riskClassForTask(task), requiresApproval: false };
+    if (!CONTROL_STATES.includes(row.state)) {
+      return { ok: false, code: "control_state_unknown", state: row.state ?? null, riskClass: decision.riskClass, requiresApproval: decision.requiresApproval };
+    }
     if (row.state === "stopped") {
       return { ok: false, code: "stopped", state: row.state, riskClass: decision.riskClass, requiresApproval: decision.requiresApproval };
     }

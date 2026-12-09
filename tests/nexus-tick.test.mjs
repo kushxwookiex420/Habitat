@@ -4,6 +4,8 @@ import { spawn } from "node:child_process";
 import { DatabaseSync } from "node:sqlite";
 import { runTick } from "../scripts/nexus-tick.mjs";
 import { createD1CommandTaskRepository } from "../d1-command-task-repository.mjs";
+import { createD1RowQuery } from "../nexus-runtime.mjs";
+import { enableTestExecutionControls } from "./helpers/enable-test-execution-controls.mjs";
 
 /**
  * The scheduler entrypoint, exercised through its real code path with SQLite behind the D1 HTTP
@@ -37,7 +39,8 @@ function sqliteD1() {
     apiToken: CREDS.HABITAT_D1_API_TOKEN,
     fetchImpl
   });
-  return { db, urls, fetchImpl, repository };
+  const query = createD1RowQuery({ accountId: CREDS.CLOUDFLARE_ACCOUNT_ID, databaseId: CREDS.HABITAT_D1_DATABASE_ID, apiToken: CREDS.HABITAT_D1_API_TOKEN, fetchImpl });
+  return { db, urls, fetchImpl, repository, query };
 }
 
 function queuedTask(id, { adapter = "runtime.health", ageSeconds = 0 } = {}) {
@@ -59,6 +62,7 @@ function queuedTask(id, { adapter = "runtime.health", ageSeconds = 0 } = {}) {
 test("one tick claims and executes eligible work, then reports it", async () => {
   const d1 = sqliteD1();
   await d1.repository.initialize();
+  await enableTestExecutionControls({ query: d1.query });
   await d1.repository.create(queuedTask("cmd_tick_1"));
 
   const { exitCode, report } = await runTick({ env: { ...CREDS }, fetchImpl: d1.fetchImpl, log: quiet });
@@ -85,6 +89,7 @@ test("one tick claims and executes eligible work, then reports it", async () => 
 test("a second tick on an empty queue claims nothing and still succeeds", async () => {
   const d1 = sqliteD1();
   await d1.repository.initialize();
+  await enableTestExecutionControls({ query: d1.query });
   await d1.repository.create(queuedTask("cmd_tick_2"));
 
   await runTick({ env: { ...CREDS }, fetchImpl: d1.fetchImpl, log: quiet });
@@ -99,6 +104,7 @@ test("a second tick on an empty queue claims nothing and still succeeds", async 
 test("a task that names no adapter is left for a human and does not count as stale work", async () => {
   const d1 = sqliteD1();
   await d1.repository.initialize();
+  await enableTestExecutionControls({ query: d1.query });
   await d1.repository.create({ ...queuedTask("cmd_no_adapter"), adapter: null });
 
   const { exitCode, report } = await runTick({ env: { ...CREDS }, fetchImpl: d1.fetchImpl, log: quiet });
@@ -114,6 +120,7 @@ test("a task that names no adapter is left for a human and does not count as sta
 test("a tick that leaves eligible work waiting past the deadline exits 2 (operational alarm)", async () => {
   const d1 = sqliteD1();
   await d1.repository.initialize();
+  await enableTestExecutionControls({ query: d1.query });
   // Two old, claimable tasks: one tick can take only one, so the backlog is still stale afterwards.
   await d1.repository.create(queuedTask("cmd_stale_1", { ageSeconds: 3600 }));
   await d1.repository.create(queuedTask("cmd_stale_2", { ageSeconds: 3000 }));

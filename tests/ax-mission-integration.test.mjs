@@ -17,6 +17,8 @@ import {
 import { createAxDiagnostics } from "../ax-diagnostics.mjs";
 import { READ_ONLY_ADAPTER_NAMES } from "../nexus-adapter-registration.mjs";
 import { runTick } from "../scripts/nexus-tick.mjs";
+import { createD1RowQuery } from "../nexus-runtime.mjs";
+import { enableTestExecutionControls } from "./helpers/enable-test-execution-controls.mjs";
 
 /**
  * Mission 09 end-to-end.
@@ -150,6 +152,7 @@ function harness({ env: envOverrides = {}, plan, openaiStatus = 200, execute = t
   const config = resolveAxOrchestratorConfig(env);
 
   const tick = async () => {
+    await enableTestExecutionControls({ query: createD1RowQuery(d1) });
     const result = await runTick({ env: { ...env }, fetchImpl, log: quiet });
     return { claimed: result.report?.tick?.claimed || 0, ok: result.report?.tick?.ok };
   };
@@ -204,7 +207,10 @@ function harness({ env: envOverrides = {}, plan, openaiStatus = 200, execute = t
     })(),
     // A fake device verifier: proves owner gating without a live device store.
     verifyDevice: async (token, deviceId) => token === OWNER_TOKEN && deviceId === OWNER_DEVICE,
-    orchestratorProvider: () => ref.current
+    orchestratorProvider: () => ref.current,
+    // This suite tests the orchestrator integration; route-control refusal cases have their own
+    // adversarial test. Keep this fixture explicitly in the allowed state.
+    controls: { snapshot: async () => ({ ok: true, state: "running" }) }
   });
 
   ref.current = makeOrchestrator();

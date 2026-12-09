@@ -5,6 +5,8 @@ import os from "node:os";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { registerDeviceCommandBridge } from "../device-command-bridge.mjs";
+import { createD1RowQuery } from "../nexus-runtime.mjs";
+import { enableTestExecutionControls } from "./helpers/enable-test-execution-controls.mjs";
 import { runTick } from "../scripts/nexus-tick.mjs";
 
 /**
@@ -128,6 +130,7 @@ async function mountBridge({ db, plan, envOverrides = {} } = {}) {
   });
   const init = await bridge.initialize({ startWorker: false });
   assert.equal(init.ok, true, JSON.stringify(init));
+  await enableTestExecutionControls({ query: createD1RowQuery({ accountId: env.CLOUDFLARE_ACCOUNT_ID, databaseId: env.HABITAT_D1_DATABASE_ID, apiToken: env.HABITAT_D1_API_TOKEN, fetchImpl }) });
   return { app, bridge, env, fetchImpl };
 }
 
