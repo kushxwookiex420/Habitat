@@ -1,12 +1,20 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import crypto from "node:crypto";
-import { buildShopifyAuthorizationUrl, buildShopifyStatus, normalizeShopDomain, registerShopifyOAuth, SHOPIFY_REDIRECT_URI, SHOPIFY_SCOPES, verifyShopifyCallbackHmac } from "../shopify-oauth.mjs";
+import { buildShopifyAuthorizationUrl, buildShopifyStatus, normalizeShopDomain, registerShopifyOAuth, SHOPIFY_REDIRECT_URI, SHOPIFY_SCOPES, verifyShopifyCallbackHmac, resolveShopifyRedirectUri } from "../shopify-oauth.mjs";
 function response(){return {statusCode:200,headers:{},status(n){this.statusCode=n;return this;},type(v){this.contentType=v;return this;},setHeader(k,v){this.headers[k]=v;},json(v){this.body=v;return this;},send(v){this.body=v;return this;},redirect(n,u){this.statusCode=n;this.redirectUrl=u;return this;}};}
 function app(){const routes=new Map();return {routes,get(p,h){routes.set(p,h);}};}
 function vault(){const records=new Map();return {durable:true,records,async set(k,v){records.set(k,structuredClone(v));},async get(k){return records.has(k)?structuredClone(records.get(k)):null;},async delete(k){records.delete(k);}};}
 function sign(q,s){const msg=Object.keys(q).filter(k=>k!=="hmac"&&k!=="signature").sort().map(k=>k+"="+q[k]).join("&");return crypto.createHmac("sha256",s).update(msg).digest("hex");}
 test("only accepts exact Shopify shop domains",()=>{assert.equal(normalizeShopDomain("https://drop-pilot.myshopify.com/"),"drop-pilot.myshopify.com");assert.equal(normalizeShopDomain("drop-pilot.myshopify.com.attacker.test"),"");});
+test("Shopify callback resolver pins staging to the staging host and rejects unsafe overrides",()=>{
+  assert.equal(
+    resolveShopifyRedirectUri({RENDER_EXTERNAL_URL:"https://habitat-staging-e3ie.onrender.com"}),
+    "https://habitat-staging-e3ie.onrender.com/auth/shopify/callback"
+  );
+  assert.equal(resolveShopifyRedirectUri({SHOPIFY_REDIRECT_URI:"http://attacker.test/auth/shopify/callback"}),"");
+  assert.equal(resolveShopifyRedirectUri({SHOPIFY_REDIRECT_URI:"https://attacker.test/other"}),"");
+});
 test("authorization URL requests required catalog, order, and inventory scopes and registered callback",()=>{const u=new URL(buildShopifyAuthorizationUrl({shop:"drop-pilot.myshopify.com",clientId:"client",state:"nonce"}));assert.equal(u.origin+u.pathname,"https://drop-pilot.myshopify.com/admin/oauth/authorize");assert.equal(u.searchParams.get("redirect_uri"),SHOPIFY_REDIRECT_URI);assert.deepEqual(u.searchParams.get("scope").split(","),SHOPIFY_SCOPES);});
 test("callback HMAC rejects tampering",()=>{const q={code:"abc",shop:"drop-pilot.myshopify.com",state:"nonce",timestamp:"123"};q.hmac=sign(q,"secret");assert.equal(verifyShopifyCallbackHmac(q,"secret"),true);assert.equal(verifyShopifyCallbackHmac({...q,code:"tampered"},"secret"),false);});
 test("status does not expose tokens or secrets",()=>{const s=buildShopifyStatus({clientId:"private-id",clientSecret:"private-secret",token:{shop:"drop-pilot.myshopify.com",access_token:"private-token",scope:"read_products,write_products,read_orders,read_inventory,write_inventory"},vaultReady:true});assert.equal(s.connected,true);assert.equal(JSON.stringify(s).includes("private-secret"),false);assert.equal(JSON.stringify(s).includes("private-token"),false);});
