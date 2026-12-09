@@ -638,6 +638,15 @@ export function registerUniversalCommandRoutes(app, {
   route.post("/ax/command/runs", requireAx, guard(async (req, res) => {
     const orchestrator = orchestratorUnavailable(res);
     if (!orchestrator) return undefined;
+    const refusal = await executionRefusal(controls);
+    if (refusal) {
+      return res.status(409).json({
+        ok: false,
+        code: refusal.code,
+        state: refusal.state,
+        error: refusal.error
+      });
+    }
     const objective = String(req.body?.objective || "").trim();
     if (!objective) {
       return reply(res, { ok: false, code: "invalid_objective", error: "An objective is required." });
