@@ -131,6 +131,7 @@ export function createFileArtifactVerifier({
   const needed = Math.max(1, Number(require) || 1);
   return Object.freeze({
     verifierId,
+    ready: typeof verifyArtifact === "function",
     async verify({ task, result, executionId } = {}) {
       const taskId = clean(task?.id, 200);
       const execution = clean(executionId, 200);
