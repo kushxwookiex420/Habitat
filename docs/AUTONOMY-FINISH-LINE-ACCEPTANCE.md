@@ -82,3 +82,20 @@ and the ledger write. Those remain NOT PROVEN.
 - A restart window, with `services.read_write` on the Render key or a manual dashboard restart.
 - Whether recurring scheduling is turned on, and at what interval.
 - Any deployment of `staging/integration` to the staging service.
+
+## Mission 078 — scheduler bypass closure (staging `88927205` + this branch)
+
+Three execution paths reached work without the control plane. Each is closed at the authoritative
+boundary, using `executionRefusal` and the existing control store. No second policy system was added.
+
+| Defect | Before | After | Test |
+|---|---|---|---|
+| Manual tick without a control check | `POST /ax/command/scheduler/tick` ran the full supervision pass on authentication alone | The route refuses with 409 (`paused`, `stopped`, `control_uninitialized`, `control_unavailable`) before `scheduler.tick` is called | `tests/mission-078-scheduler-bypass.test.mjs` |
+| Silent recurring activation | `createSchedulerCompat` defaulted to `autoEnable: true`, and a tick whose bounded scheduler answered `disabled` called `configure({enabled:true})` | `autoEnable` defaults to `false`; enabling also needs an explicit `authorizeEnable()` authorization; `bounded.configure` refuses to write `enabled: true` unless the plane is running; the only owner path is `bridge.enableSchedule()` | same file |
+| Legacy scheduler without a gate | `ax-scheduler.mjs` ran recovery, reconciliation, approval expiry, missions and the autonomy callback with no control reference | `tick()` refuses first; no lease, no scan, no callback, no provider | same file |
+
+The scheduler policy row is durable and stays `enabled = 0` unless an owner turns it on. A manual tick
+cannot change it, and enabling while paused writes nothing.
+
+Still NOT PROVEN: a live hard restart of the Render service, a live recurring schedule, and real provider
+adapters at staging. These tests run on SQLite with the real control DDL and the real scheduler policy DDL.

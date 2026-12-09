@@ -325,6 +325,7 @@ export function registerDeviceCommandBridge(app, {
     if (schedulerRef) return schedulerRef;
     schedulerRef = createSchedulerService({
       ticks: schedulerStore,
+      controls,
       recovery: resolveRecovery(),
       objectives,
       // Only a configured run store can prove a bound reservation is dead. When it is unavailable,
@@ -1777,6 +1778,16 @@ export function registerDeviceCommandBridge(app, {
       initialized = true;
       // Same shape as status().nexus in every case: {configured, ...runtime state} or the mount refusal.
       return { ok: true, durable: true, nexus: nexusRuntime ? { configured: true, ...nexusInit } : nexusMount };
+    },
+    /**
+     * Owner activation of the bounded recurring schedule. This is the only path that turns the policy
+     * on, it requires an affirmatively running control plane, and no tick calls it.
+     */
+    async enableSchedule({ by = "owner" } = {}) {
+      if (!boundedScheduler || typeof boundedScheduler.configure !== "function") {
+        return { ok: false, code: "scheduler_not_configured" };
+      }
+      return boundedScheduler.configure({ enabled: true }, { by });
     },
     async listDevices() {
       if (!store || !ready) return [];

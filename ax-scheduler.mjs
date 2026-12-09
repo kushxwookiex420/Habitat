@@ -1,3 +1,5 @@
+import { executionRefusal } from "./ax-execution-controls.mjs";
+
 /**
  * Trigger-agnostic scheduler contract.
  *
@@ -31,6 +33,10 @@ const IMPROVEMENT_SEVERITY = Object.freeze({ critical: "critical", high: "high",
 
 export function createSchedulerService({
   ticks,
+  // Mission 078: the authoritative execution control plane. A supervision pass runs recovery,
+  // reconciliation, approvals, missions and the autonomy callback, so it may only start from an
+  // affirmatively running control plane. A missing or unreadable plane refuses; it is never a permit.
+  controls = null,
   recovery = null,
   objectives = null,
   runs = null,
@@ -242,6 +248,24 @@ export function createSchedulerService({
 
   async function tick({ trigger = "manual" } = {}) {
     const tickId = "tick_" + Math.random().toString(36).slice(2, 12);
+    // Fail-closed before anything else: no lease, no recovery scan, no approval expiry, no mission
+    // advancement, no autonomy callback, no provider call.
+    let refusal = null;
+    try {
+      refusal = await executionRefusal(controls);
+    } catch (error) {
+      refusal = { code: "control_unavailable", state: null, error: String(error?.message || error).slice(0, 160) };
+    }
+    if (refusal) {
+      return {
+        ok: false,
+        ran: false,
+        code: refusal.code || "control_unavailable",
+        trigger,
+        tickId: null,
+        refusal: { code: refusal.code || "control_unavailable", state: refusal.state ?? null, error: refusal.error || null }
+      };
+    }
     const startedAtMs = nowMs();
     const acquired = await ticks.acquire({
       tickId,
