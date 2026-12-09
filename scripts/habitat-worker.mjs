@@ -1,69 +1,170 @@
 #!/usr/bin/env node
 /**
- * Live worker entry point for the scheduled GitHub Actions job.
+ * Remote transport for the scheduled, bounded Habitat task worker.
  *
- * It talks to the deployed Habitat gateway over HTTPS only. It never runs a shell and never reads
- * task text as authority: the kind is matched against SUPPORTED_KINDS and anything else is blocked.
- *
- * NOTE: this path has not been executed against a deployment. The in-process worker in
- * ax-task-worker.mjs is the tested implementation; this file is the transport adapter, and the
- * workflow it powers fails closed until the owner provides the staging base URL and a
- * tasks:write token.
+ * The worker never executes arbitrary task text. It reads the persisted directive after claiming,
+ * supports only the explicit ci.status handler, and blocks every other kind for a real agent runtime.
  */
-const BASE = process.env.HABITAT_BASE_URL;
-const TOKEN = process.env.HABITAT_WORKER_TOKEN;
-const WORKER_ID = process.env.WORKER_ID || "worker-unidentified";
-const REPO = process.env.HABITAT_GITHUB_REPO || "";
+import { randomUUID } from "node:crypto";
+import { pathToFileURL } from "node:url";
 
-if (!BASE || !TOKEN) {
-  console.error("configuration incomplete: HABITAT_BASE_URL and HABITAT_WORKER_TOKEN are required");
-  process.exit(1);
-}
-if (!/^https:\/\//.test(BASE)) {
-  console.error("configuration invalid: HABITAT_BASE_URL must be https");
-  process.exit(1);
+export function parseWorkerDirective(value) {
+  const text = String(value || "").replace(/^\/habitat-task\s*/i, "").trim();
+  const [kind = "", ...args] = text.split(/\s+/);
+  return { kind, args: args.join(" ") };
 }
 
-const call = async (path, body) => {
-  const response = await fetch(BASE.replace(/\/$/, "") + path, {
-    method: "POST",
-    headers: { "content-type": "application/json", authorization: "Bearer " + TOKEN, "x-ax-nonce": crypto.randomUUID(), "x-ax-timestamp": new Date().toISOString() },
-    body: JSON.stringify(body || {})
-  });
-  const text = await response.text();
-  let parsed = null;
-  try { parsed = text ? JSON.parse(text) : null; } catch { parsed = null; }
-  if (!response.ok) throw new Error("gateway " + response.status + " on " + path);
-  return parsed || {};
-};
+function jsonResponse(response) {
+  return response.json().catch(() => ({}));
+}
 
-const main = async () => {
-  const claim = await call("/ax/v1/tasks/claim-next", { owner: WORKER_ID });
-  if (!claim || !claim.taskId) { console.log(JSON.stringify({ status: "idle", code: claim && claim.code })); return; }
-  const taskId = claim.taskId;
-  const progress = (note) => call("/ax/v1/tasks/" + encodeURIComponent(taskId) + "/progress", { owner: WORKER_ID, note });
-  const finish = (state, evidence) => call("/ax/v1/tasks/" + encodeURIComponent(taskId) + "/complete", { owner: WORKER_ID, state, evidence });
+export async function runRemoteWorker({
+  baseUrl, token, workerId = "worker-unidentified", repo, fetchImpl = globalThis.fetch,
+  now = () => new Date().toISOString(), nonce = randomUUID
+} = {}) {
+  const base = String(baseUrl || "").replace(/\/$/, "");
+  const bearer = String(token || "");
+  const repository = String(repo || "");
+  if (!base || !bearer) return { ok: false, code: "worker_configuration_incomplete" };
+  if (!/^https:\/\//i.test(base)) return { ok: false, code: "worker_base_url_invalid" };
+  if (!/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(repository)) return { ok: false, code: "worker_repository_invalid" };
+  if (typeof fetchImpl !== "function") return { ok: false, code: "worker_fetch_unavailable" };
 
-  const text = String(claim.directive || claim.task && claim.task.directive || "");
-  const [kind, args] = text.replace(/^\/habitat-task\s*/i, "").trim().split(/\s+/);
+  const request = async (method, path, body) => {
+    const headers = {
+      accept: "application/json",
+      authorization: "Bearer " + bearer,
+      "x-ax-nonce": nonce(),
+      "x-ax-timestamp": now()
+    };
+    const init = { method, headers };
+    if (body !== undefined) {
+      headers["content-type"] = "application/json";
+      init.body = JSON.stringify(body);
+    }
+    const response = await fetchImpl(base + path, init);
+    const parsed = await jsonResponse(response);
+    if (!response.ok) {
+      const error = new Error("gateway request failed: " + response.status);
+      error.status = response.status;
+      error.code = String(parsed.error || parsed.code || "gateway_request_failed");
+      throw error;
+    }
+    return parsed;
+  };
 
-  if (kind === "ci.status") {
-    await progress("handler ci.status started");
-    const response = await fetch("https://api.github.com/repos/" + REPO + "/actions/runs?head_sha=" + encodeURIComponent(args || "") + "&per_page=10", {
-      headers: { accept: "application/vnd.github+json", "user-agent": "habitat-worker" }
-    });
-    const body = await response.json();
-    const runs = (body.workflow_runs || []).filter((run) => String(run.head_sha).toLowerCase().startsWith(String(args || "").toLowerCase()));
-    if (!runs.length) { await finish("failed", "ci.status: no runs matched " + (args || "(none)")); return; }
-    const evidence = "ci.status " + args + ": " + runs.map((run) => run.name + "=" + (run.conclusion || run.status)).join(", ");
-    await finish("completed", evidence);
-    console.log(JSON.stringify({ status: "completed", taskId, evidence }));
-    return;
+  let claim;
+  try {
+    claim = await request("POST", "/ax/v1/tasks/claim-next", { workerId });
+  } catch (error) {
+    if (error.status === 404) return { ok: true, status: "idle", code: error.code };
+    return { ok: false, code: error.code || "claim_failed" };
+  }
+  const taskId = String(claim.taskId || "");
+  if (!taskId) return { ok: true, status: "idle", code: claim.code || "no_claimable_task" };
+
+  const taskPath = "/ax/v1/tasks/" + encodeURIComponent(taskId);
+  const progress = (note, blocked = false) => request("POST", taskPath + "/progress", { note, blocked });
+  const complete = (outcome, evidence) => request("POST", taskPath + "/complete", { outcome, evidence });
+  const readBack = async (expected) => {
+    const response = await request("GET", taskPath);
+    const state = response.task && response.task.state;
+    if (state !== expected) return { ok: false, code: "task_readback_mismatch", state: state || null };
+    return { ok: true, state, task: response.task };
+  };
+
+  let task;
+  try {
+    const response = await request("GET", taskPath);
+    task = response.task;
+    if (!task || String(task.delivery_id || taskId) !== taskId || task.state !== "acknowledged") {
+      return { ok: false, status: task?.state || "unknown", taskId, code: "acknowledgment_readback_invalid" };
+    }
+  } catch (error) {
+    return { ok: false, status: "acknowledged", taskId, code: error.code || "task_read_failed" };
   }
 
-  // Everything else needs the SQL-side ledger or an agent runtime; block it honestly.
-  await progress("unsupported task kind: " + (kind || "(none)"));
-  console.log(JSON.stringify({ status: "blocked", taskId, kind: kind || null }));
-};
+  // Acknowledgment is durable receipt, not permission to execute. Start is a second authenticated
+  // transition and the worker verifies running before interpreting the persisted directive.
+  try {
+    await request("POST", taskPath + "/start", {});
+    const started = await readBack("running");
+    if (!started.ok) return { ok: false, status: "acknowledged", taskId, code: started.code };
+    task = started.task;
+  } catch (error) {
+    return { ok: false, status: "acknowledged", taskId, code: error.code || "task_start_failed" };
+  }
 
-main().catch((error) => { console.error("worker failed: " + String(error && error.message || error)); process.exit(1); });
+  const { kind, args } = parseWorkerDirective(task.directive);
+  if (kind !== "ci.status") {
+    await progress("unsupported task kind: " + (kind || "(none)"), true);
+    const verified = await readBack("blocked");
+    return { ok: false, status: verified.ok ? "blocked" : "running", taskId, kind: kind || null, code: verified.ok ? "unsupported_task_kind" : verified.code };
+  }
+
+  if (!/^[0-9a-f]{7,40}$/i.test(args)) {
+    await complete("failed", "ci.status rejected: commit SHA must be 7-40 hexadecimal characters");
+    const verified = await readBack("failed");
+    return { ok: false, status: verified.ok ? "failed" : "running", taskId, code: verified.ok ? "commit_sha_invalid" : verified.code };
+  }
+
+  try {
+    await progress("handler ci.status started for " + args);
+    const url = "https://api.github.com/repos/" + repository + "/actions/runs?head_sha=" + encodeURIComponent(args) + "&per_page=10";
+    const response = await fetchImpl(url, {
+      headers: { accept: "application/vnd.github+json", "user-agent": "habitat-worker" }
+    });
+    if (!response.ok) {
+      await complete("failed", "ci.status GitHub API returned HTTP " + response.status);
+      const verified = await readBack("failed");
+      return { ok: false, status: verified.ok ? "failed" : "running", taskId, code: verified.ok ? "github_api_failed" : verified.code };
+    }
+    const body = await jsonResponse(response);
+    const runs = (body.workflow_runs || []).filter((run) =>
+      String(run.head_sha || "").toLowerCase().startsWith(args.toLowerCase())
+    );
+    if (!runs.length) {
+      await complete("failed", "ci.status: no workflow runs matched the requested commit");
+      const verified = await readBack("failed");
+      return { ok: false, status: verified.ok ? "failed" : "running", taskId, code: verified.ok ? "no_workflow_runs" : verified.code };
+    }
+
+    const pending = runs.filter((run) => run.status !== "completed");
+    if (pending.length) {
+      await progress("ci.status waiting: " + pending.length + " workflow run(s) are not complete", true);
+      const verified = await readBack("blocked");
+      return { ok: false, status: verified.ok ? "blocked" : "running", taskId, code: verified.ok ? "workflow_runs_pending" : verified.code };
+    }
+
+    const failed = runs.filter((run) => run.conclusion !== "success");
+    const outcome = failed.length ? "failed" : "completed";
+    const evidence = "ci.status " + args + ": " + runs.map((run) =>
+      String(run.name || "workflow") + "=" + String(run.conclusion || "unknown")
+    ).join(", ");
+    await complete(outcome, evidence);
+    const verified = await readBack(outcome);
+    if (!verified.ok) return { ok: false, status: "running", taskId, code: verified.code };
+    return { ok: outcome === "completed", status: outcome, taskId, evidence, readBack: true };
+  } catch (error) {
+    return { ok: false, status: "running", taskId, code: error.code || "worker_execution_failed" };
+  }
+}
+
+async function main() {
+  const result = await runRemoteWorker({
+    baseUrl: process.env.HABITAT_BASE_URL,
+    token: process.env.HABITAT_WORKER_TOKEN,
+    workerId: process.env.WORKER_ID || "worker-unidentified",
+    repo: process.env.HABITAT_GITHUB_REPO,
+    fetchImpl: globalThis.fetch
+  });
+  console.log(JSON.stringify(result));
+  if (!result.ok && result.status !== "idle" && result.status !== "blocked" && result.status !== "failed") process.exitCode = 1;
+}
+
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+  main().catch(() => {
+    console.error("worker failed: unexpected error");
+    process.exitCode = 1;
+  });
+}
