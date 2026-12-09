@@ -110,7 +110,7 @@ test("a missing policy table is unavailable, and missing tick history never beco
   const first = await readScheduler(noPolicy);
   assert.equal(first.scheduler.state.state, "unknown");
   assert.equal(first.scheduler.state.reason, "scheduler_policy_unavailable");
-  assert.equal(first.scheduler.signals.enabled, false);
+  assert.equal(first.scheduler.signals.enabled, null, "missing policy is unknown, not explicitly disabled");
 
   const noTicks = db({ tickRuns: false });
   setPolicy(noTicks.database);
