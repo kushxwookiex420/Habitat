@@ -108,4 +108,7 @@ test("server mounts authentication before every private route family", () => {
   const contentEngine = readFileSync(new URL("../content-engine.mjs", import.meta.url), "utf8");
   assert.ok(contentEngine.includes("protectContentRoutes(app, { authorize: authorizeRequest })"));
   assert.ok(server.includes("authorizeRequest: chatCommandAuthorizer.authorize"));
+  assert.ok(server.includes("registerTikTokOAuth(app, secretVault)"));
+  assert.ok(server.includes("registerShopifyOAuth(app, secretVault)"));
+  assert.equal(contentEngine.includes('app.get("/auth/tiktok"'), false, "content engine must not register a duplicate legacy OAuth callback");
 });
