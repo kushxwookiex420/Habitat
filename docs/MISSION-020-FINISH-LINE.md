@@ -24,14 +24,20 @@ secret change or merge was performed while preparing it.
 | Default branch | `main` at `ed3c5a41` (PR #249), public repository |
 | Repository secrets | `HABITAT_AUTONOMOUS_SCHEDULER_TOKEN`, `HABITAT_AX_COMMAND_TOKEN`, `HABITAT_BASE_URL`, `HABITAT_D1_API_TOKEN` |
 | Repository variables | `CLOUDFLARE_ACCOUNT_ID`, `HABITAT_BASE_URL`, `HABITAT_CONTENT_BASE_URL`, `HABITAT_D1_DATABASE_ID`, `HABITAT_EXPECTED_STAGING_COMMIT`, `HABITAT_STAGING_D1_DATABASE_ID`, `NEXUS_D1_TEST_DATABASE_ID` |
-| Automatic worker runs | none. `habitat-task-worker.yml` is not on `main`, so GitHub never registers or schedules it |
+| Scheduled staging rail | `habitat-staging-nexus-worker.yml` is on `main`; its last scheduled run (48312908122, 2026-12-09T13:29Z) is `skipped`; the gate variable `HABITAT_STAGING_AUTONOMY_ENABLED` is not set |
+| Task worker workflow | `habitat-task-worker.yml` is not on `main`, so GitHub never registers or schedules it |
 
-Two facts follow directly from this state and are the reason the mission is not finished:
+Three facts follow directly from this state and are the reason the mission is not finished:
 
-1. **No scheduled workflow can run.** GitHub runs `schedule` only for a workflow file present on the
-   default branch. `main` contains neither `habitat-task-worker.yml`, `habitat-agent-worker.yml` nor
-   `staging-scheduler-recurring.yml`. The staging autonomy report agrees: the scheduler is `STALE`.
-2. **No provider execution is possible on staging.** The gateway is mounted but reports
+1. **Automatic delivery exists, but it is switched off and read-only.** `main` schedules
+   `habitat-staging-nexus-worker.yml` every 15 minutes; it checks out `staging/integration` and runs
+   `scripts/nexus-tick.mjs`. Every scheduled run is `skipped` because `HABITAT_STAGING_AUTONOMY_ENABLED`
+   is not set. When it is on, the job is still read-only and has no provider adapter, so it cannot run
+   an agent.
+2. **The delivery task worker and the recurring scheduler are not on `main`.** `habitat-task-worker.yml`,
+   `habitat-agent-worker.yml` and `staging-scheduler-recurring.yml` are absent from the default branch.
+   The staging autonomy report agrees: the scheduler is `STALE`.
+3. **No provider execution is possible on staging.** The gateway is mounted but reports
    `execution_disabled_by_owner`. The existing deterministic worker also has no provider adapter.
 
 ## 2. Documented external trigger for Freebuff Cloud
@@ -157,9 +163,21 @@ Each gate is separate. Approval of one does not approve another.
 
 ### Gate 1 — Workflow on the default branch (required for any automatic trigger)
 
-GitHub ignores `schedule` on a non-default branch. Add this one file to `main`:
+GitHub ignores `schedule` on a non-default branch. There are two ways to turn on automatic agent
+delivery. This branch proposes the first, and records the second so the owner can choose.
+
+**Option A (proposed): add one self-contained file to `main`.**
 
 - `.github/workflows/habitat-agent-worker.yml` (identical content to this branch)
+
+It reuses the proven pattern of the existing staging rail: a 15-minute cron, an explicit checkout of
+`staging/integration`, a production-host refusal, a distinct staging database check, a separate
+concurrency group and a 15-minute timeout. It leaves the existing read-only workflow untouched, so
+turning the agent on cannot change the read-only tick's behavior.
+
+**Option B: add one job to the existing `habitat-staging-nexus-worker.yml`.** Reuses its verified
+preflight and its `HABITAT_STAGING_AUTONOMY_ENABLED` gate, but edits a default-branch workflow that is
+currently deployed and read-only, which is a larger change to review. Not proposed by this branch.
 
 Why the file checks out `staging/integration` explicitly: `main` is at `ed3c5a41` and does not contain
 the worker transport, the gateway task routes or the provider adapters. Checking out the staging
@@ -168,6 +186,9 @@ deploy, merge or promote anything.
 
 Suggested owner review: read the file, confirm the cron, the production-host refusal, the checkout
 ref and the secret names. No value is in the file.
+
+Either option can be tested first with a manual `workflow_dispatch`, which needs no schedule and no
+default-branch gate beyond the file existing on `main`.
 
 ### Gate 2 — Task credential
 
@@ -216,9 +237,10 @@ Record for every step: UTC timestamp, task id, exact commit SHA, workflow run id
 4. **Deliver one task** — a directive comment `/habitat-task agent.run {"prompt":"...","scope":["research"]}`
    through the signed GitHub intake. Record the `taskId` and `state=queued`. The intake receipt is not
    execution; say so.
-5. **Let the schedule claim it** — do not dispatch the worker by hand. Wait for the scheduled run.
-   Record the workflow run id, the worker's JSON line, `state=running`, the lease owner and the
-   attempt count. This is the acknowledgment.
+5. **Let the schedule claim it** — do not dispatch the worker by hand. Wait for the scheduled run of
+   `habitat-agent-worker.yml`. Record the workflow run id, the worker's JSON line, `state=running`, the
+   lease owner and the attempt count. This is the acknowledgment. (The existing
+   `habitat-staging-nexus-worker.yml` is read-only and is not this step.)
 6. **Provider execution** — record the `executionId`, the provider id and the provider's own
    execution id. Confirm the progress note exists on the task.
 7. **Verification and completion** — record `verified=true`, the verifier id and the evidence object
