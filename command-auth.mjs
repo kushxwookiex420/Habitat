@@ -6,8 +6,9 @@
 // Accepted credentials, strongest first:
 //
 //   1. A signed owner request: HMAC-SHA256 over method, path, timestamp, nonce and the message
-//      digest, keyed by the server-held Ax bridge token. The timestamp window and the single-use
-//      nonce make a captured request unusable twice.
+//      digest, keyed by the server-held Ax bridge token. The timestamp window and bounded
+//      process-local nonce cache reject replays on one live instance; they are not durable across
+//      restarts or multiple instances. The Android client uses the durable paired-device path.
 //   2. The Ax bridge/command bearer token: the same credential the /ax/command routes already use.
 //   3. A paired-device credential: `x-habitat-device-id` plus `x-habitat-device-token`, verified
 //      against the durable paired-device registry (token hashes only, constant-time comparison).
