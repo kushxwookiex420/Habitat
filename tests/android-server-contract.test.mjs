@@ -71,6 +71,5 @@ test("every BrainAdapter network connection attaches paired-device auth", () => 
     const window = lines.slice(call.index, call.index + 4).join("\n");
     assert.match(window, /applyDeviceAuth\(connection\)/, "unauthenticated BrainAdapter connection at line " + (call.index + 1));
   }
-  const bridge = readFileSync(new URL("../app/src/main/java/com/habitat/AndroidDeviceBridge.kt", import.meta.url), "utf8");
-  assert.match(bridge, /if \(!token\.isNullOrBlank\(\)\) connection\.setRequestProperty\("Authorization", "Bearer \$token"\)/);
+  assert.match(android, /if \(!token\.isNullOrBlank\(\)\) connection\.setRequestProperty\("Authorization", "Bearer \$token"\)/);
 });
