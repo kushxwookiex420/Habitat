@@ -152,6 +152,8 @@ export function recoveryFromTickRun(run = null) {
 
 export function registerDeviceCommandBridge(app, {
   env = process.env,
+  // Optional ready execution-control plane. Absent, one is built from the durable row query below.
+  controls: controlsOverride = null,
   fetchImpl = fetch,
   repository = null,
   // Optional: a function returning the same signals `improvementPass` accepts. When present, the
@@ -287,8 +289,9 @@ export function registerDeviceCommandBridge(app, {
     fetchImpl
   }) : null;
   const controlStore = controlRowQuery ? createQueryControlRepository({ query: controlRowQuery }) : null;
-  const controls = controlStore ? createExecutionControls({ repository: controlStore }) : null;
-  const controlsReady = controls
+  // An embedding may already own a control plane. It is used as-is; nothing here invents a second one.
+  const controls = controlsOverride || (controlStore ? createExecutionControls({ repository: controlStore }) : null);
+  const controlsReady = controls && typeof controls.initialize === "function"
     ? controls.initialize().catch(error => {
         console.error("EXECUTION_CONTROL_INIT_FAILED", String(error?.message || error));
         return { ok: false, code: "control_store_unavailable" };
@@ -325,6 +328,7 @@ export function registerDeviceCommandBridge(app, {
     if (schedulerRef) return schedulerRef;
     schedulerRef = createSchedulerService({
       ticks: schedulerStore,
+      controls,
       recovery: resolveRecovery(),
       objectives,
       // Only a configured run store can prove a bound reservation is dead. When it is unavailable,
@@ -1777,6 +1781,16 @@ export function registerDeviceCommandBridge(app, {
       initialized = true;
       // Same shape as status().nexus in every case: {configured, ...runtime state} or the mount refusal.
       return { ok: true, durable: true, nexus: nexusRuntime ? { configured: true, ...nexusInit } : nexusMount };
+    },
+    /**
+     * Owner activation of the bounded recurring schedule. This is the only path that turns the policy
+     * on, it requires an affirmatively running control plane, and no tick calls it.
+     */
+    async enableSchedule({ by = "owner" } = {}) {
+      if (!boundedScheduler || typeof boundedScheduler.configure !== "function") {
+        return { ok: false, code: "scheduler_not_configured" };
+      }
+      return boundedScheduler.configure({ enabled: true }, { by });
     },
     async listDevices() {
       if (!store || !ready) return [];

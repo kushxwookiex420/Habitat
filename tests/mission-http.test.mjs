@@ -8,6 +8,7 @@ import { registerUniversalCommandRoutes } from "../command-routes.mjs";
 import { buildMissionEnvironment } from "../mission-harness.mjs";
 import { createOwnerAttestation } from "../ax-owner-attestation.mjs";
 import { approvalSigningFields } from "../ax-mission-policy.mjs";
+import { runningControls } from "./helpers/running-controls.mjs";
 
 /**
  * These are HTTP tests: a real node:http server, real sockets, real `fetch`, the real route handlers and the
@@ -38,6 +39,9 @@ function makeApp() {
 async function startServer({ provider = null } = {}) {
   const app = makeApp();
   registerUniversalCommandRoutes(app, {
+    // The mission routes require the authoritative control plane (mission 078); refusal cases live in
+    // tests/mission-078-scheduler-bypass.test.mjs.
+    controls: runningControls(),
     env: { HABITAT_AX_COMMAND_TOKEN: TOKEN },
     missionProvider: () => provider
   });

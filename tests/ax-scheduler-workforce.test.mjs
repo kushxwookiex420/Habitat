@@ -6,6 +6,7 @@ import { createImprovementMonitor } from "../ax-improvement.mjs";
 import { createWorkforce } from "../ax-workforce.mjs";
 import { createWorkforceIntake } from "../ax-workforce-intake.mjs";
 import { createWorkforceRunner } from "../ax-workforce-runner.mjs";
+import { runningControls } from "./helpers/running-controls.mjs";
 
 const NOW = Date.parse("2026-11-24T12:00:00.000Z");
 const now = () => new Date(NOW).toISOString();
@@ -57,6 +58,7 @@ test("one tick detects, assigns, executes and verifies without a manual script",
   const { intake, runner } = pipeline(w);
   const monitors = createImprovementMonitor({ readSignals: async () => ({ systemStatus: brokenStatus }), now: () => NOW });
   const service = createSchedulerService({
+  controls: runningControls(),
     ticks: createMemorySchedulerRepository(),
     now,
     nowMs: () => NOW,
@@ -85,6 +87,7 @@ test("a second tick does not duplicate the task for a finding already reported",
   const { intake, runner } = pipeline(w);
   const monitors = createImprovementMonitor({ readSignals: async () => ({ systemStatus: brokenStatus }), now: () => NOW });
   const service = createSchedulerService({
+  controls: runningControls(),
     ticks: createMemorySchedulerRepository(), now, nowMs: () => NOW, log: quiet,
     improvement: () => monitors.check(), workforceIntake: intake, workforceRunner: runner
   });
@@ -99,6 +102,7 @@ test("an intake failure is recorded on the tick and does not stop it", async () 
   const w = workforce();
   const monitors = createImprovementMonitor({ readSignals: async () => ({ systemStatus: brokenStatus }), now: () => NOW });
   const service = createSchedulerService({
+  controls: runningControls(),
     ticks: createMemorySchedulerRepository(), now, nowMs: () => NOW, log: quiet,
     improvement: () => monitors.check(),
     workforceIntake: async () => { throw new Error("registry offline"); }
@@ -115,6 +119,7 @@ test("a runner failure is reported, not hidden", async () => {
   const { intake } = pipeline(w);
   const monitors = createImprovementMonitor({ readSignals: async () => ({ systemStatus: brokenStatus }), now: () => NOW });
   const service = createSchedulerService({
+  controls: runningControls(),
     ticks: createMemorySchedulerRepository(), now, nowMs: () => NOW, log: quiet,
     improvement: () => monitors.check(),
     workforceIntake: intake,

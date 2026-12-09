@@ -55,6 +55,8 @@ export const SCHEDULER_STATES = Object.freeze([
   "unknown"
 ]);
 
+import { executionRefusal } from "./ax-execution-controls.mjs";
+
 export const SCHEDULER_STATE_TABLE = "habitat_ax_scheduler_state";
 
 /**
@@ -393,9 +395,26 @@ export function createBoundedScheduler({
     }
     if (problems.length) return { ok: false, code: "invalid_configuration", problems };
 
+    // Enabling recurring execution is an owner decision, not a side effect of a maintenance call. The
+    // policy row may only turn on while the authoritative control plane says running; otherwise the
+    // configuration is refused and nothing is written.
+    if (policyPatch.enabled === true) {
+      let refusal = null;
+      try {
+        refusal = await executionRefusal(controls);
+      } catch (error) {
+        refusal = { code: "control_unavailable", state: null };
+      }
+      if (refusal) {
+        return {
+          ok: false,
+          code: refusal.code || "control_unavailable",
+          state: refusal.state ?? null,
+          error: "Recurring scheduling needs an affirmatively running control plane."
+        };
+      }
+    }
     if (Object.keys(policyPatch).length) {
-      // Enabling is only meaningful from a running control plane; a stopped system stays stopped
-      // even if the policy row says enabled.
       await schedulerStore.saveSettings({ ...policyPatch, nowIso: now() });
     }
     if (Object.keys(limitPatch).length) {

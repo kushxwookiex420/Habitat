@@ -131,6 +131,10 @@ async function mountBridge({ db, plan, envOverrides = {} } = {}) {
   const init = await bridge.initialize({ startWorker: false });
   assert.equal(init.ok, true, JSON.stringify(init));
   await enableTestExecutionControls({ query: createD1RowQuery({ accountId: env.CLOUDFLARE_ACCOUNT_ID, databaseId: env.HABITAT_D1_DATABASE_ID, apiToken: env.HABITAT_D1_API_TOKEN, fetchImpl }) });
+  // The schedule is off by default and a tick may not turn it on (mission 078). These tests exercise a
+  // tick that does work, so the owner enables it once, explicitly.
+  const enabled = await bridge.enableSchedule({ by: "test-owner" });
+  assert.equal(enabled.ok, true, JSON.stringify(enabled));
   return { app, bridge, env, fetchImpl };
 }
 

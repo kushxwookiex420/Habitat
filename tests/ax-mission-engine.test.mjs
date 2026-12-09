@@ -10,6 +10,7 @@ import { createMemorySchedulerRepository } from "../ax-scheduler-repository.mjs"
 import { createDurableWorkforce } from "../ax-durable-workforce.mjs";
 import { createOwnerAttestation } from "../ax-owner-attestation.mjs";
 import { approvalSigningFields } from "../ax-mission-policy.mjs";
+import { runningControls } from "./helpers/running-controls.mjs";
 
 const quiet = { log() {}, warn() {}, error() {} };
 const NOW = "2026-11-24T15:00:00.000Z";
@@ -428,6 +429,7 @@ test("mission runtime adopts the initialized shared workforce mission service", 
 test("a scheduler tick invokes mission coordination under the same lease", async () => {
   let calls = 0;
   const service = createSchedulerService({
+  controls: runningControls(),
     ticks: createMemorySchedulerRepository(),
     now,
     nowMs: () => Date.parse(NOW),
