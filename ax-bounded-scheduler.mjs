@@ -287,7 +287,7 @@ export function createBoundedScheduler({
 
   async function state() {
     const snapshot = await controls.snapshot();
-    if (!snapshot || snapshot.ok === false) {
+    if (!snapshot || snapshot.ok !== true) {
       return { ok: false, code: snapshot?.code || "control_unavailable" };
     }
     const row = await schedulerStore.load();
