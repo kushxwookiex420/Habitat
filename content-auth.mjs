@@ -17,7 +17,7 @@ import crypto from "node:crypto";
 export const CONTENT_TOKEN_ENV = "HABITAT_CONTENT_API_TOKEN";
 export const CONTENT_TOKEN_HEADER = "x-habitat-content-token";
 export const CONTENT_EXEMPT_PATHS = Object.freeze(["/autonomous-run"]);
-const PUBLISH_ACTION = /\/(?:approve-publish|publish|upload-to-inbox|publish-result|publish-status)(?:\/|$)/;
+const PUBLISH_ACTION = /\\/(?:approve-publish|publish|upload-to-inbox|publish-result|publish-status|analytics)(?:\\/|$)/;
 
 function safeEqual(supplied, expected) {
   const left = Buffer.from(String(supplied || ""));
