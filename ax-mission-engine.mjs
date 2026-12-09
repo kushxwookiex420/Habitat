@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import { criterionStatements } from "./ax-mission-plan.mjs";
 import { approvalBinding, approvalSigningFields, classifyAction, executionGate, paramsFingerprint } from "./ax-mission-policy.mjs";
+import { executionRefusal } from "./ax-execution-controls.mjs";
 
 /**
  * Mission Execution Engine.
@@ -256,6 +257,8 @@ export function selectVerifier({ workforce, executors = {}, verifierAgentId = nu
 export function createMissionEngine({
   store,
   workforce,
+  // One durable owner-control plane shared by every execution entry point.
+  controls = null,
   executors = {},
   verifierAgentId = null,
   ownerVerifier = null,
@@ -275,6 +278,11 @@ export function createMissionEngine({
 } = {}) {
   if (!store || typeof store.save !== "function") throw new Error("A mission engine needs a mission store.");
   if (!workforce || typeof workforce.assign !== "function") throw new Error("A mission engine needs the workforce.");
+
+  async function refuseUnlessRunning() {
+    const refusal = await executionRefusal(controls);
+    return refusal ? { ok: false, blocked: true, code: refusal.code || "control_unavailable", state: refusal.state ?? null, error: refusal.error } : null;
+  }
 
   const events = [];
   const continuityTtlMs = Math.max(5_000, Math.min(30 * 60_000, Number(leaseTtlMs) || 60_000));
@@ -781,6 +789,10 @@ export function createMissionEngine({
   }
 
   async function runTask(mission, task) {
+    // Re-read durable owner controls at the final task-admission boundary. This is deliberately
+    // before approval events/mutations, assignment, leases, executors or verification.
+    const controlRefusal = await refuseUnlessRunning();
+    if (controlRefusal) return { controlRefusal };
     // Mandatory security gate: the persisted task is re-validated immediately before any executor can run.
     // A refusal is durable evidence and an audit event; nothing below this point executes.
     const gate = executionGate({ mission, task, now: now() });
@@ -1413,6 +1425,8 @@ export function createMissionEngine({
     const contextRunId = clean(runId, 80) || null;
     const initialStop = stopReason(signal, deadlineMs);
     if (initialStop) return { ok: false, interrupted: true, code: initialStop, missionId, runId: contextRunId, processed: 0 };
+    const initialControlRefusal = await refuseUnlessRunning();
+    if (initialControlRefusal) return { ...initialControlRefusal, missionId, runId: contextRunId, processed: 0 };
     const loaded = await store.get(missionId);
     if (!loaded) return { ok: false, code: "mission_not_found" };
     const afterLoadStop = stopReason(signal, deadlineMs);
@@ -1568,6 +1582,10 @@ export function createMissionEngine({
       const ready = mission.tasks.find(task => ["pending", "running"].includes(task.status) &&
         task.dependsOn.every(dependency => mission.tasks.find(item => item.id === dependency)?.status === "completed"));
       if (!ready) break;
+      // A pause acknowledged between tasks prevents the next task from being admitted. The prior
+      // task is left exactly as its own completion/uncertainty path recorded; no cancellation is implied.
+      const admissionRefusal = await refuseUnlessRunning();
+      if (admissionRefusal) return { ...admissionRefusal, missionId: mission.id, runId: contextRunId, status: mission.status, processed, statePersisted: true, tasks: mission.tasks.map(task => ({ id: task.id, status: task.status, error: task.error })) };
       // A task the plan itself marks as owner-required must never start. Work that has not begun cannot be
       // mistakenly described as done, and the mission parks at approval_required for a signed decision.
       // Only this task's approval, or a mission-scope signal, parks this task. Another task's pending
@@ -1613,6 +1631,9 @@ export function createMissionEngine({
           processed,
           tasks: mission.tasks.map(task => ({ id: task.id, status: task.status, error: task.error }))
         };
+      }
+      if (taskResult?.controlRefusal) {
+        return { ...taskResult.controlRefusal, missionId: mission.id, runId: contextRunId, status: mission.status, processed: Math.max(0, processed - 1), statePersisted: true, tasks: mission.tasks.map(task => ({ id: task.id, status: task.status, error: task.error })) };
       }
       if (taskResult?.statePersisted === false) {
         return {
@@ -1731,6 +1752,8 @@ export function createMissionEngine({
     const contextRunId = clean(runId, 80) || null;
     const initialStop = stopReason(signal, deadlineMs);
     if (initialStop) return { ok: false, code: initialStop, interrupted: true, runId: contextRunId, recovered: 0, leaseRecovery: null, results: [] };
+    const controlRefusal = await refuseUnlessRunning();
+    if (controlRefusal) return { ...controlRefusal, runId: contextRunId, recovered: 0, leaseRecovery: null, results: [] };
     let leaseRecovery = null;
     if (leases && typeof leases.recover === "function") {
       try {
