@@ -13783,6 +13783,64 @@
           }
         }
       }
+    },
+    "/ax/v1/tasks/{id}/start": {
+      "post": {
+        "tags": [
+          "tasks"
+        ],
+        "operationId": "startTask",
+        "summary": "Start an acknowledged task under the same live authenticated lease",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/nonce"
+          },
+          {
+            "$ref": "#/components/parameters/timestamp"
+          },
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Started",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "ok"
+                  ],
+                  "properties": {
+                    "ok": {
+                      "type": "boolean"
+                    },
+                    "requestId": {
+                      "type": "string"
+                    }
+                  },
+                  "additionalProperties": true
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthenticated"
+          },
+          "403": {
+            "description": "Missing tasks:write"
+          },
+          "409": {
+            "description": "Task is not acknowledged by this live lease owner"
+          }
+        }
+      }
     }
   }
 }
