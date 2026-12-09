@@ -1,101 +1,100 @@
-# Mission 075-R — Autonomy finish line
+# Habitat autonomy finish line — Mission 079
 
-**Base:** `staging/integration` at `79ee956bfe1030bb2671af431ac8a29306cef2a8` (PR #237 merged here).
-**Claim:** Habitat is a supervised operator, not an autonomous one. This page says exactly which parts
-are proven, which are simulated, and what still requires the owner.
+**Repository:** `kushxwookiex420/Habitat`  
+**Target:** `staging/integration`  
+**Last evidence review:** 2026-12-09 UTC
 
-Status words used below:
+This document separates implementation and test evidence from live deployment evidence. A passing test suite is not proof that the live service is autonomous.
 
-| Word | Meaning |
+## Evidence labels
+
+| Label | Meaning |
 |---|---|
-| TESTED | Production code, exercised by tests that pass in this repository. |
-| SIMULATED | Proved with a fake or a simulated process, not against the live service. |
-| LIVE | Read back from staging, read-only, at the SHA named beside it. |
-| OWNER | Cannot proceed without an explicit owner action. |
-| NOT PROVEN | No evidence. Treat as absent. |
+| TESTED | Repository code exercised by automated tests on the named commit/PR head. |
+| SIMULATED | A test used SQLite, fake D1 transport, mocked providers, or simulated process failure rather than the live service. |
+| LIVE | Read-only observation from the named deployed staging service and time. |
+| OWNER | Requires an explicit owner action or approval. |
+| NOT PROVEN | No evidence currently supports the claim. |
 
-## The loop
+## Current verified milestones
 
-`GOAL → ADMISSION → PLAN → ASSIGN → EXECUTE → VERIFY → CHECKPOINT → RECOVER → SELECT NEXT WORK`
+### Mission 079 — execution control enforcement
 
-| Stage | Real implementation | Durable state | Failure handling | Evidence | Status / gap |
-|---|---|---|---|---|---|
-| GOAL | Owner submits an objective (`POST /ax/command/runs`, mission intake) | `habitat_ax_missions.record_json` | Refused when the control plane is not affirmatively running | `tests/ax-native-orchestrator.test.mjs` (paused, stopped, unknown, unreadable, running) | TESTED. No autonomous goal selection exists: every goal comes from the owner. |
-| ADMISSION | `executionRefusal` at the route boundary; `gateClaim`, `gateTask`, `gateAdmission` in the runtime, control plane, command routes and acceptance mode | `habitat_ax_execution_control` (singleton `global`) | Missing, unreadable, malformed, paused, stopped → refuse; refusal is read-only | `tests/ax-execution-controls.test.mjs`, `tests/ax-execution-controls-enforcement.test.mjs`, `tests/ax-native-orchestrator.test.mjs` | TESTED at the entry points listed in the audit below. Direct calls into `ax-orchestrator`, `ax-work-cycle`, `ax-objective-dispatch`, `ax-recovery` and `mission-pipeline` have no gate of their own: they trust their caller. NOT PROVEN as independent entry points. |
-| PLAN | Orchestrator plan → mission plan | Mission record | Plan failure fails the mission; no task is assigned | `tests/ax-orchestrator-lifecycle.test.mjs` | TESTED (provider mocked; no provider call made). Plans are not verified against a budget. `maxTasksPerRun` caps a run. |
-| ASSIGN | `ax-durable-workforce` + workforce v1 leases (`habitat_ax_worker_assignments`, `habitat_ax_workforce_leases`) | Assignment and lease rows | No eligible agent, capacity, lease held, persist failure → release and block with a code | `tests/mission-064-assignment-recovery.test.mjs` (17 cases) | TESTED. |
-| EXECUTE | Executor per adapter; at-most-once ledger (`habitat_ax_workforce_executions`) | Execution row `inflight` → `succeeded`/`failed`/`uncertain` | Uncertain throw is never retried; lease loss fails the task | `tests/mission-070-durable-execution-continuity.test.mjs`, `tests/mission-075r-hard-restart.test.mjs` | TESTED with no provider call. Provider adapters themselves are not exercised. |
-| VERIFY | Independent verifier agent (`selectVerifier`, excludes the executing agent) | Verification evidence on the task and result row | No independent verifier → task fails `no_independent_verifier` | `tests/mission-064-assignment-recovery.test.mjs` | TESTED. Verification recomputes evidence in-process; it does not re-read an external system. |
-| CHECKPOINT | `ax-checkpoint-store` SQLite ledger | Checkpoint rows, thread owner | A stale owner cannot advance a thread; a duplicate save is idempotent | `tests/ax-checkpoint-restart.test.mjs` (real separate processes) | TESTED across processes. |
-| RECOVER | `reconcile()` in `ax-mission-engine`; lease expiry, abandoned leases; recovery queue | Lease, execution ledger, mission record, audit events | Dead-owner execution settles as `outcome_uncertain`, never re-executed | `tests/mission-075r-hard-restart.test.mjs`, `tests/mission-064-assignment-recovery.test.mjs` | TESTED in simulation: a real subprocess is killed inside the executor and a second process recovers from the file database. Live hard restart: OWNER, not proven. |
-| SELECT NEXT WORK | One scheduler tick per run; owner ticks only | `habitat_ax_tick_runs`, `habitat_ax_scheduler_state` (`global`) | Recurring scheduling is off; a stale or failed tick is surfaced as stalled/failed by the operational reader | `tests/mission-075-reader-schema.test.mjs`, `tests/ax-tick-runs.test.mjs` | SIMULATED. No automatic continuation: the next tick is owner-started. A recurring schedule has not been enabled. |
+**PR #244 merged** as `664c5db15bf678d334f0510715927788c90f574e` (head `dc7ffdd78e5752b83e56c60da27f1566d9f66f8f`; base `9621bcd3f3fcb75a1909157c63726148ac6dcffe`).
 
-## Entry-point audit
+One execution-control plane is created in `server.mjs` and passed through workforce runtime, mission service, mission engine, fallback mission runtime, and device command bridge. Only an affirmative `{ ok: true, state: "running" }` permits new work. Missing, malformed, unreadable, uninitialized, paused, stopped, and unknown states fail closed.
 
-Every path that can start execution:
+The mission engine rechecks control at admission and execution boundaries, including after assignment, ledger and lease reads, lease acquisition, and immediately before the executor. A pause does not pretend to cancel an already-started external side effect; it prevents later admissions and lets the active attempt settle.
 
-| Path | Gate | Refusals proven | Notes |
-|---|---|---|---|
-| Scheduler admission and tick | `tick()` strict state; `gateTask` in acceptance mode | paused, stopped, unreadable, unknown, uninitialized | Tick does not run while the control plane is not running. |
-| Nexus task claims | `nexus-runtime.mjs` `gateClaim` | same five | Claim refusal writes no assignment. |
-| Control plane task start | `nexus-control-plane.mjs` `gateTask` | same five | |
-| Command routes (`/ax/command/runs`, mission runs, admission) | `executionRefusal`, `gateAdmission` | same five; refusal is a 409 before any orchestrator call | Route test asserts no agent run is launched. |
-| Native orchestrator | No gate inside; called only from the gated route | The route's refusal stops it | Treated as an internal stage, not an entry point. |
-| Work cycle, objective dispatch, mission pipeline, recovery | No gate inside | None | Each is reached from a gated caller in staging code. A new caller would bypass the gate. NOT PROVEN that no such caller exists outside this repository. |
-| Direct provider invocation | `grep` shows provider calls only through adapter executors and the scheduler's `nexus_tick` lane | Refused when the control plane is not running | No scheduled or background caller found in the repository. |
+Conditional control writes use one atomic `UPDATE ... WHERE version = ? RETURNING version` receipt. A zero-row or unreadable receipt is a conflict, not a success inferred from a later read.
 
-Read-only paths never create control state: `snapshot()` issues a `SELECT` only, and `initialize()`
-creates tables but not a control row. A missing row is `control_uninitialized`, never a default permit.
+If a task attempt is admitted but never reaches the executor, its intended settlement is persisted under the exact idempotency key. A failed or unconfirmed settlement retains a durable marker and blocks new assignment. Recovery retries only that exact settlement, never overwrites terminal ledger rows, reads the row back, and clears the marker only after durable confirmation.
 
-## Hard restart: what is proved
+**TESTED on PR #244 head:**
+- Mission 079 atomic control-write race suite: 4/4.
+- Mission 079 settlement-recovery suite: 6/6.
+- Mission 079 task-admission pause suite: 9/9.
+- Mission 079 engine-control suite: 18/18.
+- Related control, engine, lease, release, and restart group: 204/204.
+- Full `npm test`: 2519/2519 on `dc7ffdd78e5752b83e56c60da27f1566d9f66f8f`.
+- PR-head GitHub Actions: AX PR checks and Habitat Build Test both succeeded.
 
-`tests/mission-075r-hard-restart.test.mjs` runs two real child processes on one file database:
+**SIMULATED / NOT PROVEN:** control-plane and settlement persistence were exercised against SQLite DDL; D1 response-shape handling used a fake D1 endpoint. A live D1 deployment/write, simultaneous live cross-process writers, and cancellation of an already-issued external side effect were not proven.
 
-1. Process A starts the mission, records the durable attempt, then exits inside the executor. Nothing is
-   released or finalized.
-2. Process B, a new process, sees only the file. While the dead process's lease is unexpired it refuses
-   `execution_in_flight` and makes no call.
-3. After the lease expires, process B settles the attempt as `outcome_uncertain`, marks the task failed,
-   leaves the dependent task pending, and records `task.outcome_uncertain`. The executor call count stays
-   at one across all three processes.
-4. A further process reads the same result and changes nothing.
-5. A paused or uninitialized control plane refuses the recovery path and creates no control row.
+### PR #246 — executor status truthfulness
 
-This is a process-level proof on SQLite. It is not a proof against the live Render service, and it is not
-a proof about Cloudflare D1 latencies, connection death mid-write, or a crash between the provider call
-and the ledger write. Those remain NOT PROVEN.
+**PR #246 merged** as `4160784d81218eb2528f1d09951ff4d53edbefd7` (head `357248ba92adea5b13d9bb2ab7a01c0cb9ae0ab5`).
 
-## What is still missing before "autonomous"
+`/system/status` now applies the same normalized exact-`true` rule as the activation gate for `NEXUS_RUNTIME_ENABLED`. Values such as `1`, `yes`, and `on` no longer make status report the executor enabled when activation would refuse it.
 
-1. Owner-initiated goal selection. The loop starts only when an owner submits work.
-2. A recurring, bounded schedule. Recurring scheduling remains disabled by owner decision.
-3. A live hard-restart window (OWNER): restart the staging service during a task, then read back the
-   settlement from `/system/status` and the recovery queue.
-4. Independent verification against an external system. Current verification recomputes in-process
-   evidence.
-5. A control gate inside the four internal dispatch modules, or a documented rule that they are internal.
-6. Real provider adapters with their own deduplication keys, exercised at staging.
+**TESTED on PR #246 head:** regression tests cover truthy aliases, case/whitespace normalization, and disabled values. Both AX PR checks and Habitat Build Test succeeded on the exact PR head.
 
-## Owner decisions required
+This is a reporting correction, not an activation change.
 
-- Merge of the hard-restart settlement change and the operational reader.
-- A restart window, with `services.read_write` on the Render key or a manual dashboard restart.
-- Whether recurring scheduling is turned on, and at what interval.
-- Any deployment of `staging/integration` to the staging service.
+## Autonomy loop status
 
-## Mission 078 — scheduler bypass closure (staging `88927205` + this branch)
+| Stage | Implementation / evidence | Current status |
+|---|---|---|
+| GOAL | Owner can submit an objective/mission; durable mission record. | TESTED. Autonomous goal selection is NOT PROVEN; goals still originate from the owner. |
+| ADMISSION | Route/runtime gates plus Mission 079 engine-level gates. | TESTED. Refusal paths fail closed. |
+| PLAN | Mission planning and task graph; provider behavior tested with mocks. | TESTED/SIMULATED. No independent budget validation of every plan is claimed. |
+| ASSIGN | Durable workforce assignments and leases with failure cleanup. | TESTED/SIMULATED against repository persistence tests. |
+| EXECUTE | Durable execution ledger and idempotency; uncertain attempts are not blindly retried. | TESTED/SIMULATED. Real provider side effects at staging are NOT PROVEN. |
+| VERIFY | Independent verifier selection and durable evidence. | TESTED. External-system re-reading is NOT PROVEN for all adapters. |
+| CHECKPOINT | Durable checkpoint storage and process-restart tests. | TESTED/SIMULATED across separate processes. |
+| RECOVER | Lease, assignment, settlement, and hard-restart recovery paths. | TESTED/SIMULATED. A live Render hard-restart acceptance is OWNER / NOT PROVEN. |
+| SELECT NEXT WORK | Bounded scheduler and operational reader; manual tick cannot silently enable recurring scheduling. | TESTED. Recurring scheduling remains intentionally disabled. |
+| LEARN / IMPROVE | Improvement components and approval-gated actions exist. | NOT PROVEN as a continuously operating self-improvement loop. |
+| REVENUE | Lead research and offer drafts exist; no outreach or paid action authorized. | NOT PROVEN as a revenue-producing operation. |
 
-Three execution paths reached work without the control plane. Each is closed at the authoritative
-boundary, using `executionRefusal` and the existing control store. No second policy system was added.
+## Live staging evidence — 2026-12-09 UTC
 
-| Defect | Before | After | Test |
-|---|---|---|---|
-| Manual tick without a control check | `POST /ax/command/scheduler/tick` ran the full supervision pass on authentication alone | The route refuses with 409 (`paused`, `stopped`, `control_uninitialized`, `control_unavailable`) before `scheduler.tick` is called | `tests/mission-078-scheduler-bypass.test.mjs` |
-| Silent recurring activation | `createSchedulerCompat` defaulted to `autoEnable: true`, and a tick whose bounded scheduler answered `disabled` called `configure({enabled:true})` | `autoEnable` defaults to `false`; enabling also needs an explicit `authorizeEnable()` authorization; `bounded.configure` refuses to write `enabled: true` unless the plane is running; the only owner path is `bridge.enableSchedule()` | same file |
-| Legacy scheduler without a gate | `ax-scheduler.mjs` ran recovery, reconciliation, approval expiry, missions and the autonomy callback with no control reference | `tick()` refuses first; no lease, no scan, no callback, no provider | same file |
+Render read-only inspection identified service `habitat-staging-e3ie` (`srv-dc2gddek1f9s73fu1gi0`):
+- Branch: `staging/integration`.
+- Auto-deploy: off.
+- Plan: free, Oregon.
+- Render reported the last live deployment as `c56c8b46fe355176baa4fe250dcf31985c6db61a`, predating Mission 079 and PR #246.
+- Read-only requests to `/health` and `/system/status` returned HTTP 503 during this review; no application logs were returned in the queried window.
 
-The scheduler policy row is durable and stays `enabled = 0` unless an owner turns it on. A manual tick
-cannot change it, and enabling while paused writes nothing.
+**Conclusion:** the new Mission 079 and PR #246 safeguards are merged in GitHub but are NOT live-verified on staging. The observed 503 also means staging health must be restored/understood before acceptance. No deployment, restart, environment change, D1 write, live tick, or schedule activation was performed during this review.
 
-Still NOT PROVEN: a live hard restart of the Render service, a live recurring schedule, and real provider
-adapters at staging. These tests run on SQLite with the real control DDL and the real scheduler policy DDL.
+Production remains protected and was not changed.
+
+## Remaining acceptance gates
+
+1. **Staging service health:** explain and resolve the observed 503; verify `/health` and read-only `/system/status` return valid responses.
+2. **Deploy approval:** deploy the reviewed `staging/integration` head to the staging service only, after verifying the exact branch SHA and build checks. Auto-deploy remains off.
+3. **Runtime readiness:** verify the executor gate, provider readiness, control-plane state, D1 schema/bindings, scheduler state, and recovery reader without exposing secret values.
+4. **Live acceptance:** owner-approved, bounded, non-production mission; verify assignment, execution ledger, independent verification, checkpoint, and final durable artifacts.
+5. **Restart acceptance:** owner-approved staging restart during a controlled task, then verify settlement/recovery from durable records.
+6. **Recurring autonomy:** keep disabled until explicit owner limits exist for interval, task/time/token budgets, allowed capabilities, provider policy, notification escalation, and stop conditions.
+7. **Revenue operation:** define a no-spend, approval-gated first offer and validate the full lead-to-delivery evidence chain before any outreach or external publishing.
+
+## Safety invariants
+
+- Staging first. Production is not a test target.
+- No spending unless separately approved.
+- No merges, deployments, D1 writes/migrations, environment changes, phone actions, provider contact, outreach, or external publishing without the required explicit approval.
+- Recurring scheduling stays off until explicitly enabled by the owner.
+- Never treat implemented, mounted, configured, or a passing test as proof of a successful live run.
+- A paused, stopped, missing, malformed, or unreadable control plane must refuse new work.
