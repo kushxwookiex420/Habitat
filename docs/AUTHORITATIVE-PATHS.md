@@ -34,9 +34,11 @@ Two modules supervise. They answer different questions and persist different row
 | Restart continuity | `ax-supervisor-service.mjs` | `reapStaleCycles` closes a cycle that never finished and emits `cycle.interrupted` (`ax-supervisor-service.mjs:310-320`) |
 | Recovery approval | `ax-supervisor-service.mjs` | level 0 observe; raise above current requires `by === "owner"`; level 2+ requires owner (`ax-supervisor-service.mjs:190-205`) |
 
-`ax-recovery.mjs` is a third, older recovery service. Its allowlist includes `start_scheduler`
-(`ax-recovery.mjs:21-27`). It is not used by the recovery-only pass, which passes
-`applyRecovery: null` and an empty allowlist. Do not route the recovery-only pass through it.
+`ax-recovery.mjs` is a third, older recovery service. Its safe-action allowlist is `reconcile_run`,
+`probe_subsystems`, `request_device_checkin`, `notify_owner` and `reload_incidents`; `start_scheduler`
+was removed because a recovery finding must not start execution. It is not used by the recovery-only
+pass, which passes `applyRecovery: null` and an empty allowlist. Do not route the recovery-only pass
+through it.
 
 ## 2. Worker entrypoints
 
@@ -48,7 +50,7 @@ Two modules supervise. They answer different questions and persist different row
 | Explicit start | yes, then reads back `running` | yes, then reads back `running` | no separate start |
 | Lease renewal | no | yes, every heartbeat; tested, not live-verified | yes (`renewLease`) |
 | Checkpoints | no | no | no |
-| Artifacts | no | yes, file verifier plus durable execution store | no |
+| Artifacts | no | file verifier plus durable execution store; the worker refuses until a durable artifact verifier is injected | no |
 | Independent verification | no; evidence string only | yes, verifier must return verified | self-check of its own evidence |
 | Idempotency | delivery id | stable `delivery:<taskId>` key, execution store | task id |
 | Callers | `.github/workflows/habitat-task-worker.yml:55` | `.github/workflows/habitat-agent-worker.yml:104` | `tests/ax-task-worker.test.mjs`, `tests/fixtures/ax-integrated-child.mjs` |
@@ -91,3 +93,8 @@ The authoritative provider path is `scripts/habitat-agent-worker.mjs` calling
 3. Do not delete `ax-task-worker.mjs` until its two test callers move to the remote transport.
 4. Do not route the recovery-only pass through `ax-recovery.mjs`. `start_scheduler` is no longer a
    safe action, and `/ax/v1/recover` now needs `missions:write`.
+5. The provider worker stays blocked until `createDurableArtifactVerifier` returns a verdict bound to
+   the task id and the provider execution id, and the provider bytes live in the durable artifact
+   store. See `docs/MISSION-024-STAGING-ACCEPTANCE.md` gate G for the smallest implementation.
+6. The staging acceptance order is `docs/MISSION-024-STAGING-ACCEPTANCE.md`. It replaces the gate
+   sketch in `docs/MISSION-023-READINESS.md`.

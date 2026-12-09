@@ -19,6 +19,18 @@
 import { randomUUID } from "node:crypto";
 
 export const AGENT_DIRECTIVE_KIND = "agent.run";
+
+/**
+ * True when a persisted directive asks for provider execution.
+ *
+ * The parser accepts the kind with or without the `/habitat-task` prefix, so this predicate must
+ * accept both forms too. A guard that only matched the prefixed form would let the completion route
+ * skip the durable execution check for a task the worker still sends to a provider.
+ */
+export function isProviderAgentDirective(value) {
+  const text = String(value || "").trim().replace(/^\/habitat-task\s*/i, "");
+  return new RegExp("^" + AGENT_DIRECTIVE_KIND.replace(".", "\\.") + "(\\s|$)", "i").test(text);
+}
 export const AGENT_SCOPES = Object.freeze([
   "research",
   "branch.create",

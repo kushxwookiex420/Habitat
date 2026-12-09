@@ -5,6 +5,7 @@ import { validateSubmission, reserveSubmission, attachMission, chatgptOpenApi, C
 import { admitOnce, admissionKeyFor } from "./ax-admission.mjs";
 import { claimNextTask, claimTask, completeTask, githubIntakeConfig, intakeGithubEvent, listTasks, readTask, recordProgress, renewLease, startTask, verifyGithubSignature } from "./ax-task-deliveries.mjs";
 import { bridgeDeliveryToCommand } from "./ax-command-intake.mjs";
+import { isProviderAgentDirective } from "./ax-agent-task-worker.mjs";
 
 /**
  * Authenticated Ax ↔ Habitat gateway.
@@ -594,7 +595,8 @@ export function registerAxGateway(app, {
     // as in the worker, so no caller reaches completion without a terminal, durable execution.
     const existing = await readTask({ query: repository.query, taskId: req.params.id });
     if (!existing.ok) return fail(res, req, 404, existing.code || "task_not_found");
-    if (/^\/habitat-task\s+agent\.run/i.test(String(existing.task?.directive || "").trimStart())) {
+    // Accept the kind with or without the `/habitat-task` prefix, because the worker parses both.
+    if (isProviderAgentDirective(existing.task?.directive)) {
       if (typeof providerReconcile !== "function") {
         return fail(res, req, 409, "provider_completion_requires_worker_reconciliation");
       }
