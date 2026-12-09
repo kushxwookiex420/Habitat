@@ -429,8 +429,7 @@ protectApiRoutes(app, "/storage/check", privateApi);
 protectApiRoutes(app, "/device/status", privateApi);
 protectApiRoutes(app, "/diagnostics/provider", privateApi);
 protectApiRoutes(app, "/shopify", privateApi);
-protectApiRoutes(app, "/auth/tiktok", { ...privateApi, exemptPaths: ["/callback"] });
-protectApiRoutes(app, "/auth/shopify", { ...privateApi, exemptPaths: ["/callback"] });
+protectApiRoutes(app, "/auth/tiktok/profile", privateApi);
 protectApiRoutes(app, "/product-demo", { ...privateApi, allowScheduler: true });
 protectApiRoutes(app, "/product-image-video", { ...privateApi, allowScheduler: true });
 
