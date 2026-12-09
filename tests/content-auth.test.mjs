@@ -228,3 +228,24 @@ test("publish endpoints require explicit confirmation even with an owner credent
     }, authorizeRequest);
   });
 });
+
+
+test("lower-privilege command credentials cannot approve or publish content", async () => {
+  await withToken(null, async () => {
+    const authorizeRequest = async () => ({ ok:true, actor:"ax:command", authorization:"ax_command" });
+    await withServer(async base => {
+      const create = await fetch(base + "/content/jobs", {
+        method:"POST",
+        headers:{ "content-type":"application/json", authorization:"Bearer command-token" },
+        body:JSON.stringify({ project:"test", objective:"command-scoped content draft" })
+      });
+      assert.equal(create.status, 200, "command identity may use ordinary private generation routes");
+      const response = await fetch(base + "/content/jobs/job-1/approve-publish", {
+        method:"POST",
+        headers:{ "content-type":"application/json", authorization:"Bearer command-token" },
+        body:JSON.stringify({ confirmation:"approve-publish", userConsent:true })
+      });
+      assert.equal(response.status, 403, "command identity must not cross the owner approval boundary");
+    }, authorizeRequest);
+  });
+});
