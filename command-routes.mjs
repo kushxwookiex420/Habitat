@@ -1671,6 +1671,10 @@ export function registerUniversalCommandRoutes(app, {
     if (!service) return capabilityUnavailable(res, "objectives_not_configured", "Durable objectives are not mounted on this service.");
     const cycle = typeof workProvider === "function" ? workProvider() : null;
     if (!cycle) return capabilityUnavailable(res, "work_cycle_not_configured", "The NEXUS work cycle is not mounted on this service.");
+    const refusal = await executionRefusal(controls);
+    if (refusal) {
+      return res.status(409).json({ ok: false, code: refusal.code, state: refusal.state, error: refusal.error });
+    }
     const outcome = await cycle.run({
       objectiveId: req.params.id,
       by: "ax",
