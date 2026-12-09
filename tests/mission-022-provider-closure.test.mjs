@@ -61,7 +61,7 @@ function provider({ state = "running" } = {}) {
 }
 
 function verifier() {
-  return { verify: async () => ({ verified: true, verifierId: "verifier:independent" }) };
+  return { verify: async ({ task, executionId }) => ({ verified: true, durable: true, taskId: task?.id, executionId, verifierId: "verifier:independent" }) };
 }
 
 const REQUEST = Object.freeze({
@@ -163,7 +163,7 @@ test("a failed durable bind returns an explicit uncertain outcome, not success",
   assert.equal(replay.ambiguous, true);
 });
 
-test("reconcileTask closes a running row after the task completed", async () => {
+test("reconcileTask is read-only and accepts only a terminal durably verified execution", async () => {
   const { db, store } = database();
   const service = provider();
   const { gateway } = gatewayFor({ store, service });
@@ -171,15 +171,21 @@ test("reconcileTask closes a running row after the task completed", async () => 
   assert.equal(submitted.ok, true);
   assert.equal(row(db, submitted.executionId).state, "running");
 
-  // The task completed, but the process died before the row was closed.
-  const closed = await gateway.reconcileTask({ taskId: REQUEST.taskId, outcome: "completed" });
-  assert.equal(closed.ok, true);
-  assert.equal(closed.closed, 1);
+  const premature = await gateway.reconcileTask({ taskId: REQUEST.taskId, outcome: "completed", executionId: submitted.executionId });
+  assert.equal(premature.ok, false);
+  assert.equal(premature.code, "execution_ledger_not_terminal");
+  assert.equal(row(db, submitted.executionId).state, "running");
+
+  await store.saveState({ executionId: submitted.executionId, state: "succeeded" });
+  await store.saveResult({ executionId: submitted.executionId, summary: "durable result", artifacts: ["artifact:task/result.txt"] });
+  await store.saveVerification({ executionId: submitted.executionId, verified: true, verifierId: "verifier:independent" });
+  const verified = await gateway.reconcileTask({ taskId: REQUEST.taskId, outcome: "completed", executionId: submitted.executionId });
+  assert.equal(verified.ok, true);
+  assert.equal(verified.terminal, true);
   assert.equal(row(db, submitted.executionId).state, "succeeded");
 
-  const again = await gateway.reconcileTask({ taskId: REQUEST.taskId, outcome: "completed" });
+  const again = await gateway.reconcileTask({ taskId: REQUEST.taskId, outcome: "completed", executionId: submitted.executionId });
   assert.equal(again.ok, true);
-  assert.equal(again.closed, 0);
   assert.equal(row(db, submitted.executionId).state, "succeeded");
 });
 
@@ -192,12 +198,12 @@ test("reconcileTask reports a store failure instead of claiming closure", async 
 
   const failing = createProviderExecutionStore({
     query: async (sql, params = []) => {
-      if (/^UPDATE/i.test(sql) && /habitat_ax_provider_executions/i.test(sql)) throw new Error("d1 unavailable");
+      if (/SELECT/i.test(sql) && /habitat_ax_provider_executions/i.test(sql) && /task_id/i.test(sql)) throw new Error("d1 unavailable");
       return queryFrom(db)(sql, params);
     }
   });
   const { gateway: failingGateway } = gatewayFor({ store: failing, service });
-  const closed = await failingGateway.reconcileTask({ taskId: REQUEST.taskId, outcome: "completed" });
+  const closed = await failingGateway.reconcileTask({ taskId: REQUEST.taskId, outcome: "completed", executionId: submitted.executionId });
   assert.equal(closed.ok, false);
   assert.equal(closed.code, "execution_store_unavailable");
   assert.equal(row(db, submitted.executionId).state, "running");
@@ -235,7 +241,7 @@ function fakeGateway({ closure = { ok: true } } = {}) {
     async submit() { calls.submit += 1; return { ok: true, executionId: "exec_worker", state: "running" }; },
     async status() { calls.status += 1; return { ok: true, state: "succeeded", terminal: true }; },
     async result() { calls.result += 1; return { ok: true, summary: "done", artifacts: ["out.txt"] }; },
-    async verify() { calls.verify += 1; return { ok: true, verified: true, verifierId: "verifier:independent" }; },
+    async verify({ task, executionId }) { calls.verify += 1; return { ok: true, verified: true, durable: true, taskId: task?.id, executionId, verifierId: "verifier:independent" }; },
     async reconcileTask() { calls.reconcile += 1; return closure; }
   };
 }

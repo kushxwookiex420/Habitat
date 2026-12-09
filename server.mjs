@@ -55,9 +55,9 @@ import { createModelGate, sendModelRefusal } from "./ax-model-guard.mjs";
 
 import express from "express";
 
-// Fail closed before serving anything: a process marked as staging must never open the production
-// database. This is opt-in (HABITAT_ENVIRONMENT=staging) so production behavior is unchanged, and the
-// message names the reason only, never the id or any credential.
+// Fail closed before serving anything: every database-backed deployment must explicitly declare
+// HABITAT_ENVIRONMENT=staging or production. A staging process must never open the production database.
+// The message names the refusal reason only, never the database id or any credential.
 const databaseCheck = databaseAllowed({ env: process.env, databaseId: process.env.HABITAT_D1_DATABASE_ID });
 if (!databaseCheck.ok) {
   console.error("STAGING_GUARD_REFUSED_START", JSON.stringify({ reason: databaseCheck.reason }));

@@ -56,12 +56,12 @@ export const GATEWAY_SCOPES = Object.freeze([
 export const SCOPE_DESCRIPTIONS = Object.freeze({
   "status:read": "Read system status, worker counts, mission list and the request audit.",
   "missions:read": "Read mission detail, tasks, evidence and approvals.",
-  "missions:write": "Submit missions; cannot approve or recover.",
+  "missions:write": "Submit missions and run bounded mission advancement/recovery; cannot approve.",
   "missions:approve": "Decide a pending approval; still requires a valid owner attestation.",
   "workforce:read": "Read workforce status, workers, leases, health, recovery history and mission-to-worker links.",
   "workforce:admin": "Owner-attested workforce administration: register or revoke a worker, issue, rotate or revoke a credential, and reconcile an uncertain attempt. Every call also needs an owner attestation.",
   "workforce:write": "Legacy workforce write scope. Worker heartbeats and leases are signed by worker credentials, not by this scope.",
-  "recovery:write": "Run bounded mission recovery (never approves or deploys).",
+  "recovery:write": "Deprecated: does not authorize mission advancement or the /ax/v1/recover tick; missions:write is required for that operation.",
   "events:write": "Acknowledge delivered heartbeat events; cannot submit or approve work.",
   "mcp:events": "Use the MCP Events endpoint: list events, subscribe and unsubscribe.",
   "tasks:write": "Claim, progress, renew, complete and read durable GitHub task deliveries.",
@@ -588,12 +588,13 @@ export function registerAxGateway(app, {
 
   route("post", "/ax/v1/tasks/:id/complete", "tasks:write", async (req, res) => {
     const body = req.body || {};
+    const outcome = body.outcome === "failed" ? "failed" : "completed";
     const evidence = typeof body.evidence === "string" ? body.evidence : JSON.stringify(body.evidence || {});
     // A provider-backed task has a second durable ledger. Enforce the same fail-closed contract here
     // as in the worker, so no caller reaches completion without a terminal, durable execution.
     const existing = await readTask({ query: repository.query, taskId: req.params.id });
     if (!existing.ok) return fail(res, req, 404, existing.code || "task_not_found");
-    if (/^\/habitat-task\s+agent\.run/i.test(String(existing.task?.directive || ""))) {
+    if (/^\/habitat-task\s+agent\.run/i.test(String(existing.task?.directive || "").trimStart())) {
       if (typeof providerReconcile !== "function") {
         return fail(res, req, 409, "provider_completion_requires_worker_reconciliation");
       }
@@ -602,7 +603,7 @@ export function registerAxGateway(app, {
       const executionId = body.executionId || parsed.executionId || null;
       let closed;
       try {
-        closed = await providerReconcile({ taskId: req.params.id, outcome: "completed", executionId });
+        closed = await providerReconcile({ taskId: req.params.id, outcome, executionId });
       } catch {
         closed = { ok: false, code: "execution_store_unavailable" };
       }
@@ -614,7 +615,7 @@ export function registerAxGateway(app, {
       query: repository.query,
       taskId: req.params.id,
       owner: taskOwner(req),
-      state: body.outcome === "failed" ? "failed" : "completed",
+      state: outcome,
       evidence,
       missionId: body.missionId,
       now: () => new Date(now()).toISOString()

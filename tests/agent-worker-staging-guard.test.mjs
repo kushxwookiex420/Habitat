@@ -29,10 +29,10 @@ function config(overrides = {}) {
   return resolveAgentWorkerConfig({ ...VALID, ...overrides });
 }
 
-test("a complete staging identity is accepted and normalized", () => {
+test("a complete staging identity still refuses without a durable artifact verifier", () => {
   const result = config({ HABITAT_BASE_URL: "https://" + STAGING_HOST + "/" });
-  assert.equal(result.ok, true);
-  assert.equal(result.baseUrl, "https://" + STAGING_HOST);
+  assert.equal(result.ok, false);
+  assert.equal(result.code, "agent_artifact_verifier_unconfigured");
 });
 
 test("the production host is refused", () => {

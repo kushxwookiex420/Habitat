@@ -172,6 +172,21 @@ test("status is readable and contains no credential", async () => {
   h.db.close();
 });
 
+test("recovery:write alone cannot advance missions through the recover endpoint", async () => {
+  const h = await harness();
+  const issued = await client(h, ["recovery:write"]);
+  const response = await fetch(h.base + "/ax/v1/recover", {
+    method: "POST",
+    headers: { authorization: "Bearer " + issued.token, ...nonce() }
+  });
+  assert.equal(response.status, 403);
+  assert.equal((await response.json()).code, "gateway_scope_required");
+  const audit = await h.gatewayRepo.listAudit({ limit: 20 });
+  assert.ok(audit.some(entry => entry.path === "/ax/v1/recover" && entry.status === 403));
+  h.server.close();
+  h.db.close();
+});
+
 test("ChatGPT flow: submit mission, acknowledge, recover, retrieve verified result", async () => {
   const h = await harness();
   const issued = await client(h);

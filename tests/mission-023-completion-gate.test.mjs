@@ -14,6 +14,7 @@ import { createGatewayRepository } from "../d1-gateway-repository.mjs";
 import { issueClientToken, registerAxGateway } from "../ax-gateway.mjs";
 import { createAgentProviderGateway } from "../ax-agent-provider.mjs";
 import { createProviderExecutionStore } from "../d1-provider-execution-repository.mjs";
+import { claimNextTask, startTask } from "../ax-task-deliveries.mjs";
 import { runAgentTaskWorker } from "../ax-agent-task-worker.mjs";
 
 const quiet = { log() {}, warn() {}, error() {} };
@@ -81,7 +82,7 @@ function externalService({ readsBeforeOutcome = 0 } = {}) {
 }
 
 const verifier = {
-  verify: async () => ({ verified: true, verifierId: "verifier:independent", reason: null })
+  verify: async ({ task, executionId }) => ({ verified: true, durable: true, taskId: task?.id, executionId, verifierId: "verifier:independent", reason: null })
 };
 
 async function app({ store = true, service: provided = null } = {}) {
@@ -130,6 +131,7 @@ async function app({ store = true, service: provided = null } = {}) {
   return {
     db, query, repository, gateway, executionStore, service,
     token: issued.token,
+    clientId: issued.clientId,
     baseUrl: "http://127.0.0.1:" + server.address().port,
     server
   };
@@ -241,26 +243,25 @@ test("a dispatching execution is never converted to success", async () => {
   const stack = await app();
   const store = stack.executionStore;
   await store.claim({ executionId: "exec_disp", providerId: "fixture.agent", taskId: TASK, idempotencyKey: "delivery:" + TASK, intent: "digest" });
-  const outcome = await stack.gateway.reconcileTask({ taskId: TASK, outcome: "completed" });
+  const outcome = await stack.gateway.reconcileTask({ taskId: TASK, outcome: "completed", executionId: "exec_disp" });
   assert.equal(outcome.ok, false);
   assert.equal(outcome.terminal, false);
-  assert.equal(outcome.uncertain, 1);
+  assert.equal(outcome.code, "execution_ledger_not_terminal");
   assert.equal((await store.get("exec_disp")).state, "dispatching");
   stack.db.close();
 });
 
-test("a partial closure is reported, not hidden", async () => {
+test("reconciliation never upgrades a running or dispatching execution", async () => {
   const stack = await app();
   const store = stack.executionStore;
   await store.claim({ executionId: "exec_running", providerId: "fixture.agent", taskId: TASK, idempotencyKey: "delivery:" + TASK, intent: "digest" });
   await store.bind({ executionId: "exec_running", providerExecutionId: "ext_1", state: "running" });
   await store.claim({ executionId: "exec_uncertain", providerId: "fixture.agent", taskId: TASK, idempotencyKey: "delivery:" + TASK + ":2", intent: "digest" });
-  const outcome = await stack.gateway.reconcileTask({ taskId: TASK, outcome: "completed" });
+  const outcome = await stack.gateway.reconcileTask({ taskId: TASK, outcome: "completed", executionId: "exec_running" });
   assert.equal(outcome.ok, false);
   assert.equal(outcome.terminal, false);
-  assert.equal(outcome.closed, 1);
-  assert.equal(outcome.uncertain, 1);
-  assert.equal((await store.get("exec_running")).state, "succeeded");
+  assert.equal(outcome.code, "execution_ledger_not_terminal");
+  assert.equal((await store.get("exec_running")).state, "running");
   assert.equal((await store.get("exec_uncertain")).state, "dispatching");
   stack.db.close();
 });
@@ -294,16 +295,70 @@ test("closure is idempotent across a restart", async () => {
   const stack = await app();
   const store = stack.executionStore;
   await store.claim({ executionId: "exec_idem", providerId: "fixture.agent", taskId: TASK, idempotencyKey: "delivery:" + TASK, intent: "digest" });
-  await store.bind({ executionId: "exec_idem", providerExecutionId: "ext_1", state: "running" });
-  const first = await stack.gateway.reconcileTask({ taskId: TASK, outcome: "completed" });
+  await store.bind({ executionId: "exec_idem", providerExecutionId: "ext_1", state: "succeeded" });
+  await store.saveResult({ executionId: "exec_idem", summary: "durable result", artifacts: ["artifact:task/result.txt"] });
+  await store.saveVerification({ executionId: "exec_idem", verified: true, verifierId: "verifier:independent" });
+  const first = await stack.gateway.reconcileTask({ taskId: TASK, outcome: "completed", executionId: "exec_idem" });
   assert.equal(first.ok, true);
   assert.equal(first.terminal, true);
-  const second = await stack.gateway.reconcileTask({ taskId: TASK, outcome: "completed" });
+  const second = await stack.gateway.reconcileTask({ taskId: TASK, outcome: "completed", executionId: "exec_idem" });
   assert.equal(second.ok, true);
-  assert.equal(second.closed, 0);
-  const third = await stack.gateway.reconcileTask({ taskId: TASK, outcome: "failed" });
+  const third = await stack.gateway.reconcileTask({ taskId: TASK, outcome: "failed", executionId: "exec_idem" });
   assert.equal(third.ok, true, "a terminal row is not rewritten");
   assert.equal((await store.get("exec_idem")).state, "succeeded");
+  stack.db.close();
+});
+
+test("reconciliation refuses a potentially truncated execution ledger", async () => {
+  const overflowGateway = createAgentProviderGateway({
+    providers: [],
+    verifier,
+    executionStore: {
+      listForTask: async () => Array.from({ length: 500 }, (_, index) => ({
+        executionId: "exec_" + index,
+        taskId: TASK,
+        state: "succeeded",
+        verified: true,
+        verifierId: "verifier:independent",
+        result: { summary: "done", artifacts: [] }
+      }))
+    }
+  });
+  const outcome = await overflowGateway.reconcileTask({ taskId: TASK, outcome: "completed", executionId: "exec_0" });
+  assert.equal(outcome.ok, false);
+  assert.equal(outcome.code, "execution_ledger_overflow");
+});
+
+test("the generic completion route refuses a provider task without durable verification", async () => {
+  const stack = await app();
+  const claimed = await claimNextTask({ query: stack.query, owner: stack.clientId, now: () => Date.now() });
+  assert.equal(claimed.ok, true);
+  await startTask({ query: stack.query, taskId: TASK, owner: stack.clientId, now: () => Date.now() });
+  // Leading whitespace must not turn a provider-backed directive into an unguarded generic task.
+  await stack.query("UPDATE habitat_ax_task_deliveries SET directive = ? WHERE delivery_id = ?", [
+    "  /habitat-task agent.run " + JSON.stringify({ prompt: PROMPT, scope: ["research"] }), TASK
+  ]);
+  await stack.executionStore.claim({
+    executionId: "exec_forged", providerId: "fixture.agent", taskId: TASK,
+    idempotencyKey: "delivery:" + TASK, intent: "digest"
+  });
+  await stack.executionStore.bind({ executionId: "exec_forged", providerExecutionId: "ext_forged", state: "succeeded" });
+  const response = await fetch(stack.baseUrl + "/ax/v1/tasks/" + TASK + "/complete", {
+    method: "POST",
+    headers: {
+      authorization: "Bearer " + stack.token,
+      "content-type": "application/json",
+      "x-ax-nonce": "forged-completion-nonce-0001",
+      "x-ax-timestamp": String(Date.now())
+    },
+    body: JSON.stringify({ outcome: "completed", evidence: { executionId: "exec_forged", verified: true } })
+  });
+  const payload = await response.json();
+  assert.equal(response.status, 409);
+  assert.equal(payload.code, "execution_not_verified");
+  assert.equal((await taskRow(stack.query)).state, "running");
+  assert.equal((await stack.executionStore.get("exec_forged")).verified, false);
+  assert.deepEqual(await completionCalls(stack), []);
   stack.db.close();
 });
 
