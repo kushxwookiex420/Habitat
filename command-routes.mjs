@@ -1872,7 +1872,12 @@ export function registerUniversalCommandRoutes(app, {
   route.post("/ax/command/scheduler/tick", requireScheduler, serviceGuard(async (req, res) => {
     const scheduler = resolveService(schedulerProvider);
     if (!scheduler) return capabilityUnavailable(res, "scheduler_not_configured", "The scheduler contract is not mounted on this service.");
-    const outcome = await scheduler.tick({ trigger: req.body?.trigger || (req.headers?.["x-scheduler-token"] ? "external" : "manual") });
+    const outcome = await scheduler.tick({
+      trigger: req.body?.trigger || (req.headers?.["x-scheduler-token"] ? "external" : "manual"),
+      // An overrun blocks every later tick until an authenticated caller acknowledges it. The
+      // acknowledgement is audited by the bounded scheduler itself; this route only forwards it.
+      acknowledgeOverrun: req.body?.acknowledgeOverrun === true
+    });
     res.status(outcome.ok === true ? 200 : outcome.code === "tick_overlap" ? 409 : 500).json(outcome);
   }));
 

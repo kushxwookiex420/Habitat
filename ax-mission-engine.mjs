@@ -1609,6 +1609,11 @@ export function createMissionEngine({
 
     interrupted = interrupted || stopReason(signal, deadlineMs);
     mission.status = deriveStatus(mission);
+    // A deadline that fires after the last task verified is not an interruption of work: everything this
+    // run owed is done. Emitting mission.interrupted after mission.completed would contradict the durable
+    // result and let an audit read a completed mission as cut short (staging mission
+    // msn_29613eb338cb95f2f7300d34 recorded exactly that).
+    if (interrupted && mission.status === "completed") interrupted = null;
     const gaps = mission.status === "verification_failed" ? acceptanceGaps(mission) : [];
     const finalSaved = await persist(mission);
     if (!finalSaved.ok) {

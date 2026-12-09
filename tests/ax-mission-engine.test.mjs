@@ -97,6 +97,29 @@ test("a complete mission is planned, delegated, independently verified and compl
   db.close();
 });
 
+test("a completed mission records one verification per task and no interruption", async () => {
+  const { engine, missionStore, workforce, db } = await setup();
+  const intake = await engine.intake(spec({
+    acceptanceCriteria: ["The health endpoint returns HTTP 200.", "Existing tests still pass."],
+    tasks: [
+      { id: "t1", requires: ["coding", "tests"], criteria: [0] },
+      { id: "t2", requires: ["coding", "tests"], dependsOn: ["t1"], criteria: [1] }
+    ]
+  }));
+  const engine2 = createMissionEngine({ store: missionStore, workforce, executors: EXECUTORS, verifierAgentId: "verifier.one", now, log: quiet, maxTasksPerRun: 3 });
+  const run = await engine2.advance({ limit: 1 });
+  assert.equal(run.ok, true, JSON.stringify(run));
+  const stored = (await missionStore.get(intake.missionId)).record;
+  assert.equal(stored.status, "completed");
+  const events = await missionStore.events(intake.missionId);
+  assert.equal(events.filter((event) => event.type === "mission.completed").length, 1);
+  assert.equal(events.some((event) => event.type === "mission.interrupted"), false, "a completed mission is not recorded as interrupted");
+  for (const id of ["t1", "t2"]) {
+    assert.equal(events.filter((event) => event.type === "task.verified" && event.taskId === id).length, 1, id + " is verified once");
+  }
+  db.close();
+});
+
 test("a failing task leaves the mission failed while completed work remains recorded", async () => {
   const { engine, missionStore, workforce, db } = await setup();
   const intake = await engine.intake(spec({

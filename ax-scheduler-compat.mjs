@@ -52,12 +52,12 @@ export function createSchedulerCompat({ bounded, legacy = null, autoEnable = tru
    * One tick. The bounded scheduler is authoritative; the legacy tick runs inside it as runOnce, so
    * there is still exactly one maintenance implementation.
    */
-  async function tick({ trigger = "manual" } = {}) {
-    let outcome = await bounded.tick({ trigger });
+  async function tick({ trigger = "manual", acknowledgeOverrun = false } = {}) {
+    let outcome = await bounded.tick({ trigger, acknowledgeOverrun });
     let configuredOnDemand = false;
     if (outcome?.ok === false && outcome.code === "disabled" && await enableScheduling()) {
       configuredOnDemand = true;
-      outcome = await bounded.tick({ trigger });
+      outcome = await bounded.tick({ trigger, acknowledgeOverrun });
     }
 
     // The bounded scheduler owns the tick only where its durable ledger exists. Without migration

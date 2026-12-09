@@ -192,6 +192,30 @@ test("a previous run that overran its bound blocks the next start", async () => 
   assert.equal(controls.calls.audit.some(entry => entry.event === "scheduler.duration_exceeded"), true);
 });
 
+test("an owner acknowledgement lets the next tick run after an overrun, and it is audited", async () => {
+  const tickRuns = createMemoryTickRuns();
+  const startedAt = new Date(Date.now() - 120_000).toISOString();
+  await tickRuns.begin({ runId: "tick_slow", startedAt });
+  await tickRuns.finish({
+    runId: "tick_slow",
+    outcome: "ok",
+    finishedAt: new Date(Date.parse(startedAt) + 90_000).toISOString()
+  });
+  let called = 0;
+  const { scheduler, controls } = build({ tickRuns, runOnce: async () => { called += 1; return { ok: true }; } });
+  await scheduler.configure({ enabled: true, maxTickDurationMs: 60_000 });
+
+  const refused = await scheduler.tick();
+  assert.equal(refused.code, "duration_exceeded");
+  assert.equal(called, 0, "without an acknowledgement nothing runs");
+
+  const allowed = await scheduler.tick({ trigger: "owner-ack", acknowledgeOverrun: true });
+  assert.equal(called, 1, "the owner-acknowledged tick runs once");
+  assert.equal(allowed.ok, true, JSON.stringify(allowed));
+  assert.equal(allowed.ran, true);
+  assert.equal(controls.calls.audit.some(entry => entry.event === "scheduler.duration_exceeded_acknowledged" && entry.outcome === "allowed"), true);
+});
+
 test("a run that overruns the bound is closed as interrupted, not ok", async () => {
   const controls = fakeControls();
   const tickRuns = createMemoryTickRuns();
