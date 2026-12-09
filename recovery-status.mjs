@@ -179,8 +179,6 @@ export function buildRecoveryStatus(input = null, { nowMs = Date.now() } = {}) {
   };
 }
 
-const TRUE_VALUES = new Set(["1", "true", "yes", "on"]);
-
 function flagEnabled(value) {
   // Match activation-readiness.mjs: only a normalized literal "true" enables the executor.
   // Values such as 1/yes/on are set-but-not-true and must never make the cockpit overstate readiness.
