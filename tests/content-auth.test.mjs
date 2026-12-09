@@ -187,7 +187,8 @@ test("scheduler credentials can generate content but cannot approve, publish, or
         "/content/jobs/job-1/upload-to-inbox",
         "/content/jobs/job-1/publish-result",
         "/content/jobs/job-1/publish-status",
-        "/content/jobs/job-1/analytics"
+        "/content/jobs/job-1/analytics",
+        "/content/publisher/creator-info"
       ]) {
         const response = await fetch(base + path, {
           method:"POST", headers:{ "content-type":"application/json", "x-habitat-scheduler-token":"scheduler-token" }, body:"{}"
@@ -201,7 +202,7 @@ test("scheduler credentials can generate content but cannot approve, publish, or
 test("content API token cannot approve or publish", async () => {
   await withToken(TOKEN, async () => {
     await withServer(async base => {
-      for (const path of ["/content/jobs/job-1/approve-publish", "/content/jobs/job-1/publish", "/content/jobs/job-1/upload-to-inbox"]) {
+      for (const path of ["/content/jobs/job-1/approve-publish", "/content/jobs/job-1/publish", "/content/jobs/job-1/upload-to-inbox", "/content/publisher/creator-info"]) {
         const response = await fetch(base + path, {
           method:"POST", headers:{ "content-type":"application/json", authorization:"Bearer " + TOKEN }, body:"{}"
         });
