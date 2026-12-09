@@ -578,15 +578,15 @@ export function registerUniversalCommandRoutes(app, {
   }));
 
   route.post("/ax/missions/:missionId/run", requireAx, serviceGuard(async (req, res) => {
+    // Pause and stop must hold at every execution boundary. Authentication says who calls; it never
+    // authorizes execution. A missing or unreadable control plane is a refusal too, so the check runs
+    // before the mission service is even resolved and no callback can start.
+    const refusal = await executionRefusal(controls);
+    if (refusal) {
+      return res.status(409).json({ ok: false, ran: false, code: refusal.code, state: refusal.state ?? null, error: refusal.error });
+    }
     const missions = resolveService(missionProvider);
     if (!missions || typeof missions.run !== "function") return missionUnavailable(res);
-    // Pause and stop must hold at every execution boundary. This route advanced a named mission with
-    // no control-plane check, so a paused or stopped system still executed work through it. A missing
-    // or unreadable control plane is a refusal too.
-    // When a control plane is mounted (every deployment that owns one), only an explicitly readable
-    // `running` state may execute. An embedding without a control plane keeps its previous behaviour.
-    const refusal = controls ? await executionRefusal(controls) : null;
-    if (refusal) return res.status(409).json({ ok: false, code: refusal.code, error: refusal.error });
     const missionId = String(req.params?.missionId || "");
     const existing = await missions.get(missionId);
     if (!existing) return res.status(404).json({ ok: false, code: "mission_not_found" });
@@ -1564,6 +1564,12 @@ export function registerUniversalCommandRoutes(app, {
   // durable lifecycle and the task engine: one dispatch, one deterministic run key, tasks attached
   // to the objective. It never completes the objective; acceptance checks still decide that.
   route.post("/ax/command/objectives/:id/dispatch", requireAx, serviceGuard(async (req, res) => {
+    // Dispatch starts an orchestrator run. Refuse before the objective service or the orchestrator is
+    // resolved, so a paused, stopped, missing or unreadable plane cannot reach a provider.
+    const refusal = await executionRefusal(controls);
+    if (refusal) {
+      return res.status(409).json({ ok: false, ran: false, code: refusal.code, state: refusal.state ?? null, error: refusal.error });
+    }
     const service = objectives();
     if (!service) return capabilityUnavailable(res, "objectives_not_configured", "Durable objectives are not mounted on this service.");
     const orchestrator = orchestratorUnavailable(res);
@@ -1664,6 +1670,12 @@ export function registerUniversalCommandRoutes(app, {
   // One objective -> ordered specialist work -> independent verification -> completion.
   // The cycle never approves anything and never completes an objective whose criteria did not pass.
   route.post("/ax/command/objectives/:id/work", requireAx, serviceGuard(async (req, res) => {
+    // One work cycle executes specialist work and verifies it. It needs the same affirmative control
+    // snapshot as any other execution path, checked before the cycle is resolved or called.
+    const refusal = await executionRefusal(controls);
+    if (refusal) {
+      return res.status(409).json({ ok: false, ran: false, code: refusal.code, state: refusal.state ?? null, error: refusal.error });
+    }
     const service = objectives();
     if (!service) return capabilityUnavailable(res, "objectives_not_configured", "Durable objectives are not mounted on this service.");
     const cycle = typeof workProvider === "function" ? workProvider() : null;

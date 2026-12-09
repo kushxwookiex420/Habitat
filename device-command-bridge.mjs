@@ -152,6 +152,8 @@ export function recoveryFromTickRun(run = null) {
 
 export function registerDeviceCommandBridge(app, {
   env = process.env,
+  // Optional ready execution-control plane. Absent, one is built from the durable row query below.
+  controls: controlsOverride = null,
   fetchImpl = fetch,
   repository = null,
   // Optional: a function returning the same signals `improvementPass` accepts. When present, the
@@ -287,8 +289,9 @@ export function registerDeviceCommandBridge(app, {
     fetchImpl
   }) : null;
   const controlStore = controlRowQuery ? createQueryControlRepository({ query: controlRowQuery }) : null;
-  const controls = controlStore ? createExecutionControls({ repository: controlStore }) : null;
-  const controlsReady = controls
+  // An embedding may already own a control plane. It is used as-is; nothing here invents a second one.
+  const controls = controlsOverride || (controlStore ? createExecutionControls({ repository: controlStore }) : null);
+  const controlsReady = controls && typeof controls.initialize === "function"
     ? controls.initialize().catch(error => {
         console.error("EXECUTION_CONTROL_INIT_FAILED", String(error?.message || error));
         return { ok: false, code: "control_store_unavailable" };
