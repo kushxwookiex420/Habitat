@@ -51,6 +51,10 @@ proof of task output. A future verifier must bind task ID, provider execution ID
 artifact digest and byte count to a durable manifest. This is a deliberate activation block, not a
 live-ready provider worker.
 
+The command-task file verifier also resolves real filesystem paths before reading, rejects traversal
+and symlink escapes, binds manifests to task/objective/artifact bytes, and checks the provider-result
+record against the exact execution ID carried through task persistence and checkpoint replay.
+
 ## P1 — lease and shutdown
 
 - Renewal is implemented and now tested: long poll renews on schedule, a transient 500 does not stop
