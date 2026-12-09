@@ -124,6 +124,24 @@ Before any production deployment of the new guards, the scheduled production con
 - **PR #247:** this acceptance-document update; open.
 - **PR #250:** API security and Android credential integration; open draft. No merge or deployment occurred.
 
+
+### Open pull-request backlog and branch reconciliation
+
+A read-only GitHub inventory at 2026-12-09 07:03 UTC found **48 open pull requests**. PRs #247–#250 are the current acceptance/security/migration work queue. The remaining open PRs span autonomy, scheduler, Android bridge, provider, revenue, and older audit work.
+
+Commit-graph comparisons show that several recent branches are **diverged** from the current staging branch rather than clean ancestors of it:
+
+| PR | PR commits not in current staging graph | Staging commits not in PR graph | Interpretation |
+|---|---:|---:|---|
+| #241 | 16 | 10 | Diverged; requires file-level reconciliation. |
+| #239 | 6 | 25 | Diverged; requires file-level reconciliation. |
+| #223 | 30 | 47 | Diverged; substantial integration work remains to classify. |
+| #189 | 9 | 190 | Stale/diverged health-watch branch; inspect unique files before deciding. |
+
+Additional comparisons show PRs #196, #197, and #198 are stacked on separate mission branches and are not simply contained in PR #223; their heads retain 2, 5, and 8 commits respectively that are not in the #223 head's commit graph.
+
+These are **commit-graph counts, not proof that every unique commit represents a still-needed feature**. Equivalent changes may have been cherry-picked or rewritten. Each branch needs a file-level diff and test/dependency review before merge or closure. Do not mass-merge or mass-close the backlog. Classify each PR as: integrated, unique and required, superseded, duplicate, or obsolete; then reconcile its tests and branch base.
+
 ### Updated readiness conclusion
 
 Habitat has a substantial tested control/recovery foundation, but it is **not ready for autonomous live execution**. The current live staging runtime still lacks provider adapters, a usable independent verifier, and durable artifact schema; the workforce has not executed a scheduler step; scheduler durable state still requires reconciliation; and no bounded live mission has passed acceptance. PR #250 adds important security protections but is not merged or deployed, and its Android build remains unverified.
