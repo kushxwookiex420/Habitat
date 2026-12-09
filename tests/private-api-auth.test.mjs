@@ -105,8 +105,8 @@ test("server mounts authentication before every private route family", () => {
   ]) {
     assert.ok(server.includes('protectApiRoutes(app, "' + prefix + '"'), prefix + " must be protected in server startup");
   }
-  assert.match(server, /exemptPaths: \\["\\/callback"\\]/, "OAuth callbacks must be the only prefix exemptions");
+  assert.ok(server.includes('exemptPaths: ["/callback"]'), "OAuth callbacks must be the only prefix exemptions");
   const contentEngine = readFileSync(new URL("../content-engine.mjs", import.meta.url), "utf8");
-  assert.match(contentEngine, /protectContentRoutes\\(app, \\{ authorize: authorizeRequest \\}\\)/);
-  assert.match(server, /authorizeRequest: chatCommandAuthorizer\\.authorize/);
+  assert.ok(contentEngine.includes("protectContentRoutes(app, { authorize: authorizeRequest })"));
+  assert.ok(server.includes("authorizeRequest: chatCommandAuthorizer.authorize"));
 });
