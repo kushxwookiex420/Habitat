@@ -96,7 +96,12 @@ export function buildShopifyStatus({ clientId, clientSecret, token, vaultReady }
   };
 }
 
-export function registerShopifyOAuth(app, secretVault = null, { fetchImpl = fetch } = {}) {
+export function registerShopifyOAuth(app, secretVault = null, { fetchImpl = fetch, requireRead = null } = {}) {
+  // AUTH-001: both catalog routes read a live store with the stored owner token. They need a caller
+  // credential; when the server does not supply one they fail closed instead of serving the catalog.
+  const accountGuard = typeof requireRead === "function"
+    ? requireRead
+    : (_req, res) => res.status(503).json({ ok: false, error: "This account surface needs a configured credential; no store call was made." });
   const vaultReady = secretVault?.durable === true &&
     typeof secretVault.get === "function" && typeof secretVault.set === "function" &&
     typeof secretVault.delete === "function";
@@ -190,7 +195,7 @@ export function registerShopifyOAuth(app, secretVault = null, { fetchImpl = fetc
     }
   });
 
-  app.get("/shopify/products", async (req, res) => {
+  app.get("/shopify/products", accountGuard, async (req, res) => {
     const shop = normalizeShopDomain(req.query?.shop);
     if (!shop) return res.status(400).json({ ok: false, error: "A valid *.myshopify.com shop domain is required." });
     if (!vaultReady) return res.status(503).json({ ok: false, error: "Encrypted durable token storage is unavailable." });
@@ -235,7 +240,7 @@ export function registerShopifyOAuth(app, secretVault = null, { fetchImpl = fetc
     }
   });
 
-  app.get("/shopify/audit", async (req, res) => {
+  app.get("/shopify/audit", accountGuard, async (req, res) => {
     const shop = normalizeShopDomain(req.query?.shop);
     if (!shop) return res.status(400).json({ ok: false, error: "A valid *.myshopify.com shop domain is required." });
     if (!vaultReady) return res.status(503).json({ ok: false, error: "Encrypted durable token storage is unavailable." });

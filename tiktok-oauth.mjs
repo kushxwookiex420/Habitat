@@ -71,7 +71,12 @@ export function buildTikTokOAuthStatus({ clientKey, clientSecret, tokens, vaultR
   };
 }
 
-export function registerTikTokOAuth(app, secretVault = null) {
+export function registerTikTokOAuth(app, secretVault = null, { requireRead = null } = {}) {
+  // AUTH-001: the profile route uses the stored owner token to call TikTok. It is an account read,
+  // so it needs a caller credential. Without one supplied by the server it fails closed.
+  const accountGuard = typeof requireRead === "function"
+    ? requireRead
+    : (_req, res) => res.status(503).json({ ok: false, error: "This account surface needs a configured credential; no call was made." });
   const vaultReady = secretVault?.durable === true &&
     typeof secretVault.get === "function" &&
     typeof secretVault.set === "function" &&
@@ -98,7 +103,7 @@ export function registerTikTokOAuth(app, secretVault = null) {
     }
   });
 
-  app.get("/auth/tiktok/profile", async (_req, res) => {
+  app.get("/auth/tiktok/profile", accountGuard, async (_req, res) => {
     if (!vaultReady) return res.status(503).json({ ok:false, error:"Encrypted TikTok token storage is unavailable." });
     try {
       const tokens = await secretVault.get("tiktok_tokens");

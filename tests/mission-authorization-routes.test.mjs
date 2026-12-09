@@ -17,6 +17,8 @@ import { runningControls } from "./helpers/running-controls.mjs";
  */
 
 const TOKEN = "owner_auth_" + "t".repeat(28);
+const OWNER_DEVICE_ID = "owner-1";
+const OWNER_DEVICE_TOKEN = "owner-device-token-for-tests";
 const ROOT = process.cwd();
 
 function makeApp() {
@@ -39,7 +41,13 @@ function makeApp() {
 async function startServer(provider, controlState = "running") {
   const app = makeApp();
   registerUniversalCommandRoutes(app, {
-    env: { HABITAT_AX_COMMAND_TOKEN: TOKEN },
+    // The bridge credential (not the command token) is the one that may accompany an owner action.
+    // The command token is refused with 403 before device verification; that refusal is asserted in
+    // tests/authz-closure.test.mjs.
+    env: { HABITAT_AX_BRIDGE_TOKEN: TOKEN, HABITAT_OWNER_DEVICE_IDS: "owner-1" },
+    // AUTH-001: mission approval and revocation now require a verified owner device as well as the
+    // Ax service credential. These tests use the same verification seam the server wires to D1.
+    verifyDevice: async (token, deviceId) => token === OWNER_DEVICE_TOKEN && deviceId === OWNER_DEVICE_ID,
     missionProvider: () => provider,
     // The mission run route refuses to execute unless the durable control plane is readable
     // and says exactly "running"; these tests are about authorization, so it is running.
@@ -89,10 +97,14 @@ async function startServer(provider, controlState = "running") {
   };
 }
 
-async function call(base, method, path, { token = TOKEN, body = null } = {}) {
+async function call(base, method, path, { token = TOKEN, body = null, owner = true } = {}) {
   const response = await fetch(base + path, {
     method,
-    headers: { ...(token ? { authorization: "Bearer " + token } : {}), ...(body ? { "content-type": "application/json" } : {}) },
+    headers: {
+      ...(token ? { authorization: "Bearer " + token } : {}),
+      ...(owner ? { "x-owner-device-id": OWNER_DEVICE_ID, "x-owner-device-token": OWNER_DEVICE_TOKEN } : {}),
+      ...(body ? { "content-type": "application/json" } : {})
+    },
     body: body ? JSON.stringify(body) : undefined
   });
   return { status: response.status, json: await response.json() };

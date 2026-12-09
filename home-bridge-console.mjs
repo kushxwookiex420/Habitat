@@ -1,3 +1,5 @@
+import { AUTH_LEVELS, markAuth } from "./ax-route-policy.mjs";
+
 // Habitat command center for Home Bridge.
 //
 //   /bridge/console          the galaxy console (HTML, no secrets inside)
@@ -114,12 +116,12 @@ export function registerHomeBridgeConsole(app, { env = process.env, fetchImpl = 
     });
   }
 
-  function requireOperator(req, res, next) {
+  const requireOperator = markAuth(function requireOperator(req, res, next) {
     if (loginMode() === "disabled") return loginDisabled(res);
     if (operatorToken && safeEqual(bearer(req), operatorToken)) return next();
     if (operatorFromSession(req)) return next();
     return res.status(401).json({ ok: false, error: "Operator authentication required." });
-  }
+  }, AUTH_LEVELS.AUTHENTICATED, "requireOperator");
 
   function setSessionCookie(res, id) {
     res.setHeader(

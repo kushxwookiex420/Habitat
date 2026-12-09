@@ -1,4 +1,5 @@
 import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
+import { AUTH_LEVELS, markAuth } from "./ax-route-policy.mjs";
 import { capabilitiesFingerprint, workforceOwnerStatement } from "./ax-worker-auth.mjs";
 import { validateSubmission, reserveSubmission, attachMission, chatgptOpenApi, CHATGPT_SUBMIT_PATH, CHATGPT_SPEC_PATH } from "./ax-chatgpt-contract.mjs";
 import { admitOnce, admissionKeyFor } from "./ax-admission.mjs";
@@ -241,7 +242,7 @@ export function registerAxGateway(app, {
   }
 
   function route(method, path, scope, handler, authOptions = {}) {
-    app[method](path, async (req, res) => {
+    const secured = async function gatewayClientRoute(req, res) {
       req.axRequestId = requestId();
       res.setHeader("X-Ax-Request-Id", req.axRequestId);
       const auth = await authenticate(req, res, scope, authOptions);
@@ -252,7 +253,9 @@ export function registerAxGateway(app, {
         log.error?.("AX_GATEWAY_HANDLER_FAILED", String(error?.message || error).slice(0, 160));
         return fail(res, req, 500, "gateway_handler_failed");
       }
-    });
+    };
+    markAuth(secured, AUTH_LEVELS.AUTHENTICATED, "gatewayClientToken");
+    app[method](path, secured);
   }
 
   const ok = (res, req, body, status = 200, outcome = "ok") => {
@@ -320,7 +323,7 @@ export function registerAxGateway(app, {
    * identity used by the handler is always the one the credential proves; the URL never supplies it.
    */
   function workerRoute(method, path, operation, handler) {
-    app[method](path, async (req, res) => {
+    const secured = async function workerSignedRoute(req, res) {
       req.axRequestId = requestId();
       res.setHeader("X-Ax-Request-Id", req.axRequestId);
       if (!enabled) return fail(res, req, 503, "gateway_disabled");
@@ -352,7 +355,9 @@ export function registerAxGateway(app, {
         log.error?.("AX_GATEWAY_WORKER_HANDLER_FAILED", String(error?.message || error).slice(0, 160));
         return fail(res, req, 500, "gateway_handler_failed");
       }
-    });
+    };
+    markAuth(secured, AUTH_LEVELS.AUTHENTICATED, "workerCredential");
+    app[method](path, secured);
   }
 
   function leaseRefusal(code, fallback) {

@@ -3,8 +3,11 @@ import assert from "node:assert/strict";
 import crypto from "node:crypto";
 import { buildShopifyAuthorizationUrl, buildShopifyStatus, normalizeShopDomain, registerShopifyOAuth, SHOPIFY_REDIRECT_URI, SHOPIFY_SCOPES, verifyShopifyCallbackHmac } from "../shopify-oauth.mjs";
 function response(){return {statusCode:200,headers:{},status(n){this.statusCode=n;return this;},type(v){this.contentType=v;return this;},setHeader(k,v){this.headers[k]=v;},json(v){this.body=v;return this;},send(v){this.body=v;return this;},redirect(n,u){this.statusCode=n;this.redirectUrl=u;return this;}};}
-function app(){const routes=new Map();return {routes,get(p,h){routes.set(p,h);}};}
+function app(){const routes=new Map();return {routes,get(p,...handlers){routes.set(p,handlers[handlers.length-1]);}};}
 function vault(){const records=new Map();return {durable:true,records,async set(k,v){records.set(k,structuredClone(v));},async get(k){return records.has(k)?structuredClone(records.get(k)):null;},async delete(k){records.delete(k);}};}
+// AUTH-001: catalog reads now require a caller credential. These route tests use the same seam the
+// server supplies; the credential itself is proved by the auth suite, not here.
+const allow=(req,res,next)=>{ if (typeof next === "function") next(); };
 function sign(q,s){const msg=Object.keys(q).filter(k=>k!=="hmac"&&k!=="signature").sort().map(k=>k+"="+q[k]).join("&");return crypto.createHmac("sha256",s).update(msg).digest("hex");}
 test("only accepts exact Shopify shop domains",()=>{assert.equal(normalizeShopDomain("https://drop-pilot.myshopify.com/"),"drop-pilot.myshopify.com");assert.equal(normalizeShopDomain("drop-pilot.myshopify.com.attacker.test"),"");});
 test("authorization URL requests required catalog, order, and inventory scopes and registered callback",()=>{const u=new URL(buildShopifyAuthorizationUrl({shop:"drop-pilot.myshopify.com",clientId:"client",state:"nonce"}));assert.equal(u.origin+u.pathname,"https://drop-pilot.myshopify.com/admin/oauth/authorize");assert.equal(u.searchParams.get("redirect_uri"),SHOPIFY_REDIRECT_URI);assert.deepEqual(u.searchParams.get("scope").split(","),SHOPIFY_SCOPES);});
@@ -38,7 +41,7 @@ test("catalog route requests 100 products and forwards pagination cursor",async(
   const a=app(),v=vault();
   await v.set("shopify_tokens:drop-pilot.myshopify.com",{shop:"drop-pilot.myshopify.com",access_token:"token",scope:"read_products,write_products,read_orders,read_inventory,write_inventory"});
   let sent;
-  registerShopifyOAuth(a,v,{fetchImpl:async(url,options)=>{
+  registerShopifyOAuth(a,v,{requireRead:allow, fetchImpl:async(url,options)=>{
     sent={url,options};
     return {ok:true,status:200,json:async()=>({data:{products:{edges:[{node:{id:"gid://shopify/Product/1",title:"Test product",handle:"test-product",vendor:"DropPilot",status:"ACTIVE",totalInventory:4,featuredImage:null,priceRangeV2:{minVariantPrice:{amount:"19.99",currencyCode:"USD"}}}}],pageInfo:{hasNextPage:true,endCursor:"next-cursor"}}}})};
   }});
@@ -58,7 +61,7 @@ test("catalog audit paginates the full catalog and reports active inventory exce
   const a=app(),v=vault();
   await v.set("shopify_tokens:drop-pilot.myshopify.com",{shop:"drop-pilot.myshopify.com",access_token:"token",scope:"read_products"});
   const cursors=[];
-  registerShopifyOAuth(a,v,{fetchImpl:async(url,options)=>{
+  registerShopifyOAuth(a,v,{requireRead:allow, fetchImpl:async(url,options)=>{
     const body=JSON.parse(options.body);
     cursors.push(body.variables.after);
     const second=body.variables.after==="cursor-2";
