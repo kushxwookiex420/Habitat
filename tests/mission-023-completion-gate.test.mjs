@@ -296,6 +296,7 @@ test("closure is idempotent across a restart", async () => {
   const store = stack.executionStore;
   await store.claim({ executionId: "exec_idem", providerId: "fixture.agent", taskId: TASK, idempotencyKey: "delivery:" + TASK, intent: "digest" });
   await store.bind({ executionId: "exec_idem", providerExecutionId: "ext_1", state: "succeeded" });
+  await store.saveResult({ executionId: "exec_idem", summary: "durable result", artifacts: ["artifact:task/result.txt"] });
   await store.saveVerification({ executionId: "exec_idem", verified: true, verifierId: "verifier:independent" });
   const first = await stack.gateway.reconcileTask({ taskId: TASK, outcome: "completed", executionId: "exec_idem" });
   assert.equal(first.ok, true);
