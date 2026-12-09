@@ -1034,6 +1034,10 @@ export function registerContentEngine(app, deps) {
   });
 
   app.post("/content/jobs/:id/approve-publish", (req, res) => {
+    if (req.body?.confirmation !== "approve-publish" || req.body?.userConsent !== true) {
+      return res.status(403).json({ ok:false, error:"explicit owner approval confirmation required" });
+    }
+    const approvalActor = String(req.habitatAuthorization?.actor || "unknown");
     const job = contentJobs.get(req.params.id);
     if (!job) return res.status(404).json({ ok:false, error:"content job not found" });
     if (job.stages.edit.status !== "completed")
@@ -1057,7 +1061,7 @@ export function registerContentEngine(app, deps) {
     job.stages.publish.status = "approved";
     job.stages.publish.result = {
       approvedAt: nowIso(),
-      approvedBy: "user",
+      approvedBy: approvalActor,
       platform: job.platform
     };
     job.updatedAt = nowIso();
@@ -1067,6 +1071,9 @@ export function registerContentEngine(app, deps) {
   // Publisher bridge: after Ax/user approval, Habitat can hand the verified artifact
   // to a connected external publisher. No upload is claimed unless the bridge confirms it.
   app.post("/content/jobs/:id/publish", async (req, res) => {
+    if (req.body?.confirmation !== "publish" || req.body?.userConsent !== true) {
+      return res.status(403).json({ ok:false, error:"explicit owner publish confirmation required" });
+    }
     const job = contentJobs.get(req.params.id);
     if (!job) return res.status(404).json({ ok:false, error:"content job not found" });
     if (job.stages.publish.status !== "approved")
@@ -1150,6 +1157,9 @@ export function registerContentEngine(app, deps) {
   });
 
   app.post("/content/jobs/:id/upload-to-inbox", async (req, res) => {
+    if (req.body?.confirmation !== "upload-to-inbox" || req.body?.userConsent !== true) {
+      return res.status(403).json({ ok:false, error:"explicit owner inbox-upload confirmation required" });
+    }
     const job = contentJobs.get(req.params.id);
     if (!job) return res.status(404).json({ ok:false, error:"content job not found" });
     if (job.platform !== "tiktok") return res.status(400).json({ ok:false, error:"TikTok inbox upload is only available for TikTok jobs" });
