@@ -716,6 +716,9 @@ export function createAgentProviderGateway({
       if (owned.verified !== true || !clean(owned.verifierId, 120)) {
         return { ok: false, durable: true, terminal: true, taskId: id, code: "execution_not_verified", executionId: target };
       }
+      if (!owned.result || !Array.isArray(owned.result.artifacts)) {
+        return { ok: false, durable: true, terminal: true, taskId: id, code: "execution_result_not_durable", executionId: target };
+      }
     } else if (target) {
       let owned;
       try {
