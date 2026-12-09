@@ -48,12 +48,13 @@ function clearStateCookie(res) {
 }
 
 export function buildTikTokAuthorizationUrl({ clientKey, state, redirectUri = resolveTikTokRedirectUri() }) {
-  if (!redirectUri) throw new Error("A valid HTTPS TikTok callback URL is not configured.");
+  const validatedRedirectUri = resolveTikTokRedirectUri({ TIKTOK_REDIRECT_URI: redirectUri });
+  if (!validatedRedirectUri) throw new Error("A valid HTTPS TikTok callback URL is not configured.");
   const url = new URL(AUTH_URL);
   url.searchParams.set("client_key", String(clientKey || "").trim());
   url.searchParams.set("response_type", "code");
   url.searchParams.set("scope", TIKTOK_SCOPES.join(","));
-  url.searchParams.set("redirect_uri", redirectUri);
+  url.searchParams.set("redirect_uri", validatedRedirectUri);
   url.searchParams.set("state", String(state || ""));
   return url.toString();
 }
