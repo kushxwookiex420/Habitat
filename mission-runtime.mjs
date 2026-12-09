@@ -50,7 +50,9 @@ export async function createMissionService({
   artifactsDir = null,
   // Optional durable lease layer (workforce v1). The mission engine refuses to execute without it when it
   // is attached, and behaves as before when it is not.
-  leases = null
+  leases = null,
+  // Mission 079: the same authoritative control plane the server composed. Forwarded, never replaced.
+  controls = null
 } = {}) {
   if (!workforce || typeof workforce.assign !== "function") throw new Error("createMissionService needs the durable workforce.");
   if (typeof query !== "function") throw new Error("createMissionService needs the D1 query function.");
@@ -147,6 +149,7 @@ export async function createMissionService({
     maxAttempts: MISSION_LIMITS.maxTaskAttempts,
     maxTasksPerRun: MISSION_LIMITS.maxTasksPerRun,
     leases,
+    controls,
     now,
     log
   });

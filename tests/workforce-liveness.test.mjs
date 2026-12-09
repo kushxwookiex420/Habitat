@@ -1,5 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { runningControls } from "./helpers/running-controls.mjs";
 import { DatabaseSync } from "node:sqlite";
 import { mkdtemp, rm } from "node:fs/promises";
 import os from "node:os";
@@ -70,6 +71,7 @@ async function harness({ tick = clock(), intervalMs = 60_000, db = null, failure
   const prepared = await preparedDatabase({ tick, db, failure });
   const artifactsDir = await mkdtemp(path.join(os.tmpdir(), "habitat-liveness-"));
   const runtime = createWorkforceRuntime({
+    controls: runningControls(),
     env: { HABITAT_WORKFORCE_ENABLED: "true", ...CREDENTIALS },
     query: prepared.query,
     now: tick.iso,

@@ -524,6 +524,7 @@ async function run() {
         return env.query(sql, params);
       };
       const service = await createMissionService({
+        controls: fakeControls(),
         workforce: env.workforce,
         query: spyQuery,
         rootDir: ROOT,
@@ -554,6 +555,7 @@ async function run() {
 
       // A new service and verifier read only persisted rows: no process-local state is reused.
       const restarted = await createMissionService({
+        controls: fakeControls(),
         workforce: env.workforce,
         query: env.query,
         rootDir: ROOT,

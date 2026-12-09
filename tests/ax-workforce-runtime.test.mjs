@@ -59,6 +59,7 @@ test("the flag is off by default and touches no database", async () => {
 
   let calls = 0;
   const runtime = createWorkforceRuntime({
+    controls: runningControls(),
     env: {},
     query: async () => { calls += 1; return []; },
     log: quiet
@@ -73,7 +74,8 @@ test("the flag is off by default and touches no database", async () => {
 });
 
 test("enabling the workforce does not enable the NEXUS runtime", async () => {
-  const runtime = createWorkforceRuntime({ env: { HABITAT_WORKFORCE_ENABLED: "true", NEXUS_RUNTIME_ENABLED: "false", ...CREDENTIALS }, query: async () => ({}), log: quiet });
+  const runtime = createWorkforceRuntime({
+    controls: runningControls(), env: { HABITAT_WORKFORCE_ENABLED: "true", NEXUS_RUNTIME_ENABLED: "false", ...CREDENTIALS }, query: async () => ({}), log: quiet });
   const status = await runtime.initialize();
   assert.equal(status.enabled, true);
   assert.equal(status.nexusRuntimeEnabled, false);
@@ -82,6 +84,7 @@ test("enabling the workforce does not enable the NEXUS runtime", async () => {
 test("enabled without a D1 binding refuses instead of falling back to memory", async () => {
   let calls = 0;
   const runtime = createWorkforceRuntime({
+    controls: runningControls(),
     env: { HABITAT_WORKFORCE_ENABLED: "true" },
     query: async () => { calls += 1; return []; },
     log: quiet
@@ -97,7 +100,8 @@ test("enabled without a D1 binding refuses instead of falling back to memory", a
 test("a missing migration 0010 is a safe refusal and the runtime creates nothing", async () => {
   const db = new DatabaseSync(":memory:");
   const query = queryFrom(db);
-  const runtime = createWorkforceRuntime({ env: { HABITAT_WORKFORCE_ENABLED: "true", ...CREDENTIALS }, query, log: quiet });
+  const runtime = createWorkforceRuntime({
+    controls: runningControls(), env: { HABITAT_WORKFORCE_ENABLED: "true", ...CREDENTIALS }, query, log: quiet });
   const status = await runtime.initialize();
   assert.equal(status.state, "schema_missing");
   assert.equal(status.migration.ready, false);
@@ -116,7 +120,8 @@ test("a missing migration 0010 is a safe refusal and the runtime creates nothing
 
 test("with the schema present the runtime hydrates, registers its agents and reports five separate states", async () => {
   const { db, query } = await preparedDatabase();
-  const runtime = createWorkforceRuntime({ env: { HABITAT_WORKFORCE_ENABLED: "true", ...CREDENTIALS }, query, executors: EXECUTORS, log: quiet });
+  const runtime = createWorkforceRuntime({
+    controls: runningControls(), env: { HABITAT_WORKFORCE_ENABLED: "true", ...CREDENTIALS }, query, executors: EXECUTORS, log: quiet });
   const status = await runtime.initialize();
   assert.equal(status.state, "initialized");
   assert.equal(status.configured, true);
@@ -133,14 +138,16 @@ test("with the schema present the runtime hydrates, registers its agents and rep
 
 test("an in-flight assignment is recovered after a restart and completed to approval-required", async () => {
   const { db, query } = await preparedDatabase();
-  const first = createWorkforceRuntime({ env: { HABITAT_WORKFORCE_ENABLED: "true", ...CREDENTIALS }, query, executors: EXECUTORS, log: quiet });
+  const first = createWorkforceRuntime({
+    controls: runningControls(), env: { HABITAT_WORKFORCE_ENABLED: "true", ...CREDENTIALS }, query, executors: EXECUTORS, log: quiet });
   await first.initialize();
   const intake = await first.intake(finding());
   assert.equal(intake.ok, true);
   assert.equal(intake.agentId, "coder.workforce");
 
   // New process over the same store: nothing is shared but the database.
-  const second = createWorkforceRuntime({ env: { HABITAT_WORKFORCE_ENABLED: "true", ...CREDENTIALS }, query, executors: EXECUTORS, log: quiet });
+  const second = createWorkforceRuntime({
+    controls: runningControls(), env: { HABITAT_WORKFORCE_ENABLED: "true", ...CREDENTIALS }, query, executors: EXECUTORS, log: quiet });
   const recovered = await second.initialize();
   assert.equal(recovered.recoveredAssignments, 1, "the active assignment came back");
   assert.equal(recovered.counts.active, 1);
@@ -158,7 +165,8 @@ test("an in-flight assignment is recovered after a restart and completed to appr
 
 test("the scheduler coordinates a finding through the runtime, with no manual step", async () => {
   const { db, query } = await preparedDatabase();
-  const runtime = createWorkforceRuntime({ env: { HABITAT_WORKFORCE_ENABLED: "true", ...CREDENTIALS }, query, executors: EXECUTORS, log: quiet });
+  const runtime = createWorkforceRuntime({
+    controls: runningControls(), env: { HABITAT_WORKFORCE_ENABLED: "true", ...CREDENTIALS }, query, executors: EXECUTORS, log: quiet });
   await runtime.initialize();
   const broken = {
     components: {
@@ -195,6 +203,7 @@ test("the scheduler coordinates a finding through the runtime, with no manual st
 test("an executor failure is bounded and never becomes a verified result", async () => {
   const { db, query } = await preparedDatabase();
   const runtime = createWorkforceRuntime({
+    controls: runningControls(),
     env: { HABITAT_WORKFORCE_ENABLED: "true", ...CREDENTIALS },
     query,
     executors: { "habitat-planner": async () => { throw new Error("provider 503"); } },
@@ -214,7 +223,8 @@ test("an executor failure is bounded and never becomes a verified result", async
 
 test("an unavailable worker is skipped rather than executed or silently dropped", async () => {
   const { db, query } = await preparedDatabase();
-  const runtime = createWorkforceRuntime({ env: { HABITAT_WORKFORCE_ENABLED: "true", ...CREDENTIALS }, query, executors: EXECUTORS, log: quiet });
+  const runtime = createWorkforceRuntime({
+    controls: runningControls(), env: { HABITAT_WORKFORCE_ENABLED: "true", ...CREDENTIALS }, query, executors: EXECUTORS, log: quiet });
   await runtime.initialize();
   await runtime.intake(finding());
   // Mark the worker unhealthy through a second durable view over the same store.
@@ -222,7 +232,8 @@ test("an unavailable worker is skipped rather than executed or silently dropped"
   const agents = await repository.listAgents();
   const coder = agents.find(agent => agent.id === "coder.workforce");
   await repository.saveAgent({ ...coder, health: { status: "unavailable", checkedAt: now() } });
-  const restarted = createWorkforceRuntime({ env: { HABITAT_WORKFORCE_ENABLED: "true", ...CREDENTIALS }, query, executors: EXECUTORS, log: quiet });
+  const restarted = createWorkforceRuntime({
+    controls: runningControls(), env: { HABITAT_WORKFORCE_ENABLED: "true", ...CREDENTIALS }, query, executors: EXECUTORS, log: quiet });
   await restarted.initialize();
   const run = await restarted.run();
   assert.equal(run.verified, 0);
@@ -241,7 +252,8 @@ test("a hydration failure leaves the workforce stopped, not half-running", async
     if (/FROM habitat_ax_workers/i.test(sql)) throw new Error("D1 read timeout");
     return query(sql, params);
   };
-  const runtime = createWorkforceRuntime({ env: { HABITAT_WORKFORCE_ENABLED: "true", ...CREDENTIALS }, query: failing, log: quiet });
+  const runtime = createWorkforceRuntime({
+    controls: runningControls(), env: { HABITAT_WORKFORCE_ENABLED: "true", ...CREDENTIALS }, query: failing, log: quiet });
   const status = await runtime.initialize();
   assert.equal(status.state, "initialization_failed");
   assert.equal(status.initialized, false);
@@ -254,7 +266,8 @@ test("a hydration failure leaves the workforce stopped, not half-running", async
 
 test("plan-only default execution never claims a verified result", async () => {
   const { db, query } = await preparedDatabase();
-  const runtime = createWorkforceRuntime({ env: { HABITAT_WORKFORCE_ENABLED: "true", ...CREDENTIALS }, query, log: quiet });
+  const runtime = createWorkforceRuntime({
+    controls: runningControls(), env: { HABITAT_WORKFORCE_ENABLED: "true", ...CREDENTIALS }, query, log: quiet });
   await runtime.initialize();
   await runtime.intake(finding());
   const run = await runtime.run();
@@ -265,7 +278,8 @@ test("plan-only default execution never claims a verified result", async () => {
 });
 
 test("/system/status keeps the five workforce states apart and is additive when disabled", () => {
-  const disabled = summarizeWorkforce(createWorkforceRuntime({ env: {} }).status());
+  const disabled = summarizeWorkforce(createWorkforceRuntime({
+    controls: runningControls(), env: {} }).status());
   assert.equal(disabled.state, "disabled");
   assert.deepEqual(
     [disabled.enabled, disabled.configured, disabled.initialized, disabled.running, disabled.verified],
@@ -283,7 +297,8 @@ test("/system/status keeps the five workforce states apart and is additive when 
     execution: { configured: false, reason: "disabled_by_config" }
   };
   const baseline = buildSystemStatus(shared);
-  const status = buildSystemStatus({ ...shared, workforce: createWorkforceRuntime({ env: {} }).status() });
+  const status = buildSystemStatus({ ...shared, workforce: createWorkforceRuntime({
+    controls: runningControls(), env: {} }).status() });
   assert.equal(status.components.workforce.state, "disabled");
   assert.equal(status.components.workforce.enabled, false);
   // Existing sections are byte-identical: the workforce section is additive, and no route changes.

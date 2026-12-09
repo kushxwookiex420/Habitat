@@ -6,6 +6,8 @@ import { createMissionRepository } from "./d1-mission-repository.mjs";
 import { createWorkforceRepository } from "./d1-workforce-repository.mjs";
 import { createDurableWorkforce } from "./ax-durable-workforce.mjs";
 import { createMissionEngine } from "./ax-mission-engine.mjs";
+import { createExecutionControls, defaultControlRow } from "./ax-execution-controls.mjs";
+import { createMemoryControlRepository } from "./ax-control-repository.mjs";
 import { createWorkerExecutors, EXECUTOR_ADAPTERS, WORKER_ADAPTER_KINDS, WORKER_SPECS } from "./worker-executors.mjs";
 import { createMissionExecutors, createMissionPipeline, registerMissionWorkforce } from "./mission-pipeline.mjs";
 
@@ -37,8 +39,15 @@ export async function buildMissionEnvironment({
   leaseRenewIntervalMs = null,
   leaseScheduler = null,
   wrapWorkforce = null,
-  env = {}
+  env = {},
+  // Mission 079: this harness is a simulation, not the production composition root. It states a running
+  // control plane so lifecycle suites keep testing lifecycle; tests about the boundary pass a missing,
+  // paused, stopped, malformed or unreadable plane in explicitly.
+  controls = null
 } = {}) {
+  const executionControls = controls || createExecutionControls({
+    repository: createMemoryControlRepository({ state: { ...defaultControlRow(now()), state: "running" } })
+  });
   const db = new DatabaseSync(dbPath);
   // The command-task table is created by the service's migrations; this table matches the columns the
   // repository reads and writes, so the same repository code runs unchanged.
@@ -91,6 +100,7 @@ export async function buildMissionEnvironment({
     maxAttempts: maxTaskAttempts,
     maxTasksPerRun: 5,
     ownerVerifier,
+    controls: executionControls,
     leases: leaseLayer,
     leaseTtlMs: leaseTtlMs ?? undefined,
     leaseRenewIntervalMs: leaseRenewIntervalMs ?? undefined,

@@ -288,8 +288,8 @@ export function registerDeviceCommandBridge(app, {
     apiToken: env.HABITAT_D1_API_TOKEN,
     fetchImpl
   }) : null;
-  const controlStore = controlRowQuery ? createQueryControlRepository({ query: controlRowQuery }) : null;
-  // An embedding may already own a control plane. It is used as-is; nothing here invents a second one.
+  // An embedding may already own a control plane. It is used as-is, and no second repository is built.
+  const controlStore = !controlsOverride && controlRowQuery ? createQueryControlRepository({ query: controlRowQuery }) : null;
   const controls = controlsOverride || (controlStore ? createExecutionControls({ repository: controlStore }) : null);
   const controlsReady = controls && typeof controls.initialize === "function"
     ? controls.initialize().catch(error => {

@@ -50,7 +50,8 @@ async function setup({ ownerVerifier = null } = {}) {
     capabilities: ["verification"], permissions: { allowed: ["verification"], denied: [] },
     availability: { maxConcurrent: 3 }
   });
-  const engine = createMissionEngine({ store: missionStore, workforce, verifierAgentId: "verifier.one", ownerVerifier, now, log: quiet, maxTasksPerRun: 3 });
+  const engine = createMissionEngine({
+    controls: runningControls(), store: missionStore, workforce, verifierAgentId: "verifier.one", ownerVerifier, now, log: quiet, maxTasksPerRun: 3 });
   return { db, query, missionStore, workforce, engine, ownerVerifier };
 }
 
@@ -85,7 +86,8 @@ test("a complete mission is planned, delegated, independently verified and compl
   assert.equal(intake.mission.milestones.length, 1);
   assert.equal(intake.mission.status, "planned");
 
-  const engine2 = createMissionEngine({ store: missionStore, workforce, executors: EXECUTORS, verifierAgentId: "verifier.one", now, log: quiet, maxTasksPerRun: 3 });
+  const engine2 = createMissionEngine({
+    controls: runningControls(), store: missionStore, workforce, executors: EXECUTORS, verifierAgentId: "verifier.one", now, log: quiet, maxTasksPerRun: 3 });
   const run = await engine2.execute(intake.missionId);
   assert.equal(run.status, "completed");
   const stored = (await missionStore.get(intake.missionId)).record;
@@ -107,7 +109,8 @@ test("a completed mission records one verification per task and no interruption"
       { id: "t2", requires: ["coding", "tests"], dependsOn: ["t1"], criteria: [1] }
     ]
   }));
-  const engine2 = createMissionEngine({ store: missionStore, workforce, executors: EXECUTORS, verifierAgentId: "verifier.one", now, log: quiet, maxTasksPerRun: 3 });
+  const engine2 = createMissionEngine({
+    controls: runningControls(), store: missionStore, workforce, executors: EXECUTORS, verifierAgentId: "verifier.one", now, log: quiet, maxTasksPerRun: 3 });
   const run = await engine2.advance({ limit: 1 });
   assert.equal(run.ok, true, JSON.stringify(run));
   const stored = (await missionStore.get(intake.missionId)).record;
@@ -137,7 +140,8 @@ test("a failing task leaves the mission failed while completed work remains reco
       return EXECUTORS["coder-adapter"]({ task });
     }
   };
-  const engine2 = createMissionEngine({ store: missionStore, workforce, executors: failing, verifierAgentId: "verifier.one", now, log: quiet, maxTasksPerRun: 3 });
+  const engine2 = createMissionEngine({
+    controls: runningControls(), store: missionStore, workforce, executors: failing, verifierAgentId: "verifier.one", now, log: quiet, maxTasksPerRun: 3 });
   await engine2.execute(intake.missionId);
   const run = await engine2.execute(intake.missionId);
   assert.equal(run.status, "failed");
@@ -160,7 +164,8 @@ test("a transient provider failure is retried and then verified", async () => {
       return EXECUTORS["coder-adapter"]({ task });
     }
   };
-  const engine2 = createMissionEngine({ store: missionStore, workforce, executors: flaky, verifierAgentId: "verifier.one", now, log: quiet, maxTasksPerRun: 3 });
+  const engine2 = createMissionEngine({
+    controls: runningControls(), store: missionStore, workforce, executors: flaky, verifierAgentId: "verifier.one", now, log: quiet, maxTasksPerRun: 3 });
   const run = await engine2.execute(intake.missionId);
   assert.equal(run.status, "completed");
   assert.equal(calls, 2, "one retry, no unbounded loop");
@@ -174,7 +179,8 @@ test("worker loss blocks the mission and the same mission finishes once a worker
   const { engine, missionStore, workforce, db } = await setup();
   const intake = await engine.intake(spec());
   await workforce.removeAgent("coder.one");
-  const engine2 = createMissionEngine({ store: missionStore, workforce, executors: EXECUTORS, verifierAgentId: "verifier.one", now, log: quiet, maxTasksPerRun: 3 });
+  const engine2 = createMissionEngine({
+    controls: runningControls(), store: missionStore, workforce, executors: EXECUTORS, verifierAgentId: "verifier.one", now, log: quiet, maxTasksPerRun: 3 });
   const blocked = await engine2.execute(intake.missionId);
   assert.equal(blocked.status, "blocked");
   assert.equal(blocked.tasks[0].error, "no_eligible_agent");
@@ -208,7 +214,8 @@ test("a mission assigned before a restart recovers without a duplicate assignmen
   const store2 = createMissionRepository({ query, now });
   const workforce2 = createDurableWorkforce({ repository: createWorkforceRepository({ query, now }), adapters: adapters(), now, log: quiet });
   await workforce2.hydrate();
-  const engine2 = createMissionEngine({ store: store2, workforce: workforce2, executors: EXECUTORS, verifierAgentId: "verifier.one", now, log: quiet, maxTasksPerRun: 3 });
+  const engine2 = createMissionEngine({
+    controls: runningControls(), store: store2, workforce: workforce2, executors: EXECUTORS, verifierAgentId: "verifier.one", now, log: quiet, maxTasksPerRun: 3 });
   const recovered = await engine2.execute(intake.missionId);
   assert.equal(recovered.status, "completed");
   const assignments = (await workforce2.assignments()).filter(item => item.taskId === taskKey);
@@ -239,7 +246,8 @@ test("mission execution adopts an active workforce assignment after a partial mi
   partial.status = "blocked";
   await missionStore.save(partial, partial.version);
 
-  const recoveryEngine = createMissionEngine({ store: missionStore, workforce, executors: EXECUTORS, verifierAgentId: "verifier.one", now, log: quiet, maxTasksPerRun: 3 });
+  const recoveryEngine = createMissionEngine({
+    controls: runningControls(), store: missionStore, workforce, executors: EXECUTORS, verifierAgentId: "verifier.one", now, log: quiet, maxTasksPerRun: 3 });
   const recovered = await recoveryEngine.execute(intake.missionId);
   assert.equal(recovered.status, "completed");
   const recoveredRecord = (await missionStore.get(intake.missionId)).record;
@@ -253,7 +261,8 @@ test("mission execution adopts an active workforce assignment after a partial mi
 test("recover() finds running missions and finishes them", async () => {
   const { engine, missionStore, workforce, db } = await setup();
   const intake = await engine.intake(spec());
-  const engine2 = createMissionEngine({ store: missionStore, workforce, executors: EXECUTORS, verifierAgentId: "verifier.one", now, log: quiet, maxTasksPerRun: 3 });
+  const engine2 = createMissionEngine({
+    controls: runningControls(), store: missionStore, workforce, executors: EXECUTORS, verifierAgentId: "verifier.one", now, log: quiet, maxTasksPerRun: 3 });
   const recovered = await engine2.recover();
   assert.equal(recovered.ok, true);
   assert.ok(recovered.results.some(item => item.missionId === intake.missionId && item.status === "completed"));
@@ -267,7 +276,8 @@ test("a failed independent verification prevents completion and reports the gap"
     "coder-adapter": EXECUTORS["coder-adapter"],
     "verifier-adapter": async () => ({ ok: false, evidence: ["criterion not met"], tests: { ran: 2, passed: 1, failed: 1 } })
   };
-  const engine2 = createMissionEngine({ store: missionStore, workforce, executors: dishonest, verifierAgentId: "verifier.one", now, log: quiet, maxTasksPerRun: 3 });
+  const engine2 = createMissionEngine({
+    controls: runningControls(), store: missionStore, workforce, executors: dishonest, verifierAgentId: "verifier.one", now, log: quiet, maxTasksPerRun: 3 });
   const run = await engine2.execute(intake.missionId);
   assert.equal(run.status, "verification_failed");
   assert.equal(run.gaps.length, 1);
@@ -283,7 +293,8 @@ test("an approval-required mission stops before completion and only a signed own
     acceptanceCriteria: ["Production health endpoint returns 200."]
   }));
   assert.equal(intake.approvals.length, 1);
-  const engine2 = createMissionEngine({ store: missionStore, workforce, executors: EXECUTORS, verifierAgentId: "verifier.one", ownerVerifier, now, log: quiet, maxTasksPerRun: 3 });
+  const engine2 = createMissionEngine({
+    controls: runningControls(), store: missionStore, workforce, executors: EXECUTORS, verifierAgentId: "verifier.one", ownerVerifier, now, log: quiet, maxTasksPerRun: 3 });
   const run = await engine2.execute(intake.missionId);
   assert.equal(run.status, "approval_required");
 
@@ -307,7 +318,8 @@ test("an approval-required mission stops before completion and only a signed own
 test("without an attestation verifier an approval is refused rather than trusted", async () => {
   const { engine, missionStore, workforce, db } = await setup();
   const intake = await engine.intake(spec({ objective: "Deploy the service.", acceptanceCriteria: ["It is deployed."] }));
-  const engine2 = createMissionEngine({ store: missionStore, workforce, executors: EXECUTORS, verifierAgentId: "verifier.one", now, log: quiet, maxTasksPerRun: 3 });
+  const engine2 = createMissionEngine({
+    controls: runningControls(), store: missionStore, workforce, executors: EXECUTORS, verifierAgentId: "verifier.one", now, log: quiet, maxTasksPerRun: 3 });
   await engine2.execute(intake.missionId);
   const refused = await engine2.approve({ missionId: intake.missionId, decision: "approve" });
   assert.equal(refused.code, "owner_attestation_not_configured");
@@ -349,6 +361,7 @@ test("mission runtime refuses when migration 0011 is absent and creates nothing"
   const db = new DatabaseSync(":memory:");
   const query = queryFrom(db);
   const runtime = createMissionRuntime({
+    controls: runningControls(),
     env: { HABITAT_MISSIONS_ENABLED: "true", CLOUDFLARE_ACCOUNT_ID: "a", HABITAT_D1_DATABASE_ID: "d", HABITAT_D1_API_TOKEN: "t" },
     query,
     workforce: { assign: async () => ({ ok: false }), agents: () => [], assignments: async () => [], results: () => [] },
@@ -365,6 +378,7 @@ test("mission runtime refuses when migration 0011 is absent and creates nothing"
 test("an enabled mission runtime coordinates through the scheduler and reports it", async () => {
   const { db, query, missionStore, workforce } = await setup();
   const runtime = createMissionRuntime({
+    controls: runningControls(),
     env: { HABITAT_MISSIONS_ENABLED: "true", CLOUDFLARE_ACCOUNT_ID: "a", HABITAT_D1_DATABASE_ID: "d", HABITAT_D1_API_TOKEN: "t" },
     query,
     repository: missionStore,
@@ -390,6 +404,7 @@ test("an enabled mission runtime coordinates through the scheduler and reports i
 test("mission runtime adopts the initialized shared workforce mission service", async () => {
   const { db, query, missionStore, workforce } = await setup();
   const sharedEngine = createMissionEngine({
+    controls: runningControls(),
     store: missionStore,
     workforce,
     executors: EXECUTORS,
@@ -458,7 +473,8 @@ test("mission runtime is disabled by default, reads no schema, and reports why",
 test("advance refuses an already-aborted run before reading or mutating mission state", async () => {
   const { engine, missionStore, workforce, db } = await setup();
   const intake = await engine.intake(spec());
-  const engine2 = createMissionEngine({ store: missionStore, workforce, executors: EXECUTORS, verifierAgentId: "verifier.one", now, log: quiet });
+  const engine2 = createMissionEngine({
+    controls: runningControls(), store: missionStore, workforce, executors: EXECUTORS, verifierAgentId: "verifier.one", now, log: quiet });
   const controller = new AbortController();
   controller.abort();
   const result = await engine2.advance({ signal: controller.signal, runId: "cancel-before-start" });
@@ -474,7 +490,8 @@ test("advance refuses an already-aborted run before reading or mutating mission 
 test("advance refuses an expired deadline before starting mission work", async () => {
   const { engine, missionStore, workforce, db } = await setup();
   const intake = await engine.intake(spec());
-  const engine2 = createMissionEngine({ store: missionStore, workforce, executors: EXECUTORS, verifierAgentId: "verifier.one", now, log: quiet });
+  const engine2 = createMissionEngine({
+    controls: runningControls(), store: missionStore, workforce, executors: EXECUTORS, verifierAgentId: "verifier.one", now, log: quiet });
   const result = await engine2.advance({ deadlineMs: Date.now() - 1, runId: "expired-before-start" });
   assert.equal(result.ok, false);
   assert.equal(result.interrupted, true);
@@ -504,7 +521,8 @@ test("advance stops between tasks after an in-flight task finishes verification"
       return EXECUTORS["coder-adapter"]({ task });
     }
   };
-  const engine2 = createMissionEngine({ store: missionStore, workforce, executors, verifierAgentId: "verifier.one", now, log: quiet, maxTasksPerRun: 3 });
+  const engine2 = createMissionEngine({
+    controls: runningControls(), store: missionStore, workforce, executors, verifierAgentId: "verifier.one", now, log: quiet, maxTasksPerRun: 3 });
   const result = await engine2.advance({ limit: 1, signal: controller.signal, runId: "stop-between-tasks" });
   assert.equal(result.ok, false);
   assert.equal(result.interrupted, true);
@@ -544,6 +562,7 @@ test("interruption reports when its durable event append fails", async () => {
     }
   };
   const engine2 = createMissionEngine({
+    controls: runningControls(),
     store: failingStore, workforce, executors, verifierAgentId: "verifier.one",
     now, log: quiet, maxTasksPerRun: 3
   });
@@ -569,6 +588,7 @@ test("advance refuses to execute when the initial mission CAS save fails", async
     async save() { return { ok: false, code: "mission_conflict" }; }
   };
   const engine2 = createMissionEngine({
+    controls: runningControls(),
     store: failingStore, workforce,
     executors: { ...EXECUTORS, "coder-adapter": async () => { executions += 1; return EXECUTORS["coder-adapter"]({ task: { id: "t1" } }); } },
     verifierAgentId: "verifier.one", now, log: quiet
@@ -604,6 +624,7 @@ test("advance stops after a post-task CAS failure and recovers the completed tas
   };
   const firstExecutions = [];
   const firstEngine = createMissionEngine({
+    controls: runningControls(),
     store: failingStore, workforce,
     executors: {
       ...EXECUTORS,
@@ -623,6 +644,7 @@ test("advance stops after a post-task CAS failure and recovers the completed tas
 
   const recoveredExecutions = [];
   const recoveryEngine = createMissionEngine({
+    controls: runningControls(),
     store: missionStore, workforce,
     executors: {
       ...EXECUTORS,

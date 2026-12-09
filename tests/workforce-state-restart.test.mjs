@@ -1,5 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { runningControls } from "./helpers/running-controls.mjs";
 import { DatabaseSync } from "node:sqlite";
 import { mkdtemp, rm } from "node:fs/promises";
 import os from "node:os";
@@ -47,6 +48,7 @@ async function harness({ db = null, tick = clock() } = {}) {
   const prepared = await preparedDatabase({ db, tick });
   const artifactsDir = await mkdtemp(path.join(os.tmpdir(), "habitat-state-"));
   const runtime = createWorkforceRuntime({
+    controls: runningControls(),
     env: { HABITAT_WORKFORCE_ENABLED: "true", ...CREDENTIALS },
     query: prepared.query,
     now: tick.iso,
@@ -291,6 +293,7 @@ test("a failed restart registration does not overwrite a persisted unavailable s
   const prepared = { db: first.db, query: first.query };
   const artifactsDir = await mkdtemp(path.join(os.tmpdir(), "habitat-state-fail-"));
   const runtime = createWorkforceRuntime({
+    controls: runningControls(),
     env: { HABITAT_WORKFORCE_ENABLED: "true", ...CREDENTIALS },
     query: async (sql, params = []) => {
       if (/INSERT INTO habitat_ax_workforce_workers/i.test(sql)) throw new Error("D1 write unavailable");

@@ -6,6 +6,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { buildMissionEnvironment } from "../mission-harness.mjs";
 import { createMissionService } from "../mission-runtime.mjs";
+import { runningControls } from "./helpers/running-controls.mjs";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const ARTIFACT_MIGRATION = path.join(ROOT, "migrations", "0032_ax_artifacts.sql");
@@ -17,6 +18,7 @@ test("mission content outputs use D1 artifacts and a fresh verifier can prove th
   try {
     env.db.exec(readFileSync(ARTIFACT_MIGRATION, "utf8"));
     const service = await createMissionService({
+    controls: runningControls(),
       workforce: env.workforce,
       query: env.query,
       rootDir: ROOT,
@@ -77,6 +79,7 @@ test("mission content outputs use D1 artifacts and a fresh verifier can prove th
     // A new mission service and verifier read the same SQLite-backed D1 rows; no process-local
     // artifact or verifier state is reused.
     const restarted = await createMissionService({
+    controls: runningControls(),
       workforce: env.workforce,
       query: env.query,
       rootDir: ROOT,
@@ -103,6 +106,7 @@ test("missing migration 0032 leaves mission service available but reports local 
   const artifactDir = path.join(ROOT, ".scratch", "mission-046-fallback");
   try {
     const service = await createMissionService({
+    controls: runningControls(),
       workforce: env.workforce,
       query: env.query,
       rootDir: ROOT,
@@ -131,6 +135,7 @@ test("known production D1 identity refuses the durable mission artifact backend"
   try {
     env.db.exec(readFileSync(ARTIFACT_MIGRATION, "utf8"));
     const service = await createMissionService({
+    controls: runningControls(),
       workforce: env.workforce,
       query: env.query,
       rootDir: ROOT,
