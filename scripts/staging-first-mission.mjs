@@ -106,17 +106,18 @@ export function missionPayload() {
 }
 
 /**
- * The recovery-proof mission. It is deliberately TWO tasks with a dependency and the same read-only work
- * as the first mission. The bounded scheduler advances at most one task per tick, so one tick finishes
- * t1 and leaves a durable, incomplete mission; only a later tick may recover and finish t2. Nothing here
- * writes, deploys, spends or reaches the network beyond the staging service itself.
+ * The recovery-proof mission. It is deliberately THREE chained tasks of the same read-only work, one more
+ * than a single tick runs (the engine's maxTasksPerRun). One tick therefore ends with a durable,
+ * incomplete mission and real work still queued; only a later tick may recover and finish the rest.
+ * Nothing here writes, deploys, spends or reaches the network beyond the staging service itself.
  */
 export function recoveryPayload() {
   return {
     objective: "Analyse the repository tests tree in two ordered tasks to prove staging interruption recovery",
     acceptanceCriteria: [
       "The repository tests tree is analysed and its evidence is independently recomputed",
-      "The second task runs only after the first task is completed and verified"
+      "The second task runs only after the first task is completed and verified",
+      "The third task runs only after the second task is completed and verified"
     ],
     tasks: [
       {
@@ -132,6 +133,13 @@ export function recoveryPayload() {
         requires: ["engineering"],
         dependsOn: ["t1"],
         criteria: [1]
+      },
+      {
+        id: "t3",
+        title: "Analyse the same repository tests tree after the bounded stop",
+        requires: ["engineering"],
+        dependsOn: ["t2"],
+        criteria: [2]
       }
     ],
     constraints: ["read-only", "no external action", "no deploy", "no spend"],
