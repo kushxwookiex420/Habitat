@@ -40,7 +40,8 @@ export function createPrivateApiGuard({
   authorize = null,
   allowScheduler = false,
   allowContentToken = false,
-  exemptPaths = []
+  exemptPaths = [],
+  messageForRequest = null
 } = {}) {
   return async function privateApiGuard(req, res, next) {
     const relativePath = String(req.path || "");
@@ -64,7 +65,9 @@ export function createPrivateApiGuard({
       try {
         const result = await authorize({
           headers: req.headers,
-          message: String(req.method || "GET").toUpperCase() + " " + fullPath,
+          message: typeof messageForRequest === "function"
+            ? String(messageForRequest(req) || String(req.method || "GET").toUpperCase() + " " + fullPath)
+            : String(req.method || "GET").toUpperCase() + " " + fullPath,
           method: req.method,
           path: fullPath,
           allowScheduler: allowScheduler === true
