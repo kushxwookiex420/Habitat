@@ -1,0 +1,116 @@
+name: Staging tasks read verification
+
+# Read-only proof that the staging task-worker credential is accepted by the gateway.
+#
+# It calls GET /ax/v1/tasks, which requires tasks:write and changes nothing. It never claims,
+# acknowledges, starts, completes or renews a task. Manual dispatch only: there is no schedule.
+#
+# The token is read from the repository secret into an environment variable and passed to curl in a
+# request header. It is never echoed, interpolated into a log line, written to a file or uploaded.
+# Only the HTTP status, the success flag, the returned task count and the staging commit are printed.
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: staging-tasks-read-verify
+  cancel-in-progress: false
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Check configuration before any request
+        env:
+          BASE: ${{ vars.HABITAT_BASE_URL }}
+          TOKEN: ${{ secrets.HABITAT_STAGING_TASKS_TOKEN }}
+        run: |
+          set -euo pipefail
+          expected="https://habitat-staging-e3ie.onrender.com"
+          base="${BASE%/}"
+          if [ -z "${base}" ]; then
+            echo "::error::HABITAT_BASE_URL is not set; refusing"
+            exit 1
+          fi
+          if [ "${base}" != "${expected}" ]; then
+            echo "::error::target is not the exact staging host; refusing"
+            exit 1
+          fi
+          if [ -z "${TOKEN}" ]; then
+            echo "::error::HABITAT_STAGING_TASKS_TOKEN is not set; refusing"
+            exit 1
+          fi
+          echo "configuration gate passed"
+
+      - name: Verify the staging identity and deployed commit
+        env:
+          BASE: ${{ vars.HABITAT_BASE_URL }}
+        run: |
+          set -euo pipefail
+          base="${BASE%/}"
+          body="$(mktemp)"
+          code="$(curl -sS --max-time 60 -o "${body}" -w '%{http_code}' "${base}/system/status")"
+          node -e '
+            const fs = require("fs");
+            const code = process.argv[1];
+            let status = null;
+            try { status = JSON.parse(fs.readFileSync(process.argv[2], "utf8")); } catch {}
+            const env = (status && status.components && status.components.environment) || {};
+            const ok = code === "200" && status && env.name === "staging" && env.marked === true && env.databaseGuardActive === true;
+            console.log("status_http=" + code);
+            console.log("staging_identity=" + (ok ? "PASS" : "FAIL"));
+            console.log("staging_commit=" + ((status && status.commit) || "missing"));
+            if (!ok) process.exit(1);
+          ' "${code}" "${body}"
+
+      - name: Read tasks with the staging credential
+        env:
+          BASE: ${{ vars.HABITAT_BASE_URL }}
+          TOKEN: ${{ secrets.HABITAT_STAGING_TASKS_TOKEN }}
+        run: |
+          set -euo pipefail
+          base="${BASE%/}"
+          body="$(mktemp)"
+          code="$(curl -sS --max-time 60 -o "${body}" -w '%{http_code}' "${base}/ax/v1/tasks" -H "Authorization: Bearer ${TOKEN}")"
+          node -e '
+            const fs = require("fs");
+            const code = process.argv[1];
+            let payload = null;
+            try { payload = JSON.parse(fs.readFileSync(process.argv[2], "utf8")); } catch {}
+            const tasks = payload && (Array.isArray(payload.tasks) ? payload.tasks : (payload.data && Array.isArray(payload.data.tasks) ? payload.data.tasks : []));
+            const ok = code === "200" && payload && payload.ok === true;
+            console.log("tasks_http=" + code);
+            console.log("tasks_ok=" + (ok ? "true" : "false"));
+            console.log("task_count=" + (tasks ? tasks.length : 0));
+            if (!ok) process.exit(1);
+          ' "${code}" "${body}"
+
+      - name: Prove an anonymous request is rejected
+        env:
+          BASE: ${{ vars.HABITAT_BASE_URL }}
+        run: |
+          set -euo pipefail
+          base="${BASE%/}"
+          code="$(curl -sS --max-time 30 -o /dev/null -w '%{http_code}' "${base}/ax/v1/tasks")"
+          echo "anonymous_http=${code}"
+          if [ "${code}" != "401" ]; then
+            echo "::error::anonymous request was not rejected"
+            exit 1
+          fi
+
+      - name: Prove an unknown token is rejected
+        env:
+          BASE: ${{ vars.HABITAT_BASE_URL }}
+        run: |
+          set -euo pipefail
+          base="${BASE%/}"
+          code="$(curl -sS --max-time 30 -o /dev/null -w '%{http_code}' "${base}/ax/v1/tasks" -H "Authorization: Bearer axg_bogus_00000000000000000000000000000000")"
+          echo "bogus_token_http=${code}"
+          if [ "${code}" != "401" ]; then
+            echo "::error::unknown token was not rejected"
+            exit 1
+          fi
