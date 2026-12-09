@@ -69,7 +69,7 @@ function d1Fetch(database) {
   };
 }
 
-function stack({ dbPath, artifactsDir, missions = null, missionLimit = 1, missionRetries = 2 }) {
+async function stack({ dbPath, artifactsDir, missions = null, missionLimit = 1, missionRetries = 2 }) {
   const database = openDb(dbPath);
   const fetchImpl = d1Fetch(database);
   const repository = createD1CommandTaskRepository({ accountId: ACCOUNT, databaseId: DATABASE, apiToken: TOKEN, fetchImpl });
@@ -89,6 +89,9 @@ function stack({ dbPath, artifactsDir, missions = null, missionLimit = 1, missio
   const runtime = createMissionGraphRuntime({ graph, missions: missionRepository, commands, verifier });
   const advancer = createMissionAdvancer({ runtime, missions: missionRepository, graph, limit: missionLimit, retries: missionRetries, log: QUIET });
   const controls = createExecutionControls({ repository: createQueryControlRepository({ query }) });
+  // Test fixture: provision schema, then explicitly owner-resume the safe paused first row.
+  await controls.initialize();
+  await controls.resume({ by: "owner" });
   const tickRuns = createQueryTickRuns({ query });
   const scheduler = createBoundedScheduler({
     controls,
@@ -155,7 +158,7 @@ async function run() {
   // ---- A-E: scheduler-driven progression, restart ticks, and replay ----------------------------
   {
     const s = await track("main");
-    const app = stack(s);
+    const app = await stack(s);
     const missionId = await createMission(app.missions, objective);
     await app.graph.admit({ missionId, objective, tasks: plan });
     const configured = await app.scheduler.configure({ enabled: true, intervalMs: 60_000 });
@@ -182,7 +185,7 @@ async function run() {
 
     const workerOne = child("worker", [s.dbPath, s.artifactsDir]);
     const resumedTick = child("tick", [s.dbPath, s.artifactsDir, missionId]);
-    const tasksAfterResume = await stack(s).graph.tasks(missionId);
+    const tasksAfterResume = (await stack(s)).graph.tasks(missionId);
     push("C", "a fresh scheduler process resumes the mission, verifies the finished task and submits the dependant",
       workerOne.completed === 1 && resumedTick.ok === true &&
       resumedTick.missions?.verified === 1 && resumedTick.missions?.submitted === 1 &&
@@ -193,7 +196,7 @@ async function run() {
     const workerTwo = child("worker", [s.dbPath, s.artifactsDir]);
     const finalTick = child("tick", [s.dbPath, s.artifactsDir, missionId]);
     const finalRow = dbRows(s.dbPath, "SELECT status, version FROM habitat_ax_missions WHERE id = ?", [missionId])[0];
-    const finalTasks = await stack(s).graph.tasks(missionId);
+    const finalTasks = (await stack(s)).graph.tasks(missionId);
     push("D", "the mission completes through the scheduler only after both tasks verify",
       workerTwo.completed === 1 && finalTick.ok === true && finalTick.missions?.completed === 1 &&
       finalRow.status === "completed" && finalRow.version === 3 &&
@@ -212,14 +215,14 @@ async function run() {
   // ---- F: concurrent advancement cannot duplicate a command task --------------------------------
   {
     const s = await track("concurrent");
-    const app = stack(s);
+    const app = await stack(s);
     const missionId = await createMission(app.missions, "Index the concurrent staging notes safely");
     await app.graph.admit({ missionId, objective: "Index the concurrent staging notes safely", tasks: [{ id: "index", capability: "artifact.write" }] });
-    const left = stack(s).runtime;
-    const right = stack(s).runtime;
+    const left = (await stack(s)).runtime;
+    const right = (await stack(s)).runtime;
     const [one, two] = await Promise.all([left.advance(missionId), right.advance(missionId)]);
     const commands = dbRows(s.dbPath, "SELECT id FROM habitat_command_tasks");
-    const tasks = await stack(s).graph.tasks(missionId);
+    const tasks = (await stack(s)).graph.tasks(missionId);
     push("F", "two concurrent advances produce one command task and one linked graph row",
       commands.length === 1 && tasks[0].state === "queued" &&
       tasks[0].commandTaskId === commands[0].id &&
@@ -230,7 +233,7 @@ async function run() {
   // ---- G: bounded retry on a mission version conflict ------------------------------------------
   {
     const s = await track("conflict");
-    const base = stack(s);
+    const base = await stack(s);
     const objectiveG = "Draft the conflict retry report safely";
     const missionId = await createMission(base.missions, objectiveG);
     await base.graph.admit({ missionId, objective: objectiveG, tasks: [{ id: "draft", capability: "artifact.write" }] });
@@ -245,7 +248,7 @@ async function run() {
         return base.missions.save(record, version);
       }
     };
-    const app = stack({ ...s, missions: faulty, missionRetries: 2 });
+    const app = await stack({ ...s, missions: faulty, missionRetries: 2 });
     const report = await app.advancer.advance({ limit: 1 });
     const row = dbRows(s.dbPath, "SELECT status, version FROM habitat_ax_missions WHERE id = ?", [missionId])[0];
     const commands = dbRows(s.dbPath, "SELECT id FROM habitat_command_tasks");
@@ -258,7 +261,7 @@ async function run() {
   // ---- H: cancellation stops open work and is idempotent ---------------------------------------
   {
     const s = await track("cancel");
-    const app = stack(s);
+    const app = await stack(s);
     const objectiveH = "Collect the cancellation diagnostics safely";
     const missionId = await createMission(app.missions, objectiveH);
     await app.graph.admit({ missionId, objective: objectiveH, tasks: [{ id: "collect", capability: "artifact.read" }] });
@@ -282,7 +285,7 @@ async function run() {
   // ---- I: cancellation refuses live, worker-owned work -----------------------------------------
   {
     const s = await track("fenced");
-    const app = stack(s);
+    const app = await stack(s);
     const objectiveI = "Review the fenced claim behaviour safely";
     const missionId = await createMission(app.missions, objectiveI);
     await app.graph.admit({ missionId, objective: objectiveI, tasks: [{ id: "review", capability: "artifact.read" }] });
@@ -305,7 +308,7 @@ async function run() {
   // ---- J-K: disabled and stopped schedulers never advance a mission ----------------------------
   {
     const s = await track("gates");
-    const app = stack(s);
+    const app = await stack(s);
     const objectiveJ = "Collect the gated scheduler diagnostics safely";
     const missionId = await createMission(app.missions, objectiveJ);
     await app.graph.admit({ missionId, objective: objectiveJ, tasks: [{ id: "collect", capability: "artifact.read" }] });
@@ -330,7 +333,7 @@ async function run() {
   // ---- L: a stale overlong previous run still blocks the next tick -----------------------------
   {
     const s = await track("stale");
-    const app = stack(s);
+    const app = await stack(s);
     const objectiveL = "Collect the stale run diagnostics safely";
     const missionId = await createMission(app.missions, objectiveL);
     await app.graph.admit({ missionId, objective: objectiveL, tasks: [{ id: "collect", capability: "artifact.read" }] });
@@ -359,7 +362,7 @@ async function run() {
 }
 
 async function childTick(dbPath, artifactsDir) {
-  const app = stack({ dbPath, artifactsDir });
+  const app = await stack({ dbPath, artifactsDir });
   const result = await app.scheduler.tick({ trigger: "child" });
   console.log(JSON.stringify({
     ok: result.ok, ran: result.ran, code: result.code || null,
@@ -372,7 +375,7 @@ async function childTick(dbPath, artifactsDir) {
 }
 
 async function childWorker(dbPath, artifactsDir) {
-  const app = stack({ dbPath, artifactsDir });
+  const app = await stack({ dbPath, artifactsDir });
   const result = await app.worker().tick();
   console.log(JSON.stringify({ pid: process.pid, claimed: result.claimed, completed: result.completed, failed: result.failed }));
 }
