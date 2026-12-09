@@ -182,7 +182,7 @@ export function registerTikTokOAuth(app, secretVault = null) {
     const state = crypto.randomBytes(32).toString("hex");
     const expiresAt = Date.now() + STATE_TTL_MS;
     try {
-      await secretVault.set("tiktok_oauth_state:" + state, { state, expiresAt });
+      await secretVault.set("tiktok_oauth_state:" + state, { state, expiresAt, redirectUri });
       writeStateCookie(res, state);
       return res.redirect(302, buildTikTokAuthorizationUrl({ clientKey, state, redirectUri }));
     } catch (error) {
@@ -223,6 +223,10 @@ export function registerTikTokOAuth(app, secretVault = null) {
     if (!clientKey || !clientSecret) {
       return res.status(503).type("text/plain").send("TikTok client key or secret is missing from Habitat runtime configuration.");
     }
+    const redirectUri = resolveTikTokRedirectUri({
+      TIKTOK_REDIRECT_URI: savedState.redirectUri || resolveTikTokRedirectUri()
+    });
+    if (!redirectUri) return res.status(503).type("text/plain").send("The saved TikTok callback URL is no longer valid for this deployment.");
 
     try {
       const response = await fetch(TOKEN_URL, {
@@ -233,7 +237,7 @@ export function registerTikTokOAuth(app, secretVault = null) {
           client_secret: clientSecret,
           code: String(code),
           grant_type: "authorization_code",
-          redirect_uri: resolveTikTokRedirectUri()
+          redirect_uri: redirectUri
         }),
         signal: AbortSignal.timeout(20000)
       });
