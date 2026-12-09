@@ -129,8 +129,9 @@ export async function readTask({ query, taskId } = {}) {
 }
 
 /**
- * Claiming is the execution acknowledgment: the only transition that turns a receipt into work.
- * An already-running task with a live lease is refused, so two workers cannot run it at once.
+ * Explicit claim-by-id is the legacy recovery path for blocked or expired tasks. It reacquires the
+ * lease and starts the task atomically; the automatic claim-next worker uses the stricter
+ * acknowledged → running two-phase lifecycle.
  */
 export async function claimTask({
   query, taskId, owner, leaseMs = 120000, now = () => Date.now()
@@ -271,8 +272,9 @@ export async function renewLease({ query, taskId, owner, leaseMs = 120000, now =
 }
 
 /**
- * Claim the oldest queued task for this worker. The selection and the transition happen in one
- * statement, so two workers racing here cannot both receive the same task. Blocked tasks are not
+ * Acknowledge the oldest queued task, or reclaim an expired acknowledgment, for this worker.
+ * Selection and lease assignment happen in one statement, so competing workers cannot both receive
+ * the same task. A separate startTask transition is required before execution. Blocked tasks are not
  * eligible: an owner-blocked task resumes only through an explicit claim by its id.
  */
 export async function claimNextTask({ query, owner, leaseMs = 120000, now = () => Date.now() } = {}) {
