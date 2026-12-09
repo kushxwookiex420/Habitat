@@ -17,6 +17,8 @@ import {
 import { createAxDiagnostics } from "../ax-diagnostics.mjs";
 import { READ_ONLY_ADAPTER_NAMES } from "../nexus-adapter-registration.mjs";
 import { runTick } from "../scripts/nexus-tick.mjs";
+import { createD1RowQuery } from "../nexus-runtime.mjs";
+import { enableTestExecutionControls } from "./helpers/enable-test-execution-controls.mjs";
 
 /**
  * Mission 09 end-to-end.
@@ -150,6 +152,7 @@ function harness({ env: envOverrides = {}, plan, openaiStatus = 200, execute = t
   const config = resolveAxOrchestratorConfig(env);
 
   const tick = async () => {
+    await enableTestExecutionControls({ query: createD1RowQuery(d1) });
     const result = await runTick({ env: { ...env }, fetchImpl, log: quiet });
     return { claimed: result.report?.tick?.claimed || 0, ok: result.report?.tick?.ok };
   };
