@@ -82,9 +82,9 @@ const verifierCalls = { count: 0 };
 const gateway = createAgentProviderGateway({
   providers: [provider],
   verifier: {
-    async verify() {
+    async verify({ task, executionId }) {
       verifierCalls.count += 1;
-      return { verified: true, verifierId: "verifier:child" };
+      return { verified: true, durable: true, taskId: task?.id, executionId, verifierId: "verifier:child" };
     }
   },
   executionStore: store,
