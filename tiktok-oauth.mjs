@@ -3,6 +3,26 @@ import crypto from "node:crypto";
 export const TIKTOK_REDIRECT_URI = "https://habitat-1-szzd.onrender.com/auth/tiktok/callback";
 export const TIKTOK_SCOPES = ["user.info.basic", "video.upload", "video.publish"];
 
+export function resolveTikTokRedirectUri(env = process.env) {
+  const path = "/auth/tiktok/callback";
+  const explicit = String(env?.TIKTOK_REDIRECT_URI || "").trim();
+  const external = String(env?.RENDER_EXTERNAL_URL || "").trim();
+  let candidate = explicit;
+  if (!candidate && external) {
+    try {
+      const base = new URL(external);
+      if (base.protocol !== "https:" || base.username || base.password || base.search || base.hash) return "";
+      candidate = base.origin + path;
+    } catch { return ""; }
+  }
+  if (!candidate) candidate = TIKTOK_REDIRECT_URI;
+  try {
+    const url = new URL(candidate);
+    if (url.protocol !== "https:" || url.username || url.password || url.pathname !== path || url.search || url.hash) return "";
+    return url.toString();
+  } catch { return ""; }
+}
+
 const AUTH_URL = "https://www.tiktok.com/v2/auth/authorize/";
 const TOKEN_URL = "https://open.tiktokapis.com/v2/oauth/token/";
 const STATE_TTL_MS = 10 * 60 * 1000;
@@ -27,7 +47,8 @@ function clearStateCookie(res) {
   res.setHeader("Set-Cookie", "habitat_tiktok_state=; Max-Age=0; Path=/auth/tiktok; HttpOnly; Secure; SameSite=Lax");
 }
 
-export function buildTikTokAuthorizationUrl({ clientKey, state, redirectUri = TIKTOK_REDIRECT_URI }) {
+export function buildTikTokAuthorizationUrl({ clientKey, state, redirectUri = resolveTikTokRedirectUri() }) {
+  if (!redirectUri) throw new Error("A valid HTTPS TikTok callback URL is not configured.");
   const url = new URL(AUTH_URL);
   url.searchParams.set("client_key", String(clientKey || "").trim());
   url.searchParams.set("response_type", "code");
@@ -40,6 +61,7 @@ export function buildTikTokAuthorizationUrl({ clientKey, state, redirectUri = TI
 export function buildTikTokOAuthStatus({ clientKey, clientSecret, tokens, vaultReady }) {
   const credentialsConfigured = Boolean(String(clientKey || "").trim() && String(clientSecret || "").trim());
   const tokenPresent = Boolean(tokens?.access_token || String(process.env.TIKTOK_ACCESS_TOKEN || "").trim());
+  const redirectUri = resolveTikTokRedirectUri();
   const grantedScopes = tokens?.scope ? String(tokens.scope).split(/[ ,]+/).filter(Boolean) : [];
   const missingScopes = tokenPresent
     ? TIKTOK_SCOPES.filter(scope => !grantedScopes.includes(scope))
@@ -49,9 +71,9 @@ export function buildTikTokOAuthStatus({ clientKey, clientSecret, tokens, vaultR
     configured: credentialsConfigured,
     credentialsConfigured,
     durableStorageReady: vaultReady === true,
-    canConnect: credentialsConfigured && vaultReady === true,
+    canConnect: credentialsConfigured && vaultReady === true && Boolean(redirectUri),
     connected: tokenPresent,
-    redirectUri: TIKTOK_REDIRECT_URI,
+    redirectUri,
     scopes: grantedScopes,
     requiredScopes: TIKTOK_SCOPES,
     missingScopes,
@@ -61,6 +83,8 @@ export function buildTikTokOAuthStatus({ clientKey, clientSecret, tokens, vaultR
     accessTokenExpiresAt: tokens?.access_token_expires_at ? Number(tokens.access_token_expires_at) : null,
     note: !credentialsConfigured
       ? "TikTok client credentials are missing."
+      : !redirectUri
+        ? "A valid HTTPS TikTok callback URL is not configured for this deployment."
       : vaultReady !== true
         ? "Durable encrypted token storage is unavailable; connect is disabled."
         : tokenPresent && missingScopes.length > 0
@@ -204,7 +228,7 @@ export function registerTikTokOAuth(app, secretVault = null) {
           client_secret: clientSecret,
           code: String(code),
           grant_type: "authorization_code",
-          redirect_uri: TIKTOK_REDIRECT_URI
+          redirect_uri: resolveTikTokRedirectUri()
         }),
         signal: AbortSignal.timeout(20000)
       });
