@@ -373,7 +373,8 @@ test("workforce owner attestations are durably single-use across independent run
     const persisted = h.db.prepare(
       "SELECT credential_id, operation FROM habitat_ax_workforce_auth_nonces WHERE nonce = ?"
     ).get(signed.nonce);
-    assert.deepEqual(persisted, { credential_id: "owner:" + signed.keyId, operation: "owner:worker.register" });
+    assert.equal(persisted?.credential_id, "owner:" + signed.keyId);
+    assert.equal(persisted?.operation, "owner:worker.register");
 
     // A fresh process has an empty in-memory replay cache and accepts the cryptographic signature.
     const restartedOwner = createOwnerAttestation({ secret: OWNER_SECRET, now });
