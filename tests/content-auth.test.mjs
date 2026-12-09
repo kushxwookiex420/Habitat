@@ -6,7 +6,7 @@ import { registerContentEngine } from "../content-engine.mjs";
 
 const TOKEN = "test-content-token-value";
 
-function makeApp() {
+function makeApp(authorizeRequest = null) {
   const app = express();
   app.use(express.json());
   registerContentEngine(app, {
@@ -16,13 +16,14 @@ function makeApp() {
     workerRegistry: new Map(),
     brainChat: async () => ({ choices: [{ message: { content: "{}" } }] }),
     contentJobRepository: null,
-    secretVault: null
+    secretVault: null,
+    authorizeRequest
   });
   return app;
 }
 
-async function withServer(callback) {
-  const server = makeApp().listen(0);
+async function withServer(callback, authorizeRequest = null) {
+  const server = makeApp(authorizeRequest).listen(0);
   await once(server, "listening");
   const { port } = server.address();
   try { return await callback(`http://127.0.0.1:${port}`); }
@@ -149,4 +150,80 @@ test("the autonomous scheduler route keeps its own credential and is not opened 
     if (previous === undefined) delete process.env.HABITAT_AUTONOMOUS_SCHEDULER_TOKEN;
     else process.env.HABITAT_AUTONOMOUS_SCHEDULER_TOKEN = previous;
   }
+});
+ 
+test("paired-device authorization can access content routes without a separate content token", async () => {
+  await withToken(null, async () => {
+    const authorizeRequest = async request => {
+      const headers = request.headers || {};
+      return headers["x-habitat-device-id"] === "dev_1" && headers["x-habitat-device-token"] === "paired-token"
+        ? { ok:true, actor:"device:dev_1", authorization:"device_token" }
+        : { ok:false, code:"missing_credential" };
+    };
+    await withServer(async base => {
+      const response = await fetch(base + "/content/jobs", {
+        headers: { "x-habitat-device-id":"dev_1", "x-habitat-device-token":"paired-token" }
+      });
+      assert.equal(response.status, 200);
+      assert.equal((await response.json()).ok, true);
+    }, authorizeRequest);
+  });
+});
+
+test("scheduler credentials can generate content but cannot approve, publish, or mutate publish evidence", async () => {
+  await withToken(null, async () => {
+    const authorizeRequest = async request => request.headers?.["x-habitat-scheduler-token"] === "scheduler-token" && request.allowScheduler === true
+      ? { ok:true, actor:"scheduler", authorization:"scheduler_token" }
+      : { ok:false, code:"missing_credential" };
+    await withServer(async base => {
+      const create = await fetch(base + "/content/jobs", {
+        method:"POST", headers:{ "content-type":"application/json", "x-habitat-scheduler-token":"scheduler-token" },
+        body:JSON.stringify({ project:"ViceCityFiles", objective:"scheduled content draft", platform:"tiktok", format:"9:16" })
+      });
+      assert.equal(create.status, 200);
+      for (const path of [
+        "/content/jobs/job-1/approve-publish",
+        "/content/jobs/job-1/publish",
+        "/content/jobs/job-1/upload-to-inbox",
+        "/content/jobs/job-1/publish-result",
+        "/content/jobs/job-1/publish-status",
+        "/content/jobs/job-1/analytics"
+      ]) {
+        const response = await fetch(base + path, {
+          method:"POST", headers:{ "content-type":"application/json", "x-habitat-scheduler-token":"scheduler-token" }, body:"{}"
+        });
+        assert.equal(response.status, 403, path + " must reject scheduler credentials");
+      }
+    }, authorizeRequest);
+  });
+});
+
+test("content API token cannot approve or publish", async () => {
+  await withToken(TOKEN, async () => {
+    await withServer(async base => {
+      for (const path of ["/content/jobs/job-1/approve-publish", "/content/jobs/job-1/publish", "/content/jobs/job-1/upload-to-inbox"]) {
+        const response = await fetch(base + path, {
+          method:"POST", headers:{ "content-type":"application/json", authorization:"Bearer " + TOKEN }, body:"{}"
+        });
+        assert.equal(response.status, 403, path + " must require owner or paired-device approval");
+      }
+    });
+  });
+});
+
+test("publish endpoints require explicit confirmation even with an owner credential", async () => {
+  await withToken(null, async () => {
+    const authorizeRequest = async request => request.headers?.["x-habitat-device-token"] === "paired-token"
+      ? { ok:true, actor:"device:dev_1", authorization:"device_token" }
+      : { ok:false, code:"missing_credential" };
+    await withServer(async base => {
+      const headers = { "content-type":"application/json", "x-habitat-device-id":"dev_1", "x-habitat-device-token":"paired-token" };
+      const approval = await fetch(base + "/content/jobs/job-1/approve-publish", { method:"POST", headers, body:JSON.stringify({ userConsent:true }) });
+      assert.equal(approval.status, 403);
+      const publish = await fetch(base + "/content/jobs/job-1/publish", { method:"POST", headers, body:JSON.stringify({ userConsent:true }) });
+      assert.equal(publish.status, 403);
+      const explicit = await fetch(base + "/content/jobs/job-1/publish", { method:"POST", headers, body:JSON.stringify({ userConsent:true, confirmation:"publish" }) });
+      assert.equal(explicit.status, 404, "correctly authorized/confirmed request reaches the job lookup");
+    }, authorizeRequest);
+  });
 });
