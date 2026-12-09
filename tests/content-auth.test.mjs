@@ -108,7 +108,7 @@ test("the guard fails closed when no token is configured", async () => {
   });
 });
 
-test("the owner credential authorizes reads and job creation", async () => {
+test("the dedicated content API credential authorizes reads and job creation", async () => {
   await withToken(TOKEN, async () => {
     await withServer(async base => {
       const list = await fetch(base + "/content/jobs", { headers: { authorization: `Bearer ${TOKEN}` } });
