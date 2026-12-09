@@ -8,8 +8,10 @@
  *
  *   - the target database is hard-pinned to the staging id; any other id, including production, is
  *     refused before a repository is even constructed, so no statement can be sent;
- *   - only read scopes are permitted, and only the six the owner approved;
- *   - provisioning requires an explicit confirmation string that matches the owner approval;
+ *   - the default `provision` command is restricted to the six approved read scopes;
+ *   - `provision-task-worker` is a separate command that can issue exactly `tasks:write`, never a
+ *     broader scope set, and requires its own explicit owner confirmation;
+ *   - both provisioning commands require an explicit confirmation string that matches the owner approval;
  *   - the plaintext token is written to STDOUT and nowhere else, so it can be piped straight into
  *     `gh secret set` and never lands in a file, a log or shell history. Progress and the client id
  *     go to STDERR;
@@ -280,13 +282,13 @@ async function main() {
   if (args.command === "provision-task-worker") {
     // CI logs are retained; never print a newly minted credential into a workflow log.
     if (String(env.CI || "").trim()) {
-      process.stderr.write(JSON.stringify({ ok: false, code: "refusing_to_print_token_in_ci" }) + "\\n");
+      process.stderr.write(JSON.stringify({ ok: false, code: "refusing_to_print_token_in_ci" }) + "\n");
       process.exitCode = 1;
       return;
     }
     const target = resolveTarget({ env });
     if (!target.ok) {
-      process.stderr.write(JSON.stringify({ ok: false, code: target.code }) + "\\n");
+      process.stderr.write(JSON.stringify({ ok: false, code: target.code }) + "\n");
       process.exitCode = 1;
       return;
     }
@@ -298,7 +300,7 @@ async function main() {
       env
     });
     if (!result.ok) {
-      process.stderr.write(JSON.stringify({ ok: false, code: result.code }) + "\\n");
+      process.stderr.write(JSON.stringify({ ok: false, code: result.code }) + "\n");
       process.exitCode = 1;
       return;
     }
@@ -308,8 +310,8 @@ async function main() {
       scopes: result.scopes,
       database: STAGING_D1_DATABASE_ID,
       instruction: "stdout is the one-time token; store it as GitHub Actions secret HABITAT_STAGING_TASKS_TOKEN. Never paste it into chat or a commit."
-    }) + "\\n");
-    process.stdout.write(result.token + "\\n");
+    }) + "\n");
+    process.stdout.write(result.token + "\n");
     return;
   }
 
