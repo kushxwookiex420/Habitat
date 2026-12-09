@@ -686,9 +686,14 @@ export function createAgentProviderGateway({
     try {
       // This function is a read-only proof boundary. It must never turn an unverified or still
       // running provider execution into success merely because a caller hit /complete.
-      rows = await executionStore.listForTask({ taskId: id });
+      rows = await executionStore.listForTask({ taskId: id, limit: 500 });
     } catch (error) {
       return refusal("execution_store_unavailable", { taskId: id, detail: clean(error?.message, 120) });
+    }
+    // listForTask is deliberately bounded. Reaching the cap means the read may be truncated,
+    // so the ledger cannot be proven complete and task completion must fail closed.
+    if (rows.length >= 500) {
+      return { ok: false, durable: true, terminal: false, taskId: id, code: "execution_ledger_overflow" };
     }
     const open = rows.filter(row => !TERMINAL_EXECUTION_STATES.includes(String(row.state)));
     if (open.length) {
