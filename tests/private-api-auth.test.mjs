@@ -1,0 +1,82 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import express from "express";
+import { once } from "node:events";
+import { protectApiRoutes } from "../content-auth.mjs";
+
+async function withServer(app, callback) {
+  const server = app.listen(0);
+  await once(server, "listening");
+  const port = server.address().port;
+  try { return await callback("http://127.0.0.1:" + port); }
+  finally { await new Promise((resolve, reject) => server.close(error => error ? reject(error) : resolve())); }
+}
+
+function makeAuthorizer(seen = []) {
+  return async request => {
+    seen.push(request);
+    const headers = request.headers || {};
+    if (headers["x-habitat-device-id"] === "dev_1" && headers["x-habitat-device-token"] === "paired-token") {
+      return { ok:true, actor:"device:dev_1", authorization:"device_token" };
+    }
+    if (request.allowScheduler === true && headers["x-habitat-scheduler-token"] === "scheduler-token") {
+      return { ok:true, actor:"scheduler", authorization:"scheduler_token" };
+    }
+    return { ok:false, code:"missing_credential" };
+  };
+}
+
+test("legacy task APIs reject anonymous and scheduler callers but accept paired devices", async () => {
+  const app = express();
+  app.use(express.json());
+  protectApiRoutes(app, "/tasks", { authorize: makeAuthorizer() });
+  app.get("/tasks", (req, res) => res.json({ ok:true, actor:req.habitatAuthorization.actor }));
+  await withServer(app, async base => {
+    const anonymous = await fetch(base + "/tasks");
+    assert.equal(anonymous.status, 401);
+    const scheduler = await fetch(base + "/tasks", { headers:{ "x-habitat-scheduler-token":"scheduler-token" } });
+    assert.equal(scheduler.status, 401);
+    const paired = await fetch(base + "/tasks", {
+      headers:{ "x-habitat-device-id":"dev_1", "x-habitat-device-token":"paired-token" }
+    });
+    assert.equal(paired.status, 200);
+    assert.equal((await paired.json()).actor, "device:dev_1");
+  });
+});
+
+test("scheduler credentials are limited to content-generation route families", async () => {
+  const app = express();
+  app.use(express.json());
+  protectApiRoutes(app, "/product-demo", { authorize: makeAuthorizer(), allowScheduler:true });
+  app.post("/product-demo/render", (req, res) => res.json({ ok:true, actor:req.habitatAuthorization.actor }));
+  await withServer(app, async base => {
+    const response = await fetch(base + "/product-demo/render", {
+      method:"POST", headers:{ "content-type":"application/json", "x-habitat-scheduler-token":"scheduler-token" }, body:"{}"
+    });
+    assert.equal(response.status, 200);
+    assert.equal((await response.json()).actor, "scheduler");
+  });
+});
+
+test("chat authorization receives the actual message and request path", async () => {
+  const seen = [];
+  const app = express();
+  app.use(express.json());
+  protectApiRoutes(app, "/chat", {
+    authorize: makeAuthorizer(seen),
+    messageForRequest: req => String(req.body?.message || "")
+  });
+  app.post("/chat", (req, res) => res.json({ ok:true, actor:req.habitatAuthorization.actor }));
+  await withServer(app, async base => {
+    const response = await fetch(base + "/chat", {
+      method:"POST",
+      headers:{ "content-type":"application/json", "x-habitat-device-id":"dev_1", "x-habitat-device-token":"paired-token" },
+      body:JSON.stringify({ message:"Ax, check my mission state." })
+    });
+    assert.equal(response.status, 200);
+    assert.equal(seen.length, 1);
+    assert.equal(seen[0].message, "Ax, check my mission state.");
+    assert.equal(seen[0].method, "POST");
+    assert.equal(seen[0].path, "/chat");
+  });
+});
