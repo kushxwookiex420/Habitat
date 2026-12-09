@@ -41,6 +41,8 @@ function resolveArtifactsDir(env) {
 
 export async function createMissionService({
   workforce,
+  // The same durable owner-control object shared by the command bridge and runtime.
+  controls = null,
   query,
   env = process.env,
   rootDir = String(env[MISSION_ENV.root] || "").trim() || process.cwd(),
@@ -143,6 +145,7 @@ export async function createMissionService({
   const missions = createMissionEngine({
     store,
     workforce,
+    controls,
     executors: createMissionExecutors({ kit }),
     maxAttempts: MISSION_LIMITS.maxTaskAttempts,
     maxTasksPerRun: MISSION_LIMITS.maxTasksPerRun,
