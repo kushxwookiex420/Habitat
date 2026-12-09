@@ -61,7 +61,7 @@ function provider({ state = "running" } = {}) {
 }
 
 function verifier() {
-  return { verify: async () => ({ verified: true, verifierId: "verifier:independent" }) };
+  return { verify: async ({ task, executionId }) => ({ verified: true, durable: true, taskId: task?.id, executionId, verifierId: "verifier:independent" }) };
 }
 
 const REQUEST = Object.freeze({
@@ -235,7 +235,7 @@ function fakeGateway({ closure = { ok: true } } = {}) {
     async submit() { calls.submit += 1; return { ok: true, executionId: "exec_worker", state: "running" }; },
     async status() { calls.status += 1; return { ok: true, state: "succeeded", terminal: true }; },
     async result() { calls.result += 1; return { ok: true, summary: "done", artifacts: ["out.txt"] }; },
-    async verify() { calls.verify += 1; return { ok: true, verified: true, verifierId: "verifier:independent" }; },
+    async verify({ task, executionId }) { calls.verify += 1; return { ok: true, verified: true, durable: true, taskId: task?.id, executionId, verifierId: "verifier:independent" }; },
     async reconcileTask() { calls.reconcile += 1; return closure; }
   };
 }
