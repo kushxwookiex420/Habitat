@@ -145,7 +145,7 @@ function cryptoRandomState() {
 export function registerContentEngine(app, deps) {
   const { nowIso, makeTaskId, taskStore, workerRegistry, brainChat, contentJobRepository, secretVault, getDispatchLeaseRepository, authorizeRequest } = deps;
   // Every /content route below (and the TikTok publisher routes registered on the next line) is
-  // behind the owner token. The guard fails closed, so an unconfigured deployment serves nothing.
+  // behind owner, paired-device, or scheduler-scoped auth. Scheduler/content tokens cannot publish.
   protectContentRoutes(app, { authorize: authorizeRequest });
   const contentJobs = new Map();
   const tiktokOAuthStates = new Map();
