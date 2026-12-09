@@ -8,6 +8,7 @@ const NOW = Date.parse("2026-11-22T12:00:00.000Z");
 function scheduler(overrides = {}) {
   const ticks = createMemorySchedulerRepository();
   const service = createSchedulerService({
+    controls: { async snapshot() { return { ok: true, state: "running" }; } },
     ticks,
     now: () => new Date(NOW).toISOString(),
     nowMs: () => NOW,
@@ -72,6 +73,7 @@ test("a failed tick records failure and never advances last success", async () =
     state: { lastSuccessAt: "2026-11-22T11:59:00.000Z", lastStatus: "ok" }
   });
   const service = createSchedulerService({
+    controls: { async snapshot() { return { ok: true, state: "running" }; } },
     ticks,
     now: () => new Date(NOW).toISOString(),
     nowMs: () => NOW,
@@ -140,6 +142,7 @@ test("a tick cannot report success when its durable completion CAS fails", async
     async complete() { return { ok: false, code: "lease_lost" }; }
   };
   const service = createSchedulerService({
+    controls: { async snapshot() { return { ok: true, state: "running" }; } },
     ticks,
     now: () => new Date(NOW).toISOString(),
     nowMs: () => NOW,
@@ -163,6 +166,7 @@ test("a failed tick reports when its failure record could not be persisted", asy
     async fail() { return { ok: false, code: "lease_lost" }; }
   };
   const service = createSchedulerService({
+    controls: { async snapshot() { return { ok: true, state: "running" }; } },
     ticks,
     now: () => new Date(NOW).toISOString(),
     nowMs: () => NOW,
@@ -249,6 +253,7 @@ test("a recent degraded tick is not reported healthy", async () => {
     }
   });
   const service = createSchedulerService({
+    controls: { async snapshot() { return { ok: true, state: "running" }; } },
     ticks,
     now: () => new Date(NOW).toISOString(),
     nowMs: () => NOW,
