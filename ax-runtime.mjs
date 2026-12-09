@@ -187,6 +187,13 @@ export async function executeOnce({
   const threadId = claim.taskId;
   const { taskId } = claim;
 
+  // claim-next is a durable receipt acknowledgment, not an execution start. The runtime must
+  // prove the same lease owner still holds a live lease before it invokes any adapter.
+  if (!claimTaskId && !finishOwned && !resumeOwned) {
+    const started = await startTask({ query, taskId, owner: workerId, now: () => Date.parse(now()) });
+    if (!started.ok) return { ok: false, status: "not_owner", code: started.code || "task_not_startable", taskId };
+  }
+
   // Renew the lease while work is in flight. A failed renewal marks the execution lost, and every
   // later write is refused before it can touch the ledger or the checkpoint store.
   let leaseLost = false;
