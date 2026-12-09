@@ -103,6 +103,7 @@ test("executionRefusal names pause and stop, and passes only running", async () 
 
 test("a tick with an unknown control state refuses and records nothing", async () => {
   for (const hostile of [
+    { state: "running" },
     { ok: true },
     { ok: true, state: null },
     { ok: true, state: "maintenance" },
