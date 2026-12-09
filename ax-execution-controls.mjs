@@ -359,6 +359,7 @@ export function createExecutionControls({ repository, now = () => new Date().toI
     } catch (error) {
       return { ok: false, code: "control_unavailable", error: clean(error?.message || error, 160) };
     }
+    if (!CONTROL_STATES.includes(row.state)) return { ok: false, code: "control_state_unknown", state: row.state ?? null };
     if (row.state === "stopped") return { ok: false, code: "stopped", state: row.state };
     if (row.state === "paused") return { ok: false, code: "paused", state: row.state };
     if (Number(runningCount) >= row.limits.maxConcurrentTasks) {
@@ -379,6 +380,7 @@ export function createExecutionControls({ repository, now = () => new Date().toI
     } catch (error) {
       return { ok: false, code: "control_unavailable", error: clean(error?.message || error, 160) };
     }
+    if (!CONTROL_STATES.includes(row.state)) return { ok: false, code: "control_state_unknown", state: row.state ?? null };
     const size = queueSize === null || queueSize === undefined ? NaN : Number(queueSize);
     if (!Number.isFinite(size)) return { ok: false, code: "queue_state_unavailable", state: row.state };
     if (size >= row.limits.maxQueueSize) {
@@ -399,6 +401,9 @@ export function createExecutionControls({ repository, now = () => new Date().toI
       return { ok: false, code: "control_unavailable", riskClass: riskClassForTask(task), requiresApproval: false };
     }
     const decision = canExecuteWithoutApproval(task, { approvals });
+    if (!CONTROL_STATES.includes(row.state)) {
+      return { ok: false, code: "control_state_unknown", state: row.state ?? null, riskClass: decision.riskClass, requiresApproval: decision.requiresApproval };
+    }
     if (row.state === "stopped") {
       return { ok: false, code: "stopped", state: row.state, riskClass: decision.riskClass, requiresApproval: decision.requiresApproval };
     }
