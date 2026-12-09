@@ -136,7 +136,7 @@ This is a **TESTED local delivery artifact**, not a customer deployment. The lea
 
 ### Open pull-request backlog and branch reconciliation
 
-A read-only GitHub inventory at 2026-12-09 07:03 UTC found **48 open pull requests**. PRs #247–#250 are the current acceptance/security/migration work queue. The remaining open PRs span autonomy, scheduler, Android bridge, provider, revenue, and older audit work.
+A read-only GitHub inventory at 2026-12-09 07:03 UTC found **48 open pull requests**, compared against the unchanged `staging/integration` head `4160784d81218eb2528f1d09951ff4d53edbefd7`. PRs #247–#250 are the current acceptance/security/migration work queue. The remaining open PRs span autonomy, scheduler, Android bridge, provider, revenue, and older audit work.
 
 Commit-graph comparisons show that several recent branches are **diverged** from the current staging branch rather than clean ancestors of it:
 
