@@ -7,6 +7,13 @@
  * NEXUS_RUNTIME_ENABLED. It reads the durable ledgers, records recovery decisions and events, and
  * reports what it found.
  *
+ * Identity is mandatory, not optional. The pass refuses to run unless the target database equals
+ * the declared staging database and differs from the declared production database. A missing
+ * variable is a refusal, never a skipped check.
+ *
+ * Reads are fail-closed. A missing table, a missing column or an unreachable D1 fails the pass. An
+ * empty table is reported as empty, not as a failure, and never as a repair.
+ *
  * What it may change:
  *   - supervisor cycle rows: a cycle left `running` past its lease is closed as `interrupted`;
  *   - tick-run rows: a `nexus_tick` row left `running` past twice the lease is closed as
@@ -22,8 +29,8 @@
  *
  * Exit codes:
  *   0  pass completed and every decision was recorded
- *   1  pass failed; the failure is reported, never reported as success
- *   3  configuration missing or the production database was named
+ *   1  a required read or the cycle failed; the failure is reported, never reported as success
+ *   3  configuration missing, malformed, mismatched or naming production
  */
 import { pathToFileURL } from "node:url";
 import { createD1RowQuery } from "../nexus-runtime.mjs";
@@ -35,20 +42,59 @@ export const RECOVERY_MODE = "recovery_only";
 export const RECOVERY_TRIGGER = "recovery-only";
 export const STALE_TICK_RUN_MS = 10 * 60 * 1000;
 
+const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const ACCOUNT_ID = /^[0-9a-f]{32}$/i;
+
+/** Remove credentials, D1 URLs and database identifiers from any text that reaches the report. */
+export function redact(value, max = 200) {
+  return String(value === undefined || value === null ? "" : value)
+    .replace(/Bearer\s+[A-Za-z0-9._~+/=-]{8,}/gi, "Bearer [redacted]")
+    .replace(/https?:\/\/api\.cloudflare\.com\/[^\s"']+/gi, "[d1-api]")
+    .replace(/\b[0-9a-f]{32}\b/gi, "[account]")
+    .replace(/\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b/gi, "[database]")
+    .replace(/\s+/g, " ")
+    .trim()
+    .slice(0, max);
+}
+
+/**
+ * Resolve and validate the target. Every identity is required. A malformed value, a staging value
+ * that equals production, or a target that differs from the declared staging database is refused
+ * before any read or write.
+ */
 export function resolveRecoveryConfig(env = {}) {
   const accountId = String(env.CLOUDFLARE_ACCOUNT_ID || "").trim();
   const databaseId = String(env.HABITAT_D1_DATABASE_ID || "").trim();
   const apiToken = String(env.HABITAT_D1_API_TOKEN || "").trim();
+  const expectedStagingId = String(env.HABITAT_EXPECTED_STAGING_D1_DATABASE_ID || "").trim();
   const productionDatabaseId = String(env.HABITAT_PRODUCTION_D1_DATABASE_ID || "").trim();
+
   const missing = [];
   if (!accountId) missing.push("CLOUDFLARE_ACCOUNT_ID");
   if (!databaseId) missing.push("HABITAT_D1_DATABASE_ID");
   if (!apiToken) missing.push("HABITAT_D1_API_TOKEN");
+  if (!expectedStagingId) missing.push("HABITAT_EXPECTED_STAGING_D1_DATABASE_ID");
+  if (!productionDatabaseId) missing.push("HABITAT_PRODUCTION_D1_DATABASE_ID");
   if (missing.length) return { ok: false, code: "recovery_configuration_incomplete", missing };
-  if (productionDatabaseId && databaseId === productionDatabaseId) {
-    return { ok: false, code: "recovery_production_database_refused" };
-  }
+
+  if (!ACCOUNT_ID.test(accountId)) return { ok: false, code: "recovery_account_id_malformed" };
+  if (!UUID.test(databaseId)) return { ok: false, code: "recovery_database_id_malformed", field: "HABITAT_D1_DATABASE_ID" };
+  if (!UUID.test(expectedStagingId)) return { ok: false, code: "recovery_database_id_malformed", field: "HABITAT_EXPECTED_STAGING_D1_DATABASE_ID" };
+  if (!UUID.test(productionDatabaseId)) return { ok: false, code: "recovery_database_id_malformed", field: "HABITAT_PRODUCTION_D1_DATABASE_ID" };
+
+  if (expectedStagingId === productionDatabaseId) return { ok: false, code: "recovery_staging_equals_production" };
+  if (databaseId === productionDatabaseId) return { ok: false, code: "recovery_production_database_refused" };
+  if (databaseId !== expectedStagingId) return { ok: false, code: "recovery_staging_database_mismatch" };
+
   return { ok: true, accountId, databaseId, apiToken };
+}
+
+/** Classify a read failure so an empty table is never confused with a missing one. */
+export function classifyReadError(error) {
+  const message = String(error?.message || error);
+  if (/no such table/i.test(message)) return "schema_missing";
+  if (/no such column/i.test(message)) return "schema_mismatch";
+  return "store_unavailable";
 }
 
 /**
@@ -63,7 +109,7 @@ export async function readRecoveryTasks(query) {
       "WHERE state NOT IN ('completed', 'failed', 'timed_out') " +
       "ORDER BY updated_at ASC LIMIT 100"
     );
-    return (Array.isArray(rows) ? rows : []).map(row => ({
+    const tasks = (Array.isArray(rows) ? rows : []).map(row => ({
       id: row.delivery_id,
       status: row.state,
       attempts: Number(row.attempts || 0),
@@ -74,8 +120,9 @@ export async function readRecoveryTasks(query) {
       updatedAt: row.updated_at || null,
       checkpoints: []
     }));
-  } catch {
-    return [];
+    return { ok: true, tasks, code: null };
+  } catch (error) {
+    return { ok: false, tasks: [], code: classifyReadError(error), detail: redact(error?.message || error) };
   }
 }
 
@@ -86,20 +133,43 @@ export async function readApprovalRequiredMissions(query) {
       "SELECT id, status, updated_at FROM habitat_ax_missions " +
       "WHERE status = 'approval_required' ORDER BY updated_at DESC LIMIT 50"
     );
-    return (Array.isArray(rows) ? rows : []).map(row => ({
+    const missions = (Array.isArray(rows) ? rows : []).map(row => ({
       id: row.id,
       status: row.status,
       updatedAt: row.updated_at || null
     }));
-  } catch {
-    return [];
+    return { ok: true, missions, code: null };
+  } catch (error) {
+    return { ok: false, missions: [], code: classifyReadError(error), detail: redact(error?.message || error) };
   }
+}
+
+function failureReport({ code, exitCode, detail = null, reads = null }) {
+  return {
+    ok: false,
+    mode: RECOVERY_MODE,
+    executionEnabled: false,
+    providerInvocations: 0,
+    tasksClaimed: 0,
+    tasksStarted: 0,
+    autonomyLevel: 0,
+    repaired: 0,
+    deferred: 0,
+    ownerRequired: 0,
+    ownerRequiredMissions: [],
+    decisions: [],
+    tickRuns: { available: false, reaped: 0, code: null },
+    reads,
+    code,
+    error: detail ? redact(detail) : null,
+    exitCode
+  };
 }
 
 export async function runRecovery({ env = process.env, query = null, now = () => new Date(), log = console } = {}) {
   const config = resolveRecoveryConfig(env);
   if (!config.ok) {
-    return { ok: false, code: config.code, missing: config.missing || [], mode: RECOVERY_MODE, exitCode: 3 };
+    return { ...failureReport({ code: config.code, exitCode: 3 }), missing: config.missing || [], field: config.field || null };
   }
   const rowQuery = query || createD1RowQuery({
     accountId: config.accountId,
@@ -108,6 +178,20 @@ export async function runRecovery({ env = process.env, query = null, now = () =>
   });
   const startedAt = now().toISOString();
   const iso = () => now().toISOString();
+
+  // Required reads happen before any write. A failed read stops the pass with no cycle row.
+  const taskRead = await readRecoveryTasks(rowQuery);
+  const missionRead = await readApprovalRequiredMissions(rowQuery);
+  const reads = {
+    tasks: { ok: taskRead.ok, count: taskRead.tasks.length, code: taskRead.code },
+    missions: { ok: missionRead.ok, count: missionRead.missions.length, code: missionRead.code }
+  };
+  if (!taskRead.ok) {
+    return { ...failureReport({ code: "recovery_task_read_failed", exitCode: 1, detail: taskRead.detail, reads }), startedAt, finishedAt: iso() };
+  }
+  if (!missionRead.ok) {
+    return { ...failureReport({ code: "recovery_mission_read_failed", exitCode: 1, detail: missionRead.detail, reads }), startedAt, finishedAt: iso() };
+  }
 
   const repository = createQuerySupervisorRepository({ query: rowQuery, now: iso });
   await repository.initialize();
@@ -126,8 +210,8 @@ export async function runRecovery({ env = process.env, query = null, now = () =>
     };
   }
 
-  const tasks = await readRecoveryTasks(rowQuery);
-  const missions = await readApprovalRequiredMissions(rowQuery);
+  const tasks = taskRead.tasks;
+  const missions = missionRead.missions;
 
   const supervisor = createSupervisorService({
     repository,
@@ -144,7 +228,7 @@ export async function runRecovery({ env = process.env, query = null, now = () =>
     cycle = await supervisor.cycle({ trigger: RECOVERY_TRIGGER, autonomyLevel: 0 });
   } catch (error) {
     // A ledger that cannot be written is a failed pass, never a quiet success.
-    cycle = { ok: false, code: "recovery_cycle_failed", error: String(error?.message || error).slice(0, 200) };
+    cycle = { ok: false, code: "recovery_cycle_failed", error: redact(error?.message || error) };
   }
 
   let decisions = [];
@@ -171,6 +255,7 @@ export async function runRecovery({ env = process.env, query = null, now = () =>
     finishedAt: iso(),
     cycleId: cycle.cycleId || null,
     autonomyLevel: 0,
+    databaseSuffix: config.databaseId.slice(-6),
     tasksScanned: tasks.length,
     repaired,
     deferred,
@@ -184,8 +269,9 @@ export async function runRecovery({ env = process.env, query = null, now = () =>
       reason: entry.reason || null
     })),
     tickRuns,
+    reads,
     code: cycle.ok ? null : (cycle.code || "recovery_cycle_failed"),
-    error: cycle.ok ? null : (cycle.error || null),
+    error: cycle.ok ? null : redact(cycle.error || null),
     exitCode: cycle.ok ? 0 : 1
   };
 }
@@ -208,7 +294,7 @@ if (invokedDirectly) {
   main().then(
     code => { process.exitCode = code; },
     error => {
-      process.stderr.write(JSON.stringify({ ok: false, mode: RECOVERY_MODE, code: "recovery_crashed", error: String(error?.message || error).slice(0, 200) }) + "\n");
+      process.stderr.write(JSON.stringify({ ok: false, mode: RECOVERY_MODE, code: "recovery_crashed", error: redact(error?.message || error) }) + "\n");
       process.exitCode = 1;
     }
   );
