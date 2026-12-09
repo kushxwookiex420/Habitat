@@ -129,9 +129,11 @@ export function resolveAgentWorkerConfig(env = {}) {
     return { ok: false, code: "agent_provider_unconfigured", missing: [...(provider.missing || [])], refusal: provider.refusal || null };
   }
   const verifier = createFileArtifactVerifier({
-    resolvePath: (name) => containedArtifactPath(artifactsDir, name),
     verifierId: "verifier:file-artifacts"
   });
+  if (verifier.ready !== true) {
+    return { ok: false, code: "agent_artifact_verifier_unconfigured" };
+  }
   const query = createD1RowQuery({ accountId, databaseId, apiToken: d1Token });
   const executionStore = createProviderExecutionStore({ query });
   const gateway = createAgentProviderGateway({
