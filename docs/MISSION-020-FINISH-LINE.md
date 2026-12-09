@@ -13,13 +13,14 @@ secret change or merge was performed while preparing it.
 | --- | --- |
 | Issue | #149, open, "Milestone 020 — ChatGPT ↔ Habitat connection operational" |
 | PR | #262, open, draft, `mission/020-worker-transport-verified` → `staging/integration` |
-| Branch head | `2ac012c25585774b0863ba30c589330b3edc82c2` (4 commits above staging) |
+| Reconciled start | `2ac012c25585774b0863ba30c589330b3edc82c2` (4 commits above the old base) |
 | Base | `staging/integration` at `e5032aec5b6e06fc03a00c3cbb4701e7f9772a27` (PR #263, task acknowledgment split from start) |
 | Earlier base | `167ccbca26cacf19637678770fd7b3e77d17422b` (the base the PR opened against) |
-| Mergeability | `mergeable: true`, `mergeable_state: clean` |
-| AX PR checks | run [48367256379](https://github.com/kushxwookiex420/Habitat/actions/runs/48367256379) — success |
-| Habitat Build Test | run [48367256360](https://github.com/kushxwookiex420/Habitat/actions/runs/48367256360) — success |
-| PR body | stale: it still says both runs are "in progress" |
+| Mergeability | `mergeable: true`, `mergeable_state: clean` after merging #263 |
+| AX PR checks (pre-merge) | run [48367256379](https://github.com/kushxwookiex420/Habitat/actions/runs/48367256379) — success at `2ac012c2` |
+| Habitat Build Test (pre-merge) | run [48367256360](https://github.com/kushxwookiex420/Habitat/actions/runs/48367256360) — success at `2ac012c2` |
+| AX PR checks (post-merge) | run [48374812202](https://github.com/kushxwookiex420/Habitat/actions/runs/48374812202) — success at `3c4c5969` |
+| Habitat Build Test (post-merge) | run [48374812223](https://github.com/kushxwookiex420/Habitat/actions/runs/48374812223) — success at `3c4c5969` |
 | Deployed staging | `167ccbca26cacf19637678770fd7b3e77d17422b`, environment `staging`, healthy (read 2026-12-09T18:18:51Z) |
 | Staging autonomy | `overall: STALE`; `scheduler: STALE`; `provider_gateway: MOUNTED, execution_disabled_by_owner` |
 | Default branch | `main` at `ed3c5a41` (PR #249), public repository |
