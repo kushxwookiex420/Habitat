@@ -192,3 +192,16 @@ Production remains untouched. Its deployed baseline is older than the staging se
 - Recurring scheduling stays off until explicitly enabled by the owner.
 - Never treat implemented, mounted, configured, or a passing test as proof of a successful live run.
 - A paused, stopped, missing, malformed, or unreadable control plane must refuse new work.
+
+
+## Follow-up security review — 2026-12-09 07:35 UTC
+
+The read-only review of the current security PR head identified two concrete integration gaps and one omitted route family. A staging-only follow-up is open as **PR #252** (head `231bd1cf3bafb83e26d3eee43c454394058b43e6`), stacked on PR #250:
+
+- Internal autonomous content stage requests now forward the dedicated scheduler credential. Without this, the initial `/content/autonomous-run` request could pass its route-local scheduler check while its internal research/script/render calls were rejected by the newly mounted `/content/*` guard.
+- `/promotion/*` is now included in the shared private API route guards; it was omitted from PR #250's route registrations even though `/promotion/plan` was in the audit's anonymous compute findings.
+- The mounted-route test now asserts the promotion guard registration and the internal scheduler credential forwarding.
+
+PR #252 is draft, unmerged, and not live-tested. Its exact-head workflow results were not yet available at this review. PR #250 is open/draft at head `376a406077a877c41cbb8dd0eae0a41e20d600f8`; AX PR checks succeeded, but its Habitat Build Test run was cancelled, so the full regression gate is not green. PR #251 remains open/draft at head `a0e71a0433493cce84a11276275de348ffddcd04` for the scheduler notification adapter fix.
+
+**AUTH-001 remains incomplete.** PR #252 does not close: command-token versus owner privilege separation; owner-only authorization for legacy mission approve/revoke; bounded model/provider budgets and concurrency; or the full route-by-route P0/P1 audit matrix. No merge, deployment, D1 operation, environment change, provider call, phone action, publish, recurring schedule activation, or spend was performed.
