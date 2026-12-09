@@ -230,7 +230,7 @@ The staging branch advanced after this audit. The following changes were merged 
 **Deployment remains unchanged:** Render staging service `habitat-staging-e3ie` still has auto-deploy disabled and its last live deployment remains `c56c8b46fe355176baa4fe250dcf31985c6db61a`. The new security and scheduler changes are therefore merged and tested in GitHub but are not yet live.
 
 **Remaining blockers before a bounded live autonomy run:**
-1. Migration 0032 is still unapplied; the durable artifact tables are absent. PR #248 adds an owner-only, manual staging migration workflow but has not been merged or dispatched. PR #249 places the workflow on `main` so GitHub can dispatch it; that is a separate non-staging merge and is not authorized by staging-only approval.
+1. Migration 0032 is still unapplied; the durable artifact tables are absent. PR #248 is merged into `staging/integration` as `2cadc49ab0d78514719d289c4bb3a6cba817b729`, adding the owner-only, manual staging migration workflow definition. It has not been dispatched and no D1 write occurred. PR #249 places the workflow on `main` so GitHub can dispatch it; that is a separate non-staging merge and is not authorized by staging-only approval.
 2. The live provider runtime still receives no provider adapters from `server.mjs`; `readyForDispatch` remains false. Provider execution must remain off until a specific adapter and zero-spend or separately approved budget policy are verified.
 3. The durable artifact verifier cannot initialize until migration 0032 is applied and its schema is read back successfully.
 4. The earlier external HTTP 503 remains unresolved; health and read-only status must be checked again after an approved staging deployment.
