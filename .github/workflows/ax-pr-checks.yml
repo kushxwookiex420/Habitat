@@ -51,6 +51,11 @@ jobs:
           node --check device-command-bridge.mjs
           node --check scripts/scheduler-health.mjs
           node --check ax-provider-runtime.mjs
+          node --check ax-agent-provider.mjs
+          node --check ax-task-verifier.mjs
+          node --check universal-command-engine.mjs
+          node --check nexus-runtime.mjs
+          node --check ax-recovery.mjs
           node --check d1-artifact-store.mjs
           node --check ax-durable-artifact-verifier.mjs
           node --check ax-agent-task-worker.mjs
