@@ -81,7 +81,7 @@ jobs:
       # The provider-backed worker: real Express gateway routes, real sqlite task ledger, real
       # durable execution store. The external agent is a fixture; no host, account or key is used.
       - name: Agent task worker lifecycle tests
-        run: node --test tests/agent-task-worker.test.mjs
+        run: node --test tests/agent-task-worker.test.mjs tests/openhands-provider-restart.test.mjs
 
       # Mission graph, scheduler integration and agent providers. These run the acceptance suites
       # that prove dispatch, cancellation, idempotency, independent verification and scheduler
