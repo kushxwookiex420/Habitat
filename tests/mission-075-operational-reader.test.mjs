@@ -1,5 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { DatabaseSync } from "node:sqlite";
+import { SCHEDULER_STATE_TABLE_SQL } from "../ax-bounded-scheduler.mjs";
 import { createOperationalSignalReader, operationalVerdict, OPERATIONAL_LIMITS } from "../ax-supervisor-operational-reader.mjs";
 
 /**
@@ -149,4 +151,32 @@ test("the reader cannot write", async () => {
   for (const call of calls) {
     assert.match(call.sql.trim(), /^SELECT/i, "only SELECT is issued: " + call.sql.slice(0, 60));
   }
+});
+
+
+test("scheduler policy query matches the bounded scheduler's authoritative DDL", async () => {
+  const db = new DatabaseSync(":memory:");
+  db.exec(SCHEDULER_STATE_TABLE_SQL);
+  db.prepare(
+    "INSERT INTO habitat_ax_scheduler_state (id, enabled, interval_ms, consecutive_failures, lock_owner, lock_expires_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)"
+  ).run("global", 1, 60000, 0, null, null, "2026-12-09T02:59:00.000Z");
+  const handlers = healthyHandlers();
+  const queries = [];
+  const query = async (sql, params = []) => {
+    queries.push(sql);
+    if (sql.includes("FROM habitat_ax_scheduler_state")) {
+      return db.prepare(sql).all(...params);
+    }
+    const key = Object.keys(handlers).find(name => sql.includes(name));
+    if (!key) throw new Error("unexpected query: " + sql);
+    return handlers[key];
+  };
+  const reader = createOperationalSignalReader({ query, now: quietNow });
+  const result = await reader.collect();
+  assert.equal(result.scheduler.state.state, "healthy");
+  assert.equal(result.scheduler.signals.enabled, true);
+  assert.equal(result.scheduler.signals.consecutiveFailures, 0);
+  assert.ok(queries.some(sql => sql.includes("FROM habitat_ax_scheduler_state")));
+  assert.ok(queries.every(sql => /^SELECT/i.test(sql.trim())), "reader remains SELECT-only");
+  db.close();
 });
