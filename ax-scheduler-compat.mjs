@@ -53,12 +53,9 @@ export function createSchedulerCompat({ bounded, legacy = null, autoEnable = fal
    * there is still exactly one maintenance implementation.
    */
   async function tick({ trigger = "manual", acknowledgeOverrun = false } = {}) {
-    let outcome = await bounded.tick({ trigger, acknowledgeOverrun });
-    let configuredOnDemand = false;
-    if (outcome?.ok === false && outcome.code === "disabled" && await enableScheduling()) {
-      configuredOnDemand = true;
-      outcome = await bounded.tick({ trigger, acknowledgeOverrun });
-    }
+    const outcome = await bounded.tick({ trigger, acknowledgeOverrun });
+    // A manual or external tick is not consent to turn on recurring scheduling.
+    const configuredOnDemand = false;
 
     // The bounded scheduler owns the tick only where its durable ledger exists. Without migration
     // 0028 it refuses with `tick_ledger_unavailable`; falling back to the legacy scheduler keeps the
