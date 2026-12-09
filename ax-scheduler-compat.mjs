@@ -32,7 +32,7 @@ function isObject(value) {
  * @param {Function} options.legacy    () => legacy scheduler, used for status fields only
  * @param {boolean} [options.autoEnable] enable scheduling on demand; never execution
  */
-export function createSchedulerCompat({ bounded, legacy = null, autoEnable = true, intervalMs = 300_000, log = console } = {}) {
+export function createSchedulerCompat({ bounded, legacy = null, autoEnable = false, intervalMs = 300_000, log = console } = {}) {
   if (!bounded || typeof bounded.tick !== "function" || typeof bounded.status !== "function") {
     throw new Error("scheduler compat requires a bounded scheduler with tick and status.");
   }
