@@ -418,9 +418,13 @@ test("a failed bind write leaves the row dispatching and is audited, not hidden"
     executionEnabled: true, maxRetries: 0, audit, now: () => NOW
   });
   const submitted = await gateway.submit(REQUEST);
-  // Known gap: the gateway still answers ok:true. The durable row and the audit are the truth.
-  assert.equal(submitted.ok, true);
+  // The gateway reports the uncertain outcome instead of a false success. The durable row and the
+  // audit remain the truth, and the row stays dispatching so a restart reconciles it.
+  assert.equal(submitted.ok, false);
+  assert.equal(submitted.code, "dispatch_indeterminate");
+  assert.equal(submitted.uncertain, true);
   assert.equal(executionRows(db)[0].state, "dispatching");
+  assert.ok(audit.some(event => event.event === "execution.bind_failed"));
   assert.ok(audit.some(event => event.event === "execution.persist_failed" && event.detail.includes("bind")));
 });
 

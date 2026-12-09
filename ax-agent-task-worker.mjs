@@ -409,6 +409,11 @@ export async function runAgentTaskWorker({
   const evidenceBase = { executionId, providerId: provider, state: terminal };
 
   if (terminal !== "succeeded") {
+    // Best effort: a failed task should not leave a non-terminal execution row behind. A failure
+    // here does not block the task failure, because the task state is already truthful.
+    if (typeof gateway.reconcileTask === "function") {
+      try { await gateway.reconcileTask({ taskId, outcome: "failed" }); } catch { /* the lease still recovers it */ }
+    }
     await complete(taskId, "failed", { ...evidenceBase, code: "agent_execution_" + terminal });
     const verified = await readBack(taskId);
     const state = verified.task?.state || "running";
@@ -461,6 +466,20 @@ export async function runAgentTaskWorker({
     summary: clean(result.summary, 400) || null,
     artifacts: (Array.isArray(result.artifacts) ? result.artifacts : []).slice(0, MAX_ARTIFACTS).map((item) => clean(item, 200))
   };
+  // A task may not report success while its durable execution row is still non-terminal. Close the
+  // row first; if that fails, leave the task running and let the lease recover it.
+  if (typeof gateway.reconcileTask === "function") {
+    let closure;
+    try {
+      closure = await gateway.reconcileTask({ taskId, outcome: "completed" });
+    } catch (error) {
+      closure = { ok: false, code: clean(error?.code || error?.message, 80) || "execution_closure_failed" };
+    }
+    if (!closure || closure.ok !== true) {
+      await progress(taskId, "durable execution closure is inconsistent: " + String(closure?.code || "unknown"));
+      return { ok: false, status: "running", taskId, executionId, code: String(closure?.code || "execution_closure_failed") };
+    }
+  }
   const completed = await complete(taskId, "completed", evidence);
   if (!completed.ok) {
     return { ok: false, status: "running", taskId, executionId, code: completed.code };

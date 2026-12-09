@@ -521,12 +521,28 @@ export function createAgentProviderGateway({
         executions.set(executionId, execution);
         idempotency.set(key, { intent, executionId });
         // Record what the provider accepted. If this write fails the row stays 'dispatching', which a
-        // later process treats as indeterminate rather than as permission to dispatch again.
-        await persist(
+        // later process treats as indeterminate rather than as permission to dispatch again. The
+        // caller is told the outcome is uncertain, never that the dispatch succeeded.
+        const bound = await persist(
           () => executionStore.bind({ executionId, providerExecutionId: execution.providerExecutionId, state, at: now() }),
           execution,
           "bind"
         );
+        if (!bound) {
+          // The provider accepted the work but the durable row is still 'dispatching'. Mark the
+          // in-memory record the same way so a replay reports it as ambiguous and reconciles.
+          execution.dispatching = true;
+          record({ event: "execution.bind_failed", executionId, providerId, outcome: "indeterminate", detail: { attempt: attempt + 1 } });
+          return {
+            ok: false,
+            code: "dispatch_indeterminate",
+            uncertain: true,
+            executionId,
+            providerExecutionId: execution.providerExecutionId,
+            state: "dispatching",
+            attempts: attempt + 1
+          };
+        }
         record({ event: "execution.submitted", executionId, providerId, outcome: "ok", detail: { state, attempt: attempt + 1, scope: requested } });
         return { ok: true, replay: false, executionId, providerExecutionId: execution.providerExecutionId, state, attempts: attempt + 1 };
       } catch (error) {
@@ -653,6 +669,42 @@ export function createAgentProviderGateway({
     };
   }
 
+  /**
+   * Close the durable execution rows for a task that reached a terminal task state. Idempotent and
+   * ownership-checked. Returns `ok:false` when a row is still dispatching or the store cannot write;
+   * the caller must not report task success in that case.
+   */
+  async function reconcileTask({ taskId, outcome = "completed" } = {}) {
+    const id = clean(taskId, 200);
+    if (!id) return refusal("task_id_required");
+    if (!executionStore) return { ok: true, durable: false, taskId: id, closed: 0, alreadyTerminal: 0, uncertain: 0 };
+    const state = outcome === "completed" ? "succeeded" : "failed";
+    const failureCode = outcome === "completed" ? null : "task_" + clean(outcome, 40);
+    let result;
+    try {
+      result = await executionStore.closeForTask({ taskId: id, state, failureCode, at: now() });
+    } catch (error) {
+      record({
+        event: "execution.persist_failed", executionId: null, providerId: null, outcome: "unavailable",
+        detail: { operation: "close_task", error: clean(error?.message, 120) }
+      });
+      return refusal("execution_store_unavailable", { taskId: id, detail: clean(error?.message, 120) });
+    }
+    for (const execution of executions.values()) {
+      if (execution.taskId !== id) continue;
+      if (TERMINAL_EXECUTION_STATES.includes(execution.state)) continue;
+      if (execution.dispatching) continue;
+      execution.state = state;
+      execution.failureCode = failureCode;
+    }
+    record({
+      event: "execution.task_closed", executionId: null, providerId: null,
+      outcome: result.ok ? "ok" : "inconsistent",
+      detail: { taskId: id, closed: result.closed, alreadyTerminal: result.alreadyTerminal, uncertain: result.uncertain }
+    });
+    return { ok: result.ok === true, durable: true, taskId: id, ...result };
+  }
+
   async function cancel(executionId) {
     const found = await loadExecution(executionId);
     if (!found.ok) return found;
@@ -770,6 +822,7 @@ export function createAgentProviderGateway({
     result,
     cancel,
     verify,
+    reconcileTask,
     kill,
     reset,
     executions: executionsSnapshot,

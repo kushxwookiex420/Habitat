@@ -178,6 +178,66 @@ export function createProviderExecutionStore({ query, now = () => new Date().toI
       return this.saveState({ executionId, state: "failed", failureCode, at });
     },
 
+    /**
+     * Close one execution to a terminal state. Idempotent: a row that is already terminal is
+     * reported as such and not rewritten. A 'dispatching' row is refused, because its outcome is
+     * unknown and closing it would hide an uncertain dispatch. When `taskId` is given, the row must
+     * belong to that task; a mismatch is refused rather than closed.
+     */
+    async close({ executionId, taskId = null, state, failureCode = null, at = now() } = {}) {
+      const next = String(state);
+      if (!PROVIDER_EXECUTION_TERMINAL.includes(next)) throw new Error("close needs a terminal state");
+      const terminal = PROVIDER_EXECUTION_TERMINAL;
+      const params = [next, failureCode === null ? null : String(failureCode), at, String(executionId), ...terminal];
+      let sql = "UPDATE " + PROVIDER_EXECUTION_TABLE + " SET state = ?, failure_code = ?, updated_at = ? " +
+        "WHERE execution_id = ? AND state NOT IN (" + terminal.map(() => "?").join(", ") + ") AND state <> 'dispatching'";
+      if (taskId !== null) {
+        sql += " AND task_id = ?";
+        params.push(String(taskId));
+      }
+      sql += " RETURNING execution_id";
+      const rows = await query(sql, params);
+      if ((rows || []).length === 1) return { ok: true, closed: true, alreadyTerminal: false, state: next };
+      const current = await this.get(executionId);
+      if (!current) return { ok: false, code: "execution_not_found" };
+      if (taskId !== null && current.taskId !== String(taskId)) {
+        return { ok: false, code: "execution_task_mismatch", state: current.state };
+      }
+      if (PROVIDER_EXECUTION_TERMINAL.includes(current.state)) {
+        return { ok: true, closed: false, alreadyTerminal: true, state: current.state };
+      }
+      if (current.state === "dispatching") {
+        return { ok: false, code: "execution_dispatch_uncertain", state: current.state };
+      }
+      return { ok: false, code: "execution_close_refused", state: current.state };
+    },
+
+    /**
+     * Close every non-terminal execution for one task. Used when the task reaches a terminal state
+     * so the execution ledger cannot stay inconsistent with it. Returns `ok:false` when any row is
+     * still dispatching or cannot be closed; the caller must then not report task success.
+     */
+    async closeForTask({ taskId, state, failureCode = null, at = now() } = {}) {
+      const id = String(taskId || "");
+      if (!id) throw new Error("closeForTask needs a task id");
+      const terminal = PROVIDER_EXECUTION_TERMINAL;
+      const rows = await query(
+        "SELECT execution_id, state FROM " + PROVIDER_EXECUTION_TABLE +
+          " WHERE task_id = ? AND state NOT IN (" + terminal.map(() => "?").join(", ") + ")",
+        [id, ...terminal]
+      );
+      let closed = 0;
+      let alreadyTerminal = 0;
+      let uncertain = 0;
+      for (const row of rows || []) {
+        const outcome = await this.close({ executionId: row.execution_id, taskId: id, state, failureCode, at });
+        if (outcome.closed) closed += 1;
+        else if (outcome.alreadyTerminal) alreadyTerminal += 1;
+        else uncertain += 1;
+      }
+      return { ok: uncertain === 0, closed, alreadyTerminal, uncertain, scanned: (rows || []).length };
+    },
+
     async saveResult({ executionId, summary = null, artifacts = [], at = now() } = {}) {
       const rows = await query(
         "UPDATE " + PROVIDER_EXECUTION_TABLE + " SET result_json = ?, updated_at = ? WHERE execution_id = ? RETURNING execution_id",
