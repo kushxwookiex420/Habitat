@@ -43,4 +43,4 @@ jobs:
             exit 0
           fi
           case "$HABITAT_BASE_URL" in https://*) ;; *) echo "::error::staging base URL must use HTTPS"; exit 1;; esac
-          node scripts/habitat-worker.mjs 2>&1 | sed -E 's/(token|secret|authorization)[^ ]*/\\1=[redacted]/Ig'
+          node scripts/habitat-worker.mjs 2>&1 | sed -E 's/(token|secret|authorization)[^ ]*/\1=[redacted]/Ig'
