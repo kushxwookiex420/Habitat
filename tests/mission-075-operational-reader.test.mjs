@@ -1,5 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { DatabaseSync } from "node:sqlite";
+import { CONTROL_TABLE_SQL } from "../ax-control-repository.mjs";
 import { createOperationalSignalReader, operationalVerdict, OPERATIONAL_LIMITS } from "../ax-supervisor-operational-reader.mjs";
 
 /**
@@ -36,7 +38,7 @@ function healthyHandlers() {
     "FROM habitat_ax_workforce_workers": [],
     "FROM habitat_ax_access_requests": [{ pending: 0, oldest_at: null }],
     "FROM habitat_ax_tick_runs": [{ run_id: "tick_1", lane: "nexus_tick", owner: "o", started_at: "2026-12-09T02:59:00.000Z", finished_at: "2026-12-09T02:59:30.000Z", outcome: "ok", stage: null, code: null, detail: null }],
-    "FROM habitat_ax_scheduler_state": [{ enabled: 1, interval_ms: 60000, consecutive_failures: 0, lock_owner: null, lock_expires_at: null }],
+    "FROM habitat_ax_execution_control": [{ scheduler_json: JSON.stringify({ enabled: true, intervalMs: 60000, consecutiveFailures: 0, lastRunAt: null, lastRunId: null, lastOutcome: null }) }],
     "FROM habitat_paired_devices": [{ paired: 1, last_seen_at: "2026-12-09T02:59:50.000Z" }]
   };
 }
@@ -52,6 +54,27 @@ test("a readable store reports every domain, and the scheduler is healthy only w
   assert.equal(result.bridge.state.state, "healthy");
   assert.equal(result.approvals.state.state !== "unavailable", true);
   assert.equal(result.missions.rows[0].id, "msn_1");
+});
+
+test("scheduler policy is read from the real execution-control DDL, not a fabricated scheduler table", async () => {
+  const db = new DatabaseSync(":memory:");
+  db.exec(CONTROL_TABLE_SQL);
+  db.prepare(
+    "INSERT INTO habitat_ax_execution_control (id, state, limits_json, scheduler_json, version, updated_at) VALUES (?, ?, ?, ?, ?, ?)"
+  ).run(
+    "global", "running", "{}", JSON.stringify({ enabled: true, intervalMs: 60000, consecutiveFailures: 0 }), 1, quietNow()
+  );
+  const fallback = fakeQuery(healthyHandlers());
+  const query = async (sql, params = []) => {
+    if (sql.includes("FROM habitat_ax_execution_control")) return db.prepare(sql).all(...params);
+    return fallback.query(sql, params);
+  };
+  const result = await createOperationalSignalReader({ query, now: quietNow }).collect();
+  assert.equal(result.scheduler.state.state, "healthy");
+  assert.equal(result.scheduler.signals.enabled, true);
+  assert.equal(result.scheduler.signals.consecutiveFailures, 0);
+  assert.match(result.scheduler.state.source, /habitat_ax_execution_control\.scheduler_json/);
+  assert.equal(fallback.calls.some(call => call.sql.includes("habitat_ax_scheduler_state")), false);
 });
 
 test("no query function degrades every domain and never throws", async () => {
