@@ -1,4 +1,5 @@
 import test from "node:test";
+import { runningControls } from "./helpers/running-controls.mjs";
 import assert from "node:assert/strict";
 import { DatabaseSync } from "node:sqlite";
 import { cp, mkdtemp, rm, mkdir } from "node:fs/promises";
@@ -44,7 +45,7 @@ async function completedMission() {
   const query = queryFrom(db);
   await createWorkforceRepository({ query, now }).initialize();
   await createMissionRepository({ query, now }).initialize();
-  const runtime = createWorkforceRuntime({
+  const runtime = createWorkforceRuntime({ controls: runningControls(),
     env: { HABITAT_WORKFORCE_ENABLED: "true", HABITAT_REPO_ROOT: dir, ...CREDENTIALS },
     query,
     rootDir: dir,
