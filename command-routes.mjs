@@ -580,12 +580,9 @@ export function registerUniversalCommandRoutes(app, {
   route.post("/ax/missions/:missionId/run", requireAx, serviceGuard(async (req, res) => {
     const missions = resolveService(missionProvider);
     if (!missions || typeof missions.run !== "function") return missionUnavailable(res);
-    // Pause and stop must hold at every execution boundary. This route advanced a named mission with
-    // no control-plane check, so a paused or stopped system still executed work through it. A missing
-    // or unreadable control plane is a refusal too.
-    // When a control plane is mounted (every deployment that owns one), only an explicitly readable
-    // `running` state may execute. An embedding without a control plane keeps its previous behaviour.
-    const refusal = controls ? await executionRefusal(controls) : null;
+    // Every execution boundary requires an affirmative durable control snapshot. A missing control
+    // plane is not an embedding exception: it is an unavailable permission source and must refuse.
+    const refusal = await executionRefusal(controls);
     if (refusal) return res.status(409).json({ ok: false, code: refusal.code, error: refusal.error });
     const missionId = String(req.params?.missionId || "");
     const existing = await missions.get(missionId);
@@ -1568,6 +1565,12 @@ export function registerUniversalCommandRoutes(app, {
     if (!service) return capabilityUnavailable(res, "objectives_not_configured", "Durable objectives are not mounted on this service.");
     const orchestrator = orchestratorUnavailable(res);
     if (!orchestrator) return undefined;
+    // Refuse before reading/reserving an objective or invoking the planner/provider. This route is
+    // an execution boundary just like /ax/command/runs; no missing control plane may bypass it.
+    const refusal = await executionRefusal(controls);
+    if (refusal) {
+      return res.status(409).json({ ok: false, code: refusal.code, state: refusal.state, error: refusal.error });
+    }
     const objective = await service.get(req.params.id);
     if (!objective) return reply(res, { ok: false, code: "not_found", error: "No objective with that id." });
     if (objective.status !== "executing") {
@@ -1668,6 +1671,10 @@ export function registerUniversalCommandRoutes(app, {
     if (!service) return capabilityUnavailable(res, "objectives_not_configured", "Durable objectives are not mounted on this service.");
     const cycle = typeof workProvider === "function" ? workProvider() : null;
     if (!cycle) return capabilityUnavailable(res, "work_cycle_not_configured", "The NEXUS work cycle is not mounted on this service.");
+    const refusal = await executionRefusal(controls);
+    if (refusal) {
+      return res.status(409).json({ ok: false, code: refusal.code, state: refusal.state, error: refusal.error });
+    }
     const outcome = await cycle.run({
       objectiveId: req.params.id,
       by: "ax",
