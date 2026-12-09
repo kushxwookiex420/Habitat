@@ -18,6 +18,7 @@ export const CONTENT_TOKEN_ENV = "HABITAT_CONTENT_API_TOKEN";
 export const CONTENT_TOKEN_HEADER = "x-habitat-content-token";
 export const CONTENT_EXEMPT_PATHS = Object.freeze(["/autonomous-run"]);
 const PUBLISH_ACTION = new RegExp("/(?:approve-publish|publish|upload-to-inbox|publish-result|publish-status|analytics)(?:/|$)");
+const OWNER_ONLY_ACTION = new RegExp("/publisher/creator-info(?:/|$)");
 
 function safeEqual(supplied, expected) {
   const left = Buffer.from(String(supplied || ""));
@@ -49,12 +50,13 @@ export function createPrivateApiGuard({
 
     const fullPath = String(req.originalUrl || req.url || relativePath).split("?")[0];
     const publishAction = PUBLISH_ACTION.test(relativePath);
+    const ownerOnlyAction = OWNER_ONLY_ACTION.test(relativePath);
 
     if (allowContentToken) {
       const expected = String(env?.[CONTENT_TOKEN_ENV] || "").trim();
       if (expected && safeEqual(suppliedContentToken(req), expected)) {
-        if (publishAction) {
-          return res.status(403).json({ ok: false, error: "owner or paired-device approval is required" });
+        if (publishAction || ownerOnlyAction) {
+          return res.status(403).json({ ok: false, error: "owner or paired-device authorization is required" });
         }
         req.habitatAuthorization = { ok: true, actor: "content-api", authorization: "content_api_token" };
         return next();
@@ -73,8 +75,8 @@ export function createPrivateApiGuard({
           allowScheduler: allowScheduler === true
         });
         if (result?.ok === true) {
-          if (publishAction && result.authorization === "scheduler_token") {
-            return res.status(403).json({ ok: false, error: "scheduler credentials cannot approve or publish" });
+          if ((publishAction || ownerOnlyAction) && result.authorization === "scheduler_token") {
+            return res.status(403).json({ ok: false, error: "scheduler credentials cannot access owner-only publishing controls" });
           }
           req.habitatAuthorization = result;
           return next();
