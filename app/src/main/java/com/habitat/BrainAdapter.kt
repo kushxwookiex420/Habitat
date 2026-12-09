@@ -89,7 +89,6 @@ class BrainAdapter(private val context: Context, private val deviceBridge: Andro
     private fun postJson(url: String, body: String = "{}"): Pair<Int, String> {
         val connection = HabitatNetwork.openConnection(url)
         applyDeviceAuth(connection)
-            applyDeviceAuth(connection)
         try {
             connection.requestMethod = "POST"
             connection.connectTimeout = 15000
