@@ -392,6 +392,7 @@ registerAxGateway(app, {
 const providerRuntime = createDurableProviderRuntime({ env: process.env, log: console });
 providerRuntime.initialize().catch(error => console.error("PROVIDER_RUNTIME_INIT_FAILED", String(error?.message || error)));
 const deviceCommandBridge = registerDeviceCommandBridge(app, {
+  controls: executionControls,
   ownerVerifier,
   providerRuntime,
   ownerAttestationEnforce: String(process.env.HABITAT_OWNER_ATTESTATION_ENFORCE || "").toLowerCase() === "true",
