@@ -377,7 +377,7 @@ export function observationsFromSystemStatus(status = {}, extras = {}) {
         configured: execution.configured === true,
         started: execution.started === true,
         canExecute: execution.canExecute === true,
-        heartbeatVerified: execution.heartbeat?.verified === true
+        heartbeatVerified: execution.heartbeatVerified === true || execution.heartbeat?.verified === true
       }
     } : {},
     task_queue: tasks ? {
