@@ -398,7 +398,11 @@ test("the CLI refuses before claiming when the activation gate or provider is mi
     WORKER_ID: "worker-config",
     HABITAT_AGENT_ARTIFACTS_DIR: "/tmp/artifacts",
     CLOUDFLARE_ACCOUNT_ID: "a".repeat(32),
+    HABITAT_STAGING_HOST: "staging.example.test",
+    HABITAT_PRODUCTION_HOST: "habitat.example.test",
     HABITAT_STAGING_D1_DATABASE_ID: "11111111-2222-4333-8444-555555555555",
+    HABITAT_EXPECTED_STAGING_D1_DATABASE_ID: "11111111-2222-4333-8444-555555555555",
+    HABITAT_PRODUCTION_D1_DATABASE_ID: "99999999-8888-4777-8666-555555555555",
     HABITAT_D1_API_TOKEN: "d1-token",
     HABITAT_AGENT_PROVIDER: "openhands"
   };
@@ -410,7 +414,10 @@ test("the CLI refuses before claiming when the activation gate or provider is mi
   const sameDatabase = resolveAgentWorkerConfig({
     ...base,
     HABITAT_PROVIDER_EXECUTION_ENABLED: "true",
-    HABITAT_D1_DATABASE_ID: base.HABITAT_STAGING_D1_DATABASE_ID
+    HABITAT_OPENHANDS_BASE_URL: "https://agents.example.test",
+    HABITAT_OPENHANDS_API_KEY: "key",
+    HABITAT_STAGING_D1_DATABASE_ID: base.HABITAT_PRODUCTION_D1_DATABASE_ID,
+    HABITAT_EXPECTED_STAGING_D1_DATABASE_ID: base.HABITAT_PRODUCTION_D1_DATABASE_ID
   });
   assert.equal(sameDatabase.code, "agent_worker_staging_database_equals_production");
 

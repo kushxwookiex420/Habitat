@@ -48,6 +48,35 @@ export function containedArtifactPath(rootDir, name) {
   return target;
 }
 
+const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const LOOPBACK_HOSTS = new Set(["localhost", "127.0.0.1", "::1", "[::1]", "0.0.0.0"]);
+
+/**
+ * Validate the worker origin against the pinned staging identity. Every refusal is a code, and every
+ * check runs before the worker can claim a delivery. A URL that is merely reachable is not enough:
+ * the host must be the exact staging host, and it must not be the production host.
+ */
+export function evaluateStagingOrigin(raw, { stagingHost = "", productionHost = "" } = {}) {
+  const value = String(raw || "").trim();
+  if (!value) return { ok: false, code: "agent_worker_base_url_missing" };
+  let parsed;
+  try {
+    parsed = new URL(value);
+  } catch {
+    return { ok: false, code: "agent_worker_base_url_invalid" };
+  }
+  if (parsed.protocol !== "https:") return { ok: false, code: "agent_worker_base_url_insecure" };
+  if (parsed.username || parsed.password) return { ok: false, code: "agent_worker_base_url_credentials" };
+  if (parsed.search || parsed.hash) return { ok: false, code: "agent_worker_base_url_query" };
+  if (parsed.port) return { ok: false, code: "agent_worker_base_url_port" };
+  if (parsed.pathname !== "/" && parsed.pathname !== "") return { ok: false, code: "agent_worker_base_url_path" };
+  const host = parsed.hostname.toLowerCase();
+  if (LOOPBACK_HOSTS.has(host)) return { ok: false, code: "agent_worker_base_url_loopback" };
+  if (productionHost && host === productionHost.toLowerCase()) return { ok: false, code: "agent_worker_base_url_production" };
+  if (host !== stagingHost.toLowerCase()) return { ok: false, code: "agent_worker_base_url_not_staging" };
+  return { ok: true, baseUrl: parsed.origin };
+}
+
 export function resolveAgentWorkerConfig(env = {}) {
   const baseUrl = String(env.HABITAT_BASE_URL || "").trim();
   const token = String(env.HABITAT_WORKER_TOKEN || "").trim();
@@ -56,8 +85,11 @@ export function resolveAgentWorkerConfig(env = {}) {
   const providerName = String(env.HABITAT_AGENT_PROVIDER || "").trim().toLowerCase();
   const artifactsDir = String(env.HABITAT_AGENT_ARTIFACTS_DIR || "").trim();
   const accountId = String(env.CLOUDFLARE_ACCOUNT_ID || "").trim();
+  const stagingHost = String(env.HABITAT_STAGING_HOST || "").trim().toLowerCase();
+  const productionHost = String(env.HABITAT_PRODUCTION_HOST || "").trim().toLowerCase();
   const databaseId = String(env.HABITAT_STAGING_D1_DATABASE_ID || "").trim();
-  const productionDatabaseId = String(env.HABITAT_D1_DATABASE_ID || "").trim();
+  const expectedDatabaseId = String(env.HABITAT_EXPECTED_STAGING_D1_DATABASE_ID || "").trim();
+  const productionDatabaseId = String(env.HABITAT_PRODUCTION_D1_DATABASE_ID || "").trim();
   const d1Token = String(env.HABITAT_D1_API_TOKEN || "").trim();
   const missing = [];
   if (!baseUrl) missing.push("HABITAT_BASE_URL");
@@ -67,17 +99,26 @@ export function resolveAgentWorkerConfig(env = {}) {
   if (!enabled) missing.push("HABITAT_PROVIDER_EXECUTION_ENABLED=true");
   if (!providerName) missing.push("HABITAT_AGENT_PROVIDER");
   if (!accountId) missing.push("CLOUDFLARE_ACCOUNT_ID");
+  if (!stagingHost) missing.push("HABITAT_STAGING_HOST");
+  if (!productionHost) missing.push("HABITAT_PRODUCTION_HOST");
   if (!databaseId) missing.push("HABITAT_STAGING_D1_DATABASE_ID");
+  if (!expectedDatabaseId) missing.push("HABITAT_EXPECTED_STAGING_D1_DATABASE_ID");
+  if (!productionDatabaseId) missing.push("HABITAT_PRODUCTION_D1_DATABASE_ID");
   if (!d1Token) missing.push("HABITAT_D1_API_TOKEN");
-  if (databaseId && productionDatabaseId && databaseId === productionDatabaseId) {
-    return { ok: false, code: "agent_worker_staging_database_equals_production" };
-  }
   if (providerName && !PROVIDERS[providerName]) return { ok: false, code: "agent_provider_unsupported", provider: providerName };
   if (providerName === "openhands") {
     if (!String(env.HABITAT_OPENHANDS_BASE_URL || "").trim()) missing.push("HABITAT_OPENHANDS_BASE_URL");
     if (!String(env.HABITAT_OPENHANDS_API_KEY || "").trim()) missing.push("HABITAT_OPENHANDS_API_KEY");
   }
   if (missing.length) return { ok: false, code: "agent_worker_configuration_incomplete", missing };
+  if (stagingHost === productionHost) return { ok: false, code: "agent_worker_hosts_not_distinct" };
+  const origin = evaluateStagingOrigin(baseUrl, { stagingHost, productionHost });
+  if (!origin.ok) return origin;
+  if (!UUID.test(databaseId)) return { ok: false, code: "agent_worker_staging_database_invalid" };
+  if (!UUID.test(expectedDatabaseId)) return { ok: false, code: "agent_worker_expected_database_invalid" };
+  if (!UUID.test(productionDatabaseId)) return { ok: false, code: "agent_worker_production_database_invalid" };
+  if (databaseId === productionDatabaseId) return { ok: false, code: "agent_worker_staging_database_equals_production" };
+  if (databaseId !== expectedDatabaseId) return { ok: false, code: "agent_worker_staging_database_mismatch" };
 
   const provider = createOpenHandsProvider({
     baseUrl: env.HABITAT_OPENHANDS_BASE_URL,
@@ -105,7 +146,7 @@ export function resolveAgentWorkerConfig(env = {}) {
   });
   return {
     ok: true,
-    baseUrl,
+    baseUrl: origin.baseUrl,
     token,
     workerId,
     providerId: "openhands",

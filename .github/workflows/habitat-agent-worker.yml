@@ -52,8 +52,10 @@ jobs:
       - name: Refuse production and an incomplete staging identity
         env:
           BASE: ${{ secrets.HABITAT_BASE_URL }}
+          STAGING_HOST: ${{ vars.HABITAT_STAGING_HOST }}
+          PROD_HOST: ${{ vars.HABITAT_PRODUCTION_HOST }}
           STAGING_DB: ${{ vars.HABITAT_STAGING_D1_DATABASE_ID }}
-          PROD_DB: ${{ vars.HABITAT_D1_DATABASE_ID }}
+          PROD_DB: ${{ vars.HABITAT_PRODUCTION_D1_DATABASE_ID }}
           ACCOUNT: ${{ vars.CLOUDFLARE_ACCOUNT_ID }}
         run: |
           set -euo pipefail
@@ -63,9 +65,13 @@ jobs:
             echo "::error::HABITAT_BASE_URL is not the exact staging service; refusing"
             exit 1
           fi
+          if [ -z "${STAGING_HOST}" ] || [ -z "${PROD_HOST}" ] || [ "${STAGING_HOST}" = "${PROD_HOST}" ]; then
+            echo "::error::staging and production host identities are missing or equal; refusing"
+            exit 1
+          fi
           db="$(printf '%s' "${STAGING_DB}" | tr -d '[:space:]')"
           prod="$(printf '%s' "${PROD_DB}" | tr -d '[:space:]')"
-          if [ -z "${db}" ] || [ "${db}" = "${prod}" ]; then
+          if [ -z "${db}" ] || [ -z "${prod}" ] || [ "${db}" = "${prod}" ]; then
             echo "::error::staging database identity is missing or equals production; refusing"
             exit 1
           fi
@@ -86,8 +92,11 @@ jobs:
           HABITAT_OPENHANDS_API_KEY: ${{ secrets.HABITAT_OPENHANDS_API_KEY }}
           HABITAT_AGENT_ARTIFACTS_DIR: ${{ runner.temp }}/agent-artifacts
           CLOUDFLARE_ACCOUNT_ID: ${{ vars.CLOUDFLARE_ACCOUNT_ID }}
+          HABITAT_STAGING_HOST: ${{ vars.HABITAT_STAGING_HOST }}
+          HABITAT_PRODUCTION_HOST: ${{ vars.HABITAT_PRODUCTION_HOST }}
           HABITAT_STAGING_D1_DATABASE_ID: ${{ vars.HABITAT_STAGING_D1_DATABASE_ID }}
-          HABITAT_D1_DATABASE_ID: ${{ vars.HABITAT_D1_DATABASE_ID }}
+          HABITAT_EXPECTED_STAGING_D1_DATABASE_ID: ${{ vars.HABITAT_STAGING_D1_DATABASE_ID }}
+          HABITAT_PRODUCTION_D1_DATABASE_ID: ${{ vars.HABITAT_PRODUCTION_D1_DATABASE_ID }}
           HABITAT_D1_API_TOKEN: ${{ secrets.HABITAT_D1_API_TOKEN }}
         run: |
           set -euo pipefail
