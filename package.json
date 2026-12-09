@@ -52,7 +52,9 @@
     "mission:056-acceptance": "node scripts/mission-056-first-mission-acceptance.mjs",
     "mission:first-staging": "node scripts/staging-first-mission.mjs",
     "acceptance:autonomy": "node scripts/autonomy-060-acceptance.mjs --full",
-    "acceptance:autonomy-061": "node scripts/autonomy-061-acceptance.mjs"
+    "acceptance:autonomy-061": "node scripts/autonomy-061-acceptance.mjs",
+    "site:build": "node scripts/build-business-site.mjs",
+    "site:test": "node --test tests/mission-073-outcome-sites.test.mjs"
   },
   "dependencies": {
     "dejavu-fonts-ttf": "^2.37.3",
