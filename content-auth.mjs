@@ -75,8 +75,8 @@ export function createPrivateApiGuard({
           allowScheduler: allowScheduler === true
         });
         if (result?.ok === true) {
-          if ((publishAction || ownerOnlyAction) && result.authorization === "scheduler_token") {
-            return res.status(403).json({ ok: false, error: "scheduler credentials cannot access owner-only publishing controls" });
+          if ((publishAction || ownerOnlyAction) && ["scheduler_token", "ax_command", "content_api_token"].includes(result.authorization)) {
+            return res.status(403).json({ ok: false, error: "owner or paired-device authorization is required for this action" });
           }
           req.habitatAuthorization = result;
           return next();
