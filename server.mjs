@@ -435,6 +435,7 @@ protectApiRoutes(app, "/shopify", privateApi);
 protectApiRoutes(app, "/auth/tiktok/profile", privateApi);
 protectApiRoutes(app, "/product-demo", { ...privateApi, allowScheduler: true });
 protectApiRoutes(app, "/product-image-video", { ...privateApi, allowScheduler: true });
+protectApiRoutes(app, "/promotion", privateApi);
 
 registerPublicPages(app);
 // Operational control center. The page is public but carries no data; every value it shows comes
