@@ -35,6 +35,11 @@ if (!filename || !action) {
 const repo = createSqliteSchedulerRepository({ filename });
 const scheduler = createSchedulerService({
   ticks: repo,
+  // Mission 078: the scheduler refuses to run without an affirmatively running control plane. This
+  // fixture is about leases across processes, not the control boundary, so it states that plane.
+  controls: {
+    async snapshot() { return { ok: true, state: process.env.FIXTURE_CONTROL_STATE || "running", limits: {} }; }
+  },
   recovery: {
     async scanAndRecord() {
       const delay = Number(process.env.FIXTURE_TICK_DELAY_MS || 0);

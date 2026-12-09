@@ -9,6 +9,7 @@ import { createMemorySchedulerRepository } from "../ax-scheduler-repository.mjs"
 import { createImprovementMonitor } from "../ax-improvement.mjs";
 import { buildSystemStatus } from "../system-status.mjs";
 import { summarizeWorkforce } from "../ax-workforce-status.mjs";
+import { runningControls } from "./helpers/running-controls.mjs";
 
 const NOW = Date.parse("2026-11-24T12:00:00.000Z");
 const now = () => new Date(NOW).toISOString();
@@ -169,6 +170,7 @@ test("the scheduler coordinates a finding through the runtime, with no manual st
   };
   const monitor = createImprovementMonitor({ readSignals: async () => ({ systemStatus: broken }), now: () => NOW });
   const service = createSchedulerService({
+  controls: runningControls(),
     ticks: createMemorySchedulerRepository(),
     now,
     nowMs: () => NOW,

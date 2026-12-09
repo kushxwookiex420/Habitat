@@ -70,24 +70,33 @@ test("the scheduler is disabled by default and runs nothing", async () => {
   assert.equal(status.state, "disabled");
 });
 
-test("a paused system refuses to start a tick even when the policy is enabled", async () => {
+test("a paused system cannot be enabled, and a tick refuses", async () => {
   const controls = fakeControls({ state: "paused" });
   const { scheduler } = build({ controls });
-  await scheduler.configure({ enabled: true });
+  // Enabling recurring execution is itself an owner action. A paused plane cannot perform it, and no
+  // policy write is attempted.
+  const configured = await scheduler.configure({ enabled: true });
+  assert.equal(configured.ok, false);
+  assert.equal(configured.code, "paused");
   const result = await scheduler.tick();
   assert.equal(result.code, "paused");
   assert.equal(result.ran, false);
-  assert.equal((await scheduler.status()).state, "paused");
+  // The policy row was never written, so status reports a disabled schedule, never a healthy one.
+  const status = await scheduler.status();
+  assert.equal(status.state, "disabled");
+  assert.equal(result.controlState, "paused");
 });
 
-test("a stopped system refuses to start and the refusal survives an enabled policy", async () => {
+test("a stopped system cannot be enabled, and the refusal stands", async () => {
   const controls = fakeControls({ state: "stopped" });
   const { scheduler } = build({ controls });
-  await scheduler.configure({ enabled: true });
+  const configured = await scheduler.configure({ enabled: true });
+  assert.equal(configured.ok, false);
+  assert.equal(configured.code, "stopped");
   const result = await scheduler.tick();
   assert.equal(result.code, "stopped");
   assert.equal(result.ran, false);
-  assert.equal((await scheduler.status()).state, "stopped");
+  assert.equal((await scheduler.status()).state, "disabled");
 });
 
 test("two concurrent ticks cannot overlap, and the loser gets an explicit code", async () => {
