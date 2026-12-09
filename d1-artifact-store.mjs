@@ -327,6 +327,14 @@ export function createD1ArtifactBackend({
     return Boolean(await readObjectRow(objectKey));
   }
 
+  /**
+   * First-writer-wins create. For a manifest key this is the conditional insert in `bindManifest`;
+   * for an object key the object row is immutable, so a second write of different bytes conflicts.
+   */
+  async function putIfAbsent(key, bytes, options = {}) {
+    return put(key, bytes, options);
+  }
+
   async function remove(key) {
     const objectKey = String(key || "");
     if (manifestTask(objectKey)) return { ok: false, code: "immutable_manifest" };
@@ -421,6 +429,7 @@ export function createD1ArtifactBackend({
     chunkBytes: chunkSize,
     verifySchema,
     put,
+    putIfAbsent,
     get,
     has,
     remove,

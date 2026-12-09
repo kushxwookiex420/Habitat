@@ -17,7 +17,7 @@
  */
 
 import { createHash } from "node:crypto";
-import { mkdir, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
+import { link, mkdir, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
 import path from "node:path";
 
 export const ARTIFACT_STORE_STATES = Object.freeze(["ready", "degraded", "unavailable"]);
@@ -83,6 +83,28 @@ export function createLocalFsBackend({ root, maxBytes = 65_536 } = {}) {
     }
   }
 
+  /**
+   * Atomic first-writer-wins create. `link` fails with EEXIST instead of replacing an existing
+   * object, so two concurrent writers cannot overwrite the same manifest. The temporary file is
+   * always removed, and a failed link never leaves a partial object at the final key.
+   */
+  async function putIfAbsent(key, bytes) {
+    const file = resolveKey(key);
+    if (bytes.length > maxBytes) return { ok: false, code: "too_large", bytes: bytes.length };
+    await mkdir(path.dirname(file), { recursive: true });
+    const tmp = file + ".tmp-" + process.pid + "-" + Date.now() + "-" + Math.random().toString(16).slice(2);
+    await writeFile(tmp, bytes);
+    try {
+      await link(tmp, file);
+      return { ok: true, key, bytes: bytes.length, created: true };
+    } catch (error) {
+      if (error?.code === "EEXIST") return { ok: true, key, bytes: bytes.length, created: false };
+      throw error;
+    } finally {
+      await rm(tmp, { force: true });
+    }
+  }
+
   async function remove(key) {
     try {
       await rm(resolveKey(key), { force: true });
@@ -104,7 +126,7 @@ export function createLocalFsBackend({ root, maxBytes = 65_536 } = {}) {
     }
   }
 
-  return { name: "local-fs", durable: false, put, get, has, remove, health, root };
+  return { name: "local-fs", durable: false, put, putIfAbsent, get, has, remove, health, root };
 }
 
 export function createArtifactStore({ backend, maxBytes = 65_536, now = () => new Date() } = {}) {
@@ -143,7 +165,12 @@ export function createArtifactStore({ backend, maxBytes = 65_536, now = () => ne
     // is the only component that can decide whether an existing object needs chunk repair or is an
     // immutable conflict. A local `has()` shortcut would skip that repair and could return success
     // over incomplete bytes.
-    const written = await backend.put(key, bytes);
+    let written;
+    try {
+      written = await backend.put(key, bytes);
+    } catch (error) {
+      return { ok: false, code: "write_failed", detail: String(error?.message || error).slice(0, 160) };
+    }
     if (!written.ok) return { ok: false, code: written.code || "write_failed", detail: written.detail };
 
     const readBack = await backend.get(key);
@@ -167,16 +194,39 @@ export function createArtifactStore({ backend, maxBytes = 65_536, now = () => ne
       // on the durable object row (`created_at`), not in a hash-bound manifest.
     };
 
-    // A task's output is immutable. The backend binds it with a conditional insert (first writer
-    // wins); this call is not a read-before-write permission check. Retrying the same bytes is
-    // idempotent, and a different payload is an explicit conflict.
-    const storedManifest = await backend.put(manifestKey(id), Buffer.from(JSON.stringify(manifest, null, 2) + "\n", "utf8"));
+    // A task's output is immutable. The binding is created with a first-writer-wins operation:
+    // a conditional insert on D1, an atomic link on the local backend. Retrying the same bytes is
+    // idempotent, and a different payload is an explicit conflict that never replaces the winner.
+    const manifestBytes = Buffer.from(JSON.stringify(manifest, null, 2) + "\n", "utf8");
+    let storedManifest;
+    try {
+      storedManifest = typeof backend.putIfAbsent === "function"
+        ? await backend.putIfAbsent(manifestKey(id), manifestBytes)
+        : await backend.put(manifestKey(id), manifestBytes);
+    } catch (error) {
+      return { ok: false, code: "manifest_write_failed", detail: String(error?.message || error).slice(0, 160) };
+    }
     if (!storedManifest.ok) {
       return {
         ok: false,
         code: storedManifest.code || "manifest_write_failed",
         detail: storedManifest.detail
       };
+    }
+    if (storedManifest.created === false) {
+      const existing = await backend.get(manifestKey(id));
+      if (!existing.ok) return { ok: false, code: "manifest_write_failed", detail: "binding exists but cannot be read" };
+      if (!existing.bytes.equals(manifestBytes)) {
+        let winner = null;
+        try { winner = JSON.parse(existing.bytes.toString("utf8")); } catch { winner = null; }
+        return {
+          ok: false,
+          code: "artifact_conflict",
+          detail: "this task already has a different immutable artifact binding",
+          winner: winner ? { taskId: winner.taskId, sha256: winner.sha256, objectKey: winner.key } : null
+        };
+      }
+      return { ok: true, reused: true, manifest, evidence: ["artifact:" + key + "#sha256:" + digest + "#bytes:" + bytes.length] };
     }
     return { ok: true, reused: written.reused === true, manifest, evidence: ["artifact:" + key + "#sha256:" + digest + "#bytes:" + bytes.length] };
   }
@@ -195,9 +245,18 @@ export function createArtifactStore({ backend, maxBytes = 65_536, now = () => ne
     }
   }
 
-  async function get({ artifactId } = {}) {
+  async function get({ artifactId, taskId = null } = {}) {
     const id = String(artifactId || "").trim();
     if (!/^[a-f0-9]{64}$/.test(id)) return { ok: false, code: "invalid_artifact_id" };
+    // Ownership is a property of the task binding, not of the digest. A caller that names a task
+    // may only read the artifact that task is bound to.
+    if (taskId) {
+      const bound = await manifest({ taskId });
+      if (!bound.ok) return { ok: false, code: "manifest_missing" };
+      if (String(bound.manifest.sha256 || bound.manifest.artifactId) !== id) {
+        return { ok: false, code: "artifact_not_owned" };
+      }
+    }
     const read = await backend.get(objectKey(id));
     if (!read.ok) return { ok: false, code: read.code || "unreadable" };
     const actual = sha256Hex(read.bytes);
@@ -276,6 +335,10 @@ export function createArtifactStore({ backend, maxBytes = 65_536, now = () => ne
     locate,
     health: () => backend.health(),
     limits: { maxBytes },
+    // The single durability contract: only a backend that survives instance replacement is
+    // authoritative. A local filesystem store is usable, but it is never durable.
+    durable: backend.durable === true,
+    authoritative: backend.durable === true ? String(backend.name || "unknown") : null,
     backend: { name: backend.name, durable: backend.durable === true, raw: backend }
   };
 }
@@ -287,6 +350,11 @@ export function createMemoryBackend({ name = "memory-test", durable = false } = 
     name,
     durable,
     async put(key, bytes) { objects.set(key, Buffer.from(bytes)); return { ok: true, key, bytes: bytes.length }; },
+    async putIfAbsent(key, bytes) {
+      if (objects.has(key)) return { ok: true, key, bytes: bytes.length, created: false };
+      objects.set(key, Buffer.from(bytes));
+      return { ok: true, key, bytes: bytes.length, created: true };
+    },
     async get(key) { return objects.has(key) ? { ok: true, bytes: Buffer.from(objects.get(key)) } : { ok: false, code: "missing" }; },
     async has(key) { return objects.has(key); },
     async remove(key) { objects.delete(key); return { ok: true }; },
