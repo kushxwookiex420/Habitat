@@ -126,16 +126,26 @@ export function createOpenHandsProvider({
       }
     });
     if (!sent.ok) return sent;
-    const providerExecutionId = clean(sent.payload?.id || sent.payload?.conversation_id || sent.payload?.execution_id, 200) || id;
-    executions.set(id, { id, providerExecutionId, state: "queued", artifacts: null, summary: null });
-    return { ok: true, providerExecutionId: id, state: "queued" };
+    // Persist the provider's real remote id in Habitat's durable execution row. The adapter
+    // must not require this process-local map to survive a worker restart.
+    const remoteId = clean(sent.payload?.id || sent.payload?.conversation_id || sent.payload?.execution_id, 200) || id;
+    const execution = { id: remoteId, providerExecutionId: remoteId, state: "queued", artifacts: null, summary: null };
+    executions.set(remoteId, execution);
+    executions.set(id, execution);
+    return { ok: true, providerExecutionId: remoteId, state: "queued" };
   }
 
   async function status(providerExecutionId) {
     if (!configured) return notConfigured();
-    const execution = executions.get(String(providerExecutionId || ""));
-    if (!execution) return { ok: false, code: "execution_not_found" };
-    const polled = await request(endpoints.conversations + "/" + encodeURIComponent(execution.providerExecutionId));
+    const remoteId = clean(providerExecutionId, 200);
+    if (!remoteId) return { ok: false, code: "execution_not_found" };
+    // A fresh worker process has no local map. The durable gateway row supplies the provider id,
+    // so status must be reconstructible from that id alone.
+    const execution = executions.get(remoteId) || {
+      id: remoteId, providerExecutionId: remoteId, state: "queued", artifacts: null, summary: null
+    };
+    executions.set(remoteId, execution);
+    const polled = await request(endpoints.conversations + "/" + encodeURIComponent(remoteId));
     if (!polled.ok) return polled;
     const raw = String(polled.payload?.status || polled.payload?.state || "").toLowerCase();
     const mapped = raw === "done" || raw === "completed" ? "succeeded"
@@ -155,20 +165,31 @@ export function createOpenHandsProvider({
 
   async function result(providerExecutionId) {
     if (!configured) return notConfigured();
-    const execution = executions.get(String(providerExecutionId || ""));
-    if (!execution) return { ok: false, code: "execution_not_found" };
-    if (execution.state !== "succeeded") return { ok: false, code: "not_finished", state: execution.state };
-    return { ok: true, summary: execution.summary, artifacts: [...(execution.artifacts || [])] };
+    const remoteId = clean(providerExecutionId, 200);
+    if (!remoteId) return { ok: false, code: "execution_not_found" };
+    const execution = executions.get(remoteId);
+    if (!execution) {
+      // Do not guess completion. A status read must first reconstruct the remote state.
+      const checked = await status(remoteId);
+      if (!checked.ok) return checked;
+    }
+    const current = executions.get(remoteId);
+    if (!current || current.state !== "succeeded") return { ok: false, code: "not_finished", state: current?.state || "unknown" };
+    return { ok: true, summary: current.summary, artifacts: [...(current.artifacts || [])] };
   }
 
   async function cancel(providerExecutionId) {
     if (!configured) return notConfigured();
-    const execution = executions.get(String(providerExecutionId || ""));
-    if (!execution) return { ok: false, code: "execution_not_found" };
+    const remoteId = clean(providerExecutionId, 200);
+    if (!remoteId) return { ok: false, code: "execution_not_found" };
+    const execution = executions.get(remoteId) || {
+      id: remoteId, providerExecutionId: remoteId, state: "queued", artifacts: null, summary: null
+    };
+    executions.set(remoteId, execution);
     if (["succeeded", "failed", "cancelled"].includes(execution.state)) {
       return { ok: true, replay: true, state: execution.state };
     }
-    const sent = await request(endpoints.conversations + "/" + encodeURIComponent(execution.providerExecutionId) + endpoints.cancelSuffix, { method: "POST" });
+    const sent = await request(endpoints.conversations + "/" + encodeURIComponent(remoteId) + endpoints.cancelSuffix, { method: "POST" });
     if (!sent.ok) return sent;
     execution.state = "cancelled";
     return { ok: true, state: "cancelled" };
