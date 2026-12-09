@@ -781,6 +781,7 @@ export function createAgentProviderGateway({
     let verdict;
     try {
       verdict = await verifier.verify({
+        executionId: execution.executionId,
         task: { ...(execution.task || {}), id: execution.task?.id || execution.taskId },
         adapterName: execution.providerId,
         result: execution.result
@@ -789,8 +790,12 @@ export function createAgentProviderGateway({
       record({ event: "execution.verification_failed", executionId, providerId: execution.providerId, outcome: "verifier_error", detail: { error: clean(error?.message, 120) } });
       return refusal("verification_unavailable", { executionId });
     }
-    execution.verified = verdict?.verified === true;
-    execution.verifierId = clean(verdict?.verifierId, 120) || null;
+    execution.verified = verdict?.verified === true &&
+      verdict?.durable === true &&
+      verdict?.taskId === execution.taskId &&
+      verdict?.executionId === execution.executionId &&
+      Boolean(clean(verdict?.verifierId, 120));
+    execution.verifierId = execution.verified ? clean(verdict?.verifierId, 120) : null;
     await persist(
       () => executionStore.saveVerification({ executionId: execution.executionId, verified: execution.verified, verifierId: execution.verifierId, at: now() }),
       execution,
