@@ -185,7 +185,7 @@ async function run() {
 
     const workerOne = child("worker", [s.dbPath, s.artifactsDir]);
     const resumedTick = child("tick", [s.dbPath, s.artifactsDir, missionId]);
-    const tasksAfterResume = (await stack(s)).graph.tasks(missionId);
+    const tasksAfterResume = await (await stack(s)).graph.tasks(missionId);
     push("C", "a fresh scheduler process resumes the mission, verifies the finished task and submits the dependant",
       workerOne.completed === 1 && resumedTick.ok === true &&
       resumedTick.missions?.verified === 1 && resumedTick.missions?.submitted === 1 &&
@@ -196,7 +196,7 @@ async function run() {
     const workerTwo = child("worker", [s.dbPath, s.artifactsDir]);
     const finalTick = child("tick", [s.dbPath, s.artifactsDir, missionId]);
     const finalRow = dbRows(s.dbPath, "SELECT status, version FROM habitat_ax_missions WHERE id = ?", [missionId])[0];
-    const finalTasks = (await stack(s)).graph.tasks(missionId);
+    const finalTasks = await (await stack(s)).graph.tasks(missionId);
     push("D", "the mission completes through the scheduler only after both tasks verify",
       workerTwo.completed === 1 && finalTick.ok === true && finalTick.missions?.completed === 1 &&
       finalRow.status === "completed" && finalRow.version === 3 &&
@@ -222,7 +222,7 @@ async function run() {
     const right = (await stack(s)).runtime;
     const [one, two] = await Promise.all([left.advance(missionId), right.advance(missionId)]);
     const commands = dbRows(s.dbPath, "SELECT id FROM habitat_command_tasks");
-    const tasks = (await stack(s)).graph.tasks(missionId);
+    const tasks = await (await stack(s)).graph.tasks(missionId);
     push("F", "two concurrent advances produce one command task and one linked graph row",
       commands.length === 1 && tasks[0].state === "queued" &&
       tasks[0].commandTaskId === commands[0].id &&
