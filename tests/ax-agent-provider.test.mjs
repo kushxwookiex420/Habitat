@@ -64,15 +64,17 @@ function gatewayFor(provider, options = {}) {
   const verifier = {
     mode: options.verified === true,
     calls: 0,
-    async verify({ task, adapterName, result }) {
+    async verify({ task, adapterName, result, executionId }) {
       verifier.calls += 1;
       assert.equal(typeof adapterName, "string");
       assert.ok(result && Array.isArray(result.artifacts));
       return {
         verified: verifier.mode,
+        durable: true,
         verifierId: "verifier:independent",
         reason: verifier.mode ? "artifact matches" : "artifact does not match",
-        taskId: task?.id
+        taskId: task?.id,
+        executionId
       };
     }
   };

@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { mkdtemp, mkdir, readFile, writeFile, rm } from "node:fs/promises";
+import { mkdtemp, mkdir, readFile, writeFile, rm, symlink } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { createUniversalCommandEngine, SUBMIT_ADAPTER_NAMES } from "../universal-command-engine.mjs";
@@ -160,6 +160,25 @@ test("tampering with the recorded bytes fails independent verification even thou
     const verdict = await h.verifier.verify({ task: { id: task.id, objective: task.objective }, adapterName: AGENT_PROVIDER_ADAPTER, result });
     assert.equal(verdict.verified, false);
     assert.ok(verdict.checks.some(entry => entry.name.startsWith("artifact.sha256:") && entry.ok === false));
+  } finally {
+    await rm(h.dir, { recursive: true, force: true });
+  }
+});
+
+test("artifact symlinks that resolve outside the task artifact root are refused", async () => {
+  const h = await harness();
+  try {
+    const task = taskRecord({ provider: "fixture.agent", prompt: "Write the report" });
+    const result = await h.adapter[AGENT_PROVIDER_ADAPTER](task, { timeoutMs: 5_000 });
+    assert.equal(result.ok, true);
+    const artifactPath = path.join(h.artifactsDir, task.id, "provider-result.json");
+    const outsidePath = path.join(h.dir, "outside-provider-result.json");
+    await writeFile(outsidePath, await readFile(artifactPath));
+    await rm(artifactPath);
+    await symlink(outsidePath, artifactPath);
+    const verdict = await h.verifier.verify({ task, adapterName: AGENT_PROVIDER_ADAPTER, result });
+    assert.equal(verdict.verified, false);
+    assert.ok(verdict.checks.some(entry => entry.name.startsWith("artifact.exists:") && entry.ok === false && /symlink|outside_root/.test(entry.detail)));
   } finally {
     await rm(h.dir, { recursive: true, force: true });
   }

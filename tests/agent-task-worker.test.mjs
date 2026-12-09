@@ -2,7 +2,6 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { DatabaseSync } from "node:sqlite";
-import { createHash } from "node:crypto";
 import express from "express";
 import { createGatewayRepository } from "../d1-gateway-repository.mjs";
 import { issueClientToken, registerAxGateway } from "../ax-gateway.mjs";
@@ -91,11 +90,14 @@ function verifier({ verdict = true } = {}) {
   const state = { calls: 0, verdict };
   return {
     state,
-    verify: async () => {
+    verify: async ({ task, executionId }) => {
       state.calls += 1;
       return {
         verified: state.verdict,
+        durable: true,
         verifierId: "verifier:independent",
+        taskId: task?.id,
+        executionId,
         reason: state.verdict ? null : "recomputed evidence does not match"
       };
     }
@@ -438,32 +440,66 @@ test("the CLI refuses before claiming when the activation gate or provider is mi
     ...base, HABITAT_PROVIDER_EXECUTION_ENABLED: "true",
     HABITAT_OPENHANDS_BASE_URL: "https://agents.staging.example.test", HABITAT_OPENHANDS_API_KEY: "key"
   });
-  assert.equal(ready.ok, true, JSON.stringify(ready));
-  assert.equal(ready.providerId, "openhands");
-  assert.equal(ready.gateway.list()[0].configured, true);
+  assert.equal(ready.ok, false, JSON.stringify(ready));
+  assert.equal(ready.code, "agent_artifact_verifier_unconfigured");
 });
 
-test("the file artifact verifier re-reads bytes and refuses an empty or missing artifact", async () => {
+test("file artifact verification fails closed without durable task/execution provenance", async () => {
   const { createFileArtifactVerifier } = await import("../ax-agent-task-worker.mjs");
-  const files = new Map([["out/a.txt", "verified bytes"]]);
-  const verify = createFileArtifactVerifier({
-    readFileImpl: async (name) => {
-      if (!files.has(name)) {
-        const error = new Error("not found");
-        error.code = "ENOENT";
-        throw error;
-      }
-      return files.get(name);
-    },
-    resolvePath: (name) => name
-  });
-  const ok = await verify.verify({ task: { id: "t1" }, result: { artifacts: ["out/a.txt"] } });
-  assert.equal(ok.verified, true);
-  assert.equal(ok.checks[0].sha256, createHash("sha256").update("verified bytes").digest("hex"));
+  const verify = createFileArtifactVerifier();
+  const result = { artifacts: ["unrelated-existing-file.txt"] };
+  const refused = await verify.verify({ task: { id: "task-1" }, result, executionId: "exec-1" });
+  assert.equal(refused.verified, false);
+  assert.equal(refused.durable, false);
+  assert.equal(refused.reason, "artifact_provenance_unavailable");
+});
 
-  const missing = await verify.verify({ task: { id: "t1" }, result: { artifacts: ["out/missing.txt"] } });
-  assert.equal(missing.verified, false);
-  files.set("out/empty.txt", "");
-  const empty = await verify.verify({ task: { id: "t1" }, result: { artifacts: ["out/empty.txt"] } });
-  assert.equal(empty.verified, false);
+test("file artifact verification requires a durable manifest bound to the exact task and execution", async () => {
+  const { createFileArtifactVerifier } = await import("../ax-agent-task-worker.mjs");
+  const calls = [];
+  const verify = createFileArtifactVerifier({
+    verifyArtifact: async (input) => {
+      calls.push(input);
+      return { verified: true, durable: true, taskId: input.taskId, executionId: input.executionId };
+    }
+  });
+  const result = { artifacts: ["task-1/report.txt"] };
+  const accepted = await verify.verify({ task: { id: "task-1" }, result, executionId: "exec-1" });
+  assert.equal(accepted.verified, true);
+  assert.equal(accepted.durable, true);
+  assert.deepEqual(calls, [{ taskId: "task-1", executionId: "exec-1", artifacts: ["task-1/report.txt"] }]);
+
+  const wrongOwner = createFileArtifactVerifier({
+    verifyArtifact: async () => ({ verified: true, durable: true, taskId: "other-task", executionId: "exec-1" })
+  });
+  const ownerRefused = await wrongOwner.verify({ task: { id: "task-1" }, result, executionId: "exec-1" });
+  assert.equal(ownerRefused.verified, false);
+  assert.equal(ownerRefused.reason, "artifact_owner_mismatch");
+
+  const wrongExecution = createFileArtifactVerifier({
+    verifyArtifact: async () => ({ verified: true, durable: true, taskId: "task-1", executionId: "other-exec" })
+  });
+  const executionRefused = await wrongExecution.verify({ task: { id: "task-1" }, result, executionId: "exec-1" });
+  assert.equal(executionRefused.verified, false);
+  assert.equal(executionRefused.reason, "artifact_owner_mismatch");
+
+  const localOnly = createFileArtifactVerifier({
+    verifyArtifact: async () => ({ verified: true, durable: false, taskId: "task-1", executionId: "exec-1" })
+  });
+  const durabilityRefused = await localOnly.verify({ task: { id: "task-1" }, result, executionId: "exec-1" });
+  assert.equal(durabilityRefused.verified, false);
+  assert.equal(durabilityRefused.reason, "artifact_not_durable");
+});
+
+test("file artifact verification rejects duplicate and excessive provider artifact claims", async () => {
+  const { createFileArtifactVerifier, MAX_ARTIFACTS } = await import("../ax-agent-task-worker.mjs");
+  const verify = createFileArtifactVerifier({
+    verifyArtifact: async ({ taskId, executionId }) => ({ verified: true, durable: true, taskId, executionId })
+  });
+  const duplicate = await verify.verify({ task: { id: "task-1" }, executionId: "exec-1", result: { artifacts: ["a.txt", "a.txt"] } });
+  assert.equal(duplicate.verified, false);
+  assert.equal(duplicate.reason, "artifact_duplicate");
+  const excessive = await verify.verify({ task: { id: "task-1" }, executionId: "exec-1", result: { artifacts: Array.from({ length: MAX_ARTIFACTS + 1 }, (_, i) => "f" + i) } });
+  assert.equal(excessive.verified, false);
+  assert.equal(excessive.reason, "artifacts_missing_or_excessive");
 });

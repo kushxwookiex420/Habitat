@@ -760,7 +760,12 @@ export function createNexusWorker({
       summary: summary.slice(0, 2000),
       decisions: Array.isArray(result?.decisions) ? result.decisions : [],
       blockers: [],
-      evidence: evidence.slice(0, 20)
+      evidence: evidence.slice(0, 20),
+      // Preserve the provider execution identity through independent verification and checkpoint
+      // replay. The verifier binds the artifact's task/execution manifest to this exact id.
+      ...(typeof result?.providerExecutionId === "string" && result.providerExecutionId.trim()
+        ? { providerExecutionId: result.providerExecutionId.trim().slice(0, 200) }
+        : {})
     };
     // Completion is a claim until verification establishes the output exists. This runs after the
     // lease re-check and before the checkpoint, so nothing durable says "done" on the worker's word.

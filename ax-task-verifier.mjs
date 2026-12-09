@@ -16,7 +16,7 @@
  */
 
 import { createHash } from "node:crypto";
-import { readFile, stat } from "node:fs/promises";
+import { readFile, realpath, stat } from "node:fs/promises";
 import path from "node:path";
 import { CONTAINED_ARTIFACT_ADAPTER, objectiveDigest, sha256 } from "./ax-artifact-adapter.mjs";
 
@@ -43,6 +43,7 @@ export function createTaskVerifier({
   rootDir = process.cwd(),
   readFileImpl = readFile,
   statImpl = stat,
+  realpathImpl = realpath,
   verifierId = INDEPENDENT_VERIFIER_ID
 } = {}) {
   // Exactly one source of truth: a durable store when one is configured, otherwise the contained
@@ -53,7 +54,38 @@ export function createTaskVerifier({
   const artifactRoot = artifactsDir ? path.resolve(artifactsDir) + path.sep : null;
   const repoRoot = path.resolve(rootDir) + path.sep;
 
-  async function verifyArtifact(task, evidence) {
+  // Resolve the configured root and candidate through the filesystem before reading. Lexical
+  // containment alone does not stop an in-root symlink from pointing outside the root.
+  async function readContainedFile(rootDir, relative) {
+    const name = String(relative || "");
+    if (!name || path.isAbsolute(name) || name.split(/[\\/]+/).some(part => !part || part === "." || part === "..")) {
+      const error = new Error("artifact path is not a safe relative path");
+      error.code = "artifact_path_invalid";
+      throw error;
+    }
+    const root = path.resolve(rootDir);
+    const target = path.resolve(root, name);
+    if (!target.startsWith(root + path.sep)) {
+      const error = new Error("artifact path escapes its configured root");
+      error.code = "artifact_path_outside_root";
+      throw error;
+    }
+    const [realRoot, realTarget] = await Promise.all([realpathImpl(root), realpathImpl(target)]);
+    if (!realTarget.startsWith(realRoot + path.sep)) {
+      const error = new Error("artifact symlink escapes its configured root");
+      error.code = "artifact_symlink_outside_root";
+      throw error;
+    }
+    const metadata = await statImpl(realTarget);
+    if (!metadata.isFile()) {
+      const error = new Error("artifact path is not a regular file");
+      error.code = "artifact_not_regular_file";
+      throw error;
+    }
+    return readFileImpl(realTarget);
+  }
+
+  async function verifyArtifact(task, evidence, adapterName, result) {
     const checks = [];
     const matches = evidence.map(entry => ARTIFACT_EVIDENCE.exec(entry)).filter(Boolean);
     checks.push(check("artifact.evidence_present", matches.length > 0, matches.length + " artifact evidence entries"));
@@ -62,23 +94,26 @@ export function createTaskVerifier({
     const manifests = evidence.map(entry => MANIFEST_EVIDENCE.exec(entry)).filter(Boolean);
     checks.push(check("artifact.manifest_present", manifests.length > 0, manifests.length + " manifest entries"));
 
+    const verifiedArtifacts = new Map();
     for (const [, relative, declaredSha, declaredBytes] of matches) {
-      const file = path.resolve(artifactsDir, relative);
-      const exists = file.startsWith(artifactRoot);
-      checks.push(check("artifact.path_contained:" + relative, exists, exists ? "inside artifacts dir" : "escaped artifacts dir"));
-      if (!exists) continue;
-
+      const owner = relative.split(/[\\/]/)[0];
+      const owned = owner === String(task.id);
+      checks.push(check("artifact.task_path:" + relative, owned, owned ? "path belongs to this task" : "artifact path belongs to another task"));
+      if (!owned) continue;
       let bytes;
       try {
-        bytes = await readFileImpl(file);
+        bytes = await readContainedFile(artifactsDir, relative);
       } catch (error) {
         checks.push(check("artifact.exists:" + relative, false, String(error?.code || error).slice(0, 80)));
         continue;
       }
       checks.push(check("artifact.exists:" + relative, true, bytes.length + " bytes"));
       const actual = createHash("sha256").update(bytes).digest("hex");
-      checks.push(check("artifact.sha256:" + relative, actual === declaredSha, actual === declaredSha ? "matches" : "declared " + declaredSha.slice(0, 12) + "… actual " + actual.slice(0, 12) + "…"));
-      checks.push(check("artifact.bytes:" + relative, bytes.length === Number(declaredBytes), bytes.length + " vs declared " + declaredBytes));
+      const hashOk = actual === declaredSha;
+      const bytesOk = bytes.length === Number(declaredBytes);
+      checks.push(check("artifact.sha256:" + relative, hashOk, hashOk ? "matches" : "declared " + declaredSha.slice(0, 12) + "… actual " + actual.slice(0, 12) + "…"));
+      checks.push(check("artifact.bytes:" + relative, bytesOk, bytes.length + " vs declared " + declaredBytes));
+      verifiedArtifacts.set(relative, { bytes, sha256: actual, length: bytes.length });
     }
 
     // Bind the output to this task and this objective, so a valid artifact from another task cannot
@@ -89,14 +124,41 @@ export function createTaskVerifier({
       checks.push(check("artifact.objective:" + taskId, declaredObjective === expected, declaredObjective === expected ? "same objective" : "objective digest differs"));
       let manifest;
       try {
-        manifest = JSON.parse(String(await readFileImpl(path.resolve(artifactsDir, taskId, "manifest.json"), "utf8")));
+        manifest = JSON.parse(String(await readContainedFile(artifactsDir, taskId + "/manifest.json")));
       } catch (error) {
         checks.push(check("artifact.manifest_read:" + taskId, false, String(error?.code || error).slice(0, 80)));
         continue;
       }
-      const manifestFile = path.resolve(artifactsDir, String(manifest.artifact || ""));
-      checks.push(check("artifact.manifest_contained:" + taskId, manifestFile.startsWith(path.resolve(artifactsDir, taskId) + path.sep), "manifest names a contained file"));
-      checks.push(check("artifact.manifest_digest:" + taskId, String(manifest.sha256 || "") === String(manifest.sha256 || "") && /^[a-f0-9]{64}$/.test(String(manifest.sha256 || "")), "digest well formed"));
+      if (!manifest || typeof manifest !== "object" || Array.isArray(manifest)) {
+        checks.push(check("artifact.manifest_shape:" + taskId, false, "manifest must be a JSON object"));
+        continue;
+      }
+      const artifact = matches.find(match => match[1] === String(manifest.artifact || ""));
+      const manifestOwned = manifest.taskId === String(task.id) && String(manifest.artifact || "").startsWith(String(task.id) + "/");
+      checks.push(check("artifact.manifest_task:" + taskId, manifestOwned, manifestOwned ? "manifest belongs to this task" : "manifest task or artifact path mismatch"));
+      const manifestObjective = manifest.objectiveSha256 === objectiveDigest(task.objective);
+      checks.push(check("artifact.manifest_objective:" + taskId, manifestObjective, manifestObjective ? "objective matches" : "objective digest mismatch"));
+      const artifactRead = verifiedArtifacts.get(String(manifest.artifact || ""));
+      const manifestDigest = Boolean(artifact && artifactRead && manifest.sha256 === artifact[2] && manifest.sha256 === artifactRead.sha256);
+      checks.push(check("artifact.manifest_digest:" + taskId, manifestDigest, manifestDigest ? "manifest digest matches artifact bytes" : "manifest digest does not match artifact evidence"));
+      const manifestBytes = Boolean(artifact && artifactRead && Number(manifest.bytes) === Number(artifact[3]) && Number(manifest.bytes) === artifactRead.length);
+      checks.push(check("artifact.manifest_bytes:" + taskId, manifestBytes, manifestBytes ? "manifest byte count matches" : "manifest byte count mismatch"));
+    }
+    if (adapterName === "agent.provider") {
+      const executionId = String(result?.providerExecutionId || "");
+      const candidate = [...verifiedArtifacts.entries()].find(([name]) => name.startsWith(String(task.id) + "/"));
+      let record = null;
+      if (candidate) {
+        try {
+          record = JSON.parse(candidate[1].bytes.toString("utf8"));
+        } catch {
+          record = null;
+        }
+      }
+      const taskMatches = record?.taskId === String(task.id);
+      checks.push(check("provider.record_task", taskMatches, taskMatches ? "provider record belongs to this task" : "provider record task mismatch"));
+      const executionMatches = Boolean(executionId) && record?.executionId === executionId;
+      checks.push(check("provider.record_execution", executionMatches, executionMatches ? "provider record belongs to this execution" : "provider record execution mismatch"));
     }
     return checks;
   }
@@ -107,18 +169,16 @@ export function createTaskVerifier({
       const match = REPO_FILE_EVIDENCE.exec(entry);
       if (!match) continue;
       const [, relative, startRaw, endRaw, declared] = match;
-      const file = path.resolve(rootDir, relative);
-      const contained = file.startsWith(repoRoot);
-      checks.push(check("repo.contained:" + relative, contained, contained ? "inside repository" : "escaped repository"));
-      if (!contained) continue;
       let bytes;
       try {
-        bytes = await readFileImpl(file);
-        await statImpl(file);
+        bytes = await readContainedFile(rootDir, relative);
       } catch (error) {
-        checks.push(check("repo.exists:" + relative, false, String(error?.code || error).slice(0, 80)));
+        checks.push(check("repo.contained:" + relative, false, String(error?.code || error).slice(0, 80)));
+        checks.push(check("repo.exists:" + relative, false, "path is not a contained regular file"));
         continue;
       }
+      checks.push(check("repo.contained:" + relative, true, "inside repository after realpath"));
+      checks.push(check("repo.exists:" + relative, true, bytes.length + " bytes"));
       checks.push(check("repo.exists:" + relative, true, bytes.length + " bytes"));
       const whole = createHash("sha256").update(bytes).digest("hex");
       const slice = createHash("sha256").update(bytes.subarray(Number(startRaw), Math.min(Number(endRaw), bytes.length))).digest("hex");
@@ -157,7 +217,7 @@ export function createTaskVerifier({
     let capability = "evidence_only";
     if (adapterName === CONTAINED_ARTIFACT_ADAPTER || evidence.some(entry => ARTIFACT_EVIDENCE.test(entry))) {
       capability = "output";
-      checks.push(...await verifyArtifact(task, evidence));
+      checks.push(...await verifyArtifact(task, evidence, adapterName, result));
     }
     checks.push(...await verifyRepoEvidence(evidence));
 

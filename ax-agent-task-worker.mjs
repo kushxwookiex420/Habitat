@@ -114,47 +114,58 @@ export function parseAgentDirective(value) {
  * never trusted: the bytes are re-read and hashed, and a missing or empty artifact refuses the claim.
  * A deployment that needs a different check passes its own verifier to the gateway instead.
  */
+/**
+ * File names returned by a provider are claims, not proof of task output. This adapter therefore
+ * fails closed unless a trusted verifier is injected that checks a durable, task- and
+ * execution-bound artifact manifest. It deliberately does not resolve or read provider-supplied
+ * paths: doing so would let an unrelated file (or a symlink) masquerade as task output.
+ *
+ * `verifyArtifact` must return { verified:true, durable:true, taskId, executionId } only
+ * after re-reading the registered artifact bytes and checking their immutable manifest.
+ */
 export function createFileArtifactVerifier({
-  readFileImpl = null,
-  resolvePath = null,
+  verifyArtifact = null,
   verifierId = "verifier:file-artifacts",
   require = 1
 } = {}) {
   const needed = Math.max(1, Number(require) || 1);
   return Object.freeze({
     verifierId,
-    async verify({ task, result } = {}) {
-      const artifacts = Array.isArray(result?.artifacts) ? result.artifacts : [];
-      if (artifacts.length < needed) {
-        return { verified: false, verifierId, reason: "artifacts_missing", expected: needed, actual: artifacts.length };
+    ready: typeof verifyArtifact === "function",
+    async verify({ task, result, executionId } = {}) {
+      const taskId = clean(task?.id, 200);
+      const execution = clean(executionId, 200);
+      const artifacts = Array.isArray(result?.artifacts)
+        ? result.artifacts.map(value => clean(value, 400)).filter(Boolean)
+        : [];
+      if (!taskId || !execution) {
+        return { verified: false, durable: false, verifierId, reason: "artifact_owner_missing", taskId: taskId || null, executionId: execution || null };
       }
-      const fs = readFileImpl ? null : await import("node:fs/promises");
-      const read = readFileImpl || fs.readFile;
-      const pathModule = resolvePath ? null : await import("node:path");
-      const resolve = resolvePath || pathModule.resolve;
-      const checks = [];
-      for (const artifact of artifacts.slice(0, MAX_ARTIFACTS)) {
-        const name = clean(artifact, 400);
-        if (!name) {
-          checks.push({ name: "(blank)", ok: false, code: "artifact_name_invalid" });
-          continue;
-        }
-        try {
-          const bytes = await read(resolve(name));
-          const content = Buffer.isBuffer(bytes) ? bytes : Buffer.from(String(bytes));
-          const digest = (await import("node:crypto")).createHash("sha256").update(content).digest("hex");
-          checks.push({ name, ok: content.length > 0, bytes: content.length, sha256: digest });
-        } catch (error) {
-          checks.push({ name, ok: false, code: clean(error?.code || error?.message, 60) || "artifact_unreadable" });
-        }
+      if (artifacts.length < needed || artifacts.length > MAX_ARTIFACTS) {
+        return { verified: false, durable: false, verifierId, reason: "artifacts_missing_or_excessive", expected: needed, actual: artifacts.length, taskId, executionId: execution };
       }
-      const failed = checks.filter((check) => check.ok !== true);
+      if (new Set(artifacts).size !== artifacts.length) {
+        return { verified: false, durable: false, verifierId, reason: "artifact_duplicate", taskId, executionId: execution };
+      }
+      if (typeof verifyArtifact !== "function") {
+        return { verified: false, durable: false, verifierId, reason: "artifact_provenance_unavailable", taskId, executionId: execution };
+      }
+      let verdict;
+      try {
+        verdict = await verifyArtifact({ taskId, executionId: execution, artifacts: [...artifacts] });
+      } catch {
+        return { verified: false, durable: false, verifierId, reason: "artifact_verification_unavailable", taskId, executionId: execution };
+      }
+      const owned = verdict?.taskId === taskId && verdict?.executionId === execution;
+      const durable = verdict?.durable === true;
+      const verified = verdict?.verified === true && owned && durable;
       return {
-        verified: failed.length === 0,
+        verified,
+        durable: verified,
         verifierId,
-        taskId: clean(task?.id, 200) || null,
-        reason: failed.length === 0 ? null : "artifact_verification_failed",
-        checks
+        taskId,
+        executionId: execution,
+        reason: verified ? null : !owned ? "artifact_owner_mismatch" : !durable ? "artifact_not_durable" : "artifact_verification_refused"
       };
     }
   });

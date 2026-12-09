@@ -61,7 +61,9 @@ function provider({ state = "running" } = {}) {
 }
 
 function verifier() {
-  return { verify: async () => ({ verified: true, verifierId: "verifier:independent" }) };
+  return { verify: async ({ task, executionId }) => ({
+    verified: true, durable: true, taskId: task?.id, executionId, verifierId: "verifier:independent"
+  }) };
 }
 
 const REQUEST = Object.freeze({
