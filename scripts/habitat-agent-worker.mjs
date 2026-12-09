@@ -128,10 +128,12 @@ export function resolveAgentWorkerConfig(env = {}) {
     // The adapter evaluates the URL and key itself; its refusal is authoritative.
     return { ok: false, code: "agent_provider_unconfigured", missing: [...(provider.missing || [])], refusal: provider.refusal || null };
   }
-  const verifier = createFileArtifactVerifier({
-    resolvePath: (name) => containedArtifactPath(artifactsDir, name),
-    verifierId: "verifier:file-artifacts"
-  });
+  // Provider filenames are untrusted claims. Until a durable D1 artifact-manifest verifier is
+  // wired here, the worker must refuse before it can claim or dispatch any task.
+  const verifier = createFileArtifactVerifier({ verifierId: "verifier:file-artifacts" });
+  if (verifier.ready !== true) {
+    return { ok: false, code: "agent_artifact_verifier_unconfigured" };
+  }
   const query = createD1RowQuery({ accountId, databaseId, apiToken: d1Token });
   const executionStore = createProviderExecutionStore({ query });
   const gateway = createAgentProviderGateway({
