@@ -5,6 +5,9 @@ import { createMissionRepository } from "../d1-mission-repository.mjs";
 import { createWorkforceRepository } from "../d1-workforce-repository.mjs";
 import { createDurableWorkforce } from "../ax-durable-workforce.mjs";
 import { createMissionEngine } from "../ax-mission-engine.mjs";
+import { createWorkforceRuntime } from "../ax-workforce-runtime.mjs";
+import { createMissionRuntime } from "../ax-mission-runtime.mjs";
+import { createWorkforceV1Repository } from "../d1-workforce-v1-repository.mjs";
 import { createExecutionControls } from "../ax-execution-controls.mjs";
 import { createQueryControlRepository } from "../ax-control-repository.mjs";
 
@@ -152,6 +155,66 @@ test("advance and execute refuse before downstream work while owner controls are
     assert.deepEqual(calls, { get: 0, list: 0, save: 0, events: 0, recover: 0, assign: 0 });
     db.close();
   }
+});
+
+test("workforce runtime passes the exact shared controls object into its mission service engine", async () => {
+  const db = new DatabaseSync(":memory:");
+  const query = queryFrom(db);
+  await createWorkforceRepository({ query, now }).initialize();
+  await createMissionRepository({ query, now }).initialize();
+  await createWorkforceV1Repository({ query, now }).initialize();
+  let snapshots = 0;
+  const controls = { async snapshot() { snapshots += 1; return { ok: true, state: "paused" }; } };
+  const runtime = createWorkforceRuntime({
+    controls,
+    env: {
+      HABITAT_WORKFORCE_ENABLED: "true",
+      CLOUDFLARE_ACCOUNT_ID: "test-account",
+      HABITAT_D1_DATABASE_ID: "test-database",
+      HABITAT_D1_API_TOKEN: "test-token"
+    },
+    query,
+    now,
+    log: quiet
+  });
+  const initialized = await runtime.initialize();
+  assert.equal(initialized.state, "initialized");
+  const service = runtime.missionService();
+  assert.ok(service?.engine, "the shared mission service is mounted");
+  const result = await service.engine.advance();
+  assert.equal(result.code, "paused");
+  assert.equal(snapshots, 1, "the mission engine called the injected controls instance");
+  runtime.shutdown();
+  db.close();
+});
+
+test("fallback mission runtime passes its injected controls object into its engine", async () => {
+  const db = new DatabaseSync(":memory:");
+  const query = queryFrom(db);
+  const store = createMissionRepository({ query, now });
+  await store.initialize();
+  let snapshots = 0;
+  const controls = { async snapshot() { snapshots += 1; return { ok: true, state: "paused" }; } };
+  const runtime = createMissionRuntime({
+    controls,
+    env: {
+      HABITAT_MISSIONS_ENABLED: "true",
+      CLOUDFLARE_ACCOUNT_ID: "test-account",
+      HABITAT_D1_DATABASE_ID: "test-database",
+      HABITAT_D1_API_TOKEN: "test-token"
+    },
+    repository: store,
+    workforce: { async assign() { throw new Error("assignment must not be reached"); } },
+    query,
+    now,
+    log: quiet
+  });
+  const initialized = await runtime.initialize();
+  assert.equal(initialized.state, "initialized");
+  const result = await runtime.advance();
+  assert.equal(result.code, "paused");
+  assert.equal(snapshots, 1, "the fallback engine called the injected controls instance");
+  db.close();
 });
 
 test("a pause during task one allows its result to settle but blocks task two admission", async () => {
