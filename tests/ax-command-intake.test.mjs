@@ -389,7 +389,7 @@ test("the existing real NEXUS tick executes the bridged task and persists indepe
   const bridged = await bridgeDeliveryToCommand({ query, engine, taskId: intake.taskId, deliveryId: "delivery-bridge-5" });
   assert.equal(bridged.ok, true);
 
-  await enableTestExecutionControls({ query: d1.query });
+  await enableTestExecutionControls({ query });
   const tick = await runTick({ env: { ...CREDS }, fetchImpl, log: quiet });
   assert.equal(tick.exitCode, 0, JSON.stringify(tick.report));
   assert.equal(tick.report.tick.completed, 1);
@@ -422,7 +422,7 @@ test("a tick reconciles an expired handoff reservation and executes it exactly o
   assert.equal(reserved.ok, true);
   assert.equal((await repository.list({ limit: 10 })).length, 0, "no task exists before recovery");
 
-  await enableTestExecutionControls({ query: d1.query });
+  await enableTestExecutionControls({ query });
   const tick = await runTick({ env: { ...CREDS }, fetchImpl, log: quiet });
   assert.equal(tick.exitCode, 0, JSON.stringify(tick.report));
   assert.equal(tick.report.handoffs.ok, true, JSON.stringify(tick.report.handoffs));
@@ -433,7 +433,7 @@ test("a tick reconciles an expired handoff reservation and executes it exactly o
   assert.equal(stored.status, "done");
 
   // A second tick must find nothing stale and must not create a second task.
-  await enableTestExecutionControls({ query: d1.query });
+  await enableTestExecutionControls({ query });
   const again = await runTick({ env: { ...CREDS }, fetchImpl, log: quiet });
   assert.equal(again.exitCode, 0, JSON.stringify(again.report));
   assert.equal(again.report.handoffs.attempted, 0);
