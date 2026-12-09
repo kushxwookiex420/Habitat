@@ -262,13 +262,20 @@ export function createMissionPipeline({
       // Explicit runs enter the same authoritative advancement contract as scheduler ticks.
       // The engine scopes the bounded recovery/execute pass to this mission and returns its result.
       const advanced = await missions.advance({ limit: 1, missionId });
-      last = advanced?.results?.[0] || { ok: false, code: advanced?.code || "mission_advance_failed" };
+      // The advance loop reports the mission pass under `missions`; the top-level object is that loop's
+      // summary and carries no per-mission result. Reading only the top level made this run stop after
+      // one round with a phantom `mission_advance_failed`, so a two-task mission never finished.
+      const missionPass = advanced?.missions || null;
+      last = missionPass?.results?.[0] || advanced?.results?.[0] || { ok: false, code: advanced?.code || "mission_advance_failed" };
       rounds.push({ round, status: last.status, processed: last.processed, tasks: last.tasks });
       if (!last.ok || ["completed", "rejected", "approval_required"].includes(last.status)) break;
 
+      // A healthy pass that is not terminal yet (for example one task of a two-task mission) takes the
+      // next bounded round. Ending the run there left the mission `running` with work still queued.
+      if (!["failed", "verification_failed"].includes(last.status)) continue;
       // Bounded repair: requeue failed tasks only while the budget allows, never the ones that failed for a
       // reason a retry cannot change (no verifier, unroutable task, approval).
-      if (!["failed", "verification_failed"].includes(last.status) || repairs >= maxRepairs || !store) break;
+      if (repairs >= maxRepairs || !store) break;
       const loaded = await missions.get(missionId);
       const mission = loaded?.record || null;
       if (!mission) break;
