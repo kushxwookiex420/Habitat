@@ -103,9 +103,9 @@ test("chat and legacy task APIs require owner or paired-device authorization", a
   // OAuth provider callbacks cannot carry the app's bearer credential. They remain reachable,
   // but their own state/HMAC checks must reject requests without a valid callback.
   const tikTokCallback = await fetch(BASE + "/auth/tiktok/callback");
-  assert.equal(tikTokCallback.status, 400);
+  assert.equal(tikTokCallback.status, 503, "TikTok callback must fail closed when durable OAuth state storage is unavailable");
   const shopifyCallback = await fetch(BASE + "/auth/shopify/callback");
-  assert.equal(shopifyCallback.status, 400);
+  assert.equal(shopifyCallback.status, 400, "Shopify callback must reject a missing HMAC/state");
 
   const ownerWorkers = await fetch(BASE + "/workers", { headers: { authorization: "Bearer " + BRIDGE } });
   assert.equal(ownerWorkers.status, 200, "owner credential must pass worker detail boundary");
