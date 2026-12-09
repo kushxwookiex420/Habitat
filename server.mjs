@@ -45,6 +45,9 @@ import { createHeartbeatMonitor, heartbeatEnabled, createWebhookNotifier, HEARTB
 import { createD1HeartbeatRepository, HEARTBEAT_MIGRATION } from "./d1-heartbeat-repository.mjs";
 import { ownerVerifierFromEnv } from "./ax-owner-attestation.mjs";
 import { databaseAllowed } from "./staging-guard.mjs";
+import { createExecutionControls } from "./ax-execution-controls.mjs";
+import { createQueryControlRepository } from "./ax-control-repository.mjs";
+import { createD1RowQuery } from "./nexus-runtime.mjs";
 
 import express from "express";
 
@@ -66,13 +69,30 @@ app.use(express.json({
   verify: (req, _res, buffer) => { req.rawBody = buffer.toString("utf8"); }
 }));
 
+// Mission 079: one authoritative execution-control plane for this process. The durable control row is
+// the only authority; the mission engine (through the workforce runtime) and the device command bridge
+// receive this exact object. Without the D1 binding there is no plane, and every protected path refuses.
+const executionControlD1 = ["CLOUDFLARE_ACCOUNT_ID", "HABITAT_D1_DATABASE_ID", "HABITAT_D1_API_TOKEN"]
+  .every(key => String(process.env[key] || "").trim());
+const executionControls = executionControlD1
+  ? createExecutionControls({
+      repository: createQueryControlRepository({
+        query: createD1RowQuery({
+          accountId: process.env.CLOUDFLARE_ACCOUNT_ID,
+          databaseId: process.env.HABITAT_D1_DATABASE_ID,
+          apiToken: process.env.HABITAT_D1_API_TOKEN
+        })
+      })
+    })
+  : null;
+
 // Workforce coordination is attached, not activated: the runtime does nothing unless
 // HABITAT_WORKFORCE_ENABLED is "true" and migration 0010 exists, and its flag is independent of
 // NEXUS_RUNTIME_ENABLED. Attaching the callbacks changes no route and no behavior while it is off.
-const workforceRuntime = createWorkforceRuntime({ env: process.env });
+const workforceRuntime = createWorkforceRuntime({ env: process.env, controls: executionControls });
 // Missions are attached with their own flag, also off by default. No mission store is created while
 // HABITAT_MISSIONS_ENABLED is unset.
-const missionRuntime = createMissionRuntime({ env: process.env, service: () => workforceRuntime.missionService() });
+const missionRuntime = createMissionRuntime({ env: process.env, controls: executionControls, service: () => workforceRuntime.missionService() });
 const ownerVerifier = ownerVerifierFromEnv({ env: process.env });
 // Integration gateway storage. Built only when the gateway flag is on and the D1 binding is complete;
 // a missing 0012 schema leaves the repository null, so routes answer 503 instead of half-working.
@@ -378,6 +398,8 @@ const providerRuntime = createDurableProviderRuntime({ env: process.env, log: co
 providerRuntime.initialize().catch(error => console.error("PROVIDER_RUNTIME_INIT_FAILED", String(error?.message || error)));
 const deviceCommandBridge = registerDeviceCommandBridge(app, {
   ownerVerifier,
+  // The same plane the mission engine uses, not a second one built here.
+  controls: executionControls,
   providerRuntime,
   ownerAttestationEnforce: String(process.env.HABITAT_OWNER_ATTESTATION_ENFORCE || "").toLowerCase() === "true",
   // The improvement engine reads the real status report this process assembles, so its findings are

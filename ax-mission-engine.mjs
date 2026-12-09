@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import { criterionStatements } from "./ax-mission-plan.mjs";
 import { approvalBinding, approvalSigningFields, classifyAction, executionGate, paramsFingerprint } from "./ax-mission-policy.mjs";
+import { executionRefusal } from "./ax-execution-controls.mjs";
 
 /**
  * Mission Execution Engine.
@@ -262,6 +263,9 @@ export function createMissionEngine({
   // Optional durable lease layer (workforce v1). When attached, no task executes without an exclusive,\n  // non-expired lease and a fresh entry in the at-most-once execution ledger. When absent the engine
   // behaves exactly as before: an in-memory assignment with no durable ownership claim.
   leases = null,
+  // Mission 079: the authoritative execution-control plane, composed once at the server root. It is
+  // never defaulted here: a missing plane refuses, exactly like an unreadable one.
+  controls = null,
   maxAttempts = 2,
   maxTasksPerRun = 2,
   // Lease continuity. The workforce default is a 60s lease; renewing every 20s leaves two whole
@@ -281,6 +285,15 @@ export function createMissionEngine({
   const continuityIntervalMs = Math.max(250, Math.min(continuityTtlMs - 1_000, Number(leaseRenewIntervalMs) || 20_000));
   const timerApi = leaseScheduler || { setInterval, clearInterval };
   const activeLeaseKeepers = new Set();
+
+  /**
+   * Mission 079: the engine does not infer permission. Every entry point asks the same plane the server
+   * composed; only an affirmative, readable `running` snapshot permits new work.
+   */
+  async function controlRefusal() {
+    const refusal = await executionRefusal(controls);
+    return refusal ? { code: String(refusal.code || "control_unavailable"), state: refusal.state ?? null } : null;
+  }
 
   /** A lease lost while work is running is never silently retried. It is recorded for reconciliation. */
   function markLeaseLost(task, loss, phase) {
@@ -781,6 +794,10 @@ export function createMissionEngine({
   }
 
   async function runTask(mission, task) {
+    // Mission 079: no mutation, assignment, lease, executor or verifier before the control plane says
+    // `running`. A refusal returns without writing a task, an event or a lease.
+    const refusal = await controlRefusal();
+    if (refusal) return { ok: false, refused: true, code: refusal.code, controlState: refusal.state };
     // Mandatory security gate: the persisted task is re-validated immediately before any executor can run.
     // A refusal is durable evidence and an audit event; nothing below this point executes.
     const gate = executionGate({ mission, task, now: now() });
@@ -1411,6 +1428,11 @@ export function createMissionEngine({
 
   async function execute(missionId, { maxTasks = maxTasksPerRun, signal = null, deadlineMs = null, runId = null } = {}) {
     const contextRunId = clean(runId, 80) || null;
+    // Mission 079: refuses before the mission read, release reconciliation, persistence or events.
+    const entryRefusal = await controlRefusal();
+    if (entryRefusal) {
+      return { ok: false, refused: true, code: entryRefusal.code, controlState: entryRefusal.state, missionId, runId: contextRunId, processed: 0 };
+    }
     const initialStop = stopReason(signal, deadlineMs);
     if (initialStop) return { ok: false, interrupted: true, code: initialStop, missionId, runId: contextRunId, processed: 0 };
     const loaded = await store.get(missionId);
@@ -1562,7 +1584,12 @@ export function createMissionEngine({
     const limits = Math.max(1, Math.min(5, Number(maxTasks) || 1));
     let processed = 0;
     let interrupted = null;
+    // A pause that lands while a task runs is observed here, at the next task-admission boundary. The
+    // running task keeps its own settlement and uncertain-execution rules; the next one never starts.
+    let refused = null;
     while (processed < limits) {
+      const admission = await controlRefusal();
+      if (admission) { refused = { ...admission, refused: true }; break; }
       interrupted = stopReason(signal, deadlineMs);
       if (interrupted) break;
       const ready = mission.tasks.find(task => ["pending", "running"].includes(task.status) &&
@@ -1614,6 +1641,7 @@ export function createMissionEngine({
           tasks: mission.tasks.map(task => ({ id: task.id, status: task.status, error: task.error }))
         };
       }
+      if (taskResult?.refused) { refused = taskResult; break; }
       if (taskResult?.statePersisted === false) {
         return {
           ok: false,
@@ -1649,6 +1677,23 @@ export function createMissionEngine({
       if (["blocked", "failed"].includes(mission.status)) break;
       interrupted = stopReason(signal, deadlineMs);
       if (interrupted) break;
+    }
+
+    if (refused) {
+      // The refusal itself writes nothing: the finished task already recorded its own settlement, and
+      // this returns the observed state without a new mission save or event.
+      return {
+        ok: false,
+        refused: true,
+        blocked: true,
+        code: refused.code,
+        controlState: refused.controlState ?? refused.state ?? null,
+        missionId: mission.id,
+        runId: contextRunId,
+        status: mission.status,
+        processed,
+        tasks: mission.tasks.map(task => ({ id: task.id, status: task.status, error: task.error }))
+      };
     }
 
     interrupted = interrupted || stopReason(signal, deadlineMs);
@@ -1729,6 +1774,21 @@ export function createMissionEngine({
    */
   async function advance({ limit = 10, missionId = null, signal = null, deadlineMs = null, runId = null } = {}) {
     const contextRunId = clean(runId, 80) || null;
+    // Mission 079: refuses before lease recovery and before any mission read.
+    const entryRefusal = await controlRefusal();
+    if (entryRefusal) {
+      return {
+        ok: false,
+        refused: true,
+        blocked: true,
+        code: entryRefusal.code,
+        controlState: entryRefusal.state,
+        runId: contextRunId,
+        recovered: 0,
+        leaseRecovery: null,
+        results: []
+      };
+    }
     const initialStop = stopReason(signal, deadlineMs);
     if (initialStop) return { ok: false, code: initialStop, interrupted: true, runId: contextRunId, recovered: 0, leaseRecovery: null, results: [] };
     let leaseRecovery = null;
@@ -1752,6 +1812,9 @@ export function createMissionEngine({
     let statePersisted = null;
     let interruptionEventDurable = null;
     for (const mission of active.slice(0, limit)) {
+      // Re-checked before each mission starts, so a pause stops new missions but never one in flight.
+      const admission = await controlRefusal();
+      if (admission) { blocked = admission.code; break; }
       interrupted = stopReason(signal, deadlineMs);
       if (interrupted) break;
       await emit(mission.id, "mission.resumed", {

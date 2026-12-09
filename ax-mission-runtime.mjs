@@ -47,6 +47,9 @@ export function createMissionRuntime({
   ownerVerifier = null,
   // Durable leases (workforce v1), attached by the workforce runtime. Null keeps the previous behaviour.
   leases = null,
+  // Mission 079: the one execution-control plane from the server root. It reaches every engine this
+  // runtime builds, including the fallback path below.
+  controls = null,
   query = null,
   now = () => new Date().toISOString(),
   log = console,
@@ -124,7 +127,7 @@ export function createMissionRuntime({
           state.lastError = "no workforce attached";
           return;
         }
-        engine = createMissionEngine({ store, workforce, executors: executors || undefined, verifierAgentId, ownerVerifier, leases, now, log, maxTasksPerRun });
+        engine = createMissionEngine({ store, workforce, executors: executors || undefined, verifierAgentId, ownerVerifier, leases, controls, now, log, maxTasksPerRun });
         state.initialized = true;
         state.status = "initialized";
         log.log?.("MISSIONS_INITIALIZED", JSON.stringify({ migration: MISSION_MIGRATION, counts: await engine.status() }));

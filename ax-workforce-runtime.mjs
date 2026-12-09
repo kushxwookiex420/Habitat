@@ -159,6 +159,9 @@ export function createWorkforceRuntime({
   verifierAgentId = null,
   // Mission pipeline: a prebuilt provider, or built from this runtime's durable workforce when the flag is on.
   missions = null,
+  // Mission 079: the one control plane from the server root. It travels with the runtime into the
+  // mission service and the engine; this layer never builds a second one.
+  controls = null,
   rootDir = null,
   artifactsDir = null,
   now = () => new Date().toISOString(),
@@ -298,6 +301,7 @@ export function createWorkforceRuntime({
             missionProvider = await createMissionService({
               workforce: durable,
               leases: workforceV1,
+              controls,
               query: resolveQuery(),
               env,
               ...(rootDir ? { rootDir } : {}),
