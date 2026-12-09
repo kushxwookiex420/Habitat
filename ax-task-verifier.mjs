@@ -51,9 +51,6 @@ export function createTaskVerifier({
   if (!store && (typeof artifactsDir !== "string" || !path.isAbsolute(artifactsDir))) {
     throw new Error("task verifier requires an absolute artifactsDir or an artifact store.");
   }
-  const artifactRoot = artifactsDir ? path.resolve(artifactsDir) + path.sep : null;
-  const repoRoot = path.resolve(rootDir) + path.sep;
-
   // Resolve the configured root and candidate through the filesystem before reading. Lexical
   // containment alone does not stop an in-root symlink from pointing outside the root.
   async function readContainedFile(rootDir, relative) {
