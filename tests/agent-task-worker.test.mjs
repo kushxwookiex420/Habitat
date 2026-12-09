@@ -90,10 +90,13 @@ function verifier({ verdict = true } = {}) {
   const state = { calls: 0, verdict };
   return {
     state,
-    verify: async () => {
+    verify: async ({ task, executionId }) => {
       state.calls += 1;
       return {
         verified: state.verdict,
+        durable: true,
+        taskId: task?.id,
+        executionId,
         verifierId: "verifier:independent",
         reason: state.verdict ? null : "recomputed evidence does not match"
       };
