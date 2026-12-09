@@ -5,7 +5,8 @@ import {
   buildTikTokOAuthStatus,
   registerTikTokOAuth,
   TIKTOK_REDIRECT_URI,
-  TIKTOK_SCOPES
+  TIKTOK_SCOPES,
+  resolveTikTokRedirectUri
 } from "../tiktok-oauth.mjs";
 
 function fakeResponse() {
@@ -39,6 +40,15 @@ function fakeVault() {
     async delete(key) { records.delete(key); return { ok: true }; }
   };
 }
+
+test("TikTok callback resolver pins staging to the staging host and rejects unsafe overrides", () => {
+  assert.equal(
+    resolveTikTokRedirectUri({ RENDER_EXTERNAL_URL: "https://habitat-staging-e3ie.onrender.com" }),
+    "https://habitat-staging-e3ie.onrender.com/auth/tiktok/callback"
+  );
+  assert.equal(resolveTikTokRedirectUri({ TIKTOK_REDIRECT_URI: "http://attacker.test/auth/tiktok/callback" }), "");
+  assert.equal(resolveTikTokRedirectUri({ TIKTOK_REDIRECT_URI: "https://attacker.test/other" }), "");
+});
 
 test("TikTok authorization URL uses the registered callback and requested scopes", () => {
   const url = new URL(buildTikTokAuthorizationUrl({ clientKey: "client-key", state: "nonce" }));
