@@ -6,6 +6,7 @@ import os from "node:os";
 import path from "node:path";
 
 import { createWorkforceRuntime } from "../ax-workforce-runtime.mjs";
+import { runningControls } from "./helpers/running-controls.mjs";
 import { createWorkforceRepository } from "../d1-workforce-repository.mjs";
 import { createMissionRepository } from "../d1-mission-repository.mjs";
 import { createWorkforceV1Repository } from "../d1-workforce-v1-repository.mjs";
@@ -49,6 +50,7 @@ async function harness({ withLeases = true } = {}) {
   if (withLeases) await createWorkforceV1Repository({ query, now: () => new Date(NOW).toISOString() }).initialize();
 
   const runtime = createWorkforceRuntime({
+    controls: runningControls(),
     env: { HABITAT_WORKFORCE_ENABLED: "true", HABITAT_REPO_ROOT: root, ...CREDENTIALS },
     query,
     rootDir: root,
