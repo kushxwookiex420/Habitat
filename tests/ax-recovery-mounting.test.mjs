@@ -8,7 +8,6 @@ import { createD1CommandTaskRepository } from "../d1-command-task-repository.mjs
 import { summarizeProviderReadiness } from "../activation-readiness.mjs";
 import { runTick } from "../scripts/nexus-tick.mjs";
 import { enableTestExecutionControls } from "./helpers/enable-test-execution-controls.mjs";
-import { enableTestExecutionControls } from "./helpers/enable-test-execution-controls.mjs";
 
 /**
  * The recovery loop as it is actually mounted on the one-shot NEXUS tick, exercised through real
