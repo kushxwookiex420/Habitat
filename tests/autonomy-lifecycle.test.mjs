@@ -8,6 +8,7 @@ import { runTick } from "../scripts/nexus-tick.mjs";
 import { buildRecoveryStatus } from "../recovery-status.mjs";
 import { createQueryTickRuns } from "../ax-tick-run-repository.mjs";
 import { databaseAllowed, PRODUCTION_D1_DATABASE_ID } from "../staging-guard.mjs";
+import { enableTestExecutionControls } from "./helpers/enable-test-execution-controls.mjs";
 
 /**
  * The autonomy lifecycle end to end: admission -> claim -> checkpoint -> durable tick record ->
@@ -63,6 +64,7 @@ async function repositoryFor(d1) {
     fetchImpl: d1.fetchImpl
   });
   await repository.initialize();
+  await enableTestExecutionControls({ query: d1.rowQuery });
   return repository;
 }
 
