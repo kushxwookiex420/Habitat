@@ -110,6 +110,7 @@ export function buildCockpitPayload({
   failures = [],
   workloads = [],
   autonomy = null,
+  operational = null,
   now = null
 } = {}) {
   const statusObject = objectOrNull(status);
@@ -132,6 +133,7 @@ export function buildCockpitPayload({
       ? { running: taskCounts.running, completed: taskCounts.completed, failed: taskCounts.failed, queued: taskCounts.queued, total: taskCounts.total }
       : null,
     recovery: objectOrNull(components.recovery),
+    operational: objectOrNull(operational),
     approvals: objectOrNull(approvals) || (Array.isArray(approvals) ? { pending: approvals, count: approvals.length } : null),
     events: copyList(events, 25),
     exceptions: copyList(exceptions, 25),

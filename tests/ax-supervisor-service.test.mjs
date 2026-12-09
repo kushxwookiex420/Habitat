@@ -35,12 +35,13 @@ function healthySignals(overrides = {}) {
   };
 }
 
-function harness({ signals = healthySignals(), tasks = [], autonomy = 0, allowedActions = [], applyRecovery = null, controls = null, notify = null, repository = null } = {}) {
+function harness({ signals = healthySignals(), tasks = [], autonomy = 0, allowedActions = [], applyRecovery = null, controls = null, notify = null, repository = null, collectOperational = null } = {}) {
   const store = repository || createMemorySupervisorRepository();
   const clock = { ms: NOW };
   const service = createSupervisorService({
     repository: store,
     collectSignals: async () => (typeof signals === "function" ? signals() : signals),
+    collectOperational,
     listTasks: async () => ({ ok: true, tasks: typeof tasks === "function" ? tasks() : tasks }),
     controls: controls || { snapshot: async () => ({ state: "running" }) },
     applyRecovery,
@@ -50,6 +51,13 @@ function harness({ signals = healthySignals(), tasks = [], autonomy = 0, allowed
   });
   return { store, service, clock };
 }
+
+test("an operational readiness verdict is surfaced in the supervisor cycle report", async () => {
+  const operational = { ok: false, state: "degraded", reason: "domain_unavailable", controlState: "running", observedAt: at(NOW) };
+  const { service } = harness({ collectOperational: async () => operational });
+  const report = await service.cycle({ trigger: "test" });
+  assert.deepEqual(report.operational, operational);
+});
 
 test("a fully healthy signal set reports HEALTHY, never UNKNOWN", async () => {
   const { service } = harness();

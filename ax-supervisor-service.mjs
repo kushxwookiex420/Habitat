@@ -156,6 +156,7 @@ export function signalsFromSystemStatus(status = {}, extras = {}) {
 export function createSupervisorService({
   repository = null,
   collectSignals = null,
+  collectOperational = null,
   listTasks = null,
   controls = null,
   notify = null,
@@ -314,6 +315,14 @@ export function createSupervisorService({
       }
 
       const signals = typeof collectSignals === "function" ? await collectSignals({ cycleId, autonomyLevel: level }) : {};
+      let operational = null;
+      if (typeof collectOperational === "function") {
+        try { operational = await collectOperational({ cycleId, autonomyLevel: level }); }
+        catch (error) {
+          log.warn?.("SUPERVISOR_OPERATIONAL_READ_FAILED", String(error?.message || error).slice(0, 160));
+          operational = { ok: false, state: "unavailable", reason: "operational_read_failed", controlState: null, observedAt: null };
+        }
+      }
       health = evaluateSubsystemHealth(signals, { now: startedMs });
       overall = health.overall;
 
@@ -552,6 +561,7 @@ export function createSupervisorService({
         autonomyName: autonomyName(level),
         overall,
         health,
+        operational,
         counters,
         durationMs: now().getTime() - startedMs,
         events: written.slice(-25),
