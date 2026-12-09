@@ -115,7 +115,12 @@ export function createChatCommandAuthorizer({
         if (bridgeToken && safeEqual(token, bridgeToken)) {
           return { ok: true, actor: "owner:bridge", authorization: "ax_bridge" };
         }
-        if (commandToken && safeEqual(token, commandToken)) {
+        // The command credential is intentionally narrower than a bridge/operator identity.
+        // It may enter the command ingress only; direct task, worker, provider, commerce, and
+        // content APIs require a paired device or bridge identity. Keep this check path-bound.
+        const commandPath = String(request.path || "").split("?")[0];
+        const commandIngress = commandPath === "/chat" || commandPath === "/ax/command" || commandPath.startsWith("/ax/command/");
+        if (commandIngress && commandToken && safeEqual(token, commandToken)) {
           return { ok: true, actor: "ax:command", authorization: "ax_command" };
         }
       }
