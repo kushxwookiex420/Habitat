@@ -1,8 +1,7 @@
 // Authorization for chat-originated AX commands.
 //
-// `/chat` is a public conversational surface: anonymous callers may ask for status, but a command
-// objective writes a durable task row. That write must be attributable, so this module decides who
-// is allowed to submit one and fails closed when it cannot prove it.
+// `/chat`, task, orchestration and private content routes require an attributable owner or paired
+// device. Scheduler credentials are separately scoped to content generation and cannot publish.
 //
 // Accepted credentials, strongest first:
 //
@@ -12,6 +11,7 @@
 //   2. The Ax bridge/command bearer token: the same credential the /ax/command routes already use.
 //   3. A paired-device credential: `x-habitat-device-id` plus `x-habitat-device-token`, verified
 //      against the durable paired-device registry (token hashes only, constant-time comparison).
+//   4. A scheduler token, but only when the caller explicitly requests scheduler scope.
 //
 // What is deliberately absent: any anonymous fallback, any IP-based trust, and any "rate limit as
 // authentication". A rate limit is abuse damping; it is not an identity.
