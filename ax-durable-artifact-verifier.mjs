@@ -56,6 +56,7 @@ export function createDurableArtifactVerifier({
   store,
   backend,
   verifierId = DURABLE_VERIFIER_ID,
+  requireDurable = false,
   now = () => new Date().toISOString()
 } = {}) {
   if (!store || typeof store.verify !== "function" || typeof store.manifest !== "function") {
@@ -95,6 +96,14 @@ export function createDurableArtifactVerifier({
       return { ...base, verified: false, state: "rejected", reason: "invalid_task_id", checks: [], persisted: false };
     }
 
+    // A local filesystem store can verify bytes, but it cannot survive instance replacement. When
+    // durability is required, a local-only artifact is refused instead of reported as verified.
+    if (requireDurable && store.durable !== true) {
+      const checks = [check("storage.durable", false, store.backend?.name || "unknown")];
+      const recorded = await record({ taskId, artifactId: "none", state: "rejected", objectiveSha256, checks, reason: "durability_required" });
+      return { ...base, verified: false, state: "rejected", reason: "durability_required", checks, artifactId: "none", persisted: recorded.ok === true };
+    }
+
     let manifestRead;
     try {
       manifestRead = await store.manifest({ taskId });
@@ -123,6 +132,11 @@ export function createDurableArtifactVerifier({
 
     const manifest = manifestRead.manifest;
     const artifactId = String(manifest.sha256 || manifest.artifactId || "none");
+    if (requireDurable && manifest.durable !== true) {
+      const checks = [check("artifact.durable", false, String(manifest.backend || "unknown"))];
+      const recorded = await record({ taskId, artifactId, state: "rejected", objectiveSha256, checks, reason: "artifact_not_durable" });
+      return { ...base, verified: false, state: "rejected", reason: "artifact_not_durable", checks, artifactId, persisted: recorded.ok === true };
+    }
     const pending = await record({
       taskId,
       artifactId,
@@ -152,7 +166,7 @@ export function createDurableArtifactVerifier({
 
     let read;
     try {
-      read = await store.get({ artifactId });
+      read = await store.get({ artifactId, taskId });
     } catch (error) {
       read = { ok: false, code: "unreadable", detail: String(error?.message || error).slice(0, 160) };
     }
@@ -209,6 +223,7 @@ export function createDurableArtifactVerifier({
   return Object.freeze({
     verifierId,
     mode: "durable-artifacts",
+    requireDurable,
     verify,
     status,
     record,
