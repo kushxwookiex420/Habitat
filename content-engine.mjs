@@ -1276,7 +1276,7 @@ export function registerContentEngine(app, deps) {
     const stages = [];
     const call = async (path, body = {}) => {
       const response = await fetch(base + path, {
-        method:"POST", headers:{"content-type":"application/json"}, body:JSON.stringify(body),
+        method:"POST", headers:{"content-type":"application/json","x-habitat-scheduler-token":String(process.env.HABITAT_AUTONOMOUS_SCHEDULER_TOKEN || "").trim()}, body:JSON.stringify(body),
         signal:AbortSignal.timeout(15 * 60 * 1000)
       });
       let payload = {};
