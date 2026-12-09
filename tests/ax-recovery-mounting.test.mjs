@@ -7,6 +7,7 @@ import { CheckpointConflict, createQueryCheckpoints } from "../ax-checkpoint-d1.
 import { createD1CommandTaskRepository } from "../d1-command-task-repository.mjs";
 import { summarizeProviderReadiness } from "../activation-readiness.mjs";
 import { runTick } from "../scripts/nexus-tick.mjs";
+import { enableTestExecutionControls } from "./helpers/enable-test-execution-controls.mjs";
 
 /**
  * The recovery loop as it is actually mounted on the one-shot NEXUS tick, exercised through real
@@ -198,6 +199,7 @@ test("a tick writes a verified checkpoint before completing the task", async () 
     }
   };
 
+  await enableTestExecutionControls({ query: d1.rowQuery });
   const { exitCode, report } = await runTick({ env: { ...CREDS }, fetchImpl: d1.fetchImpl, log: quiet, adapters });
 
   assert.equal(exitCode, 0, JSON.stringify(report));
@@ -241,6 +243,7 @@ test("a tick resumes a verified checkpoint without running the adapter again", a
   let ran = 0;
   const adapters = { "runtime.health": async () => { ran += 1; throw new Error("the adapter must not run twice"); } };
 
+  await enableTestExecutionControls({ query: d1.rowQuery });
   const { exitCode, report } = await runTick({ env: { ...CREDS }, fetchImpl: d1.fetchImpl, log: quiet, adapters });
 
   assert.equal(exitCode, 0, JSON.stringify(report));
@@ -252,6 +255,7 @@ test("a tick resumes a verified checkpoint without running the adapter again", a
   assert.ok(stored.result.evidence.includes("runtime: resumed"));
 
   // Nothing is left to claim, so a second tick is idle and does not re-run the work.
+  await enableTestExecutionControls({ query: d1.rowQuery });
   const second = await runTick({ env: { ...CREDS }, fetchImpl: d1.fetchImpl, log: quiet, adapters });
   assert.equal(second.report.tick.claimed, 0);
   assert.equal(ran, 0);
@@ -266,6 +270,7 @@ test("a tick on an unmigrated database reports checkpoints absent and still exec
   await repository.initialize();
   await repository.create(queuedTask("cmd_ckpt_absent"));
 
+  await enableTestExecutionControls({ query: d1.rowQuery });
   const { exitCode, report } = await runTick({
     env: { ...CREDS }, fetchImpl: d1.fetchImpl, log: quiet,
     adapters: { "runtime.health": async () => ({ ok: true, summary: "runtime healthy", evidence: ["runtime: ok"] }) }
@@ -320,6 +325,7 @@ test("a tick does not complete a task when checkpoint persistence fails", async 
     }
   };
 
+  await enableTestExecutionControls({ query: d1.rowQuery });
   const { report } = await runTick({
     env: { ...CREDS }, fetchImpl: d1.fetchImpl, log: quiet, adapters, checkpoints
   });
