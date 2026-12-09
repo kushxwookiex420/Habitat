@@ -40,7 +40,7 @@ function repository() {
   };
 }
 
-function mount({ controls = undefined, mission = null, objective = null, orchestrator = null } = {}) {
+function mount({ controls = undefined, mission = null, objective = null, orchestrator = null, work = null } = {}) {
   const app = appHarness();
   registerUniversalCommandRoutes(app, {
     env: { HABITAT_AX_BRIDGE_TOKEN: "route-test-token" },
@@ -48,7 +48,8 @@ function mount({ controls = undefined, mission = null, objective = null, orchest
     controls,
     missionProvider: mission ? () => mission : null,
     objectiveProvider: objective ? () => objective : null,
-    orchestratorProvider: orchestrator ? () => orchestrator : null
+    orchestratorProvider: orchestrator ? () => orchestrator : null,
+    workProvider: work ? () => work : null
   });
   return app;
 }
@@ -111,5 +112,31 @@ test("objective dispatch refuses before reservation or orchestrator invocation u
     assert.equal(reads, 0, "objective is not read before the control gate");
     assert.equal(reservations, 0, "budget is not reserved on refusal");
     assert.equal(launches, 0, "orchestrator/provider is never invoked");
+  }
+});
+
+
+test("autonomous objective work-cycle refuses before any work unless controls affirm running", async () => {
+  for (const controls of [
+    undefined,
+    { async snapshot() { throw new Error("D1 unavailable"); } },
+    { async snapshot() { return { ok: false, code: "control_unavailable" }; } },
+    { async snapshot() { return { state: "running" }; } },
+    { async snapshot() { return { ok: true, state: "paused" }; } },
+    { async snapshot() { return { ok: true, state: "stopped" }; } },
+    { async snapshot() { return { ok: true, state: "maintenance" }; } }
+  ]) {
+    let runs = 0;
+    const app = mount({
+      controls,
+      objective: {},
+      work: { async run() { runs += 1; return { ok: true }; } }
+    });
+    const result = await invoke(app, "POST /ax/command/objectives/:id/work", {
+      params: { id: "objective-1" }, body: {}
+    });
+    assert.equal(result.statusCode, 409);
+    assert.equal(result.body.ok, false);
+    assert.equal(runs, 0, "the autonomous work cycle is never invoked on refusal");
   }
 });
