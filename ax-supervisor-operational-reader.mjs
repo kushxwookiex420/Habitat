@@ -393,8 +393,21 @@ export function createOperationalSignalReader({
     }
     const run = runResult.rows[0] || null;
     const policy = policyResult.ok ? policyResult.rows[0] : null;
-    const enabled = policy ? Number(policy.enabled) === 1 : null;
-    const intervalMs = number(policy?.interval_ms, 300_000);
+    const enabledValue = policy ? Number(policy.enabled) : NaN;
+    const intervalValue = policy ? Number(policy.interval_ms) : NaN;
+    const failuresValue = policy ? Number(policy.consecutive_failures) : NaN;
+    const lockOwner = policy?.lock_owner ?? null;
+    const lockExpiresAt = policy?.lock_expires_at ?? null;
+    const lockPairValid = (lockOwner === null && lockExpiresAt === null) ||
+      (typeof lockOwner === "string" && lockOwner.length > 0 && iso(lockExpiresAt) !== null);
+    const policyValid = Boolean(policy) &&
+      (enabledValue === 0 || enabledValue === 1) &&
+      Number.isInteger(intervalValue) && intervalValue >= 60_000 && intervalValue <= 3_600_000 &&
+      Number.isInteger(failuresValue) && failuresValue >= 0 && failuresValue <= 50 &&
+      lockPairValid;
+    const enabled = policyValid ? enabledValue === 1 : null;
+    const intervalMs = policyValid ? intervalValue : null;
+    const consecutiveFailures = policyValid ? failuresValue : null;
     const atMs = Date.parse(observedAt);
     const startedAt = iso(run?.started_at);
     const ageMs = startedAt ? Math.max(0, atMs - Date.parse(startedAt)) : null;
@@ -402,7 +415,8 @@ export function createOperationalSignalReader({
     const fresh = enabled === true && ageMs !== null && ageMs <= intervalMs * 2.5 && run?.outcome === "ok";
     let classification = "unknown";
     let reason = "no_tick_observation";
-    if (!policy) { classification = "unknown"; reason = "scheduler_policy_unavailable"; }
+    if (!policyResult.ok || !policy) { classification = "unknown"; reason = "scheduler_policy_unavailable"; }
+    else if (!policyValid) { classification = "unknown"; reason = "scheduler_policy_invalid"; }
     else if (enabled !== true) { classification = "unknown"; reason = "scheduler_disabled"; }
     else if (!run) { classification = "unknown"; reason = "scheduler_never_ran"; }
     else if (run.outcome === "failed") { classification = "failed"; reason = "last_tick_failed"; }
@@ -418,6 +432,10 @@ export function createOperationalSignalReader({
         ageMs,
         enabled,
         intervalMs,
+        consecutiveFailures,
+        lockOwner,
+        lockExpiresAt,
+        policyValid,
         missedTicks
       }, reason),
       lastRun: run,
@@ -428,7 +446,10 @@ export function createOperationalSignalReader({
         lastRunAt: startedAt,
         missedTicks,
         state: run?.outcome || null,
-        consecutiveFailures: number(policy?.consecutive_failures, 0)
+        consecutiveFailures,
+        policyValid,
+        lockOwner,
+        lockExpiresAt
       }
     };
   }
