@@ -69,11 +69,23 @@ test("the owner bridge token authorizes and is attributed", async () => {
   assert.equal(result.authorization, "ax_bridge");
 });
 
-test("the command token is authenticated but never attributed as the owner", async () => {
-  const result = await authorizer().authorize(req({ authorization: "Bearer " + COMMAND }));
+test("the command token is authenticated only on the command ingress and never attributed as owner", async () => {
+  const result = await authorizer().authorize(req(
+    { authorization: "Bearer " + COMMAND },
+    { method: "POST", path: "/chat" }
+  ));
   assert.equal(result.ok, true);
   assert.equal(result.actor, "ax:command");
   assert.equal(result.authorization, "ax_command");
+
+  for (const path of [undefined, "/tasks", "/worker/claude", "/shopify/products", "/promotion/plan"]) {
+    const denied = await authorizer().authorize(req(
+      { authorization: "Bearer " + COMMAND },
+      { method: path === "/shopify/products" ? "GET" : "POST", ...(path ? { path } : {}) }
+    ));
+    assert.equal(denied.ok, false, "command token must not authorize " + String(path || "an unbound request"));
+    assert.equal(denied.code, "invalid_credential");
+  }
 });
 
 test("a paired-device credential authorizes only when the registry agrees", async () => {
