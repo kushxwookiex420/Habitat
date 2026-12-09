@@ -107,6 +107,16 @@ test("a valid owner signature is accepted and attributed as signed", async () =>
   assert.equal(result.authorization, "owner_signature");
 });
 
+test("the replay cache fails closed at capacity instead of evicting live nonces", async () => {
+  const nonces = new Map(Array.from({ length: 5000 }, (_, index) => ["existing_nonce_" + index, NOW + 300000]));
+  const auth = authorizer({ nonces });
+  const result = await auth.authorize(req(signed({ nonce:"nonce_capacity_test_01" })));
+  assert.equal(result.ok, false);
+  assert.equal(result.code, "nonce_capacity");
+  assert.equal(nonces.has("nonce_capacity_test_01"), false);
+  assert.equal(nonces.has("existing_nonce_0"), true);
+});
+
 test("a replayed nonce is refused even with a valid signature", async () => {
   const auth = authorizer();
   const headers = signed({ nonce: "nonce_replay_test_01" });
