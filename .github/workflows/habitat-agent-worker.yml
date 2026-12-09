@@ -51,14 +51,12 @@ jobs:
           ACCOUNT: ${{ vars.CLOUDFLARE_ACCOUNT_ID }}
         run: |
           set -euo pipefail
-          case "${BASE}" in
-            https://*) ;;
-            *) echo "::error::HABITAT_BASE_URL must be an https staging origin"; exit 1 ;;
-          esac
-          case "${BASE}" in
-            *habitat-1-szzd.onrender.com*|*habitat-1.onrender.com*)
-              echo "::error::the configured base URL is a production host; refusing"; exit 1 ;;
-          esac
+          expected_base="https://habitat-staging-e3ie.onrender.com"
+          base="${BASE%/}"
+          if [ "${base}" != "${expected_base}" ]; then
+            echo "::error::HABITAT_BASE_URL is not the exact staging service; refusing"
+            exit 1
+          fi
           db="$(printf '%s' "${STAGING_DB}" | tr -d '[:space:]')"
           prod="$(printf '%s' "${PROD_DB}" | tr -d '[:space:]')"
           if [ -z "${db}" ] || [ "${db}" = "${prod}" ]; then

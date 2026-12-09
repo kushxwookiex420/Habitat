@@ -123,8 +123,9 @@ execution it already dispatched, and a second process would start duplicate exte
 ### `.github/workflows/habitat-agent-worker.yml`
 
 A schedule (`*/15 * * * *`) plus manual dispatch, pinned to `staging/integration`, with a gate that
-refuses a non-https origin, a production host, a missing staging database id, a staging id equal to
-production, and a missing Cloudflare account. It passes the provider key and the task token as
+requires the exact staging host `https://habitat-staging-e3ie.onrender.com` (so a production or
+arbitrary host is refused), a present staging database id that differs from production, and a
+configured Cloudflare account. It passes the provider key and the task token as
 secrets and redacts token-shaped output.
 
 This file is on the staging branch only. **It has no automatic trigger until the same file exists on
@@ -176,7 +177,7 @@ delivery. This branch proposes the first, and records the second so the owner ca
 - `.github/workflows/habitat-agent-worker.yml` (identical content to this branch)
 
 It reuses the proven pattern of the existing staging rail: a 15-minute cron, an explicit checkout of
-`staging/integration`, a production-host refusal, a distinct staging database check, a separate
+`staging/integration`, an exact staging-host pin, a distinct staging database check, a separate
 concurrency group and a 15-minute timeout. It leaves the existing read-only workflow untouched, so
 turning the agent on cannot change the read-only tick's behavior.
 
