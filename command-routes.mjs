@@ -1,4 +1,5 @@
 import { timingSafeEqual } from "node:crypto";
+import { executionRefusal } from "./ax-execution-controls.mjs";
 import { createD1CommandTaskRepository } from "./d1-command-task-repository.mjs";
 import { createToolRegistry } from "./tool-registry.mjs";
 import { createUniversalCommandEngine } from "./universal-command-engine.mjs";
@@ -579,6 +580,13 @@ export function registerUniversalCommandRoutes(app, {
   route.post("/ax/missions/:missionId/run", requireAx, serviceGuard(async (req, res) => {
     const missions = resolveService(missionProvider);
     if (!missions || typeof missions.run !== "function") return missionUnavailable(res);
+    // Pause and stop must hold at every execution boundary. This route advanced a named mission with
+    // no control-plane check, so a paused or stopped system still executed work through it. A missing
+    // or unreadable control plane is a refusal too.
+    // When a control plane is mounted (every deployment that owns one), only an explicitly readable
+    // `running` state may execute. An embedding without a control plane keeps its previous behaviour.
+    const refusal = controls ? await executionRefusal(controls) : null;
+    if (refusal) return res.status(409).json({ ok: false, code: refusal.code, error: refusal.error });
     const missionId = String(req.params?.missionId || "");
     const existing = await missions.get(missionId);
     if (!existing) return res.status(404).json({ ok: false, code: "mission_not_found" });

@@ -338,6 +338,7 @@ export function createBoundedScheduler({
     if (!facts.policy.enabled) schedulerState = "disabled";
     else if (facts.control.state === "stopped") schedulerState = "stopped";
     else if (facts.control.state === "paused") schedulerState = "paused";
+    else if (facts.control.state !== "running") schedulerState = "control_state_unknown";
     else if (!lastRun) schedulerState = "never_run";
     else if (stale) schedulerState = "stale";
     else if (lastRun.outcome === "failed" || lastRun.outcome === "interrupted") schedulerState = "failed";
@@ -429,8 +430,13 @@ export function createBoundedScheduler({
       return { ok: false, ran: false, code: "scheduler_state_unavailable", trigger };
     }
     if (!facts.ok) return { ok: false, ran: false, code: facts.code, trigger };
-    if (facts.control.state === "stopped") return { ok: false, ran: false, code: "stopped", trigger };
-    if (facts.control.state === "paused") return { ok: false, ran: false, code: "paused", trigger };
+    // Only an explicitly readable `running` control plane may execute. A snapshot with no state, or a
+    // state this build does not know, is a refusal: an unknown control state is not permission.
+    const controlState = facts.control?.state;
+    if (controlState !== "running") {
+      const code = controlState === "paused" || controlState === "stopped" ? controlState : "control_state_unknown";
+      return { ok: false, ran: false, code, trigger, controlState: controlState === undefined ? null : controlState };
+    }
     if (!facts.policy.enabled) return { ok: false, ran: false, code: "disabled", trigger };
 
     // A previous run that overran its own bound means the workload is not bounded in practice; refuse

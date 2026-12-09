@@ -35,9 +35,15 @@ function makeApp() {
   };
 }
 
-async function startServer(provider) {
+async function startServer(provider, controlState = "running") {
   const app = makeApp();
-  registerUniversalCommandRoutes(app, { env: { HABITAT_AX_COMMAND_TOKEN: TOKEN }, missionProvider: () => provider });
+  registerUniversalCommandRoutes(app, {
+    env: { HABITAT_AX_COMMAND_TOKEN: TOKEN },
+    missionProvider: () => provider,
+    // The mission run route refuses to execute unless the durable control plane is readable
+    // and says exactly "running"; these tests are about authorization, so it is running.
+    controls: { snapshot: async () => ({ ok: true, state: controlState, limits: {} }), audit: async () => ({ ok: true }) }
+  });
   const server = http.createServer(async (raw, res) => {
     const url = new URL(raw.url, "http://127.0.0.1");
     let body = "";
@@ -104,7 +110,7 @@ const TASKS = [
   }
 ];
 
-async function setup({ dir = null, ownerVerifier = null } = {}) {
+async function setup({ dir = null, ownerVerifier = null, controlState = "running" } = {}) {
   const base = dir || await workspace();
   const calls = { byTask: {} };
   const secret = "route-approval-secret-" + "r".repeat(20);
@@ -131,7 +137,7 @@ async function setup({ dir = null, ownerVerifier = null } = {}) {
     get: async (id) => { const loaded = await env.missions.get(id); return loaded ? loaded.record : null; },
     events: (id) => env.missions.events(id)
   };
-  const server = await startServer(provider);
+  const server = await startServer(provider, controlState);
   const signStatement = async (missionId, statement) => {
     // The statement comes from the signing view, not from internal knowledge of the record.
     const view = await call(server.base, "GET", "/ax/missions/" + missionId + "/authorizations");
@@ -167,6 +173,21 @@ async function decide(h, missionId, entry, decision = "approve") {
   else body.approvalId = entry.approvalId;
   return call(h.base, "POST", "/ax/missions/" + missionId + "/approve", { body });
 }
+
+test("auth routes: a paused control plane refuses to advance a named mission", async () => {
+  const h = await setup({ controlState: "paused" });
+  try {
+    const created = await call(h.base, "POST", "/ax/missions", { body: {
+      objective: "Deploy release 7.0.0 to production", acceptanceCriteria: CRITERIA, tasks: TASKS, idempotencyKey: "auth-route-paused"
+    } });
+    assert.equal(created.status, 201, JSON.stringify(created.json));
+    const missionId = created.json.mission.missionId;
+    const run = await call(h.base, "POST", "/ax/missions/" + missionId + "/run", { body: {} });
+    assert.equal(run.status, 409, JSON.stringify(run.json));
+    assert.equal(run.json.code, "paused");
+    assert.equal(h.calls.byTask.t1 || 0, 0, "paused work never claimed a task");
+  } finally { await h.close(); }
+});
 
 test("auth routes: the signing view and every operation refuse anonymous access", async () => {
   const h = await setup();

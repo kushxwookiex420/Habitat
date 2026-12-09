@@ -18,6 +18,43 @@ import { RISK_CLASSES, canExecuteWithoutApproval, riskClassForTask, requiresAppr
 
 export const CONTROL_STATES = Object.freeze(["running", "paused", "stopped"]);
 
+/**
+ * The one rule every protected entry path shares: work may start only when the durable control plane is
+ * readable and says exactly `running`. A missing plane, a thrown read, a failed snapshot, a null state
+ * or any state this build does not know is a refusal, never an implied permission. Returns null only
+ * for an explicitly readable `running` snapshot.
+ *
+ * This is exported so a caller cannot re-implement the rule with a slightly wider default. An absent
+ * control plane used to be permission to execute; that is the fail-open this function removes.
+ */
+export async function executionRefusal(controls) {
+  if (!controls || typeof controls.snapshot !== "function") {
+    return { ok: false, code: "control_unavailable", state: null, error: "The execution control plane is missing, so this work refuses to start." };
+  }
+  let snapshot;
+  try {
+    snapshot = await controls.snapshot();
+  } catch {
+    return { ok: false, code: "control_unavailable", state: null, error: "The execution control plane could not be read, so this work refuses to start." };
+  }
+  if (!snapshot || typeof snapshot !== "object" || snapshot.ok === false) {
+    return { ok: false, code: snapshot?.code || "control_unavailable", state: null, error: "The execution control state is unreadable, so this work refuses to start." };
+  }
+  if (snapshot.state === "running") return null;
+  if (snapshot.state === "paused") {
+    return { ok: false, code: "paused", state: "paused", error: "Execution is paused by the owner; this work will not start." };
+  }
+  if (snapshot.state === "stopped") {
+    return { ok: false, code: "stopped", state: "stopped", error: "Execution is stopped by the owner; this work will not start." };
+  }
+  return {
+    ok: false,
+    code: "control_state_unknown",
+    state: snapshot.state === undefined ? null : snapshot.state,
+    error: "The execution control state is unknown, so this work refuses to start."
+  };
+}
+
 export const DEFAULT_LIMITS = Object.freeze({
   maxConcurrentTasks: 1,
   maxTaskDurationMs: 120_000,
