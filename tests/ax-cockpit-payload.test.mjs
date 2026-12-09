@@ -59,6 +59,12 @@ test("the payload copies every section from its owning input", () => {
   assert.equal(payload.controls.schedulerEnabled, false);
 });
 
+test("operational readiness is passed through without re-derivation", () => {
+  const operational = { ok: false, state: "unknown", reason: "control_unavailable", controlState: null, observedAt: null };
+  const payload = buildCockpitPayload({ status: { ok: true, generatedAt: "2026-12-09T00:00:00.000Z", components: {} }, operational });
+  assert.deepEqual(payload.operational, operational);
+});
+
 test("an unreported section stays null instead of becoming healthy", () => {
   const payload = buildCockpitPayload({ status: { ok: true, commit: "abc", components: {} } });
 
