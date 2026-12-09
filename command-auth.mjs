@@ -63,6 +63,7 @@ export function createChatCommandAuthorizer({
 } = {}) {
   const bridgeToken = String(env?.HABITAT_AX_BRIDGE_TOKEN || "").trim();
   const commandToken = String(env?.HABITAT_AX_COMMAND_TOKEN || "").trim();
+  const schedulerToken = String(env?.HABITAT_AUTONOMOUS_SCHEDULER_TOKEN || "").trim();
 
   function prune(at) {
     for (const [key, expiresAt] of nonces) {
@@ -77,7 +78,7 @@ export function createChatCommandAuthorizer({
     }
   }
 
-  function signedOwnerRequest(req, message) {
+  function signedOwnerRequest(req, message, method = "POST", path = "/chat") {
     const timestamp = header(req, "x-habitat-timestamp");
     const nonce = header(req, "x-habitat-nonce");
     const signature = header(req, "x-habitat-signature");
@@ -90,7 +91,7 @@ export function createChatCommandAuthorizer({
     const skew = Math.abs(now() - at);
     if (skew > CLOCK_SKEW_MS) return { ok: false, code: "stale_signature" };
 
-    const canonical = ["POST", "/chat", timestamp, nonce, messageDigest(message)].join("\n");
+    const canonical = [String(method || "POST").toUpperCase(), String(path || "/chat"), timestamp, nonce, messageDigest(message)].join("\n");
     const expected = createHmac("sha256", bridgeToken).update(canonical, "utf8").digest("base64");
     if (!safeEqual(expected, signature)) return { ok: false, code: "bad_signature" };
 
@@ -109,7 +110,7 @@ export function createChatCommandAuthorizer({
       const message = String(request.message || "");
       if (!message) return { ok: false, code: "missing_message" };
 
-      const signed = signedOwnerRequest(request, message);
+      const signed = signedOwnerRequest(request, message, request.method, request.path);
       if (signed) return signed;
 
       const token = bearer(request);
@@ -118,6 +119,11 @@ export function createChatCommandAuthorizer({
             (commandToken && safeEqual(token, commandToken))) {
           return { ok: true, actor: "owner:bridge", authorization: "ax_bridge" };
         }
+      }
+
+      const schedulerCredential = header(request, "x-habitat-scheduler-token");
+      if (request.allowScheduler === true && schedulerToken && schedulerCredential && safeEqual(schedulerCredential, schedulerToken)) {
+        return { ok: true, actor: "scheduler", authorization: "scheduler_token" };
       }
 
       const deviceId = header(request, "x-habitat-device-id");
