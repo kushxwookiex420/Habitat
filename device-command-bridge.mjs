@@ -4,6 +4,7 @@ import { registerHomeBridgeConsole } from "./home-bridge-console.mjs";
 import { registerDeviceHabitat } from "./device-habitat.mjs";
 import { registerUniversalCommandRoutes } from "./command-routes.mjs";
 import { createSupervisorService, signalsFromSystemStatus } from "./ax-supervisor-service.mjs";
+import { createOperationalSignalReader, operationalVerdict } from "./ax-supervisor-operational-reader.mjs";
 import { createQuerySupervisorRepository } from "./ax-supervisor-repository.mjs";
 import { createD1Query, createD1RowQuery, registerNexusRuntime } from "./nexus-runtime.mjs";
 import { createFailureEscalator } from "./ax-failure-escalation.mjs";
@@ -37,7 +38,7 @@ import { createD1AxSecurityEventRepository } from "./ax-security-event-repositor
 import { createSchedulerService } from "./ax-scheduler.mjs";
 import { createD1SchedulerRepository } from "./ax-scheduler-repository.mjs";
 import { createQueryTickRuns } from "./ax-tick-run-repository.mjs";
-import { createExecutionControls } from "./ax-execution-controls.mjs";
+import { createExecutionControls, executionRefusal } from "./ax-execution-controls.mjs";
 import { createQueryControlRepository } from "./ax-control-repository.mjs";
 import { createBoundedScheduler, createQuerySchedulerStore } from "./ax-bounded-scheduler.mjs";
 import { buildCockpitPayload } from "./ax-cockpit.mjs";
@@ -367,6 +368,13 @@ export function registerDeviceCommandBridge(app, {
   // "true" AND the action is allowlisted; otherwise the service records what it would have done.
   let supervisorRef = null;
   let supervisorUnavailable = null;
+  const operationalQuery = query || controlRowQuery;
+  const operationalReader = operationalQuery ? createOperationalSignalReader({ query: operationalQuery }) : null;
+  const collectOperational = async () => {
+    const collection = operationalReader ? await operationalReader.collect() : null;
+    const refusal = await executionRefusal(controls);
+    return operationalVerdict(collection, refusal);
+  };
   function resolveSupervisor() {
     if (supervisorRef) return supervisorRef;
     if (supervisorUnavailable) return null;
@@ -381,6 +389,7 @@ export function registerDeviceCommandBridge(app, {
       .split(",").map(item => item.trim()).filter(Boolean);
     supervisorRef = createSupervisorService({
       repository: createQuerySupervisorRepository({ query: supervisorQuery }),
+      collectOperational,
       collectSignals: async () => {
         const signals = typeof improvementSignals === "function" ? await improvementSignals() : null;
         const status = signals?.systemStatus || null;
@@ -447,6 +456,7 @@ export function registerDeviceCommandBridge(app, {
   /** The composed cockpit payload. Every field is owned by another module; nothing is re-derived. */
   async function cockpitProvider() {
     const snapshot = controls ? await controls.snapshot().catch(() => null) : null;
+    const operational = await collectOperational();
     const presence = nexusRuntime && typeof nexusRuntime.presence === "function"
       ? await nexusRuntime.presence().catch(() => null)
       : null;
@@ -481,6 +491,7 @@ export function registerDeviceCommandBridge(app, {
       autonomy,
       controls: snapshot,
       scheduler: boundedScheduler ? await boundedScheduler.status().catch(() => null) : null,
+      operational,
       queue,
       approvals: pending
         ? {
