@@ -440,7 +440,7 @@ export function createOperationalSignalReader({
       }, reason),
       lastRun: run,
       signals: {
-        enabled: enabled === true,
+        enabled,
         checked: policy !== null,
         fresh,
         lastRunAt: startedAt,
