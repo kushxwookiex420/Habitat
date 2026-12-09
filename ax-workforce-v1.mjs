@@ -534,6 +534,43 @@ export function createWorkforceV1({
   }
 
   /**
+   * Persist an owner attestation nonce in the existing workforce nonce registry. The owner key id is
+   * namespaced as a credential id so worker-request nonces and owner approvals cannot collide. The
+   * database primary key is the replay boundary across restarts and concurrent server instances.
+   */
+  async function consumeOwnerAuthorizationNonce({ keyId, nonce, operation, issuedAt, ttlMs = 300_000 } = {}) {
+    const readiness = await identityStatus();
+    if (!readiness.ok) return { ok: false, code: "workforce_identity_schema_missing", missing: readiness.missing };
+    const ownerKeyId = text(keyId, 120);
+    const ownerNonce = String(nonce || "");
+    const operationName = text(operation, 80);
+    const issuedMs = Date.parse(String(issuedAt || ""));
+    const lifetime = Number(ttlMs);
+    if (!ownerKeyId || !/^[a-f0-9]{16,64}$/i.test(ownerNonce) || !operationName ||
+        !Number.isFinite(issuedMs) || !Number.isFinite(lifetime) || lifetime <= 0) {
+      return { ok: false, code: "owner_attestation_invalid" };
+    }
+    const at = now();
+    const expiresAt = issuedMs + lifetime;
+    if (expiresAt <= at) return { ok: false, code: "owner_attestation_expired" };
+    try {
+      const used = await repository.useWorkerNonce({
+        credentialId: "owner:" + ownerKeyId,
+        nonce: ownerNonce,
+        operation: "owner:" + operationName,
+        at: iso(at),
+        expiresAt: iso(expiresAt)
+      });
+      if (!used?.ok) {
+        return { ok: false, code: used?.code === "worker_request_replayed" ? "owner_attestation_replayed" : "owner_attestation_replay_unavailable" };
+      }
+      return { ok: true, keyId: ownerKeyId, nonce: ownerNonce, operation: operationName };
+    } catch (error) {
+      return { ok: false, code: "owner_attestation_replay_unavailable", error: text(error?.message, 160) };
+    }
+  }
+
+  /**
    * Issue a credential. The secret is returned exactly once; the store keeps the verification key and no API
    * ever reads it back. Registration and credential issuance are separate acts so a worker can be rotated
    * without touching its durable identity.
@@ -1398,6 +1435,7 @@ export function createWorkforceV1({
     revokeWorkerCredentials,
     workerCredentials,
     authenticateWorkerRequest,
+    consumeOwnerAuthorizationNonce,
     identityStatus,
     recordOperation,
     operation,

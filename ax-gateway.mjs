@@ -276,7 +276,7 @@ export function registerAxGateway(app, {
    * Owner attestation for a workforce mutation. The gateway verifies the signature and hands the engine the
    * exact statement it covers, so the engine can refuse a signature that was issued for something else.
    */
-  async function ownerAuthorize(req, { operation, workerId = null, credentialId = null, detail = "" }) {
+  async function ownerAuthorize(req, layer, { operation, workerId = null, credentialId = null, detail = "" }) {
     if (!ownerVerifier) return { ok: false, status: 503, code: "owner_attestation_unavailable" };
     const statement = workforceOwnerStatement({ operation, workerId, credentialId, detail });
     const verified = ownerVerifier.verify(
@@ -292,6 +292,24 @@ export function registerAxGateway(app, {
       req.body?.attestation
     );
     if (!verified.ok) return { ok: false, status: 403, code: verified.code || "owner_attestation_invalid" };
+    if (typeof layer?.consumeOwnerAuthorizationNonce !== "function") {
+      return { ok: false, status: 503, code: "owner_attestation_replay_unavailable" };
+    }
+    const signed = req.body?.attestation;
+    const consumed = await layer.consumeOwnerAuthorizationNonce({
+      keyId: verified.keyId || signed?.keyId || "owner-1",
+      nonce: signed?.nonce,
+      operation,
+      issuedAt: signed?.issuedAt,
+      ttlMs: ownerVerifier.ttlMs
+    });
+    if (!consumed.ok) {
+      return {
+        ok: false,
+        status: consumed.code === "owner_attestation_replayed" || consumed.code === "owner_attestation_expired" ? 403 : 503,
+        code: consumed.code || "owner_attestation_replay_unavailable"
+      };
+    }
     return { ok: true, by: "owner:" + (verified.keyId || "owner-1"), statement, keyId: verified.keyId || null };
   }
 
@@ -732,7 +750,7 @@ export function registerAxGateway(app, {
     const defaultConcurrency = Number(layer.configuration?.().defaultMaxConcurrent || 1);
     const requested = Number(body.maxConcurrent);
     const concurrency = Number.isInteger(requested) && requested > 0 ? requested : defaultConcurrency;
-    const authority = await ownerAuthorize(req, {
+    const authority = await ownerAuthorize(req, layer, {
       operation: "worker.register",
       workerId: String(body.id || ""),
       detail: capabilitiesFingerprint(body.capabilities) + ":" + concurrency
@@ -756,7 +774,7 @@ export function registerAxGateway(app, {
     const layer = leases();
     if (!layer) return fail(res, req, 503, "workforce_leases_not_attached");
     const body = req.body || {};
-    const authority = await ownerAuthorize(req, { operation: "worker.revoke", workerId: req.params.id });
+    const authority = await ownerAuthorize(req, layer, { operation: "worker.revoke", workerId: req.params.id });
     if (!authority.ok) return fail(res, req, authority.status, authority.code);
     const outcome = await layer.deregisterWorker({
       id: req.params.id,
@@ -785,7 +803,7 @@ export function registerAxGateway(app, {
     const layer = leases();
     if (!layer) return fail(res, req, 503, "workforce_leases_not_attached");
     const body = req.body || {};
-    const authority = await ownerAuthorize(req, { operation: "credential.issue", workerId: String(body.workerId || "") });
+    const authority = await ownerAuthorize(req, layer, { operation: "credential.issue", workerId: String(body.workerId || "") });
     if (!authority.ok) return fail(res, req, authority.status, authority.code);
     const issued = await layer.issueCredential({
       workerId: body.workerId,
@@ -806,7 +824,7 @@ export function registerAxGateway(app, {
     const layer = leases();
     if (!layer) return fail(res, req, 503, "workforce_leases_not_attached");
     const body = req.body || {};
-    const authority = await ownerAuthorize(req, {
+    const authority = await ownerAuthorize(req, layer, {
       operation: "credential.rotate",
       workerId: String(body.workerId || ""),
       credentialId: req.params.id
@@ -830,7 +848,7 @@ export function registerAxGateway(app, {
     const layer = leases();
     if (!layer) return fail(res, req, 503, "workforce_leases_not_attached");
     const body = req.body || {};
-    const authority = await ownerAuthorize(req, { operation: "credential.revoke", credentialId: req.params.id });
+    const authority = await ownerAuthorize(req, layer, { operation: "credential.revoke", credentialId: req.params.id });
     if (!authority.ok) return fail(res, req, authority.status, authority.code);
     const revoked = await layer.revokeCredential({ credentialId: req.params.id, reason: body.reason || null, authorization: authority });
     if (!revoked.ok) {
@@ -912,7 +930,7 @@ export function registerAxGateway(app, {
     if (!layer) return fail(res, req, 503, "workforce_leases_not_attached");
     const body = req.body || {};
     const verdict = String(body.verdict || "unknown");
-    const authority = await ownerAuthorize(req, {
+    const authority = await ownerAuthorize(req, layer, {
       operation: "reconcile",
       credentialId: req.params.key,
       detail: verdict

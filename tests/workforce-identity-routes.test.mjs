@@ -343,3 +343,60 @@ test("without migration 0019 the boundary refuses signed worker traffic instead 
   assert.equal(status.json.workforce.identity.ready, false);
   h.close();
 });
+
+
+test("workforce owner attestations are durably single-use across independent runtimes", async () => {
+  NOW = START;
+  const h = await harness();
+  try {
+    const writer = await h.token(["workforce:read", "workforce:admin"]);
+    const workerId = "worker-owner-replay-durable";
+    const capabilities = ["engineering"];
+    const detail = capabilitiesFingerprint(capabilities) + ":2";
+    const statement = workforceOwnerStatement({ operation: "worker.register", workerId, detail });
+    const fields = {
+      operation: "workforce.worker.register",
+      project: "habitat",
+      key: workerId,
+      kind: "workforce",
+      statement,
+      tags: [],
+      confidence: null
+    };
+    const signed = h.owner.sign(fields).attestation;
+    const registered = await api(h, "POST", "/ax/v1/workforce/workers", {
+      bearer: writer,
+      body: { id: workerId, capabilities, maxConcurrent: 2, attestation: signed }
+    });
+    assert.equal(registered.status, 200, JSON.stringify(registered.json));
+
+    const persisted = h.db.prepare(
+      "SELECT credential_id, operation FROM habitat_ax_workforce_auth_nonces WHERE nonce = ?"
+    ).get(signed.nonce);
+    assert.equal(persisted?.credential_id, "owner:" + signed.keyId);
+    assert.equal(persisted?.operation, "owner:worker.register");
+
+    // A fresh process has an empty in-memory replay cache and accepts the cryptographic signature.
+    const restartedOwner = createOwnerAttestation({ secret: OWNER_SECRET, now });
+    const independentlyVerified = restartedOwner.verify(fields, signed);
+    assert.equal(independentlyVerified.ok, true, "the new process can still verify the unexpired signature");
+
+    // Its independent workforce runtime must nevertheless refuse it using the shared durable nonce table.
+    const restartedRepository = createWorkforceV1Repository({
+      query: sqliteQuery(h.db),
+      now: () => new Date(NOW).toISOString()
+    });
+    const restartedEngine = createWorkforceV1({ repository: restartedRepository, now, log: quiet });
+    const replay = await restartedEngine.consumeOwnerAuthorizationNonce({
+      keyId: independentlyVerified.keyId,
+      nonce: signed.nonce,
+      operation: "worker.register",
+      issuedAt: signed.issuedAt,
+      ttlMs: restartedOwner.ttlMs
+    });
+    assert.equal(replay.ok, false);
+    assert.equal(replay.code, "owner_attestation_replayed");
+  } finally {
+    h.close();
+  }
+});
