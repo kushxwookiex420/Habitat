@@ -161,3 +161,37 @@ test("TikTok profile verification fails closed when the basic profile scope is a
   assert.equal(res.body.missingScope, "user.info.basic");
   assert.ok(!JSON.stringify(res.body).includes("private-access-token"));
 });
+
+test("TikTok token exchange uses the same staging callback URL as authorization", async () => {
+  const oldKey = process.env.TIKTOK_CLIENT_KEY;
+  const oldSecret = process.env.TIKTOK_CLIENT_SECRET;
+  const oldExternal = process.env.RENDER_EXTERNAL_URL;
+  process.env.TIKTOK_CLIENT_KEY = "test-client-key";
+  process.env.TIKTOK_CLIENT_SECRET = "test-client-secret";
+  process.env.RENDER_EXTERNAL_URL = "https://habitat-staging-e3ie.onrender.com";
+  const app = fakeApp();
+  const vault = fakeVault();
+  const state = "staging-redirect-state";
+  await vault.set("tiktok_oauth_state:" + state, { state, expiresAt: Date.now() + 60000 });
+  registerTikTokOAuth(app, vault);
+  const originalFetch = globalThis.fetch;
+  let exchangedRedirectUri = null;
+  globalThis.fetch = async (_url, options) => {
+    exchangedRedirectUri = new URLSearchParams(options.body).get("redirect_uri");
+    return { ok:true, status:200, json:async()=>({ access_token:"private-token", scope:"user.info.basic,video.upload,video.publish" }) };
+  };
+  try {
+    const res = fakeResponse();
+    await app.routes.get("/auth/tiktok/callback")({
+      headers:{ cookie:"habitat_tiktok_state=" + state },
+      query:{ code:"valid-code", state }
+    }, res);
+    assert.equal(res.statusCode, 200);
+    assert.equal(exchangedRedirectUri, "https://habitat-staging-e3ie.onrender.com/auth/tiktok/callback");
+  } finally {
+    globalThis.fetch = originalFetch;
+    if (oldKey === undefined) delete process.env.TIKTOK_CLIENT_KEY; else process.env.TIKTOK_CLIENT_KEY = oldKey;
+    if (oldSecret === undefined) delete process.env.TIKTOK_CLIENT_SECRET; else process.env.TIKTOK_CLIENT_SECRET = oldSecret;
+    if (oldExternal === undefined) delete process.env.RENDER_EXTERNAL_URL; else process.env.RENDER_EXTERNAL_URL = oldExternal;
+  }
+});
