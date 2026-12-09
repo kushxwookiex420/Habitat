@@ -126,6 +126,7 @@ test("a consequential adapter is parked for approval and never runs", async () =
   const d1 = sqliteD1();
   await d1.repository.initialize();
   await d1.controls.initialize();
+  await d1.controls.resume({ by: "test-owner" });
   await d1.query(NEXUS_HEARTBEAT_TABLE_SQL);
   await d1.repository.create(queuedTask("cmd_publish", { adapter: "publish.demo" }));
   let calls = 0;
