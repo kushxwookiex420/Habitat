@@ -254,6 +254,13 @@ export function registerTikTokOAuth(app, secretVault = null) {
         token_type: payload.token_type ? String(payload.token_type) : null,
         connected_at: new Date(now).toISOString()
       };
+      // This is a single-owner connection. Once an account identity is established, a public
+      // OAuth initiation must not silently replace it with another creator's account.
+      const existingTokens = await secretVault.get("tiktok_tokens");
+      if (existingTokens?.open_id && existingTokens.open_id !== bundle.open_id &&
+          String(process.env.HABITAT_ALLOW_TIKTOK_ACCOUNT_CHANGE || "").trim().toLowerCase() !== "true") {
+        return res.status(409).type("text/plain").send("A different TikTok account is already connected. The existing connection was preserved; an owner-approved account change is required.");
+      }
       await secretVault.set("tiktok_tokens", bundle);
       process.env.TIKTOK_ACCESS_TOKEN = bundle.access_token;
       if (bundle.refresh_token) process.env.TIKTOK_REFRESH_TOKEN = bundle.refresh_token;
