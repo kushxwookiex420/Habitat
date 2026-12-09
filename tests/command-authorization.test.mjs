@@ -69,10 +69,11 @@ test("the owner bridge token authorizes and is attributed", async () => {
   assert.equal(result.authorization, "ax_bridge");
 });
 
-test("the command token also authorizes owner automation", async () => {
+test("the command token is authenticated but never attributed as the owner", async () => {
   const result = await authorizer().authorize(req({ authorization: "Bearer " + COMMAND }));
   assert.equal(result.ok, true);
-  assert.equal(result.actor, "owner:bridge");
+  assert.equal(result.actor, "ax:command");
+  assert.equal(result.authorization, "ax_command");
 });
 
 test("a paired-device credential authorizes only when the registry agrees", async () => {
