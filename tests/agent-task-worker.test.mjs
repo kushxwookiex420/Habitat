@@ -2,7 +2,6 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { DatabaseSync } from "node:sqlite";
-import { createHash } from "node:crypto";
 import express from "express";
 import { createGatewayRepository } from "../d1-gateway-repository.mjs";
 import { issueClientToken, registerAxGateway } from "../ax-gateway.mjs";
@@ -438,9 +437,8 @@ test("the CLI refuses before claiming when the activation gate or provider is mi
     ...base, HABITAT_PROVIDER_EXECUTION_ENABLED: "true",
     HABITAT_OPENHANDS_BASE_URL: "https://agents.staging.example.test", HABITAT_OPENHANDS_API_KEY: "key"
   });
-  assert.equal(ready.ok, true, JSON.stringify(ready));
-  assert.equal(ready.providerId, "openhands");
-  assert.equal(ready.gateway.list()[0].configured, true);
+  assert.equal(ready.ok, false, JSON.stringify(ready));
+  assert.equal(ready.code, "agent_artifact_verifier_unconfigured");
 });
 
 test("file artifact verification fails closed without durable task/execution provenance", async () => {
