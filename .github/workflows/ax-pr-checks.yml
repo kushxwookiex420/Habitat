@@ -56,6 +56,7 @@ jobs:
           node --check scripts/habitat-worker.mjs
           node --check ax-task-deliveries.mjs
           node --check ax-gateway.mjs
+          node --check scripts/ax-gateway-client.mjs
 
       - name: Run the AX status, authorization and command tests
         run: |
@@ -74,7 +75,7 @@ jobs:
             tests/ax-cockpit-payload.test.mjs
 
       - name: Durable task acknowledgment and worker transport tests
-        run: node --test tests/habitat-worker-transport.test.mjs tests/ax-task-deliveries.test.mjs tests/ax-gateway.test.mjs
+        run: node --test tests/habitat-worker-transport.test.mjs tests/ax-task-deliveries.test.mjs tests/ax-gateway.test.mjs tests/ax-gateway-task-client.test.mjs
 
       # Mission graph, scheduler integration and agent providers. These run the acceptance suites
       # that prove dispatch, cancellation, idempotency, independent verification and scheduler
