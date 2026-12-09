@@ -37,7 +37,9 @@ export async function executionRefusal(controls) {
   } catch {
     return { ok: false, code: "control_unavailable", state: null, error: "The execution control plane could not be read, so this work refuses to start." };
   }
-  if (!snapshot || typeof snapshot !== "object" || snapshot.ok === false) {
+  // A state value alone is not proof that the durable read succeeded. Require the affirmative
+  // success marker as well as an explicitly allowed state; missing/null/false `ok` must refuse.
+  if (!snapshot || typeof snapshot !== "object" || snapshot.ok !== true) {
     return { ok: false, code: snapshot?.code || "control_unavailable", state: null, error: "The execution control state is unreadable, so this work refuses to start." };
   }
   if (snapshot.state === "running") return null;
