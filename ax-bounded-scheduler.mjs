@@ -393,9 +393,13 @@ export function createBoundedScheduler({
     }
     if (problems.length) return { ok: false, code: "invalid_configuration", problems };
 
+    if (policyPatch.enabled === true) {
+      const refusal = await executionRefusal(controls);
+      if (refusal) return { ok: false, code: refusal.code, state: refusal.state, error: refusal.error };
+    }
     if (Object.keys(policyPatch).length) {
-      // Enabling is only meaningful from a running control plane; a stopped system stays stopped
-      // even if the policy row says enabled.
+      // Enabling is only meaningful from an affirmatively running control plane; a stopped or
+      // unreadable system cannot have recurring scheduling activated through configuration.
       await schedulerStore.saveSettings({ ...policyPatch, nowIso: now() });
     }
     if (Object.keys(limitPatch).length) {
