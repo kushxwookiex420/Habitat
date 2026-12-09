@@ -339,7 +339,7 @@ test("initialize creates the additive schema and is safe to repeat", async () =>
   assert.equal((await fresh.initialize()).ok, true);
   const uninitialized = await fresh.gateClaim({ queueSize: 0, runningCount: 0 });
   assert.equal(uninitialized.ok, false);
-  assert.equal(uninitialized.code, "paused", "first durable row is fail-closed");
+  assert.equal(uninitialized.code, "control_uninitialized", "schema initialization does not create permission");
   assert.equal((await fresh.resume({ by: "owner" })).state, "running");
   assert.equal((await fresh.gateClaim({ queueSize: 0, runningCount: 0 })).ok, true);
 });
@@ -351,4 +351,23 @@ test("scheduler configuration rides the same control row", async () => {
   assert.equal(updated.scheduler.enabled, true);
   assert.equal(updated.scheduler.intervalMs, 600000);
   assert.equal((await controls.snapshot()).scheduler.enabled, true);
+});
+
+
+test("all execution gates are read-only and refuse an uninitialized control row", async () => {
+  const base = createMemoryControlRepository();
+  let writes = 0;
+  const repository = {
+    ...base,
+    async saveSingleton(...args) {
+      writes += 1;
+      return base.saveSingleton(...args);
+    }
+  };
+  const controls = createExecutionControls({ repository, now: () => AT });
+  assert.equal((await controls.gateClaim({ queueSize: 0, runningCount: 0 })).code, "control_uninitialized");
+  assert.equal((await controls.gateAdmission({ queueSize: 0 })).code, "control_uninitialized");
+  assert.equal((await controls.gateTask({ task: { id: "cmd_uninitialized", adapter: "runtime.health" } })).code, "control_uninitialized");
+  assert.equal(writes, 0, "authorization checks must not create control state");
+  assert.equal(await base.loadSingleton(), null);
 });
