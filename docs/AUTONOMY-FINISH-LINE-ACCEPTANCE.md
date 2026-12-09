@@ -120,12 +120,20 @@ Exact PR head: `9c9a6471d3bf733742761b8d705fbcca06366fe6`.
 
 Before any production deployment of the new guards, the scheduled production content/product workflows must send the scheduler-scoped credential. The production Render environment has the `HABITAT_AUTONOMOUS_SCHEDULER_TOKEN` key; the staging environment does not. The `HABITAT_CONTENT_API_TOKEN` key is absent from both services. The staging environment also lacks `HABITAT_TOKEN_ENCRYPTION_KEY`, matching the startup log that the TikTok token vault is unavailable; production has that key. Staging D1 binding keys are present and runtime logs report D1 ready, but TikTok OAuth cannot be marked connected until an independent staging encryption key is configured. GitHub secret availability was not verified. No values were read or exposed.
 
+
+### Scheduler notification contract defect
+
+A Render app log recorded `AX_SCHEDULER_NOTIFY_FAILED notifications.notify is not a function` at 2026-12-09 00:53 UTC. Read-only source inspection of the **currently deployed** `c56c8b46` confirms the mismatch: `device-command-bridge.mjs` passes `createNotificationService()` to `createSchedulerService()`, but the durable service exposes `record()`, not `notify()`. The scheduler calls `notifications.notify()` and catches the resulting TypeError. This can lose scheduler owner-attention notifications even though the tick continues.
+
+**PR #251 — draft, unmerged:** adapts the scheduler to accept the durable `record()` interface while retaining compatibility with `notify()` and function adapters. It adds a regression test using the actual notification service and a durable repository test double. Exact head `3e2c0b08099b5e0a2d89bc634a1fcd06d4ecdc0b`; CI was queued at the time of this audit. Until this fix is merged and deployed to staging, scheduler-driven owner alerts are NOT ACCEPTED.
+
 ### Migration and review queue
 
 - **PR #248:** owner-only, manual staging migration workflow for `0032_ax_artifacts`; open and mergeable; required CI checks passed. The workflow has not been dispatched and no D1 migration was applied.
 - **PR #249:** corresponding owner-gated workflow placement on `main`; open draft and mergeable. No workflow dispatch or migration occurred.
 - **PR #247:** this acceptance-document update; open.
 - **PR #250:** API security and Android credential integration; open draft. No merge or deployment occurred.
+- **PR #251:** scheduler notification contract fix; open draft. No merge or deployment occurred.
 
 
 ### Revenue-delivery component
@@ -159,7 +167,7 @@ The PR #248 workflow is manual-dispatch only, owner-only, pinned to `staging/int
 
 ### Updated readiness conclusion
 
-Habitat has a substantial tested control/recovery foundation, but it is **not ready for autonomous live execution**. The current live staging runtime still lacks provider adapters, a usable independent verifier, and durable artifact schema; the workforce has not executed a scheduler step; scheduler durable state still requires reconciliation; and no bounded live mission has passed acceptance. PR #250 adds important security protections but is not merged or deployed, and its Android build remains unverified.
+Habitat has a substantial tested control/recovery foundation, but it is **not ready for autonomous live execution**. The current live staging runtime still lacks provider adapters, a usable independent verifier, and durable artifact schema; the workforce has not executed a scheduler step; scheduler durable state still requires reconciliation; the live scheduler notification adapter is defective until PR #251 is accepted; and no bounded live mission has passed acceptance. PR #250 adds important security protections but is not merged or deployed, and its Android build remains unverified.
 
 Production remains untouched. Its deployed baseline is older than the staging security work and must not be treated as security-equivalent to the current staging branch.
 
