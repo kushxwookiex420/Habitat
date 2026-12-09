@@ -314,6 +314,10 @@ test("the generic completion route refuses a provider task without durable verif
   const claimed = await claimNextTask({ query: stack.query, owner: stack.clientId, now: () => Date.now() });
   assert.equal(claimed.ok, true);
   await startTask({ query: stack.query, taskId: TASK, owner: stack.clientId, now: () => Date.now() });
+  // Leading whitespace must not turn a provider-backed directive into an unguarded generic task.
+  await stack.query("UPDATE habitat_ax_task_deliveries SET directive = ? WHERE delivery_id = ?", [
+    "  /habitat-task agent.run " + JSON.stringify({ prompt: PROMPT, scope: ["research"] }), TASK
+  ]);
   await stack.executionStore.claim({
     executionId: "exec_forged", providerId: "fixture.agent", taskId: TASK,
     idempotencyKey: "delivery:" + TASK, intent: "digest"
