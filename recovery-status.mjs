@@ -228,7 +228,7 @@ function schedulerObservation(input) {
       missedTicks: countOrNull(bounded.missedTicks),
       tickCount: lastRun ? 1 : 0,
       failures: countOrNull(bounded.consecutiveFailures),
-      status: bounded.state,
+      reportedState: SCHEDULER_STATES.has(bounded.state) ? bounded.state : null,
       code: text(lastRun?.code, 60)
     };
   }
@@ -355,6 +355,7 @@ export function buildSchedulerStatus({ env = {}, observed = null, nowMs = Date.n
   let state;
   if (!configured) state = "not_configured";
   else if (!enabled) state = "disabled";
+  else if (source.reportedState === "stopped" || source.reportedState === "paused") state = source.reportedState;
   else if (lastStatus === "failed" || source.reportedState === "failed") state = "failed";
   else if (!everRan) state = "never_run";
   // The freshness gate comes before degraded: a recorded success that is too old is stale even when
