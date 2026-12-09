@@ -283,9 +283,11 @@ export async function claimNextTask({ query, owner, leaseMs = 120000, now = () =
   const updated = await query(
     "UPDATE habitat_ax_task_deliveries SET state = 'acknowledged', lease_owner = ?, lease_expires_at = ?, " +
     "updated_at = ? WHERE delivery_id = (" +
-    "SELECT delivery_id FROM habitat_ax_task_deliveries WHERE state = 'queued' " +
-    "ORDER BY rowid LIMIT 1) AND state = 'queued' RETURNING delivery_id",
-    [String(owner), lease, iso]
+    "SELECT delivery_id FROM habitat_ax_task_deliveries WHERE state = 'queued' OR " +
+    "(state = 'acknowledged' AND (lease_expires_at IS NULL OR lease_expires_at <= ?)) " +
+    "ORDER BY rowid LIMIT 1) AND (state = 'queued' OR " +
+    "(state = 'acknowledged' AND (lease_expires_at IS NULL OR lease_expires_at <= ?))) RETURNING delivery_id",
+    [String(owner), lease, iso, iso, iso]
   );
   if (!Array.isArray(updated) || updated.length !== 1) return { ok: false, code: "no_claimable_task" };
   return { ok: true, taskId: updated[0].delivery_id, state: "acknowledged", leaseExpiresAt: lease };
