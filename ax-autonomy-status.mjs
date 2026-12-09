@@ -366,8 +366,11 @@ export function observationsFromSystemStatus(status = {}, extras = {}) {
       configured: execution.configured === true,
       mounted: execution.configured === true,
       running: execution.started === true && execution.canExecute === true,
-      healthy: execution.canExecute === true && execution.heartbeat?.verified === true ? true : undefined,
-      stale: execution.heartbeat?.verified === true && Number(execution.heartbeat?.lastHeartbeatAgeSeconds) > 180,
+      // Live /system/status exposes heartbeatVerified at the execution level; older
+      // fixtures and callers may still provide the nested heartbeat shape.
+      healthy: execution.canExecute === true && (execution.heartbeatVerified === true || execution.heartbeat?.verified === true) ? true : undefined,
+      stale: (execution.heartbeatVerified === true || execution.heartbeat?.verified === true) &&
+        Number(execution.heartbeat?.lastHeartbeatAgeSeconds) > 180,
       requiresOwner: execution.canExecute !== true,
       reason: execution.reason || null,
       evidence: {
@@ -395,8 +398,12 @@ export function observationsFromSystemStatus(status = {}, extras = {}) {
       configured: missions.configured === true,
       mounted: missions.initialized === true,
       running: missions.running === true,
-      healthy: missions.enabled === true && missions.initialized === true && Number(missions.counts?.byStatus?.failed || 0) === 0 ? true : undefined,
-      failed: Number(missions.counts?.byStatus?.failed || 0) > 0,
+      // Mission counts are historical outcomes, not the health of the runtime process.
+      // A failed old mission must remain visible in counts without making an initialized engine FAILED.
+      healthy: missions.enabled === true && missions.initialized === true &&
+        !["failed", "unavailable"].includes(String(missions.state || "").toLowerCase()) &&
+        !missions.lastError ? true : undefined,
+      failed: ["failed", "unavailable"].includes(String(missions.state || "").toLowerCase()) || Boolean(missions.lastError),
       evidence: {
         enabled: missions.enabled === true,
         initialized: missions.initialized === true,
