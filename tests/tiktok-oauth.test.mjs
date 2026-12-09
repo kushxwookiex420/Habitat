@@ -119,6 +119,7 @@ test("Connect TikTok persists single-use OAuth state in the durable vault", asyn
     assert.equal(url.searchParams.get("client_key"), "test-client-key");
     assert.ok(vault.records.has("tiktok_oauth_state:" + state));
     assert.equal(vault.records.get("tiktok_oauth_state:" + state).state, state);
+    assert.equal(vault.records.get("tiktok_oauth_state:" + state).redirectUri, TIKTOK_REDIRECT_URI);
   } finally {
     if (oldKey === undefined) delete process.env.TIKTOK_CLIENT_KEY; else process.env.TIKTOK_CLIENT_KEY = oldKey;
     if (oldSecret === undefined) delete process.env.TIKTOK_CLIENT_SECRET; else process.env.TIKTOK_CLIENT_SECRET = oldSecret;
