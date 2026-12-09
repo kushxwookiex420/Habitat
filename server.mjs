@@ -429,6 +429,9 @@ protectApiRoutes(app, "/storage/check", privateApi);
 protectApiRoutes(app, "/device/status", privateApi);
 protectApiRoutes(app, "/diagnostics/provider", privateApi);
 protectApiRoutes(app, "/shopify", privateApi);
+// OAuth start/status remain public for the provider app-review workspace. Start routes create
+// one-time state and require provider consent; status payloads are redacted. Profile and catalog
+// data are private and remain behind the owner/paired-device boundary.
 protectApiRoutes(app, "/auth/tiktok/profile", privateApi);
 protectApiRoutes(app, "/product-demo", { ...privateApi, allowScheduler: true });
 protectApiRoutes(app, "/product-image-video", { ...privateApi, allowScheduler: true });
