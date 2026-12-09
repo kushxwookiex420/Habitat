@@ -271,17 +271,39 @@ export function createAxBrowser({
       attestation
     );
     if (!verified.ok) return { ok: false, status: 403, code: verified.code || "owner_attestation_invalid" };
+    // A signature is not a lock. Claim the durable pending row before any external browser action so two
+    // different valid signatures cannot race through the read/check/act sequence.
+    if (typeof repository.claimAction !== "function") {
+      return { ok: false, status: 503, code: "browser_approval_claim_unavailable" };
+    }
+    let claimed;
+    try {
+      claimed = await repository.claimAction(action.id, { claimedAt: now() });
+    } catch {
+      return { ok: false, status: 503, code: "browser_approval_claim_unavailable" };
+    }
+    if (!claimed?.ok) {
+      return { ok: false, status: 409, code: claimed?.code || "browser_approval_not_pending" };
+    }
     const loaded = await loadSession(action.sessionId);
     if (!loaded.ok) {
       await repository.decideAction(action.id, { decision: "failed", decidedAt: now(), error: loaded.code });
       return loaded;
     }
     const result = await adapter.act({ sessionId: action.sessionId, action: { kind: action.kind, selector: action.detail.selector, text: action.detail.text, y: action.detail.y } });
-    await repository.decideAction(action.id, {
-      decision: result?.ok ? "approved" : "failed",
-      decidedAt: now(),
-      error: result?.ok ? null : result?.code || "browser_action_failed"
-    });
+    let finalized;
+    try {
+      finalized = await repository.decideAction(action.id, {
+        decision: result?.ok ? "approved" : "failed",
+        decidedAt: now(),
+        error: result?.ok ? null : result?.code || "browser_action_failed"
+      });
+    } catch {
+      return { ok: false, status: 503, code: "browser_action_outcome_unrecorded", outcome: "uncertain", retryable: false };
+    }
+    if (!finalized?.ok) {
+      return { ok: false, status: 503, code: "browser_action_outcome_unrecorded", outcome: "uncertain", retryable: false };
+    }
     await repository.touchSession(action.sessionId, now());
     if (!result?.ok) return { ok: false, status: 502, code: result?.code || "browser_action_failed" };
     return { ok: true, approvalId: action.id, by, executed: true, observation: redactObservation(result.observation || {}) };

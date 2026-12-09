@@ -18,7 +18,7 @@ const now = () => new Date(NOW).toISOString();
 function queryFrom(db) {
   return async (sql, params = []) => {
     const statement = db.prepare(sql);
-    if (/^\s*select/i.test(sql)) return statement.all(...params);
+    if (/^\s*select/i.test(sql) || /\breturning\b/i.test(sql)) return statement.all(...params);
     return [{ changes: Number(statement.run(...params).changes || 0) }];
   };
 }
@@ -45,7 +45,7 @@ function fakeAdapter() {
 
 const ownerVerifier = {
   verify(statement, attestation) {
-    if (attestation?.token === "owner-signed" && attestation?.statement === statement.statement) return { ok: true, keyId: "owner-1" };
+    if (/^owner-signed(?:-\d+)?$/.test(attestation?.token || "") && attestation?.statement === statement.statement) return { ok: true, keyId: "owner-1" };
     return { ok: false, code: "owner_attestation_invalid" };
   }
 };
@@ -339,4 +339,42 @@ test("browser routes answer 503 when the capability is not attached", async () =
     server.close();
     db.close();
   }
+});
+
+
+test("two different owner approvals cannot execute the same consequential browser action twice", async () => {
+  const { repository } = await browserStorage();
+  const adapter = fakeAdapter();
+  let releaseAction;
+  const actionGate = new Promise(resolve => { releaseAction = resolve; });
+  const originalAct = adapter.act.bind(adapter);
+  adapter.act = async args => {
+    await actionGate;
+    return originalAct(args);
+  };
+  const browser = createAxBrowser({ repository, adapter, enabled: true, now, log: quiet });
+  const { session } = await browser.createSession({ clientId: "gw-race" });
+  await browser.navigate({ sessionId: session.id, url: "https://example.com/" });
+  const parked = await browser.act({ sessionId: session.id, kind: "purchase", selector: "#buy" });
+  assert.equal(parked.parked, true);
+
+  const first = browser.approveAction({
+    approvalId: parked.approvalId,
+    attestation: { token: "owner-signed-1", statement: parked.statement },
+    verifier: ownerVerifier
+  });
+  const second = browser.approveAction({
+    approvalId: parked.approvalId,
+    attestation: { token: "owner-signed-2", statement: parked.statement },
+    verifier: ownerVerifier
+  });
+
+  const secondResult = await second;
+  assert.equal(secondResult.ok, false);
+  assert.equal(secondResult.code, "browser_approval_not_pending");
+  releaseAction();
+  const firstResult = await first;
+  assert.equal(firstResult.ok, true, JSON.stringify(firstResult));
+  assert.equal(adapter.calls.filter(call => call.type === "act").length, 1);
+  assert.equal((await repository.getAction(parked.approvalId)).decision, "approved");
 });
