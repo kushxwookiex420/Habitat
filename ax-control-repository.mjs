@@ -48,6 +48,27 @@ export const CONTROL_SCHEMA = Object.freeze([
 
 const SINGLETON = "global";
 
+/**
+ * Normalize the rows a conditional `UPDATE ... RETURNING` reports.
+ *
+ * The SQLite query adapter answers with row objects, the D1 HTTP adapter flattens `result[].results`
+ * into row objects, and a positional adapter answers with arrays. All three shapes must decide the
+ * same fact — how many rows this exact statement changed — so they are normalized before use.
+ */
+function returnedRows(rows, column) {
+  if (!Array.isArray(rows)) return [];
+  const out = [];
+  for (const row of rows) {
+    if (Array.isArray(row)) {
+      if (row.every(item => item && typeof item === "object" && column in item)) out.push(...row);
+      else if (row.length > 0) out.push({ [column]: row[0] });
+      continue;
+    }
+    if (row && typeof row === "object" && column in row) out.push(row);
+  }
+  return out;
+}
+
 function clone(value) {
   return value === null || value === undefined ? null : JSON.parse(JSON.stringify(value));
 }
@@ -177,36 +198,39 @@ export function createQueryControlRepository({ query } = {}) {
         return rowToRecord(Array.isArray(rows) && rows.length ? rows[0] : null);
       },
       async save(record, { expectVersion = null } = {}) {
-        const params = recordToParams(record);
-        if (expectVersion !== null && expectVersion !== undefined) {
-          // A conditional upsert: the DO UPDATE only fires while the stored version still matches.
-          await query(
-            "UPDATE habitat_ax_execution_control SET state = ?, paused_at = ?, paused_by = ?, pause_reason = ?, " +
-              "stopped_at = ?, stopped_by = ?, stop_reason = ?, limits_json = ?, scheduler_json = ?, " +
-              "version = ?, updated_at = ? WHERE id = ? AND version = ?",
-            [
-              record.state,
-              record.pausedAt ?? null,
-              record.pausedBy ?? null,
-              record.pauseReason ?? null,
-              record.stoppedAt ?? null,
-              record.stoppedBy ?? null,
-              record.stopReason ?? null,
-              JSON.stringify(record.limits || {}),
-              JSON.stringify(record.scheduler || {}),
-              Number(record.version || 0),
-              record.updatedAt,
-              SINGLETON,
-              Number(expectVersion)
-            ]
-          );
-          const check = await query("SELECT version FROM habitat_ax_execution_control WHERE id = ?", [SINGLETON]);
-          const current = Number((check && check[0] && check[0].version) || 0);
-          if (current !== Number(record.version)) return { ok: false, code: "control_conflict", version: current };
-          return { ok: true, version: current };
+        // First write: no version to compare against, so the unconditional upsert owns the row.
+        if (expectVersion === null || expectVersion === undefined) {
+          await query(UPSERT_SQL, recordToParams(record));
+          return { ok: true, version: Number(record.version || 0) };
         }
-        await query(UPSERT_SQL, params);
-        return { ok: true, version: Number(record.version || 0) };
+        // One atomic statement decides write ownership. The RETURNING row is the write receipt:
+        // exactly one row means this statement matched the stored version and committed; zero rows
+        // means another writer already moved it. A later SELECT can observe the winner's version and
+        // would report the loser as successful, so it is never used to infer ownership.
+        const rows = await query(
+          "UPDATE habitat_ax_execution_control SET state = ?, paused_at = ?, paused_by = ?, pause_reason = ?, " +
+            "stopped_at = ?, stopped_by = ?, stop_reason = ?, limits_json = ?, scheduler_json = ?, " +
+            "version = ?, updated_at = ? WHERE id = ? AND version = ? RETURNING version",
+          [
+            record.state,
+            record.pausedAt ?? null,
+            record.pausedBy ?? null,
+            record.pauseReason ?? null,
+            record.stoppedAt ?? null,
+            record.stoppedBy ?? null,
+            record.stopReason ?? null,
+            JSON.stringify(record.limits || {}),
+            JSON.stringify(record.scheduler || {}),
+            Number(record.version || 0),
+            record.updatedAt,
+            SINGLETON,
+            Number(expectVersion)
+          ]
+        );
+        const receipts = returnedRows(rows, "version");
+        if (receipts.length !== 1) return { ok: false, code: "control_conflict", version: null };
+        const version = Number(receipts[0].version);
+        return { ok: true, version: Number.isFinite(version) ? version : Number(record.version || 0) };
       },
       async append(event) {
         const rows = await query(EVENT_INSERT_SQL, [

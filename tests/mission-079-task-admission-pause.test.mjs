@@ -476,25 +476,23 @@ test("I. a ledger settlement failure stays visible and is never read as a clean 
   const { mission, executions } = await assertDeferred(s, missionId, {
     phase: "after_execution_begin", executionCount: 1
   });
-  assert.equal(mission.status, "running", "the mission stays retryable so the next pass can settle the row");
-  assert.notEqual(mission.status, "completed", "an unproved settlement is never green");
+  assert.equal(mission.status, "blocked", "an unresolved settlement blocks the mission, never green");
   assert.ok(mission.tasks[0].executionSettlementPending?.idempotencyKey, "the settlement intent is durable");
   assert.equal(executions[0].state, "inflight", "the ledger keeps the unproved state rather than inventing one");
   assert.equal(s.counters.executed, 0);
 
-  // Recovery is truthful: the lease is no longer live, so the stranded attempt becomes `uncertain` and
-  // the task fails. The external operation is never retried.
+  // Recovery reconciles the exact recorded key first: the admitted-but-not-started attempt settles as
+  // `failed`, the marker clears only after the durable read-back, and only then does a new attempt run.
   assert.equal((await s.realControls.resume({ by: "test-owner" })).ok, true);
   const recovery = await s.env.missions.execute(missionId, { maxTasks: 1 });
   assert.equal(recovery.ok, true, JSON.stringify(recovery).slice(0, 400));
   const stored = await s.env.missions.get(missionId);
   const after = stored.record || stored;
-  assert.equal(after.tasks[0].status, "failed");
-  assert.equal(after.tasks[0].error, "outcome_uncertain");
+  assert.equal(after.tasks[0].status, "completed");
   assert.equal(after.tasks[0].executionSettlementPending ?? null, null, "the settled intent is cleared");
-  const settled = await s.env.query("SELECT state FROM habitat_ax_workforce_executions");
-  assert.equal(settled[0].state, "uncertain");
-  assert.equal(s.counters.executed, 0, "the uncertain attempt is never replayed");
+  const settled = await s.env.query("SELECT state FROM habitat_ax_workforce_executions ORDER BY attempt");
+  assert.deepEqual(settled.map(row => row.state), ["failed", "succeeded"], "the paused attempt is settled, not replayed");
+  assert.equal(s.counters.executed, 1, "only the fresh attempt ran");
   s.env.close();
 });
 

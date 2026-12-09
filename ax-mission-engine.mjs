@@ -858,6 +858,7 @@ export function createMissionEngine({
           idempotencyKey: execution.idempotencyKey || null,
           state: "failed",
           reason: "control_paused_before_executor",
+          phase,
           code: settled.code,
           at: now()
         };
@@ -926,11 +927,117 @@ export function createMissionEngine({
     });
   }
 
+  /**
+   * Mission 079: reconcile a pause settlement that could not be proved.
+   *
+   * A pause before the executor records the exact idempotency key and the intended terminal state on
+   * the task. This pass:
+   *   - finds that exact durable ledger row (never a replacement attempt);
+   *   - never overwrites an already-terminal row;
+   *   - writes the intended state only while the row is still `inflight`;
+   *   - reads the row back and clears the marker only when the durable row proves the settlement;
+   *   - keeps the marker when any read, write or confirmation fails, so the mission stays blocked.
+   *
+   * Returns true when at least one task carried a settlement intent.
+   */
+  async function reconcileExecutionSettlements(mission) {
+    let attempted = false;
+    for (const task of mission.tasks || []) {
+      const pending = task.executionSettlementPending;
+      if (!pending?.idempotencyKey) continue;
+      attempted = true;
+      if (!leases || typeof leases.executionsFor !== "function" || typeof leases.executionComplete !== "function") {
+        pending.code = "execution_ledger_unavailable";
+        pending.at = now();
+        continue;
+      }
+      const intended = ["failed", "uncertain"].includes(pending.state) ? pending.state : "failed";
+      const taskKey = missionTaskKey(mission.id, task.id);
+      let rows = null;
+      try {
+        rows = await leases.executionsFor({ missionId: mission.id, taskId: taskKey, limit: 50 });
+      } catch (error) {
+        pending.code = "execution_ledger_read_failed";
+        pending.at = now();
+        continue;
+      }
+      const row = (rows || []).find(item => item.idempotencyKey === pending.idempotencyKey);
+      if (!row) {
+        pending.code = "execution_settlement_row_missing";
+        pending.at = now();
+        continue;
+      }
+      if (row.state !== "inflight" && row.state !== intended) {
+        // The ledger already reached a different terminal state. Never rewrite it; admission rules
+        // (executionBegin) decide what the task may do next.
+        delete task.executionSettlementPending;
+        task.evidence = [...new Set([...(task.evidence || []), "execution-settlement-observed:" + row.state])].slice(0, 50);
+        continue;
+      }
+      if (row.state === "inflight") {
+        let written = null;
+        try {
+          written = await leases.executionComplete({
+            idempotencyKey: pending.idempotencyKey,
+            state: intended,
+            result: {
+              reason: pending.reason || "control_paused_before_executor",
+              phase: pending.phase || null,
+              reconciled: true
+            }
+          });
+        } catch (error) {
+          written = { ok: false, code: "execution_persist_failed" };
+        }
+        if (written?.ok === false) {
+          pending.code = clean(written.code || "execution_persist_failed", 80);
+          pending.at = now();
+          continue;
+        }
+      }
+      // A write answer alone is not proof. Confirm the durable row before clearing the marker.
+      let confirmed = null;
+      try {
+        confirmed = await leases.executionsFor({ missionId: mission.id, taskId: taskKey, limit: 50 });
+      } catch (error) {
+        pending.code = "execution_settlement_verify_failed";
+        pending.at = now();
+        continue;
+      }
+      const settled = (confirmed || []).find(item => item.idempotencyKey === pending.idempotencyKey);
+      if (!settled || settled.state !== intended) {
+        pending.code = "execution_settlement_not_durable";
+        pending.at = now();
+        continue;
+      }
+      delete task.executionSettlementPending;
+      task.evidence = [...new Set([...(task.evidence || []), "execution-settlement-reconciled:" + intended])].slice(0, 50);
+      await emit(mission.id, "task.execution_settled", {
+        taskId: task.id,
+        idempotencyKey: pending.idempotencyKey,
+        state: intended,
+        phase: pending.phase || null
+      });
+    }
+    return attempted;
+  }
+
   async function runTask(mission, task) {
     // Mission 079: no mutation, assignment, lease, executor or verifier before the control plane says
     // `running`. A refusal returns without writing a task, an event or a lease.
     const refusal = await controlRefusal();
     if (refusal) return { ok: false, refused: true, code: refusal.code, controlState: refusal.state };
+    // Mission 079: an unresolved pause settlement is unreconciled state. No new attempt may start until
+    // the exact recorded ledger key is durably settled. This is a second gate behind execute().
+    if (task.executionSettlementPending?.idempotencyKey) {
+      return {
+        ok: false,
+        blocked: true,
+        code: "execution_settlement_pending",
+        idempotencyKey: task.executionSettlementPending.idempotencyKey,
+        phase: task.executionSettlementPending.phase || null
+      };
+    }
     // Mandatory security gate: the persisted task is re-validated immediately before any executor can run.
     // A refusal is durable evidence and an audit event; nothing below this point executes.
     const gate = executionGate({ mission, task, now: now() });
@@ -1590,7 +1697,9 @@ export function createMissionEngine({
   }
 
   function deriveStatus(mission) {
-    if (mission.tasks.some(task => task.assignmentReleasePending?.assignmentId || task.leaseReleasePending?.leaseId)) return "blocked";
+    if (mission.tasks.some(task => task.assignmentReleasePending?.assignmentId ||
+      task.leaseReleasePending?.leaseId ||
+      task.executionSettlementPending?.idempotencyKey)) return "blocked";
     const blocked = mission.tasks.filter(task => task.status === "blocked");
     if (blocked.length) return "blocked";
     const failed = mission.tasks.filter(task => task.status === "failed");
@@ -1628,6 +1737,27 @@ export function createMissionEngine({
     const afterLoadRefusal = await controlRefusal();
     if (afterLoadRefusal) return refusalResult(afterLoadRefusal, { missionId, runId: contextRunId, processed: 0 });
     const mission = loaded.record;
+    // Mission 079: a pause that could not settle its own admitted attempt leaves a marked intent. It is
+    // reconciled before release repair, admission or any new assignment, and never becomes a second
+    // attempt for the same ledger key.
+    const reconciledSettlements = await reconcileExecutionSettlements(mission);
+    if (reconciledSettlements) {
+      mission.status = deriveStatus(mission);
+      const settlementSaved = await persist(mission);
+      if (!settlementSaved.ok) {
+        return {
+          ok: false,
+          blocked: true,
+          code: "mission_state_persist_failed",
+          persistenceCode: clean(settlementSaved.code || "mission_save_failed", 80),
+          statePersisted: false,
+          missionId: mission.id,
+          runId: contextRunId,
+          status: mission.status,
+          processed: 0
+        };
+      }
+    }
     const retriedReleases = await retryPendingReleases(mission);
     if (retriedReleases) {
       mission.status = deriveStatus(mission);
@@ -1685,9 +1815,11 @@ export function createMissionEngine({
     }
     if (["completed", "rejected"].includes(mission.status)) return { ok: true, skipped: true, mission };
     if (mission.status === "approval_required") return { ok: true, skipped: true, code: "approval_pending", mission };
-    // A release that still cannot be confirmed durably keeps the mission blocked. Do not start a new
-    // task on a capacity ledger that has not been reconciled.
-    if (mission.tasks.some(task => task.assignmentReleasePending?.assignmentId || task.leaseReleasePending?.leaseId)) {
+    // A release or ledger settlement that still cannot be confirmed durably keeps the mission blocked.
+    // Do not start a new task on a capacity or ledger record that has not been reconciled.
+    if (mission.tasks.some(task => task.assignmentReleasePending?.assignmentId ||
+      task.leaseReleasePending?.leaseId ||
+      task.executionSettlementPending?.idempotencyKey)) {
       return {
         ok: true,
         blocked: true,
@@ -1698,7 +1830,8 @@ export function createMissionEngine({
         tasks: mission.tasks.map(task => ({
           id: task.id, status: task.status, error: task.error,
           assignmentReleasePending: task.assignmentReleasePending || null,
-          leaseReleasePending: task.leaseReleasePending || null
+          leaseReleasePending: task.leaseReleasePending || null,
+          executionSettlementPending: task.executionSettlementPending || null
         }))
       };
     }
