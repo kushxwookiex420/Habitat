@@ -76,21 +76,72 @@ Render read-only inspection identified service `habitat-staging-e3ie` (`srv-dc2g
 - Render reported the last live deployment as `c56c8b46fe355176baa4fe250dcf31985c6db61a`, predating Mission 079 and PR #246.
 - Render startup logs from the live `c56c8b46` deployment at 2026-12-09 02:18 UTC show the service listening and the workforce/mission stores initialized. A scheduler tick completed with `claimed: 0`, `completed: 0`, `failed: 0`, and `recovered: 0`.
 - The same startup snapshot reported `providerGateway.readyForDispatch: false`: zero provider adapters, provider execution disabled, verifier mode `refuse_all` / unavailable, and migration `0032_ax_artifacts` tables missing. Mission artifacts therefore fell back to local filesystem storage and were explicitly non-durable.
-- Later read-only requests to `/health` and `/system/status` through the external fetch path returned HTTP 503. Render request logs for HTTP 503 were empty in the queried window, so the 503 source is not established by the available evidence.
+- An earlier external fetch attempt returned HTTP 503 for `/health` and `/system/status`. A subsequent Render log review at 2026-12-09 07:00 UTC showed recurring `GET /health` probes every five seconds and no request-level 503 records since midnight. The external fetch path could not access the endpoints during the later check, so the earlier 503 is **NOT REPRODUCED, not proven resolved**; direct endpoint status remains NOT PROVEN.
 
 **Conclusion:** the new Mission 079 and PR #246 safeguards are merged in GitHub but are NOT live-verified on staging. The last deployed build is older and its own startup evidence proves that no mission was dispatched: provider adapters, durable artifact schema, and verifier readiness are blockers; provider execution is gated off. The later HTTP 503 also needs explanation before acceptance. No deployment, restart, environment change, D1 write, live tick, or schedule activation was performed during this review.
 
-Production remains protected and was not changed.
+Production was not changed; its deployed baseline remains older than the staging security work.
+
+
+## Cross-system acceptance audit — 2026-12-09 07:00 UTC
+
+This section records the latest read-only runtime and security review. It does not authorize a deployment, migration, provider call, or schedule activation.
+
+### Live runtime snapshot
+
+The staging service remains deployed at `c56c8b46fe355176baa4fe250dcf31985c6db61a`; no newer deployment was found. Read-only startup/status logs report:
+
+- **Device command bridge:** ready and durable; per-device tokens enabled; one owner device registered; worker/runtime started. The most recent logged tick claimed 0 tasks.
+- **Workforce:** initialized and verified, but `running: false`; zero steps recorded and no last step timestamp. The log explicitly says no scheduler step has used the workforce.
+- **Missions:** 9 stored missions — 4 completed, 3 failed, 1 approval-required, 1 blocked. Eight approvals/attention items remain. These are stored historical/runtime counts, not evidence of a currently executing mission.
+- **Provider gateway:** `readyForDispatch: false`; execution disabled; zero provider adapters; verifier `refuse_all` / unavailable.
+- **Artifacts:** migration `0032_ax_artifacts` is absent. The four artifact tables are missing, so mission artifacts use a local filesystem fallback and are explicitly non-durable.
+- **Render resource samples:** one instance; CPU samples around 0.8–1.0%; memory samples rose from about 55 MB to 61 MB during the sampled 20-minute interval. These are samples, not peak-capacity proof. HTTP metrics returned no data series.
+
+**Live conclusion:** the service process and device bridge are running, but the workforce is not executing scheduled steps and the provider gateway refuses dispatch. Durable artifacts and independent verification are not ready. No live mission acceptance has been demonstrated.
+
+### API security and phone integration
+
+The audit distinguished deployed production code, deployed staging code, and the current staging branch:
+
+- **Production deployment** remains at `0d5eb6e4ab2eb62ee044f2b7708af8a1c250b788`. Its deployed content engine does not mount the staging `content-auth` guard; production content routes therefore remain unprotected by that guard. Production has not been changed.
+- **Live staging deployment** `c56c8b46` does mount the original `HABITAT_CONTENT_API_TOKEN` guard. The Render staging environment key list does not contain that variable, so guarded `/content/*` requests fail closed with 503 until an accepted credential is configured. No secret values were read.
+- **Current staging branch** has an authorization check for explicit AX chat commands, but ordinary `/chat` remains public. Legacy `/tasks` routes and the product research/render route families lack a shared authorization boundary.
+- The Android `BrainAdapter` was not forwarding the paired-device headers and used a different device identity from `AndroidDeviceBridge`. That meant the phone's stored pairing credential was not consistently used by chat/task/content calls or the foreground heartbeat.
+
+**PR #250 — draft, unmerged:** adds shared owner/paired-device authentication to chat, legacy tasks, orchestration, diagnostics, and product-generation APIs; extends content authorization to paired-device and scheduler-scoped credentials; prevents scheduler/content credentials from approving or publishing; requires explicit confirmation for approval/publish/inbox upload; binds signed owner requests to HTTP method and path; and wires the Android client to its existing paired-device credential and shared device ID.
+
+Exact PR head: `9c9a6471d3bf733742761b8d705fbcca06366fe6`.
+
+**TESTED on that exact head:** 2,530 total Node tests; 2,510 passed, 0 failed, 20 skipped. Application/pipeline checks, migration checks, OpenAPI checks, and AX status/authorization/command checks succeeded. **Android APK compilation is NOT TESTED**; the existing APK workflow is manual-dispatch/push-triggered and was not run for this PR.
+
+Before any production deployment of the new guards, the scheduled production content/product workflows must send the scheduler-scoped credential. The production Render environment has the `HABITAT_AUTONOMOUS_SCHEDULER_TOKEN` key; the staging environment does not. The `HABITAT_CONTENT_API_TOKEN` key is absent from both services. GitHub secret availability was not verified. No values were read or exposed.
+
+### Migration and review queue
+
+- **PR #248:** owner-only, manual staging migration workflow for `0032_ax_artifacts`; open and mergeable; required CI checks passed. The workflow has not been dispatched and no D1 migration was applied.
+- **PR #249:** corresponding owner-gated workflow placement on `main`; open draft and mergeable. No workflow dispatch or migration occurred.
+- **PR #247:** this acceptance-document update; open.
+- **PR #250:** API security and Android credential integration; open draft. No merge or deployment occurred.
+
+### Updated readiness conclusion
+
+Habitat has a substantial tested control/recovery foundation, but it is **not ready for autonomous live execution**. The current live staging runtime still lacks provider adapters, a usable independent verifier, and durable artifact schema; the workforce has not executed a scheduler step; scheduler durable state still requires reconciliation; and no bounded live mission has passed acceptance. PR #250 adds important security protections but is not merged or deployed, and its Android build remains unverified.
+
+Production remains untouched. Its deployed baseline is older than the staging security work and must not be treated as security-equivalent to the current staging branch.
 
 ## Remaining acceptance gates
 
-1. **Staging service health:** explain and resolve the observed 503; verify `/health` and read-only `/system/status` return valid responses.
-2. **Deploy approval:** deploy the reviewed `staging/integration` head to the staging service only, after verifying the exact branch SHA and build checks. Auto-deploy remains off.
-3. **Runtime readiness:** verify the executor gate, provider readiness, control-plane state, D1 schema/bindings, scheduler state, and recovery reader without exposing secret values.
-4. **Live acceptance:** owner-approved, bounded, non-production mission; verify assignment, execution ledger, independent verification, checkpoint, and final durable artifacts.
-5. **Restart acceptance:** owner-approved staging restart during a controlled task, then verify settlement/recovery from durable records.
-6. **Recurring autonomy:** keep disabled until explicit owner limits exist for interval, task/time/token budgets, allowed capabilities, provider policy, notification escalation, and stop conditions.
-7. **Revenue operation:** define a no-spend, approval-gated first offer and validate the full lead-to-delivery evidence chain before any outreach or external publishing.
+1. **Health acceptance:** verify `/health` and read-only `/system/status` through an authoritative path; reconcile the earlier external 503 with current Render evidence.
+2. **Security acceptance:** review PR #250, run the Android APK build, then obtain owner approval before merging or deploying it to staging.
+3. **D1 artifact readiness:** review PR #248; owner approval is required before dispatching the exact staging-only 0032 migration workflow. Verify all four tables and indexes afterward.
+4. **Scheduler reconciliation:** read the durable scheduler row and workflow variables together; prove recurrence is disarmed before any live tick.
+5. **Runtime readiness:** verify provider adapters, verifier readiness, executor gate, control plane, D1 bindings, and recovery reader without exposing secret values.
+6. **Live acceptance:** owner-approved, bounded, non-production mission; verify assignment, execution ledger, independent verification, checkpoint, and final durable artifacts.
+7. **Restart acceptance:** owner-approved staging restart during a controlled task, then verify settlement/recovery from durable records.
+8. **Production preparation:** update production scheduled workflows to send the scheduler-scoped credential before any future production deployment; do not modify production during staging acceptance.
+9. **Recurring autonomy:** keep disabled until explicit owner limits exist for interval, task/time/token budgets, allowed capabilities, provider policy, notification escalation, and stop conditions.
+10. **Revenue operation:** define a no-spend, approval-gated first offer and validate the full lead-to-delivery evidence chain before any outreach or external publishing.
 
 ## Safety invariants
 
