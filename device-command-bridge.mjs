@@ -282,7 +282,7 @@ export function registerDeviceCommandBridge(app, {
   // Durable execution control plane (Missions 052-055). Additive idempotent DDL on the same D1
   // database: the tables are created, not migrated. Without D1 the control plane is absent and every
   // control surface answers 503 rather than pretending to gate execution.
-  const controlRowQuery = hasD1 ? createD1RowQuery({
+  const controlRowQuery = !controlsOverride && hasD1 ? createD1RowQuery({
     accountId: env.CLOUDFLARE_ACCOUNT_ID,
     databaseId: env.HABITAT_D1_DATABASE_ID,
     apiToken: env.HABITAT_D1_API_TOKEN,
