@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { mkdtemp, mkdir, writeFile } from "node:fs/promises";
+import { mkdtemp, mkdir, writeFile, symlink, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { CONTAINED_ARTIFACT_ADAPTER, createContainedArtifactAdapter, objectiveDigest, sha256 } from "../ax-artifact-adapter.mjs";
@@ -72,6 +72,35 @@ test("re-hashes repo.file evidence and rejects a wrong digest", async () => {
   const fail = await verifier.verify({ task: { id: "cmd_r", objective: "read" }, adapterName: "repo.inspect", result: bad });
   assert.equal(fail.verified, false);
   assert.match(fail.reason, /repo\.sha256/);
+});
+
+test("rejects an artifact symlink that resolves outside the configured task directory", async () => {
+  const env = await environment();
+  const { task, result } = await producedTask(env);
+  const artifact = path.join(env.artifactsDir, task.id, "result.txt");
+  const outside = path.join(env.base, "outside.txt");
+  await writeFile(outside, "unrelated host file\n", "utf8");
+  await rm(artifact);
+  await symlink(outside, artifact);
+  const verdict = await createTaskVerifier(env).verify({ task, adapterName: CONTAINED_ARTIFACT_ADAPTER, result });
+  assert.equal(verdict.verified, false);
+  assert.match(verdict.reason, /artifact\.exists/);
+  assert.ok(verdict.checks.some(entry => entry.detail.includes("artifact_symlink_outside_root")));
+});
+
+test("rejects repo evidence path traversal before reading outside the repository", async () => {
+  const env = await environment();
+  const outside = path.join(env.base, "outside.txt");
+  await writeFile(outside, "not repository evidence\n", "utf8");
+  const result = {
+    summary: "read an outside file",
+    evidence: ["repo.file:../outside.txt#bytes=0-24@sha256:" + sha256("not repository evidence\n")]
+  };
+  const verdict = await createTaskVerifier(env).verify({
+    task: { id: "cmd_traversal", objective: "read" }, adapterName: "repo.inspect", result
+  });
+  assert.equal(verdict.verified, false);
+  assert.match(verdict.reason, /repo\.contained/);
 });
 
 test("no evidence is never verified, whatever the summary says", async () => {
