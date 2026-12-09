@@ -107,6 +107,7 @@ test("server mounts authentication before every private route family", () => {
   }
   const contentEngine = readFileSync(new URL("../content-engine.mjs", import.meta.url), "utf8");
   assert.ok(contentEngine.includes("protectContentRoutes(app, { authorize: authorizeRequest })"));
+  assert.ok(contentEngine.includes('"x-habitat-scheduler-token":String(process.env.HABITAT_AUTONOMOUS_SCHEDULER_TOKEN || "").trim()'), "internal autonomous stages must carry the scoped scheduler credential");
   assert.ok(server.includes("authorizeRequest: chatCommandAuthorizer.authorize"));
   assert.ok(server.includes("registerTikTokOAuth(app, secretVault)"));
   assert.ok(server.includes("registerShopifyOAuth(app, secretVault)"));
