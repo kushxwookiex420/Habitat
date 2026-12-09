@@ -26,7 +26,17 @@ on:
         required: true
         type: string
       first_mission:
-        description: "Optional. Type submit-first to queue ONE bounded read-only mission before the tick; leave empty to do nothing extra"
+        description: "Optional. Type submit-first to queue ONE bounded read-only mission before the tick; type submit-recovery for ONE two-task mission that a single tick cannot finish; leave empty to do nothing extra"
+        required: false
+        default: ""
+        type: string
+      mission_id:
+        description: "Optional. Read this existing mission after the tick and fail unless it is independently verified. Use it to resume a mission a previous dispatch left incomplete."
+        required: false
+        default: ""
+        type: string
+      idempotency_key:
+        description: "Optional. Fixed mission idempotency key. Dispatch twice with the same value to prove the API replays instead of creating a second mission."
         required: false
         default: ""
         type: string
@@ -72,7 +82,10 @@ jobs:
             submit-first)
               [ "${mode}" = "tick" ] || { echo "::error::first_mission=submit-first requires confirm=tick"; exit 1 ;}
               echo "optional step: submit one bounded read-only mission" ;;
-            *) echo "::error::first_mission must be empty or 'submit-first'; nothing was sent"; exit 1 ;;
+            submit-recovery)
+              [ "${mode}" = "tick" ] || { echo "::error::first_mission=submit-recovery requires confirm=tick"; exit 1 ;}
+              echo "optional step: submit one bounded two-task read-only recovery mission" ;;
+            *) echo "::error::first_mission must be empty, 'submit-first' or 'submit-recovery'; nothing was sent"; exit 1 ;;
           esac
           base="${HABITAT_BASE_URL%/}"
           case "${base}" in
@@ -195,16 +208,16 @@ jobs:
           fi
 
       - name: Submit one bounded read-only mission (optional)
-        if: inputs.first_mission == 'submit-first'
+        if: inputs.first_mission == 'submit-first' || inputs.first_mission == 'submit-recovery'
         id: submit_mission
         env:
           HABITAT_AX_COMMAND_TOKEN: ${{ secrets.HABITAT_AX_COMMAND_TOKEN }}
           HABITAT_EXPECTED_STAGING_COMMIT: ${{ vars.HABITAT_EXPECTED_STAGING_COMMIT }}
-          HABITAT_MISSION_IDEMPOTENCY_KEY: staging-first-mission-066-${{ github.run_id }}
+          HABITAT_MISSION_IDEMPOTENCY_KEY: ${{ inputs.idempotency_key != '' && inputs.idempotency_key || format('staging-first-mission-067-{0}', github.run_id) }}
           STAGING_BASE_URL: https://habitat-staging-e3ie.onrender.com
         run: |
           set -euo pipefail
-          node scripts/staging-first-mission.mjs --submit --out .scratch/mission-056/first-mission.json
+          node scripts/staging-first-mission.mjs --submit ${{ inputs.first_mission == 'submit-recovery' && '--recovery' || '' }} --out .scratch/mission-056/first-mission.json
           mission_id="$(jq -r '.missionId // empty' .scratch/mission-056/first-mission.json)"
           if [ -z "${mission_id}" ]; then
             echo "::error::the submission returned no mission id"
@@ -291,10 +304,42 @@ jobs:
           set -euo pipefail
           node scripts/staging-first-mission.mjs --poll --mission "${{ steps.submit_mission.outputs.mission_id }}" --timeout 180000
 
+      # A checkpoint, not a verdict: record the durable state exactly as one read returns it. A mission that
+      # a single bounded tick cannot finish stays visibly incomplete here.
+      - name: Record the recovery checkpoint (one read, no follow)
+        if: inputs.first_mission == 'submit-recovery'
+        env:
+          HABITAT_AX_COMMAND_TOKEN: ${{ secrets.HABITAT_AX_COMMAND_TOKEN }}
+          HABITAT_EXPECTED_STAGING_COMMIT: ${{ vars.HABITAT_EXPECTED_STAGING_COMMIT }}
+          STAGING_BASE_URL: https://habitat-staging-e3ie.onrender.com
+        run: |
+          set -euo pipefail
+          node scripts/staging-first-mission.mjs --snapshot --mission "${{ steps.submit_mission.outputs.mission_id }}" --out .scratch/mission-067/checkpoint.json
+          {
+            echo "## Recovery checkpoint"
+            echo ""
+            jq -r '.outcome.tasks[] | "task \(.id) status=\(.status) agent=\(.agentId) assignment=\(.assignmentId) evidence=\(.evidenceCount)"' .scratch/mission-067/checkpoint.json
+            echo ""
+            echo "mission status: $(jq -r '.mission.status' .scratch/mission-067/checkpoint.json)"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Resume a named mission after the tick and prove independent verification
+        if: inputs.mission_id != ''
+        env:
+          HABITAT_AX_COMMAND_TOKEN: ${{ secrets.HABITAT_AX_COMMAND_TOKEN }}
+          HABITAT_EXPECTED_STAGING_COMMIT: ${{ vars.HABITAT_EXPECTED_STAGING_COMMIT }}
+          STAGING_BASE_URL: https://habitat-staging-e3ie.onrender.com
+        run: |
+          set -euo pipefail
+          node scripts/staging-first-mission.mjs --poll --mission "${{ inputs.mission_id }}" --timeout 180000 --out .scratch/mission-067/resumed.json
+
       - name: Upload the mission evidence
-        if: always() && inputs.first_mission == 'submit-first'
+        if: always() && (inputs.first_mission == 'submit-first' || inputs.first_mission == 'submit-recovery' || inputs.mission_id != '')
         uses: actions/upload-artifact@v4
         with:
           name: first-staging-mission
-          path: .scratch/mission-056/first-mission.json
+          path: |
+            .scratch/mission-056/first-mission.json
+            .scratch/mission-067/checkpoint.json
+            .scratch/mission-067/resumed.json
           if-no-files-found: warn
