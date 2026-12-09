@@ -74,9 +74,11 @@ Render read-only inspection identified service `habitat-staging-e3ie` (`srv-dc2g
 - Auto-deploy: off.
 - Plan: free, Oregon.
 - Render reported the last live deployment as `c56c8b46fe355176baa4fe250dcf31985c6db61a`, predating Mission 079 and PR #246.
-- Read-only requests to `/health` and `/system/status` returned HTTP 503 during this review; no application logs were returned in the queried window.
+- Render startup logs from the live `c56c8b46` deployment at 2026-12-09 02:18 UTC show the service listening and the workforce/mission stores initialized. A scheduler tick completed with `claimed: 0`, `completed: 0`, `failed: 0`, and `recovered: 0`.
+- The same startup snapshot reported `providerGateway.readyForDispatch: false`: zero provider adapters, provider execution disabled, verifier mode `refuse_all` / unavailable, and migration `0032_ax_artifacts` tables missing. Mission artifacts therefore fell back to local filesystem storage and were explicitly non-durable.
+- Later read-only requests to `/health` and `/system/status` through the external fetch path returned HTTP 503. Render request logs for HTTP 503 were empty in the queried window, so the 503 source is not established by the available evidence.
 
-**Conclusion:** the new Mission 079 and PR #246 safeguards are merged in GitHub but are NOT live-verified on staging. The observed 503 also means staging health must be restored/understood before acceptance. No deployment, restart, environment change, D1 write, live tick, or schedule activation was performed during this review.
+**Conclusion:** the new Mission 079 and PR #246 safeguards are merged in GitHub but are NOT live-verified on staging. The last deployed build is older and its own startup evidence proves that no mission was dispatched: provider adapters, durable artifact schema, and verifier readiness are blockers; provider execution is gated off. The later HTTP 503 also needs explanation before acceptance. No deployment, restart, environment change, D1 write, live tick, or schedule activation was performed during this review.
 
 Production remains protected and was not changed.
 
