@@ -73,7 +73,8 @@ function gatewayFor(provider, options = {}) {
         durable: true,
         verifierId: "verifier:independent",
         reason: verifier.mode ? "artifact matches" : "artifact does not match",
-        taskId: task?.id
+        taskId: task?.id,
+        executionId
       };
     }
   };
