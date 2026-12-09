@@ -182,7 +182,9 @@ export function buildRecoveryStatus(input = null, { nowMs = Date.now() } = {}) {
 const TRUE_VALUES = new Set(["1", "true", "yes", "on"]);
 
 function flagEnabled(value) {
-  return TRUE_VALUES.has(String(value ?? "").trim().toLowerCase());
+  // Match activation-readiness.mjs: only a normalized literal "true" enables the executor.
+  // Values such as 1/yes/on are set-but-not-true and must never make the cockpit overstate readiness.
+  return String(value ?? "").trim().toLowerCase() === "true";
 }
 
 // The scheduler's own contract owns the interval and the freshness multiplier; these defaults mirror

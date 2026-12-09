@@ -180,6 +180,17 @@ test("scheduler is reported separately from the executor gate", () => {
   assert.equal(absent.missedTicks, null);
 });
 
+test("executor status uses the same exact-true rule as activation readiness", () => {
+  for (const value of ["1", "yes", "on", "TRUE", " true "]) {
+    const status = buildSchedulerStatus({ env: { NEXUS_RUNTIME_ENABLED: value } });
+    assert.equal(status.executorEnabled, value.trim().toLowerCase() === "true", JSON.stringify(value));
+  }
+  for (const value of ["false", "0", "no", "off", "enabled", ""]) {
+    const status = buildSchedulerStatus({ env: { NEXUS_RUNTIME_ENABLED: value } });
+    assert.equal(status.executorEnabled, false, JSON.stringify(value));
+  }
+});
+
 test("system status carries both components and defaults them truthfully", () => {
   const status = buildSystemStatus({ env: {}, now: NOW });
   assert.equal(status.components.recovery.state, "not_mounted");
