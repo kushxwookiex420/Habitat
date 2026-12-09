@@ -209,3 +209,31 @@ PR #252 is draft, unmerged, and not live-tested. Its exact-head workflow results
 **Additional PR #252 review update — 2026-12-09 07:36 UTC:** the follow-up now also distinguishes the lower-privilege `HABITAT_AX_COMMAND_TOKEN` from the owner bridge credential. The command token is attributed as `ax_command`, not `owner:bridge`, and content approval/publish/inbox controls reject that identity. Regression tests were added for this privilege boundary. Exact PR #252 head: `a739e828d31926e6a2be59965cc5204e909f5070`. Exact-head CI has not yet reported results.
 
 **AUTH-001 remains incomplete.** PR #252 does not close: command-token versus owner privilege separation; owner-only authorization for legacy mission approve/revoke; bounded model/provider budgets and concurrency; or the full route-by-route P0/P1 audit matrix. No merge, deployment, D1 operation, environment change, provider call, phone action, publish, recurring schedule activation, or spend was performed.
+
+
+## Integration update — 2026-12-09 08:35 UTC
+
+The staging branch advanced after this audit. The following changes were merged into `staging/integration` (GitHub only; no Render deploy, D1 migration, provider dispatch, or recurring schedule activation):
+
+| PR | Merge commit | Scope |
+|---|---|---|
+| #255 | `fd668ceb314fcb603531b50b2c389d51a479b0eb` | Owner-attestation replay cache refuses overflow rather than evicting an unexpired nonce. |
+| #256 | `e30e77caeb6155035e0eff0e4edea21de6f91803` | AUTH-001 route authentication consolidation and paired-device credential forwarding. |
+| #257 | `1bd9c19c15a4eec2bc8897ce8850912d9432ed6d` | Durable workforce owner-approval nonce replay protection. |
+| #258 | `1fae914213d697b7717ee42c08b868eeccf2f5c0` | Atomic browser approval claim before consequential action execution. |
+| #251 | `001a3a55dcc454142a4ddb3d0728ab6c10f64564` | Scheduler owner alerts now adapt to the durable notification `record()` contract and failed notification writes degrade the tick. |
+
+**Integrated test evidence:** Habitat Build Test succeeded on the #258 merge candidate `1fae914213d697b7717ee42c08b868eeccf2f5c0`: 2,558 tests, 2,538 passed, 0 failed, 20 skipped. It also succeeded on the subsequent #251 staging merge candidate `001a3a55dcc454142a4ddb3d0728ab6c10f64564`: 2,560 tests, 2,540 passed, 0 failed, 20 skipped. These are repository CI results, not live deployment acceptance.
+
+**Current staging head:** `001a3a55dcc454142a4ddb3d0728ab6c10f64564`.
+
+**Deployment remains unchanged:** Render staging service `habitat-staging-e3ie` still has auto-deploy disabled and its last live deployment remains `c56c8b46fe355176baa4fe250dcf31985c6db61a`. The new security and scheduler changes are therefore merged and tested in GitHub but are not yet live.
+
+**Remaining blockers before a bounded live autonomy run:**
+1. Migration 0032 is still unapplied; the durable artifact tables are absent. PR #248 adds an owner-only, manual staging migration workflow but has not been merged or dispatched. PR #249 places the workflow on `main` so GitHub can dispatch it; that is a separate non-staging merge and is not authorized by staging-only approval.
+2. The live provider runtime still receives no provider adapters from `server.mjs`; `readyForDispatch` remains false. Provider execution must remain off until a specific adapter and zero-spend or separately approved budget policy are verified.
+3. The durable artifact verifier cannot initialize until migration 0032 is applied and its schema is read back successfully.
+4. The earlier external HTTP 503 remains unresolved; health and read-only status must be checked again after an approved staging deployment.
+5. Recurring scheduling remains disabled. A one-shot, bounded, owner-approved staging mission and restart/recovery acceptance are still required before recurrence can be considered.
+
+No production change, Render deployment/restart, D1 write/migration, environment/secret change, provider request, phone action, outreach, external publishing, spend, or recurring schedule activation was performed during this integration update.
