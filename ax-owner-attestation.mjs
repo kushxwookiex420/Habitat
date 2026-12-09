@@ -15,6 +15,7 @@ import { createHmac, randomBytes, timingSafeEqual } from "node:crypto";
 
 export const OWNER_ATTESTATION_VERSION = 1;
 export const OWNER_ATTESTATION_KEY_ENV = "HABITAT_OWNER_ATTESTATION_KEY";
+export const OWNER_ATTESTATION_REPLAY_CAPACITY = 5000;
 
 function canonical(value) {
   if (Array.isArray(value)) return "[" + value.map(canonical).join(",") + "]";
@@ -79,15 +80,17 @@ export function createOwnerAttestation({
   const signingKeyId = active?.keyId || keyId;
   const key = active?.secret || "";
   // Single-use nonces, bounded and pruned. In-process only: multi-instance replay protection needs a
-  // shared store, which the gateway supplies separately.
+  // shared store, which the gateway supplies separately. Never evict an unexpired nonce: at capacity,
+  // refusing new attestations is safer than making an accepted signature replayable.
   const seen = new Map();
   const replayStore = replay || {
     seen(id) { return seen.get(id) || 0; },
     remember(id, expiresAt) {
       const at = now();
       for (const [candidate, expiry] of seen) if (expiry <= at) seen.delete(candidate);
-      while (seen.size >= 5000) seen.delete(seen.keys().next().value);
+      if (seen.size >= OWNER_ATTESTATION_REPLAY_CAPACITY) return false;
       seen.set(id, expiresAt);
+      return true;
     }
   };
 
@@ -123,7 +126,9 @@ export function createOwnerAttestation({
     // Execution re-checks a stored signature without spending its nonce; only the decision consumes it.
     if (consumeReplay) {
       if (replayStore.seen(replayId) > now()) return { ok: false, code: "owner_attestation_replayed" };
-      replayStore.remember(replayId, issuedMs + ttl);
+      if (replayStore.remember(replayId, issuedMs + ttl) === false) {
+        return { ok: false, code: "owner_attestation_replay_capacity_exceeded" };
+      }
     }
     return { ok: true, keyId: entry.keyId, issuedAt: attestation.issuedAt, ...(trace ? { replayId } : {}) };
   }
