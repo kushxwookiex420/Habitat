@@ -235,6 +235,7 @@ test("concurrency and duration limits are enforced at the execution boundary", a
   // A hung adapter is bounded by the durable limit, not only by worker configuration.
   const d1b = makeD1();
   await d1b.init();
+  await d1b.controls.resume({ by: "test-owner" });
   // 120ms is below the durable bound's 1s minimum and is refused; 1s is the smallest enforceable
   // attempt ceiling, and it must win over a much larger worker-configured timeout.
   const tooSmall = await d1b.controls.setLimits({ maxTaskDurationMs: 120 });
