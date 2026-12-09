@@ -195,3 +195,39 @@ test("TikTok token exchange uses the same staging callback URL as authorization"
     if (oldExternal === undefined) delete process.env.RENDER_EXTERNAL_URL; else process.env.RENDER_EXTERNAL_URL = oldExternal;
   }
 });
+
+test("a public OAuth callback cannot replace an already-bound TikTok creator account", async () => {
+  const oldKey = process.env.TIKTOK_CLIENT_KEY;
+  const oldSecret = process.env.TIKTOK_CLIENT_SECRET;
+  const oldSwitch = process.env.HABITAT_ALLOW_TIKTOK_ACCOUNT_CHANGE;
+  process.env.TIKTOK_CLIENT_KEY = "test-client-key";
+  process.env.TIKTOK_CLIENT_SECRET = "test-client-secret";
+  delete process.env.HABITAT_ALLOW_TIKTOK_ACCOUNT_CHANGE;
+  const app = fakeApp();
+  const vault = fakeVault();
+  const state = "bound-account-state";
+  await vault.set("tiktok_tokens", { access_token:"existing-token", open_id:"owner-open-id", scope:"user.info.basic" });
+  await vault.set("tiktok_oauth_state:" + state, { state, expiresAt:Date.now()+60000 });
+  registerTikTokOAuth(app, vault);
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = async () => ({
+    ok:true, status:200,
+    json:async()=>({ access_token:"new-token", open_id:"different-open-id", scope:"user.info.basic" })
+  });
+  try {
+    const res = fakeResponse();
+    await app.routes.get("/auth/tiktok/callback")({
+      headers:{ cookie:"habitat_tiktok_state=" + state },
+      query:{ code:"valid-code", state }
+    }, res);
+    assert.equal(res.statusCode, 409);
+    const preserved = await vault.get("tiktok_tokens");
+    assert.equal(preserved.access_token, "existing-token");
+    assert.equal(preserved.open_id, "owner-open-id");
+  } finally {
+    globalThis.fetch = originalFetch;
+    if (oldKey === undefined) delete process.env.TIKTOK_CLIENT_KEY; else process.env.TIKTOK_CLIENT_KEY = oldKey;
+    if (oldSecret === undefined) delete process.env.TIKTOK_CLIENT_SECRET; else process.env.TIKTOK_CLIENT_SECRET = oldSecret;
+    if (oldSwitch === undefined) delete process.env.HABITAT_ALLOW_TIKTOK_ACCOUNT_CHANGE; else process.env.HABITAT_ALLOW_TIKTOK_ACCOUNT_CHANGE = oldSwitch;
+  }
+});
