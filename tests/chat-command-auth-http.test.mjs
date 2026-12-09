@@ -6,12 +6,12 @@ import { dirname, join } from "node:path";
 
 /**
  * Route-level proof that the gate is wired, not merely available:
- *   - an anonymous `ax:` command is refused with 401 and queues nothing;
- *   - status remains public and deterministic;
- *   - a request carrying the owner credential gets past authorization.
+ *   - anonymous chat and task API requests are refused with 401;
+ *   - owner-authenticated status and command requests get past the private API boundary;
+ *   - no request queues work without a valid owner/device credential.
  *
- * No D1 credentials are supplied, so the authorized request is expected to fail closed at storage
- * (503) rather than queue. That distinction is the assertion: authorization passed, storage did not.
+ * No D1 credentials are supplied, so the authorized command is expected to fail closed at storage
+ * (503) rather than queue. That distinction proves authorization passed but durable admission did not.
  */
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), "..");
@@ -34,7 +34,7 @@ async function waitForServer(url, timeoutMs = 45_000) {
   throw new Error("server did not become ready: " + String(lastError?.message || lastError));
 }
 
-test("chat command submission is gated by authorization, status is not", async (t) => {
+test("chat and legacy task APIs require owner or paired-device authorization", async (t) => {
   const child = spawn(process.execPath, ["server.mjs"], {
     cwd: ROOT,
     env: {
@@ -59,13 +59,25 @@ test("chat command submission is gated by authorization, status is not", async (
   });
   assert.equal(anonymous.status, 401);
   const anonymousBody = await anonymous.json();
-  assert.equal(anonymousBody.commandRouter, "unauthorized");
-  assert.match(anonymousBody.response, /AUTHORIZATION REQUIRED/);
-  assert.equal(anonymousBody.taskId, undefined);
+  assert.equal(anonymousBody.ok, false);
+  assert.equal(anonymousBody.code, "missing_credential");
+
+  const anonymousStatus = await fetch(BASE + "/chat", {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ message: "ask ax system status" })
+  });
+  assert.equal(anonymousStatus.status, 401, "ordinary chat must not expose an unauthenticated model endpoint");
+
+  const anonymousTasks = await fetch(BASE + "/tasks");
+  assert.equal(anonymousTasks.status, 401, "legacy task listing must require authentication");
 
   const status = await fetch(BASE + "/chat", {
     method: "POST",
-    headers: { "content-type": "application/json" },
+    headers: {
+      "content-type": "application/json",
+      authorization: "Bearer " + BRIDGE
+    },
     body: JSON.stringify({ message: "ask ax system status" })
   });
   assert.equal(status.status, 200);
