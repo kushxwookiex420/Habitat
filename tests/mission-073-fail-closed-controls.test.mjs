@@ -79,6 +79,14 @@ test("executionRefusal refuses a control plane that throws or fails", async () =
   assert.equal(thrown.code, "control_unavailable");
   const failed = await executionRefusal({ async snapshot() { return { ok: false, code: "control_unavailable" }; } });
   assert.equal(failed.code, "control_unavailable");
+  for (const malformed of [
+    { state: "running" },
+    { ok: null, state: "running" },
+    { ok: false, state: "running" }
+  ]) {
+    const refusal = await executionRefusal({ async snapshot() { return malformed; } });
+    assert.equal(refusal?.code, "control_unavailable", JSON.stringify(malformed));
+  }
   const silent = await executionRefusal({ async snapshot() { return { ok: true }; } });
   assert.equal(silent.code, "control_state_unknown", "an ok snapshot with no state is not permission");
   const nulled = await executionRefusal({ async snapshot() { return { ok: true, state: null }; } });
