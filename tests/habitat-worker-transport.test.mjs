@@ -1,0 +1,105 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import { runRemoteWorker, parseWorkerDirective } from "../scripts/habitat-worker.mjs";
+
+const BASE = "https://staging.example.test";
+const TOKEN = "axg_worker_" + "x".repeat(32);
+const REPO = "kushxwookiex420/Habitat";
+const SHA = "a".repeat(40);
+
+function response(status, body) {
+  return {
+    ok: status >= 200 && status < 300,
+    status,
+    async json() { return body; }
+  };
+}
+
+function harness({ directive = "ci.status " + SHA, runs = [{ name: "Build", head_sha: SHA, status: "completed", conclusion: "success" }], claimStatus = 200 } = {}) {
+  const calls = [];
+  let state = "running";
+  const fetchImpl = async (url, init = {}) => {
+    calls.push({ url, init, body: init.body ? JSON.parse(init.body) : null });
+    const parsed = new URL(url);
+    if (parsed.origin === BASE) {
+      if (parsed.pathname.endsWith("/tasks/claim-next")) {
+        return claimStatus === 200 ? response(200, { ok: true, taskId: "task-1", state: "running" }) : response(claimStatus, { error: "no_claimable_task" });
+      }
+      if (parsed.pathname === "/ax/v1/tasks/task-1" && init.method === "GET") {
+        return response(200, { ok: true, task: { delivery_id: "task-1", directive, state } });
+      }
+      if (parsed.pathname.endsWith("/progress")) {
+        state = calls.at(-1).body.blocked ? "blocked" : "running";
+        return response(202, { ok: true, state });
+      }
+      if (parsed.pathname.endsWith("/complete")) {
+        state = calls.at(-1).body.outcome;
+        return response(200, { ok: true, state });
+      }
+    }
+    if (parsed.hostname === "api.github.com") {
+      return response(200, { workflow_runs: runs });
+    }
+    throw new Error("unexpected request " + url);
+  };
+  return { calls, fetchImpl, get state() { return state; } };
+}
+
+test("directive parser treats everything after the kind as data", () => {
+  assert.deepEqual(parseWorkerDirective("/habitat-task ci.status " + SHA), { kind: "ci.status", args: SHA });
+});
+
+test("remote worker reads claimed task, records progress, completes with outcome, and verifies read-back", async () => {
+  const h = harness();
+  const result = await runRemoteWorker({ baseUrl: BASE, token: TOKEN, repo: REPO, fetchImpl: h.fetchImpl, nonce: () => "nonce", now: () => "2026-12-09T12:00:00.000Z" });
+  assert.equal(result.ok, true);
+  assert.equal(result.status, "completed");
+  assert.equal(result.readBack, true);
+  assert.equal(h.state, "completed");
+  const taskRead = h.calls.find(call => call.url.endsWith("/ax/v1/tasks/task-1") && call.init.method === "GET");
+  assert.ok(taskRead);
+  const completion = h.calls.find(call => call.url.endsWith("/complete"));
+  assert.equal(completion.body.outcome, "completed");
+  assert.equal(Object.hasOwn(completion.body, "state"), false);
+  assert.equal(h.calls.at(-1).init.method, "GET");
+});
+
+test("failed CI is persisted as failed, never completed", async () => {
+  const h = harness({ runs: [{ name: "Build", head_sha: SHA, status: "completed", conclusion: "failure" }] });
+  const result = await runRemoteWorker({ baseUrl: BASE, token: TOKEN, repo: REPO, fetchImpl: h.fetchImpl });
+  assert.equal(result.ok, false);
+  assert.equal(result.status, "failed");
+  assert.equal(h.state, "failed");
+  assert.equal(h.calls.find(call => call.url.endsWith("/complete")).body.outcome, "failed");
+});
+
+test("pending CI is parked as blocked and is not reported completed", async () => {
+  const h = harness({ runs: [{ name: "Build", head_sha: SHA, status: "in_progress", conclusion: null }] });
+  const result = await runRemoteWorker({ baseUrl: BASE, token: TOKEN, repo: REPO, fetchImpl: h.fetchImpl });
+  assert.equal(result.status, "blocked");
+  assert.equal(h.state, "blocked");
+  assert.equal(h.calls.some(call => call.url.endsWith("/complete")), false);
+});
+
+test("unsupported task kinds are blocked rather than interpreted as commands", async () => {
+  const h = harness({ directive: "run.shell rm -rf /" });
+  const result = await runRemoteWorker({ baseUrl: BASE, token: TOKEN, repo: REPO, fetchImpl: h.fetchImpl });
+  assert.equal(result.status, "blocked");
+  assert.equal(h.state, "blocked");
+  assert.equal(h.calls.some(call => call.url.includes("api.github.com")), false);
+});
+
+test("empty queue is a successful idle tick", async () => {
+  const h = harness({ claimStatus: 404 });
+  const result = await runRemoteWorker({ baseUrl: BASE, token: TOKEN, repo: REPO, fetchImpl: h.fetchImpl });
+  assert.deepEqual(result, { ok: true, status: "idle", code: "no_claimable_task" });
+  assert.equal(h.calls.length, 1);
+});
+
+test("invalid configuration fails before network access", async () => {
+  let called = false;
+  const fetchImpl = async () => { called = true; throw new Error("must not call"); };
+  const result = await runRemoteWorker({ baseUrl: "http://staging.example.test", token: TOKEN, repo: REPO, fetchImpl });
+  assert.equal(result.code, "worker_base_url_invalid");
+  assert.equal(called, false);
+});
