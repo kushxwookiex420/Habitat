@@ -50,6 +50,10 @@ export const READ_SCOPES = Object.freeze([
 export const PROVISION_CONFIRM = "owner-approved-staging-read-client";
 export const REVOKE_CONFIRM = "owner-approved-staging-revoke";
 
+/** A separate, narrowly scoped credential for the deterministic staging task worker. */
+export const TASK_WORKER_SCOPES = Object.freeze(["tasks:write"]);
+export const TASK_WORKER_PROVISION_CONFIRM = "owner-approved-staging-task-worker";
+
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const ACCOUNT = /^[0-9a-f]{32}$/i;
 const CLIENT_ID = /^gw-[0-9a-f]{12}$/;
@@ -133,6 +137,49 @@ export async function provisionReadClient({
     status: 201,
     outcome: "created",
     detail: { scopes: scopeCheck.scopes, label: String(label).slice(0, 80), database: "staging" }
+  });
+  return { ok: true, clientId: issued.clientId, scopes: scopeCheck.scopes, token: issued.token, tokenShownOnce: true };
+}
+
+/**
+ * Issue a dedicated worker credential. This is intentionally separate from the read-only
+ * provisioner: it grants exactly tasks:write and cannot be widened with caller-supplied scopes.
+ * The same staging database pin and explicit owner confirmation apply.
+ */
+export function validateTaskWorkerScopes(scopes = TASK_WORKER_SCOPES) {
+  const wanted = (Array.isArray(scopes) ? scopes : []).map(scope => String(scope).trim());
+  if (wanted.length !== 1 || wanted[0] !== "tasks:write") {
+    return { ok: false, code: "task_worker_scope_must_be_exactly_tasks_write" };
+  }
+  if (!GATEWAY_SCOPES.includes("tasks:write")) return { ok: false, code: "scope_unknown" };
+  return { ok: true, scopes: TASK_WORKER_SCOPES };
+}
+
+export async function provisionTaskWorkerClient({
+  repository,
+  scopes = TASK_WORKER_SCOPES,
+  label = "staging-task-worker",
+  confirm = "",
+  env = {},
+  databaseId
+} = {}) {
+  const target = resolveTarget({ env, databaseId });
+  if (!target.ok) return { ok: false, code: target.code, expected: target.expected };
+  if (String(confirm || "").trim() !== TASK_WORKER_PROVISION_CONFIRM) return { ok: false, code: "owner_approval_required" };
+  const scopeCheck = validateTaskWorkerScopes(scopes);
+  if (!scopeCheck.ok) return { ok: false, code: scopeCheck.code };
+  if (!repository || typeof repository.createClient !== "function") return { ok: false, code: "gateway_repository_required" };
+
+  const safeLabel = String(label || "staging-task-worker").slice(0, 80);
+  const issued = await issueClientToken({ repository, label: safeLabel, scopes: scopeCheck.scopes });
+  if (!issued.ok) return { ok: false, code: issued.code };
+  await repository.appendAudit?.({
+    clientId: issued.clientId,
+    method: "ADMIN",
+    path: "client:provision-task-worker",
+    status: 201,
+    outcome: "created",
+    detail: { scopes: scopeCheck.scopes, label: safeLabel, database: "staging" }
   });
   return { ok: true, clientId: issued.clientId, scopes: scopeCheck.scopes, token: issued.token, tokenShownOnce: true };
 }
@@ -230,6 +277,42 @@ async function main() {
     return;
   }
 
+  if (args.command === "provision-task-worker") {
+    // CI logs are retained; never print a newly minted credential into a workflow log.
+    if (String(env.CI || "").trim()) {
+      process.stderr.write(JSON.stringify({ ok: false, code: "refusing_to_print_token_in_ci" }) + "\\n");
+      process.exitCode = 1;
+      return;
+    }
+    const target = resolveTarget({ env });
+    if (!target.ok) {
+      process.stderr.write(JSON.stringify({ ok: false, code: target.code }) + "\\n");
+      process.exitCode = 1;
+      return;
+    }
+    const repository = repositoryFromEnv(target);
+    const result = await provisionTaskWorkerClient({
+      repository,
+      confirm: args.confirm,
+      label: args.label || "staging-task-worker",
+      env
+    });
+    if (!result.ok) {
+      process.stderr.write(JSON.stringify({ ok: false, code: result.code }) + "\\n");
+      process.exitCode = 1;
+      return;
+    }
+    process.stderr.write(JSON.stringify({
+      ok: true,
+      clientId: result.clientId,
+      scopes: result.scopes,
+      database: STAGING_D1_DATABASE_ID,
+      instruction: "stdout is the one-time token; store it as GitHub Actions secret HABITAT_STAGING_TASKS_TOKEN. Never paste it into chat or a commit."
+    }) + "\\n");
+    process.stdout.write(result.token + "\\n");
+    return;
+  }
+
   if (args.command === "revoke") {
     const target = resolveTarget({ env });
     if (!target.ok) {
@@ -249,6 +332,7 @@ async function main() {
     code: "unknown_command",
     usage: [
       "node scripts/ax-gateway-client.mjs provision --confirm " + PROVISION_CONFIRM + " | gh secret set AX_GATEWAY_READ_TOKEN",
+      "node scripts/ax-gateway-client.mjs provision-task-worker --confirm " + TASK_WORKER_PROVISION_CONFIRM,
       "node scripts/ax-gateway-client.mjs revoke --client gw-xxxxxxxxxxxx --confirm " + REVOKE_CONFIRM
     ]
   }) + "\n");
