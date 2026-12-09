@@ -159,6 +159,8 @@ export function createWorkforceRuntime({
   verifierAgentId = null,
   // Mission pipeline: a prebuilt provider, or built from this runtime's durable workforce when the flag is on.
   missions = null,
+  // Owner-device verifier used by the mission engine at the durable revocation boundary.
+  verifyOwnerDevice = null,
   // Mission 079: the one control plane from the server root. It travels with the runtime into the
   // mission service and the engine; this layer never builds a second one.
   controls = null,
@@ -302,6 +304,7 @@ export function createWorkforceRuntime({
               workforce: durable,
               leases: workforceV1,
               controls,
+              verifyOwnerDevice,
               query: resolveQuery(),
               env,
               ...(rootDir ? { rootDir } : {}),

@@ -244,7 +244,10 @@ test("crypto: a signed rejection never executes, and a revocation after a signed
     await env.missions.approve({ missionId: revokeId, decision: "approve", attestation: signal.attestation });
     const granted = await sign(env, owner, revokeId);
     assert.equal((await env.missions.approve({ missionId: revokeId, taskId: "t2", decision: "approve", attestation: granted.attestation })).ok, true);
-    assert.equal((await env.missions.revoke({ missionId: revokeId, taskId: "t2", reason: "withdrawn" })).ok, true);
+    assert.equal((await env.missions.revoke({
+      missionId: revokeId, taskId: "t2", reason: "withdrawn",
+      ownerDevice: { deviceId: "owner-1", token: "owner-device-token-for-tests" }
+    })).ok, true);
     await env.pipeline.run(revokeId, { maxRounds: 1 });
     assert.equal(calls.byTask.t2 || 0, 0);
     assert.equal((await missionRecord(env, revokeId)).tasks.find((item) => item.id === "t2").error, "approval_revoked");

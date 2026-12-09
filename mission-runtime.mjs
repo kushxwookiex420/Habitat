@@ -52,7 +52,11 @@ export async function createMissionService({
   // is attached, and behaves as before when it is not.
   leases = null,
   // Mission 079: the same authoritative control plane the server composed. Forwarded, never replaced.
-  controls = null
+  controls = null,
+  // Durable revocation proof. Forwarded to the engine so a grant can only be withdrawn by a verified
+  // owner device, whichever caller reaches the service object.
+  verifyOwnerDevice = null,
+  ownerDeviceIds = null
 } = {}) {
   if (!workforce || typeof workforce.assign !== "function") throw new Error("createMissionService needs the durable workforce.");
   if (typeof query !== "function") throw new Error("createMissionService needs the D1 query function.");
@@ -150,6 +154,8 @@ export async function createMissionService({
     maxTasksPerRun: MISSION_LIMITS.maxTasksPerRun,
     leases,
     controls,
+    verifyOwnerDevice,
+    ownerDeviceIds: ownerDeviceIds ?? [env.HABITAT_OWNER_DEVICE_ID, env.HABITAT_OWNER_DEVICE_IDS],
     now,
     log
   });

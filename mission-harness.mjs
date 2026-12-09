@@ -11,6 +11,11 @@ import { createMemoryControlRepository } from "./ax-control-repository.mjs";
 import { createWorkerExecutors, EXECUTOR_ADAPTERS, WORKER_ADAPTER_KINDS, WORKER_SPECS } from "./worker-executors.mjs";
 import { createMissionExecutors, createMissionPipeline, registerMissionWorkforce } from "./mission-pipeline.mjs";
 
+/** One deterministic test device. A suite that proves refusal passes its own verifier or no proof. */
+export const DEFAULT_OWNER_DEVICE = Object.freeze({ deviceId: "owner-1", token: "owner-device-token-for-tests" });
+export const DEFAULT_OWNER_DEVICE_VERIFIER = async (deviceId, token) =>
+  deviceId === DEFAULT_OWNER_DEVICE.deviceId && token === DEFAULT_OWNER_DEVICE.token;
+
 /**
  * The whole mission stack in one place, wired the way a deployment wires it:
  *
@@ -33,6 +38,10 @@ export async function buildMissionEnvironment({
   verifierOverride = null,
   executorOverrides = {},
   ownerVerifier = null,
+  // Durable revocation proof. The harness accepts one deterministic test device so direct engine tests
+  // can revoke; a suite that tests refusal overrides it or omits the proof.
+  verifyOwnerDevice = DEFAULT_OWNER_DEVICE_VERIFIER,
+  ownerDeviceIds = [DEFAULT_OWNER_DEVICE.deviceId],
   dbPath = ":memory:",
   leases = null,
   leaseTtlMs = null,
@@ -100,6 +109,8 @@ export async function buildMissionEnvironment({
     maxAttempts: maxTaskAttempts,
     maxTasksPerRun: 5,
     ownerVerifier,
+    verifyOwnerDevice,
+    ownerDeviceIds,
     controls: executionControls,
     leases: leaseLayer,
     leaseTtlMs: leaseTtlMs ?? undefined,

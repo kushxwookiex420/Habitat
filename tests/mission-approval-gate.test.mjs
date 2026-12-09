@@ -315,7 +315,11 @@ test("gate: a revoked approval cannot execute", async () => {
   try {
     const missionId = await submit(env);
     await parkAndApprove({ env, missionId });
-    const revoked = await env.missions.revoke({ missionId, taskId: "t2", reason: "owner withdrew the release" });
+    // AUTH-002: revoking is an owner decision, verified at the durable boundary too.
+    const revoked = await env.missions.revoke({
+      missionId, taskId: "t2", reason: "owner withdrew the release",
+      ownerDevice: { deviceId: "owner-1", token: "owner-device-token-for-tests" }
+    });
     assert.equal(revoked.ok, true, JSON.stringify(revoked));
     await env.pipeline.run(missionId, { maxRounds: 1 });
     assert.equal(calls.byTask.t2 || 0, 0, "revoked work never executes");

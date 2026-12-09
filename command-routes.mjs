@@ -590,10 +590,15 @@ export function registerUniversalCommandRoutes(app, {
     if (!taskId && !approvalId) return res.status(400).json({ ok: false, code: "approval_target_required" });
     const existing = await missions.get(missionId);
     if (!existing) return res.status(404).json({ ok: false, code: "mission_not_found" });
+    // The device credential is forwarded unchanged: the engine re-verifies it at the durable boundary,
+    // so the HTTP check above is the first gate, not the only one.
     const outcome = await missions.revoke({
       missionId, taskId, approvalId,
       reason: req.body?.reason ? String(req.body.reason).slice(0, 200) : null,
-      by: "owner"
+      ownerDevice: {
+        deviceId: String(req.headers?.["x-owner-device-id"] || "").trim(),
+        token: String(req.headers?.["x-owner-device-token"] || "").trim()
+      }
     });
     if (!outcome.ok) return res.status(409).json({ ok: false, code: outcome.code });
     await recordAudit({ event: "mission.approval.revoked", actorDeviceId: deviceId, targetDeviceId: missionId });

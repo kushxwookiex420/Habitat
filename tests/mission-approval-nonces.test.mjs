@@ -183,7 +183,10 @@ test("revocation is audited in the registry while the mission record stops execu
     assert.equal(granted.ok, true, JSON.stringify(granted));
     const record = await h.env.missionStore.nonceRecord(granted.mission.approvals.find((item) => item.taskId === "t2").signed.nonce);
     assert.equal(record.status, "consumed");
-    const revoked = await h.env.missions.revoke({ missionId, taskId: "t2", reason: "owner withdrew" });
+    const revoked = await h.env.missions.revoke({
+      missionId, taskId: "t2", reason: "owner withdrew",
+      ownerDevice: { deviceId: "owner-1", token: "owner-device-token-for-tests" }
+    });
     assert.equal(revoked.ok, true);
     const after = await h.env.missionStore.nonceRecord(record.nonce);
     assert.equal(after.status, "revoked");
