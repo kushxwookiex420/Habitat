@@ -131,6 +131,7 @@ export function createOwnerAttestation({
   return Object.freeze({
     configured,
     keyId: signingKeyId,
+    ttlMs,
     sign,
     verify,
     rotation() {
