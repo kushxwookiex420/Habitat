@@ -56,7 +56,7 @@ export const GATEWAY_SCOPES = Object.freeze([
 export const SCOPE_DESCRIPTIONS = Object.freeze({
   "status:read": "Read system status, worker counts, mission list and the request audit.",
   "missions:read": "Read mission detail, tasks, evidence and approvals.",
-  "missions:write": "Submit missions; cannot approve or recover.",
+  "missions:write": "Submit missions and run bounded mission advancement/recovery; cannot approve.",
   "missions:approve": "Decide a pending approval; still requires a valid owner attestation.",
   "workforce:read": "Read workforce status, workers, leases, health, recovery history and mission-to-worker links.",
   "workforce:admin": "Owner-attested workforce administration: register or revoke a worker, issue, rotate or revoke a credential, and reconcile an uncertain attempt. Every call also needs an owner attestation.",
