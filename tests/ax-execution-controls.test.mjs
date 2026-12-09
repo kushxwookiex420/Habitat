@@ -51,6 +51,15 @@ test("only an explicit owner resume establishes the initial running state", asyn
   assert.equal((await controls.snapshot()).state, "running");
 });
 
+test("unknown persisted control states refuse snapshots, admissions, claims and task execution", async () => {
+  const repository = createMemoryControlRepository({ state: { ...defaultControlRow(AT), state: "maintenance" } });
+  const controls = createExecutionControls({ repository, now: () => AT });
+  assert.equal((await controls.snapshot()).code, "control_state_unknown");
+  assert.equal((await controls.gateClaim({ queueSize: 0, runningCount: 0 })).code, "control_state_unknown");
+  assert.equal((await controls.gateAdmission({ queueSize: 0 })).code, "control_state_unknown");
+  assert.equal((await controls.gateTask({ task: { id: "cmd_unknown", adapter: "runtime.health" } })).code, "control_state_unknown");
+});
+
 test("provisioned running controls retain bounded limits and a disabled scheduler", async () => {
   const { controls } = harness();
   const snapshot = await controls.snapshot();
