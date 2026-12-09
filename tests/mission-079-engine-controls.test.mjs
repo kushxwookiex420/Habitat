@@ -2,7 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { DatabaseSync } from "node:sqlite";
 import { createMissionRepository } from "../d1-mission-repository.mjs";
-import { createWorkforceRepository, WORKFORCE_DDL } from "../d1-workforce-repository.mjs";
+import { createWorkforceRepository } from "../d1-workforce-repository.mjs";
 import { createDurableWorkforce } from "../ax-durable-workforce.mjs";
 import { createMissionEngine } from "../ax-mission-engine.mjs";
 import { createExecutionControls } from "../ax-execution-controls.mjs";
