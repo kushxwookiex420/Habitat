@@ -25,6 +25,9 @@ import { buildWorkerList, buildWorkerDetail, resolveWorkerId, describeVerificati
 import { createChatCommandAuthorizer } from "./command-auth.mjs";
 import { createWorkforceRuntime } from "./ax-workforce-runtime.mjs";
 import { createMissionRuntime } from "./ax-mission-runtime.mjs";
+import { createD1RowQuery } from "./nexus-runtime.mjs";
+import { createQueryControlRepository } from "./ax-control-repository.mjs";
+import { createExecutionControls } from "./ax-execution-controls.mjs";
 import { registerAxGateway, gatewayEnabled, GATEWAY_FLAG, resolveClientToken } from "./ax-gateway.mjs";
 import { createTaskSweeper, resolveSweeperConfig } from "./ax-task-sweeper.mjs";
 import { createShutdownHandler } from "./ax-shutdown.mjs";
@@ -69,10 +72,22 @@ app.use(express.json({
 // Workforce coordination is attached, not activated: the runtime does nothing unless
 // HABITAT_WORKFORCE_ENABLED is "true" and migration 0010 exists, and its flag is independent of
 // NEXUS_RUNTIME_ENABLED. Attaching the callbacks changes no route and no behavior while it is off.
-const workforceRuntime = createWorkforceRuntime({ env: process.env });
+// One durable control object is shared by every execution surface. The bridge, workforce mission
+// service and fallback mission runtime must never construct independent views of owner authority.
+const executionControlsConfigured = ["CLOUDFLARE_ACCOUNT_ID", "HABITAT_D1_DATABASE_ID", "HABITAT_D1_API_TOKEN"]
+  .every(key => String(process.env[key] || "").trim());
+const executionControlQuery = executionControlsConfigured ? createD1RowQuery({
+  accountId: process.env.CLOUDFLARE_ACCOUNT_ID,
+  databaseId: process.env.HABITAT_D1_DATABASE_ID,
+  apiToken: process.env.HABITAT_D1_API_TOKEN
+}) : null;
+const executionControls = executionControlQuery
+  ? createExecutionControls({ repository: createQueryControlRepository({ query: executionControlQuery }) })
+  : null;
+const workforceRuntime = createWorkforceRuntime({ env: process.env, controls: executionControls });
 // Missions are attached with their own flag, also off by default. No mission store is created while
-// HABITAT_MISSIONS_ENABLED is unset.
-const missionRuntime = createMissionRuntime({ env: process.env, service: () => workforceRuntime.missionService() });
+// HABITAT_MISSIONS_ENABLED is unset. Its fallback engine receives the same authority object.
+const missionRuntime = createMissionRuntime({ env: process.env, controls: executionControls, service: () => workforceRuntime.missionService() });
 const ownerVerifier = ownerVerifierFromEnv({ env: process.env });
 // Integration gateway storage. Built only when the gateway flag is on and the D1 binding is complete;
 // a missing 0012 schema leaves the repository null, so routes answer 503 instead of half-working.
