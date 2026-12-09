@@ -1110,7 +1110,8 @@ function clientApp() {
     overview.appendChild(row("Scheduler", (scheduler.enabled === true ? "enabled" : scheduler.enabled === false ? "disabled" : "unknown") + (scheduler.state ? " · " + scheduler.state : ""), scheduler.state === "healthy" ? "good" : "warn"));
     overview.appendChild(row("Tasks", String(tasks.running ?? "unknown") + " running · " + String(tasks.completed ?? 0) + " completed · " + String(tasks.failed ?? 0) + " failed · " + String(tasks.total ?? 0) + " total"));
     overview.appendChild(row("Pending approvals", String(pendingApprovals)));
-    overview.appendChild(row("Recovery", recovery.state || "unknown", recovery.state === "healthy" ? "good" : "warn"));
+    // "observed" is the healthy answer from the recovery reader; "healthy" is kept for older payloads.
+    overview.appendChild(row("Recovery", recovery.state || "unknown", recovery.state === "healthy" || recovery.state === "observed" ? "good" : "warn"));
     overview.appendChild(row("Last successful run", recovery.lastSuccessfulRunAt || "never"));
     overview.appendChild(row("Exceptions", String((state.exceptions || []).length)));
     overview.appendChild(row("Workloads ready", String((state.workloads || []).length)));

@@ -94,7 +94,9 @@ test("command bridge mounts the workforce mission provider on the HTTP mission r
   const bridge = registerDeviceCommandBridge(app, {
     env: { HABITAT_AX_COMMAND_TOKEN: "command-secret" },
     repository: memoryRepository(),
-    missions
+    missions,
+    // The mission run route refuses unless the durable control plane is readable and running.
+    controls: { snapshot: async () => ({ ok: true, state: "running", limits: {} }), audit: async () => ({ ok: true }) }
   });
   await bridge.initialize();
 

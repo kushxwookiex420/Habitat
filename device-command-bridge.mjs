@@ -130,6 +130,25 @@ function countTaskStates(tasks) {
   return counts;
 }
 
+/**
+ * The cockpit reads `recovery.state` and `recovery.lastSuccessfulRunAt`. Publishing only
+ * `{ok, latestRun}` made the owner's phone show "unknown" and "never" while recovery was healthy.
+ * Derived from the same durable tick-run row /system/status reads, with no new query.
+ */
+export function recoveryFromTickRun(run = null) {
+  const row = run && typeof run === "object" ? run : null;
+  const outcome = row ? row.outcome || null : null;
+  const finished = row ? row.finishedAt || row.startedAt || null : null;
+  return {
+    ok: Boolean(row),
+    latestRun: row,
+    state: !row ? "unavailable" : outcome === "ok" ? "observed" : outcome === "running" ? "running" : "degraded",
+    outcome,
+    lastRunAt: row?.startedAt || null,
+    lastSuccessfulRunAt: outcome === "ok" ? finished : null
+  };
+}
+
 export function registerDeviceCommandBridge(app, {
   env = process.env,
   fetchImpl = fetch,
@@ -447,9 +466,11 @@ export function registerDeviceCommandBridge(app, {
     const events = controls ? await controls.events({ limit: 25 }).catch(() => []) : [];
     // Approvals come from the durable task rows the engine parks; nothing is inferred from a count.
     const pending = Array.isArray(tasks) ? tasks.filter(task => task && task.status === "needs_approval") : null;
-    // Recovery comes from the tick ledger, the same record /system/status reads.
+    // Recovery comes from the tick ledger, the same record /system/status reads. The cockpit reads
+    // `state` and `lastSuccessfulRunAt`, so both are derived here: publishing only {ok, latestRun}
+    // made the owner's phone show "unknown" and "never" while recovery was in fact healthy.
     const run = await latestTickRun();
-    status.components.recovery = tickRunStore ? { ok: Boolean(run), latestRun: run || null } : null;
+    status.components.recovery = tickRunStore ? recoveryFromTickRun(run) : null;
     const autonomy = autonomyFromSystemStatus(status, {
       queue,
       ...artifactObservationsFromProviderStatus(providerRuntime ? providerRuntime.status() : {}),
