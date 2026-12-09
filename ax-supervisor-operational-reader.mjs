@@ -376,34 +376,61 @@ export function createOperationalSignalReader({
   }
 
   async function readScheduler(observedAt) {
-    const source = "habitat_ax_tick_runs+habitat_ax_scheduler_state";
+    // Scheduler policy is part of the durable execution-control singleton. The scheduler
+    // repository owns a separate tick ledger (habitat_ax_scheduler); that ledger has no
+    // enabled/interval policy fields. Read the actual control repository schema instead.
+    const source = "habitat_ax_tick_runs+habitat_ax_execution_control.scheduler_json";
     const runResult = await safeQuery(
       "SELECT run_id, lane, owner, started_at, finished_at, outcome, stage, code, detail " +
         "FROM habitat_ax_tick_runs WHERE lane = 'nexus_tick' ORDER BY started_at DESC LIMIT 1"
     );
     const policyResult = await safeQuery(
-      "SELECT enabled, interval_ms, consecutive_failures, lock_owner, lock_expires_at FROM habitat_ax_scheduler_state WHERE id = 'global' LIMIT 1"
+      "SELECT scheduler_json FROM habitat_ax_execution_control WHERE id = 'global' LIMIT 1"
     );
-    if (!runResult.ok) {
+    if (!runResult.ok || !policyResult.ok) {
+      const failed = !runResult.ok ? runResult : policyResult;
       return {
-        state: entry("unavailable", source, observedAt, { code: runResult.code, error: runResult.error || null }),
+        state: entry("unavailable", source, observedAt, {
+          code: failed.code,
+          error: failed.error || null,
+          runLedgerAvailable: runResult.ok,
+          policyAvailable: policyResult.ok
+        }, "scheduler_source_unavailable"),
         lastRun: null,
-        signals: { enabled: policyResult.ok ? Number(policyResult.rows[0]?.enabled) === 1 : null, fresh: null, lastRunAt: null, missedTicks: null }
+        signals: { enabled: null, checked: false, fresh: null, lastRunAt: null, missedTicks: null, consecutiveFailures: null }
       };
     }
     const run = runResult.rows[0] || null;
-    const policy = policyResult.ok ? policyResult.rows[0] : null;
-    const enabled = policy ? Number(policy.enabled) === 1 : null;
-    const intervalMs = number(policy?.interval_ms, 300_000);
+    const policyRow = policyResult.rows[0] || null;
+    const policy = policyRow ? parse(policyRow.scheduler_json, null) : null;
+    // Missing or malformed policy is unavailable, never interpreted as disabled or healthy.
+    if (!policy || typeof policy !== "object" || typeof policy.enabled !== "boolean") {
+      return {
+        state: entry("unavailable", source, observedAt, {
+          policyPresent: policyRow !== null,
+          policyParseable: policy !== null
+        }, "scheduler_policy_unavailable"),
+        lastRun: run,
+        signals: { enabled: null, checked: false, fresh: null, lastRunAt: iso(run?.started_at), missedTicks: null, consecutiveFailures: null }
+      };
+    }
+    const enabled = policy.enabled;
+    const intervalMs = number(policy.intervalMs, null);
+    if (!Number.isFinite(intervalMs) || intervalMs <= 0) {
+      return {
+        state: entry("unavailable", source, observedAt, { enabled, intervalMs: policy.intervalMs ?? null }, "scheduler_interval_invalid"),
+        lastRun: run,
+        signals: { enabled, checked: true, fresh: null, lastRunAt: iso(run?.started_at), missedTicks: null, consecutiveFailures: number(policy.consecutiveFailures, null) }
+      };
+    }
     const atMs = Date.parse(observedAt);
     const startedAt = iso(run?.started_at);
     const ageMs = startedAt ? Math.max(0, atMs - Date.parse(startedAt)) : null;
-    const missedTicks = enabled === true && ageMs !== null ? Math.max(0, Math.floor(ageMs / intervalMs) - 1) : null;
-    const fresh = enabled === true && ageMs !== null && ageMs <= intervalMs * 2.5 && run?.outcome === "ok";
+    const missedTicks = enabled && ageMs !== null ? Math.max(0, Math.floor(ageMs / intervalMs) - 1) : null;
+    const fresh = enabled && ageMs !== null && ageMs <= intervalMs * 2.5 && run?.outcome === "ok";
     let classification = "unknown";
     let reason = "no_tick_observation";
-    if (!policy) { classification = "unknown"; reason = "scheduler_policy_unavailable"; }
-    else if (enabled !== true) { classification = "unknown"; reason = "scheduler_disabled"; }
+    if (!enabled) { classification = "unknown"; reason = "scheduler_disabled"; }
     else if (!run) { classification = "unknown"; reason = "scheduler_never_ran"; }
     else if (run.outcome === "failed") { classification = "failed"; reason = "last_tick_failed"; }
     else if (run.outcome === "interrupted") { classification = "stalled"; reason = "last_tick_interrupted"; }
@@ -422,13 +449,13 @@ export function createOperationalSignalReader({
       }, reason),
       lastRun: run,
       signals: {
-        enabled: enabled === true,
-        checked: policy !== null,
+        enabled,
+        checked: true,
         fresh,
         lastRunAt: startedAt,
         missedTicks,
         state: run?.outcome || null,
-        consecutiveFailures: number(policy?.consecutive_failures, 0)
+        consecutiveFailures: number(policy.consecutiveFailures, 0)
       }
     };
   }
