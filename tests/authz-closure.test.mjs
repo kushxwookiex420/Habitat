@@ -178,6 +178,25 @@ test("AUTH-001: credentials are scoped and cannot be interchanged across surface
   assert.equal(commandApprove.status, 403, "command token must not approve a mission");
   assert.equal(commandApprove.json?.code, "command_token_cannot_approve");
 
+  // The command bearer is an ingress credential, not a general private-API credential.
+  // Each unrelated protected family must refuse it before the handler (401/403, never 503).
+  const commandForbiddenSurfaces = [
+    ["GET", "/tasks"],
+    ["POST", "/tasks"],
+    ["POST", "/worker/claude"],
+    ["GET", "/workers"],
+    ["GET", "/diagnostics/provider"],
+    ["GET", "/shopify/products"],
+    ["GET", "/auth/tiktok/profile"],
+    ["POST", "/product-demo/research"],
+    ["POST", "/promotion/plan"]
+  ];
+  for (const [method, path] of commandForbiddenSurfaces) {
+    const answer = await call(method, path, { token: COMMAND, body: method === "GET" ? null : {} });
+    assert.ok([401, 403].includes(answer.status),
+      "command token reached unrelated protected surface " + method + " " + path + " with " + answer.status);
+  }
+
   // A bridge token with a device header still needs the device to verify; storage is absent here, so
   // the outcome must be a refusal, never a decision.
   const bridgeApprove = await call("POST", "/ax/missions/probe/approve", { token: BRIDGE, owner: true, body: {} });
