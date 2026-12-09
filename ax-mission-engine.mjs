@@ -806,6 +806,126 @@ export function createMissionEngine({
     return attempted;
   }
 
+  /**
+   * Mission 079: settle one admitted attempt in the durable ledger.
+   *
+   * The ledger supports four states (`inflight`, `succeeded`, `failed`, `uncertain`). An attempt that
+   * was admitted and then stopped before its executor ran is known not to have happened, so `failed`
+   * is the truthful settlement. It never invents a state, and `executionBegin()` refuses the same key
+   * afterwards, so the stopped attempt cannot be replayed under the same key.
+   */
+  async function settleExecutionDurably(execution, state, result) {
+    if (!execution || !leases || typeof leases.executionComplete !== "function") return { ok: true, skipped: true };
+    try {
+      const completed = await leases.executionComplete({ idempotencyKey: execution.idempotencyKey, state, result });
+      if (completed?.ok === false) return { ok: false, code: clean(completed.code || "execution_persist_failed", 80) };
+      return { ok: true, completed: completed || null };
+    } catch (error) {
+      return { ok: false, code: "execution_persist_failed", error: String(error?.message || error).slice(0, 160) };
+    }
+  }
+
+  /**
+   * Mission 079: one durable exit for a pause that lands after a claim was made and before the executor
+   * can start.
+   *
+   * Invariants for this attempt:
+   *   - no executor and no verifier run;
+   *   - an admitted attempt settles as `failed`, never a false `inflight` that reads as "still running";
+   *   - the assignment and the lease are released, or the task keeps a durable cleanup-pending marker
+   *     that `retryPendingReleases()` settles later (`deriveStatus()` then reports the mission blocked,
+   *     which is truthful, not a false success);
+   *   - the events and rows already written stay: the claim is evidence, not something to erase;
+   *   - the task becomes `pending` again, because the work never started.
+   */
+  async function pauseBeforeExecution(mission, task, phase, {
+    refusal,
+    assignmentId = null,
+    leaseKeeper = null,
+    lease = null,
+    execution = null
+  } = {}) {
+    let executionSettlement = null;
+    if (execution) {
+      const settled = await settleExecutionDurably(execution, "failed", {
+        reason: "control_paused_before_executor",
+        phase,
+        controlState: refusal?.state ?? null
+      });
+      executionSettlement = settled.ok ? "failed" : "pending";
+      if (!settled.ok) {
+        task.executionSettlementPending = {
+          idempotencyKey: execution.idempotencyKey || null,
+          state: "failed",
+          reason: "control_paused_before_executor",
+          code: settled.code,
+          at: now()
+        };
+        task.evidence = [...new Set([...(task.evidence || []), "execution-settle-pending:" + settled.code])].slice(0, 50);
+      }
+    }
+
+    const leaseId = leaseKeeper?.leaseId || lease?.leaseId || null;
+    if (leaseKeeper) {
+      await releaseLease(mission, task, leaseKeeper, "released", "control_paused");
+    } else if (lease && leases && typeof leases.release === "function") {
+      try {
+        const released = await leases.release({
+          leaseId: lease.leaseId, workerId: task.workerId, state: "released", reason: "control_paused"
+        });
+        if (released?.ok === true) {
+          delete task.leaseReleasePending;
+        } else {
+          task.leaseReleasePending = {
+            leaseId: lease.leaseId, workerId: task.workerId, state: "released", reason: "control_paused",
+            code: clean(released?.code || "lease_release_failed", 80), at: now()
+          };
+        }
+      } catch (error) {
+        task.leaseReleasePending = {
+          leaseId: lease.leaseId, workerId: task.workerId, state: "released", reason: "control_paused",
+          code: "lease_release_failed", at: now()
+        };
+      }
+    }
+
+    if (assignmentId) await releaseAssignment(mission, task, assignmentId, "control_paused");
+    task.assignmentId = null;
+    task.status = "pending";
+    task.error = null;
+    task.evidence = [...new Set([...(task.evidence || []), "paused-before-execution:" + phase])].slice(0, 50);
+    // A cleanup that could not be proved leaves a durable pending marker, so the mission reports
+    // `blocked` instead of reading as runnable while a slot is still held.
+    mission.status = deriveStatus(mission);
+
+    const saved = await persist(mission);
+    const cleanup = {
+      executionState: executionSettlement,
+      executionSettlePending: Boolean(task.executionSettlementPending?.idempotencyKey),
+      leaseId,
+      leaseReleasePending: Boolean(task.leaseReleasePending?.leaseId),
+      assignmentReleasePending: Boolean(task.assignmentReleasePending?.assignmentId)
+    };
+    await emit(mission.id, "task.execution_deferred", {
+      taskId: task.id,
+      phase,
+      code: refusal?.code || "control_unavailable",
+      controlState: refusal?.state ?? null,
+      assignmentId: assignmentId || null,
+      leaseId,
+      executionState: executionSettlement,
+      leaseReleasePending: cleanup.leaseReleasePending,
+      assignmentReleasePending: cleanup.assignmentReleasePending
+    });
+    return refusalResult(refusal, {
+      missionId: mission.id,
+      phase,
+      statePersisted: saved.ok === true,
+      persistenceCode: saved.ok === true ? null : clean(saved.code || "mission_save_failed", 80),
+      cleanup
+    });
+  }
+
   async function runTask(mission, task) {
     // Mission 079: no mutation, assignment, lease, executor or verifier before the control plane says
     // `running`. A refusal returns without writing a task, an event or a lease.
@@ -916,6 +1036,14 @@ export function createMissionEngine({
           statePersisted: false
         };
       }
+      // Mission 079: the assignment is durable evidence of a claim, not permission to execute. A pause
+      // that landed while the assignment was written releases it here, before any lease is requested.
+      const afterAssignmentRefusal = await controlRefusal();
+      if (afterAssignmentRefusal) {
+        return await pauseBeforeExecution(mission, task, "after_assignment", {
+          refusal: afterAssignmentRefusal, assignmentId
+        });
+      }
     } else {
       agent = agent || workforce.agent(task.agentId);
       if (!agent || ["unavailable", "degraded"].includes(agent.health?.status)) {
@@ -943,6 +1071,15 @@ export function createMissionEngine({
     if (leases && typeof leases.executionsFor === "function" && typeof leases.executionBegin === "function") {
       const strandedKey = missionTaskKey(mission.id, task.id);
       const rows = await leases.executionsFor({ missionId: mission.id, taskId: strandedKey });
+      // Mission 079: the execution-ledger read is done. No recovery or acquisition decision (refuse as
+      // in flight, settle a stranded attempt as uncertain, or claim the task) is taken on a plane that
+      // stopped while the read was in flight.
+      const afterLedgerReadRefusal = await controlRefusal();
+      if (afterLedgerReadRefusal) {
+        return await pauseBeforeExecution(mission, task, "after_ledger_read", {
+          refusal: afterLedgerReadRefusal, assignmentId
+        });
+      }
       const inflight = rows.filter(row => row.state === "inflight");
       if (inflight.length > 0) {
         let liveOwner = false;
@@ -950,6 +1087,13 @@ export function createMissionEngine({
           const held = row.leaseId && typeof leases.lease === "function" ? await leases.lease(row.leaseId) : null;
           const active = Boolean(held) && held.state === "active" && Date.parse(held.expiresAt || "") > Date.parse(now());
           if (active) { liveOwner = true; break; }
+        }
+        // Mission 079: the lease reads are done as well. Re-prove the plane before the recovery decision.
+        const afterLeaseReadRefusal = await controlRefusal();
+        if (afterLeaseReadRefusal) {
+          return await pauseBeforeExecution(mission, task, "after_lease_read", {
+            refusal: afterLeaseReadRefusal, assignmentId
+          });
         }
         if (liveOwner) {
           task.status = "blocked";
@@ -960,11 +1104,16 @@ export function createMissionEngine({
         }
         const stranded = inflight[inflight.length - 1];
         if (typeof leases.executionComplete === "function" && stranded.idempotencyKey) {
-          await leases.executionComplete({
+          const settled = await leases.executionComplete({
             idempotencyKey: stranded.idempotencyKey,
             state: "uncertain",
             result: { reason: "process_lost_without_result" }
           });
+          // A pause that could not settle its own admitted attempt left this exact intent. Now that the
+          // stranded row is settled, the stale intent can go.
+          if (settled?.ok !== false && task.executionSettlementPending?.idempotencyKey === stranded.idempotencyKey) {
+            delete task.executionSettlementPending;
+          }
         }
         task.status = "failed";
         task.error = "outcome_uncertain";
@@ -1022,16 +1171,7 @@ export function createMissionEngine({
     let leaseLostHandled = false;
     let execution = null;
 
-    async function completeExecutionDurably(state, result) {
-      if (!execution || !leases || typeof leases.executionComplete !== "function") return { ok: true, skipped: true };
-      try {
-        const completed = await leases.executionComplete({ idempotencyKey: execution.idempotencyKey, state, result });
-        if (completed?.ok === false) return { ok: false, code: clean(completed.code || "execution_persist_failed", 80) };
-        return { ok: true, completed: completed || null };
-      } catch (error) {
-        return { ok: false, code: "execution_persist_failed", error: String(error?.message || error).slice(0, 160) };
-      }
-    }
+    const completeExecutionDurably = (state, result) => settleExecutionDurably(execution, state, result);
 
     /**
      * Ownership was lost while the attempt was live. The old owner must not verify or finalize. The
@@ -1077,6 +1217,16 @@ export function createMissionEngine({
     }
 
     try {
+      // Mission 079: a lease is acquired but this attempt is not admitted yet. A pause here releases the
+      // exact lease before `executionBegin()` can record an attempt that must not run.
+      const afterAcquireRefusal = await controlRefusal();
+      if (afterAcquireRefusal) {
+        const deferred = await pauseBeforeExecution(mission, task, "after_acquire", {
+          refusal: afterAcquireRefusal, assignmentId, leaseKeeper, lease
+        });
+        leaseFinished = true;
+        return deferred;
+      }
       // At-most-once: an attempt that already ran, is still running under another owner, or lost its outcome
       // is refused here. This is what stops a retry from repeating a consequential external operation.
       if (leases && typeof leases.executionBegin === "function") {
@@ -1112,9 +1262,29 @@ export function createMissionEngine({
         // Hand the executor the key it must forward to any external provider, so the provider can deduplicate
         // the same way Habitat's ledger does.
         task.executionKey = begun.idempotencyKey;
+        // Mission 079: the attempt is admitted in the ledger and the executor has not run. A pause here
+        // settles that attempt truthfully instead of leaving it as an ordinary in-flight operation.
+        const afterBeginRefusal = await controlRefusal();
+        if (afterBeginRefusal) {
+          const deferred = await pauseBeforeExecution(mission, task, "after_execution_begin", {
+            refusal: afterBeginRefusal, assignmentId, leaseKeeper, lease, execution
+          });
+          leaseFinished = true;
+          return deferred;
+        }
         const beforeExecutor = await leaseKeeper?.ensure();
         if (beforeExecutor && !beforeExecutor.ok) {
           return failLeaseLost("before_executor", { executionState: "uncertain" });
+        }
+        // Mission 079: ownership was just re-proved and the executor has still not run. This is the last
+        // boundary before an external side effect, so a pause must not reach the executor.
+        const beforeExecuteRefusal = await controlRefusal();
+        if (beforeExecuteRefusal) {
+          const deferred = await pauseBeforeExecution(mission, task, "before_executor", {
+            refusal: beforeExecuteRefusal, assignmentId, leaseKeeper, lease, execution
+          });
+          leaseFinished = true;
+          return deferred;
         }
       }
 
@@ -1706,14 +1876,36 @@ export function createMissionEngine({
     }
 
     if (refused) {
-      // The refusal itself writes nothing: the finished task already recorded its own settlement, and
-      // this returns the observed state without a new mission save or event.
+      // A pre-execution pause writes its own durable cleanup (release or pending marker) before it
+      // returns. If that save failed, the caller must not read the run as a clean refusal.
+      if (refused.statePersisted === false) {
+        return {
+          ok: false,
+          blocked: true,
+          refused: true,
+          code: "mission_state_persist_failed",
+          persistenceCode: refused.persistenceCode || "mission_save_failed",
+          controlCode: refused.code,
+          phase: refused.phase || null,
+          statePersisted: false,
+          missionId: mission.id,
+          runId: contextRunId,
+          status: mission.status,
+          processed,
+          tasks: mission.tasks.map(task => ({ id: task.id, status: task.status, error: task.error }))
+        };
+      }
+      // The refusal itself writes nothing more: a finished task already recorded its own settlement, and a
+      // pre-execution pause already recorded its durable cleanup, so this returns the observed state
+      // without a new mission save or event.
       return {
         ok: false,
         refused: true,
         blocked: true,
         code: refused.code,
         controlState: refused.controlState ?? refused.state ?? null,
+        phase: refused.phase || null,
+        cleanup: refused.cleanup || null,
         missionId: mission.id,
         runId: contextRunId,
         status: mission.status,
