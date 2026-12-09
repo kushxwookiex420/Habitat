@@ -226,7 +226,8 @@ function schedulerObservation(input) {
       lastRunAt: timestamp(lastRun?.finishedAt || lastRun?.startedAt),
       lastStatus: outcome === "ok" ? "ok" : ["failed", "interrupted", "incomplete"].includes(outcome) ? "failed" : null,
       missedTicks: countOrNull(bounded.missedTicks),
-      tickCount: lastRun ? 1 : 0,
+      // The bounded ledger exposes the latest run, not a lifetime count.
+      tickCount: null,
       failures: countOrNull(bounded.consecutiveFailures),
       reportedState: SCHEDULER_STATES.has(bounded.state) ? bounded.state : null,
       code: text(lastRun?.code, 60)
