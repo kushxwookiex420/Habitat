@@ -157,7 +157,6 @@ export function createTaskVerifier({
       const executionMatches = Boolean(executionId) && record?.executionId === executionId;
       checks.push(check("provider.record_execution", executionMatches, executionMatches ? "provider record belongs to this execution" : "provider record execution mismatch"));
     }
-    }
     return checks;
   }
 
