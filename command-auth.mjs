@@ -69,13 +69,8 @@ export function createChatCommandAuthorizer({
     for (const [key, expiresAt] of nonces) {
       if (expiresAt <= at) nonces.delete(key);
     }
-    // Hard cap so a flood of valid-looking nonces cannot grow the map without bound. Oldest first
-    // is a Map insertion-order approximation; the TTL above is the real bound.
-    while (nonces.size > NONCE_MAX) {
-      const oldest = nonces.keys().next().value;
-      if (oldest === undefined) break;
-      nonces.delete(oldest);
-    }
+    // Never evict an unexpired nonce: doing so would make a captured signed request replayable.
+    // If the bounded cache is full, new signed requests fail closed until entries expire.
   }
 
   function signedOwnerRequest(req, message, method = "POST", path = "/chat") {
@@ -97,6 +92,7 @@ export function createChatCommandAuthorizer({
 
     prune(now());
     if (nonces.has(nonce)) return { ok: false, code: "replayed_nonce" };
+    if (nonces.size >= NONCE_MAX) return { ok: false, code: "nonce_capacity" };
     nonces.set(nonce, now() + NONCE_TTL_MS);
     return { ok: true, actor: "owner:bridge", authorization: "owner_signature" };
   }
