@@ -678,68 +678,60 @@ export function createAgentProviderGateway({
     const id = clean(taskId, 200);
     if (!id) return refusal("task_id_required");
     if (!executionStore) {
-      // No durable ledger means no proof that the execution reached a terminal state. That is a
-      // refusal, not a success with `durable:false`: the caller must not complete the task.
       return { ok: false, durable: false, taskId: id, code: "execution_store_unavailable" };
     }
-    const state = outcome === "completed" ? "succeeded" : "failed";
-    const failureCode = outcome === "completed" ? null : "task_" + clean(outcome, 40);
-    // Ownership: the named execution row must belong to this task. A row for another task is never
-    // closed, adopted or reported as this task's evidence.
+    const requestedOutcome = outcome === "failed" ? "failed" : "completed";
     const target = clean(executionId, 200);
-    if (target) {
+    let rows;
+    try {
+      // This function is a read-only proof boundary. It must never turn an unverified or still
+      // running provider execution into success merely because a caller hit /complete.
+      rows = await executionStore.listForTask({ taskId: id });
+    } catch (error) {
+      return refusal("execution_store_unavailable", { taskId: id, detail: clean(error?.message, 120) });
+    }
+    const open = rows.filter(row => !TERMINAL_EXECUTION_STATES.includes(String(row.state)));
+    if (open.length) {
+      return {
+        ok: false, durable: true, terminal: false, taskId: id,
+        code: "execution_ledger_not_terminal",
+        open: open.slice(0, 10).map(row => row.executionId)
+      };
+    }
+    if (requestedOutcome === "completed") {
+      if (!target) return { ok: false, durable: true, terminal: true, taskId: id, code: "execution_id_required" };
       let owned;
       try {
         owned = await executionStore.get(target);
       } catch (error) {
         return refusal("execution_store_unavailable", { taskId: id, detail: clean(error?.message, 120) });
       }
-      if (owned && owned.taskId !== id) {
-        return { ok: false, durable: true, taskId: id, code: "execution_task_mismatch", executionId: target };
+      if (!owned) return { ok: false, durable: true, terminal: true, taskId: id, code: "execution_not_found" };
+      if (owned.taskId !== id) {
+        return { ok: false, durable: true, terminal: true, taskId: id, code: "execution_task_mismatch", executionId: target };
+      }
+      if (owned.state !== "succeeded") {
+        return { ok: false, durable: true, terminal: true, taskId: id, code: "execution_not_succeeded", executionId: target };
+      }
+      if (owned.verified !== true || !clean(owned.verifierId, 120)) {
+        return { ok: false, durable: true, terminal: true, taskId: id, code: "execution_not_verified", executionId: target };
+      }
+    } else if (target) {
+      let owned;
+      try {
+        owned = await executionStore.get(target);
+      } catch (error) {
+        return refusal("execution_store_unavailable", { taskId: id, detail: clean(error?.message, 120) });
+      }
+      if (!owned) return { ok: false, durable: true, terminal: true, taskId: id, code: "execution_not_found" };
+      if (owned.taskId !== id) {
+        return { ok: false, durable: true, terminal: true, taskId: id, code: "execution_task_mismatch", executionId: target };
       }
     }
-    let result;
-    try {
-      result = await executionStore.closeForTask({ taskId: id, state, failureCode, at: now() });
-    } catch (error) {
-      record({
-        event: "execution.persist_failed", executionId: null, providerId: null, outcome: "unavailable",
-        detail: { operation: "close_task", error: clean(error?.message, 120) }
-      });
-      return refusal("execution_store_unavailable", { taskId: id, detail: clean(error?.message, 120) });
-    }
-    for (const execution of executions.values()) {
-      if (execution.taskId !== id) continue;
-      if (TERMINAL_EXECUTION_STATES.includes(execution.state)) continue;
-      if (execution.dispatching) continue;
-      execution.state = state;
-      execution.failureCode = failureCode;
-    }
-    // Terminal-ledger readback: closure is only proven if every row for this task now reads as
-    // terminal. A write that reports success but leaves a row open is still a refusal.
-    let rows = [];
-    let terminal = false;
-    try {
-      rows = await executionStore.listForTask({ taskId: id });
-      terminal = rows.every(row => TERMINAL_EXECUTION_STATES.includes(String(row.state)));
-    } catch (error) {
-      record({
-        event: "execution.persist_failed", executionId: null, providerId: null, outcome: "unavailable",
-        detail: { operation: "read_task_ledger", error: clean(error?.message, 120) }
-      });
-      return refusal("execution_store_unavailable", { taskId: id, detail: clean(error?.message, 120) });
-    }
-    const open = rows.filter(row => !TERMINAL_EXECUTION_STATES.includes(String(row.state))).map(row => row.executionId);
-    const ok = result.ok === true && terminal;
-    record({
-      event: "execution.task_closed", executionId: null, providerId: null,
-      outcome: ok ? "ok" : "inconsistent",
-      detail: { taskId: id, closed: result.closed, alreadyTerminal: result.alreadyTerminal, uncertain: result.uncertain, rows: rows.length, open: open.length }
-    });
-    if (!terminal) {
-      return { ok: false, durable: true, terminal: false, taskId: id, open: open.slice(0, 10), ...result };
-    }
-    return { ok, durable: true, terminal: true, taskId: id, ...result };
+    return {
+      ok: true, durable: true, terminal: true, taskId: id,
+      rows: rows.length, verifiedExecutionId: requestedOutcome === "completed" ? target : null
+    };
   }
 
   async function cancel(executionId) {
