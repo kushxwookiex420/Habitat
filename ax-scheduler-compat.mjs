@@ -30,15 +30,27 @@ function isObject(value) {
  * @param {object} options
  * @param {object} options.bounded     the bounded scheduler ({ tick, status, configure })
  * @param {Function} options.legacy    () => legacy scheduler, used for status fields only
- * @param {boolean} [options.autoEnable] enable scheduling on demand; never execution
+ * @param {boolean} [options.autoEnable] opt in to on-demand enabling. Off by default: a manual tick
+ *        must never turn recurring scheduling on.
+ * @param {Function} [options.authorizeEnable] explicit owner authorization for enabling. Without it,
+ *        enabling is refused even when autoEnable is true.
  */
-export function createSchedulerCompat({ bounded, legacy = null, autoEnable = true, intervalMs = 300_000, log = console } = {}) {
+export function createSchedulerCompat({ bounded, legacy = null, autoEnable = false, authorizeEnable = null, intervalMs = 300_000, log = console } = {}) {
   if (!bounded || typeof bounded.tick !== "function" || typeof bounded.status !== "function") {
     throw new Error("scheduler compat requires a bounded scheduler with tick and status.");
   }
 
   async function enableScheduling() {
     if (!autoEnable || typeof bounded.configure !== "function") return false;
+    // Separate, explicit owner authorization is required. A tick carrying a trigger string is not one.
+    if (typeof authorizeEnable !== "function") return false;
+    let authorized = false;
+    try {
+      authorized = (await authorizeEnable({ intervalMs })) === true;
+    } catch (error) {
+      authorized = false;
+    }
+    if (!authorized) return false;
     try {
       await bounded.configure({ enabled: true, intervalMs });
       return true;
