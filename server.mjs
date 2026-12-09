@@ -7,6 +7,7 @@ import { createD1TaskRepository } from "./d1-task-repository.mjs";
 import { createD1DispatchLeaseRepository } from "./d1-dispatch-lease-repository.mjs";
 import { markInterruptedTask, prepareTaskRetry } from "./task-recovery.mjs";
 import { registerContentEngine } from "./content-engine.mjs";
+import { protectApiRoutes } from "./content-auth.mjs";
 import { registerProductDemoResearch } from "./product-demo-research.mjs";
 import { registerPromotionEngine } from "./promotion-engine.mjs";
 import { registerProductDemoRenderer } from "./product-demo-renderer.mjs";
@@ -411,6 +412,19 @@ const deviceCommandBridge = registerDeviceCommandBridge(app, {
   missionTick: missionRuntime.advance
 });
 const chatCommandAuthorizer = createChatCommandAuthorizer({ env: process.env, deviceBridge: deviceCommandBridge });
+
+// Private APIs are closed by default. Phone requests use the paired-device credential;
+// server-side content generation may use the scheduler-scoped credential, never publishing.
+const privateApi = { authorize: chatCommandAuthorizer.authorize };
+protectApiRoutes(app, "/chat", {
+  ...privateApi,
+  messageForRequest: req => String(req.body?.message || req.body?.text || "")
+});
+protectApiRoutes(app, "/tasks", privateApi);
+protectApiRoutes(app, "/orchestrate", privateApi);
+protectApiRoutes(app, "/system-check", privateApi);
+protectApiRoutes(app, "/product-demo", { ...privateApi, allowScheduler: true });
+protectApiRoutes(app, "/product-image-video", { ...privateApi, allowScheduler: true });
 
 registerPublicPages(app);
 // Operational control center. The page is public but carries no data; every value it shows comes
@@ -1131,15 +1145,20 @@ app.post("/chat", async (req, res) => {
     // claimed, and the executor's real state is included in the answer.
     const axObjective = parseAxCommand(message);
     if (axObjective) {
-      // A command objective creates a durable task, so it needs a real credential. Status and
-      // ordinary conversation above stay public; this write does not.
-      const authorization = await chatCommandAuthorizer.authorize({ headers: req.headers, message: axObjective });
+      // The shared private API middleware authenticates this request before any model or task work.
+      // Keep the command-specific rate limit as a second, independent abuse control.
+      const authorization = req.habitatAuthorization || await chatCommandAuthorizer.authorize({
+        headers: req.headers,
+        message: axObjective,
+        method: req.method,
+        path: String(req.originalUrl || req.url || "/chat").split("?")[0]
+      });
       if (!authorization.ok) {
         console.warn("CHAT_COMMAND_UNAUTHORIZED", JSON.stringify({ code: authorization.code }));
         return res.status(401).json({
           response: "AX COMMAND AUTHORIZATION REQUIRED\n" +
             "Command submission needs the owner Ax credential or a paired-device credential. " +
-            "This request carried neither, so nothing was queued. Status and conversation still work.",
+            "This request carried neither, so nothing was queued.",
           deterministic: true,
           code: authorization.code,
           commandRouter: "unauthorized"
@@ -2702,7 +2721,7 @@ const secretVault = secretVaultConfigured ? createD1SecretVault({
 }) : null;
 registerTikTokOAuth(app, secretVault);
 registerShopifyOAuth(app, secretVault);
-const contentEngine = registerContentEngine(app, { nowIso, makeTaskId, taskStore, workerRegistry, brainChat, contentJobRepository, secretVault, getDispatchLeaseRepository: () => dispatchLeaseReady ? dispatchLeaseRepository : null });
+const contentEngine = registerContentEngine(app, { nowIso, makeTaskId, taskStore, workerRegistry, brainChat, contentJobRepository, secretVault, getDispatchLeaseRepository: () => dispatchLeaseReady ? dispatchLeaseRepository : null, authorizeRequest: chatCommandAuthorizer.authorize });
 
 /*
  * AX DIRECT VERIFICATION ENDPOINT
