@@ -69,6 +69,16 @@ export function createSchedulerService({
 } = {}) {
   if (!ticks) throw new Error("The scheduler needs a durable tick repository.");
 
+  // The durable notification service exposes record(); older scheduler adapters expose notify().
+  // Accept either contract so the live D1 service and isolated test adapters share one path.
+  const notifyOwner = typeof notifications === "function"
+    ? notifications
+    : typeof notifications?.notify === "function"
+      ? notifications.notify.bind(notifications)
+      : typeof notifications?.record === "function"
+        ? notifications.record.bind(notifications)
+        : null;
+
   function unavailable() {
     return { ok: false, code: "scheduler_not_configured", error: "The scheduler is not mounted on this service." };
   }
@@ -461,20 +471,30 @@ export function createSchedulerService({
       );
       const deadLetters = findings.filter(item => !item.safeAction);
       let notification = null;
-      if (notifications && ownerAttention.length) {
+      let notificationFailed = false;
+      if (ownerAttention.length && notifyOwner) {
         try {
-          notification = await notifications.notify({
+          notification = await notifyOwner({
             type: "scheduler.tick",
             severity: high.length ? "high" : "warning",
             title: "Scheduler detected " + ownerAttention.length + " owner-attention finding(s)",
             body: ownerAttention.slice(0, 5).map(item => item.title).join("; ") || "Review the recovery tab.",
             dedupeKey: "scheduler:" + new Date(startedAtMs).toISOString().slice(0, 13)
           });
+          if (notification?.ok === false) {
+            notificationFailed = true;
+            log.error?.("AX_SCHEDULER_NOTIFY_FAILED", clean(notification.code || "notification_record_failed", 160));
+          }
         } catch (error) {
+          notificationFailed = true;
           log.error?.("AX_SCHEDULER_NOTIFY_FAILED", clean(error?.message, 160));
         }
+      } else if (ownerAttention.length && notifications) {
+        notificationFailed = true;
+        log.error?.("AX_SCHEDULER_NOTIFY_UNAVAILABLE", "notification dependency has no notify or record method");
       }
-      const laneFailed = recoveryResult?.ok === false ||
+      const laneFailed = notificationFailed ||
+        recoveryResult?.ok === false ||
         missionResult?.ok === false ||
         autonomyResult?.ok === false ||
         approvalMonitor.report?.ok === false ||
