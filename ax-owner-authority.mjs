@@ -133,15 +133,13 @@ export function createDeviceGuards({ authorizeOwner, refuseDevice, env = process
 export function createServiceAuthority({ env = process.env } = {}) {
   const operatorToken = String(env.HABITAT_OPERATOR_TOKEN || "").trim();
   const bridgeToken = String(env.HABITAT_AX_BRIDGE_TOKEN || "").trim();
-  const commandToken = String(env.HABITAT_AX_COMMAND_TOKEN || "").trim();
 
   function authenticate(req) {
     const token = bearer(req) || header(req, "x-habitat-service-token");
     if (!token) return { ok: false, status: 401, code: "service_credential_required" };
     if (operatorToken && safeEqual(token, operatorToken)) return { ok: true, actor: "operator" };
     if (bridgeToken && safeEqual(token, bridgeToken)) return { ok: true, actor: "ax:bridge" };
-    if (commandToken && safeEqual(token, commandToken)) return { ok: true, actor: "ax:command" };
-    if (!operatorToken && !bridgeToken && !commandToken) {
+    if (!operatorToken && !bridgeToken) {
       return { ok: false, status: 503, code: "service_auth_unconfigured" };
     }
     return { ok: false, status: 401, code: "service_credential_invalid" };
