@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import { createSchedulerService } from "../ax-scheduler.mjs";
 import { createMemorySchedulerRepository } from "../ax-scheduler-repository.mjs";
 import { runningControls } from "./helpers/running-controls.mjs";
+import { createNotificationService } from "../ax-notifications.mjs";
 
 const NOW = Date.parse("2026-11-22T12:00:00.000Z");
 
@@ -292,4 +293,30 @@ test("approval expiry and improvement monitor failures reach owner notifications
   assert.equal(sent.length, 1);
   assert.match(sent[0].body, /Approval expires soon/);
   assert.match(sent[0].body, /improvement pass did not complete/);
+});
+
+test("scheduler writes owner alerts through the durable notification service record interface", async () => {
+  const recorded = [];
+  const notifications = createNotificationService({
+    repository: {
+      async create(notification) {
+        recorded.push(notification);
+        return { created:true, notification };
+      }
+    },
+    project: "habitat",
+    now: () => new Date(NOW).toISOString(),
+    log: { error() {} }
+  });
+  const { service } = scheduler({
+    autonomy: async () => ({ ok:false, code:"adapter_unavailable" }),
+    notifications
+  });
+  const result = await service.tick({ trigger:"durable-notification-contract" });
+  assert.equal(result.ok, true);
+  assert.equal(result.status, "degraded");
+  assert.equal(recorded.length, 1);
+  assert.equal(recorded[0].type, "scheduler.tick");
+  assert.equal(recorded[0].severity, "warning");
+  assert.match(recorded[0].dedupeKey, /^scheduler:/);
 });
