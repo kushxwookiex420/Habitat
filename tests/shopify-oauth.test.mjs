@@ -17,6 +17,15 @@ test("Shopify callback resolver pins staging to the staging host and rejects uns
 });
 test("authorization URL requests required catalog, order, and inventory scopes and registered callback",()=>{const u=new URL(buildShopifyAuthorizationUrl({shop:"drop-pilot.myshopify.com",clientId:"client",state:"nonce"}));assert.equal(u.origin+u.pathname,"https://drop-pilot.myshopify.com/admin/oauth/authorize");assert.equal(u.searchParams.get("redirect_uri"),SHOPIFY_REDIRECT_URI);assert.deepEqual(u.searchParams.get("scope").split(","),SHOPIFY_SCOPES);});
 test("callback HMAC rejects tampering",()=>{const q={code:"abc",shop:"drop-pilot.myshopify.com",state:"nonce",timestamp:"123"};q.hmac=sign(q,"secret");assert.equal(verifyShopifyCallbackHmac(q,"secret"),true);assert.equal(verifyShopifyCallbackHmac({...q,code:"tampered"},"secret"),false);});
+test("Shopify status refuses connect readiness when the callback URL is unsafe",()=>{
+  const status=buildShopifyStatus({
+    clientId:"client",clientSecret:"secret",token:null,vaultReady:true,
+    env:{SHOPIFY_REDIRECT_URI:"http://attacker.test/auth/shopify/callback"}
+  });
+  assert.equal(status.canConnect,false);
+  assert.equal(status.redirectUri,"");
+  assert.match(status.note,/valid HTTPS Shopify callback URL/i);
+});
 test("status does not expose tokens or secrets",()=>{const s=buildShopifyStatus({clientId:"private-id",clientSecret:"private-secret",token:{shop:"drop-pilot.myshopify.com",access_token:"private-token",scope:"read_products,write_products,read_orders,read_inventory,write_inventory"},vaultReady:true});assert.equal(s.connected,true);assert.equal(JSON.stringify(s).includes("private-secret"),false);assert.equal(JSON.stringify(s).includes("private-token"),false);});
 test("connect route saves state before redirect",async()=>{const oldK=process.env.SHOPIFY_API_KEY,oldS=process.env.SHOPIFY_API_SECRET;process.env.SHOPIFY_API_KEY="test-client";process.env.SHOPIFY_API_SECRET="test-secret";try{const a=app(),v=vault();registerShopifyOAuth(a,v);const r=response();await a.routes.get("/auth/shopify")({headers:{},query:{shop:"drop-pilot.myshopify.com"}},r);assert.equal(r.statusCode,302);assert.match(r.headers["Set-Cookie"],/HttpOnly; Secure; SameSite=Lax/);const state=new URL(r.redirectUrl).searchParams.get("state");assert.ok(v.records.has("shopify_oauth_state:"+state));}finally{if(oldK===undefined)delete process.env.SHOPIFY_API_KEY;else process.env.SHOPIFY_API_KEY=oldK;if(oldS===undefined)delete process.env.SHOPIFY_API_SECRET;else process.env.SHOPIFY_API_SECRET=oldS;}});
 test("callback preserves missing granted scopes instead of assuming requested scopes were granted",async()=>{
@@ -99,4 +108,21 @@ test("Shopify status reports missing required scopes without exposing credential
   assert.match(s.note,/missing required scopes/i);
   assert.equal(JSON.stringify(s).includes("private-secret"),false);
   assert.equal(JSON.stringify(s).includes("private-token"),false);
+});
+
+test("Shopify connect refuses an unsafe callback URL before writing OAuth state",async()=>{
+  const oldK=process.env.SHOPIFY_API_KEY,oldS=process.env.SHOPIFY_API_SECRET,oldRedirect=process.env.SHOPIFY_REDIRECT_URI;
+  process.env.SHOPIFY_API_KEY="test-client";process.env.SHOPIFY_API_SECRET="test-secret";
+  process.env.SHOPIFY_REDIRECT_URI="http://attacker.test/auth/shopify/callback";
+  try {
+    const a=app(),v=vault(),r=response();
+    registerShopifyOAuth(a,v);
+    await a.routes.get("/auth/shopify")({headers:{},query:{shop:"drop-pilot.myshopify.com"}},r);
+    assert.equal(r.statusCode,503);
+    assert.equal(v.records.size,0);
+  } finally {
+    if(oldK===undefined)delete process.env.SHOPIFY_API_KEY;else process.env.SHOPIFY_API_KEY=oldK;
+    if(oldS===undefined)delete process.env.SHOPIFY_API_SECRET;else process.env.SHOPIFY_API_SECRET=oldS;
+    if(oldRedirect===undefined)delete process.env.SHOPIFY_REDIRECT_URI;else process.env.SHOPIFY_REDIRECT_URI=oldRedirect;
+  }
 });
