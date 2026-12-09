@@ -65,7 +65,7 @@ This is a reporting correction, not an activation change.
 | RECOVER | Lease, assignment, settlement, and hard-restart recovery paths. | TESTED/SIMULATED. A live Render hard-restart acceptance is OWNER / NOT PROVEN. |
 | SELECT NEXT WORK | Bounded scheduler and operational reader; manual tick cannot silently enable recurring scheduling. | TESTED. Recurring scheduling remains intentionally disabled. |
 | LEARN / IMPROVE | Improvement components and approval-gated actions exist. | NOT PROVEN as a continuously operating self-improvement loop. |
-| REVENUE | Lead research and offer drafts exist; no outreach or paid action authorized. | NOT PROVEN as a revenue-producing operation. |
+| REVENUE | Lead research and offer drafts exist. A local static-site generator builds two self-contained sample business sites and verifies links, metadata, accessibility basics, and file digests; it does not publish, submit forms, or contact anyone. | Site-generation component TESTED; customer acquisition, paid delivery, and recurring revenue NOT PROVEN. |
 
 ## Live staging evidence — 2026-12-09 UTC
 
@@ -124,6 +124,12 @@ Before any production deployment of the new guards, the scheduled production con
 - **PR #247:** this acceptance-document update; open.
 - **PR #250:** API security and Android credential integration; open draft. No merge or deployment occurred.
 
+
+### Revenue-delivery component
+
+The current staging branch contains `scripts/build-business-site.mjs` and `tests/mission-073-outcome-sites.test.mjs`. The tests verify two distinct sample business briefs, refusal of incomplete briefs, self-contained HTML/CSS/JS output, internal link targets, metadata, and SHA-256 manifest digests. The generated contact section explicitly sends nothing; no form, tracking request, external asset, publishing, or outreach is performed.
+
+This is a **TESTED local delivery artifact**, not a customer deployment. The lead-to-paid workflow, customer acceptance, payment collection, support, and recurring revenue remain NOT PROVEN.
 
 ### Open pull-request backlog and branch reconciliation
 
