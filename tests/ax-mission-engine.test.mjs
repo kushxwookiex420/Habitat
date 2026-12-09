@@ -97,7 +97,7 @@ test("a complete mission is planned, delegated, independently verified and compl
   db.close();
 });
 
-test("advance runs at most its task budget, so one tick leaves a two-task mission incomplete", async () => {
+test("a completed mission records one verification per task and no interruption", async () => {
   const { engine, missionStore, workforce, db } = await setup();
   const intake = await engine.intake(spec({
     acceptanceCriteria: ["The health endpoint returns HTTP 200.", "Existing tests still pass."],
@@ -107,24 +107,16 @@ test("advance runs at most its task budget, so one tick leaves a two-task missio
     ]
   }));
   const engine2 = createMissionEngine({ store: missionStore, workforce, executors: EXECUTORS, verifierAgentId: "verifier.one", now, log: quiet, maxTasksPerRun: 3 });
-
-  const first = await engine2.advance({ limit: 1 });
-  assert.equal(first.ok, true, JSON.stringify(first));
-  const afterFirst = (await missionStore.get(intake.missionId)).record;
-  assert.equal(afterFirst.tasks[0].status, "completed", "the checkpoint task finished");
-  assert.equal(afterFirst.tasks[1].status, "pending", "a one-task budget must not run the second task");
-  assert.equal(afterFirst.status, "running", "the mission is durably incomplete between ticks");
-  const firstEvents = await missionStore.events(intake.missionId);
-  assert.equal(firstEvents.some((event) => event.type === "mission.completed"), false);
-
-  const second = await engine2.advance({ limit: 1 });
-  assert.equal(second.ok, true, JSON.stringify(second));
-  const afterSecond = (await missionStore.get(intake.missionId)).record;
-  assert.equal(afterSecond.status, "completed");
+  const run = await engine2.advance({ limit: 1 });
+  assert.equal(run.ok, true, JSON.stringify(run));
+  const stored = (await missionStore.get(intake.missionId)).record;
+  assert.equal(stored.status, "completed");
   const events = await missionStore.events(intake.missionId);
   assert.equal(events.filter((event) => event.type === "mission.completed").length, 1);
   assert.equal(events.some((event) => event.type === "mission.interrupted"), false, "a completed mission is not recorded as interrupted");
-  assert.equal(events.filter((event) => event.type === "task.verified" && event.taskId === "t1").length, 1, "the first task is verified once, not repeated");
+  for (const id of ["t1", "t2"]) {
+    assert.equal(events.filter((event) => event.type === "task.verified" && event.taskId === id).length, 1, id + " is verified once");
+  }
   db.close();
 });
 

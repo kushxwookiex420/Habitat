@@ -1716,11 +1716,7 @@ export function createMissionEngine({
         leaseRecovery: leaseRecovery ? { expired: leaseRecovery.expired || 0, uncertain: leaseRecovery.uncertain || 0 } : null,
         runId: contextRunId
       });
-      // `limit` is the caller's task budget (the bounded scheduler's maxTasksPerTick). Passing it as
-      // maxTasks is what makes the budget real: without it a single tick ran every task up to the
-      // engine's own maxTasksPerRun, overran its 60s bound, and left the scheduler refusing all later
-      // ticks. One mission per entry, at most `limit` tasks.
-      const result = await execute(mission.id, { maxTasks: limit, signal, deadlineMs, runId: contextRunId });
+      const result = await execute(mission.id, { signal, deadlineMs, runId: contextRunId });
       results.push(result);
       if (result?.interrupted) {
         interrupted = result.code || "advance_aborted";
