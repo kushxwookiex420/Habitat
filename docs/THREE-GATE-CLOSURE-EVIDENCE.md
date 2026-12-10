@@ -213,7 +213,7 @@ honest statement about staging duration remains the Gate 2 measurement above.
 | command | result |
 | --- | --- |
 | `npm run check` | exit 0 |
-| `npm test` (full suite) | 2799 tests, 2799 pass, 0 fail |
+| `npm test` (full suite) | 2801 tests, 2801 pass, 0 fail |
 | `node --test tests/ax-provider-free-model.test.mjs` | 19 pass |
 | `node --test tests/scheduler-lock-fencing.test.mjs` | 16 pass |
 | `node --test tests/staging-credential-inventory.test.mjs` | 15 pass |
