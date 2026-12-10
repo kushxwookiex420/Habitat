@@ -340,3 +340,46 @@ test("a valid empty ledger still executes and writes its run row", async () => {
   assert.equal(rows.length, 1, "the tick recorded its durable run");
   assert.equal(rows[0].outcome, "ok");
 });
+
+test("every invalid begin() answer refuses before the worker runs", async () => {
+  const shapes = [
+    null,
+    undefined,
+    [],
+    {},
+    { ok: false, runId: "x" },
+    { ok: true, duplicate: true, runId: "x" },
+    { ok: true, runId: "" },
+    { ok: true, runId: "   " },
+    { ok: true, runId: "a-different-run" },
+    { ok: true },
+    { ok: "true", runId: "x" }
+  ];
+
+  for (const shape of shapes) {
+    const d1 = sqliteD1();
+    await d1.repository.initialize();
+    await enableTestExecutionControls({ query: d1.query });
+    await d1.repository.create(queuedTask("cmd_begin_shape"));
+    const adapter = countingAdapter();
+    const calls = { reap: 0 };
+    const tickRuns = {
+      verify: async () => ({ ok: true }),
+      begin: async () => shape,
+      reapStale: async () => { calls.reap += 1; return { reaped: 0 }; },
+      finish: async () => ({ ok: true })
+    };
+
+    const { exitCode, report } = await runTick({
+      env: { ...CREDS }, fetchImpl: d1.fetchImpl, adapters: adapter.adapters, tickRuns, log: quiet
+    });
+
+    assert.equal(exitCode, 1, JSON.stringify({ shape, report }));
+    assert.equal(report.state, "tick_ledger_unavailable", JSON.stringify(shape));
+    assert.equal(report.reason, "tick_run_begin_rejected", JSON.stringify(shape));
+    assert.equal(report.tick, undefined, "no worker tick for " + JSON.stringify(shape));
+    assert.equal(adapter.calls.run, 0, "no adapter for " + JSON.stringify(shape));
+    assert.equal(calls.reap, 0, "no reap after a rejected run row");
+    assert.equal((await d1.repository.get("cmd_begin_shape")).status, "queued");
+  }
+});

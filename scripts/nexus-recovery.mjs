@@ -200,22 +200,36 @@ export async function runRecovery({ env = process.env, query = null, now = () =>
     return { ...failureReport({ code: "recovery_mission_read_failed", exitCode: 1, detail: missionRead.detail, reads }), startedAt, finishedAt: iso() };
   }
 
-  const repository = createQuerySupervisorRepository({ query: rowQuery, now: iso });
-  await repository.initialize();
-
-  let tickRuns = { available: false, reaped: 0, code: null };
+  // The tick ledger is a required read. If it cannot be proven readable, the pass fails before the
+  // supervisor exists and before any cycle or decision row is written: an unreadable ledger is not
+  // an empty one, and a recovery pass built on zero rows would report a false clean state.
+  const runs = createQueryTickRuns({ query: tickRowQuery, now: iso });
   try {
-    const runs = createQueryTickRuns({ query: tickRowQuery, now: iso });
     await runs.verify();
+  } catch (error) {
+    const code = /no such table/i.test(String(error?.message || error)) ? "tick_run_schema_missing" : "tick_run_store_unavailable";
+    return {
+      ...failureReport({ code, exitCode: 1, detail: redact(error?.message || error), reads }),
+      startedAt,
+      finishedAt: iso(),
+      tickRuns: { available: false, reaped: 0, code }
+    };
+  }
+  let tickRuns;
+  try {
     const reaped = await runs.reapStale({ lane: "nexus_tick", maxAgeMs: STALE_TICK_RUN_MS });
     tickRuns = { available: true, reaped: Number(reaped.reaped || 0), code: null };
   } catch (error) {
-    tickRuns = {
-      available: false,
-      reaped: 0,
-      code: /no such table/i.test(String(error?.message || error)) ? "tick_run_schema_missing" : "tick_run_store_unavailable"
+    return {
+      ...failureReport({ code: "tick_run_reap_failed", exitCode: 1, detail: redact(error?.message || error), reads }),
+      startedAt,
+      finishedAt: iso(),
+      tickRuns: { available: false, reaped: 0, code: "tick_run_reap_failed" }
     };
   }
+
+  const repository = createQuerySupervisorRepository({ query: rowQuery, now: iso });
+  await repository.initialize();
 
   const tasks = taskRead.tasks;
   const missions = missionRead.missions;

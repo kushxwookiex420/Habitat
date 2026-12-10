@@ -17,7 +17,7 @@ The executor stays disabled.
 | `ax-tick-run-repository.mjs` | F-1B: the internal `all()` now throws `TickRunConflict` on a non-array query response instead of returning `[]`; `latest()` refuses a row without a run id or usable start time. `supportsFencing()` therefore returns false for a malformed probe response, because the throw lands in its existing catch. |
 | `d1-strict-row-query.mjs` (new) | F-1C: scheduler-only strict adapter. It rejects a missing `result` array, a non-array envelope, and any result item without a `results` array. A genuine empty SELECT still returns `[]`. The shared `createD1RowQuery` is unchanged. |
 | `device-command-bridge.mjs`, `scripts/nexus-tick.mjs`, `scripts/nexus-recovery.mjs` | F-1C: every production tick-ledger query is built with `createStrictD1RowQuery`. Other repositories keep the shared adapter. |
-| `scripts/nexus-tick.mjs` | F-1D: the one-shot worker is an execution path. A failed ledger `verify()` or `begin()` now returns exit 1 with `state: tick_ledger_unavailable` before the engine, worker, adapters, claim or mission work. Previously it continued with `tickRuns = null`. |
+| `scripts/nexus-tick.mjs` | F-1D/F-1E-A: the one-shot worker is an execution path. A failed ledger `verify()`/`begin()` returns exit 1 with `state: tick_ledger_unavailable` before the engine, worker, adapters, claim or mission work. A `begin()` answer must be an object with `ok: true`, no `duplicate: true`, and the exact submitted non-empty `runId`; anything else refuses with `tick_run_begin_rejected`. |
 | `tests/mission-072-f1-fail-closed.test.mjs` | Regression suite for F-1 and F-1B (13 tests). |
 | `tests/mission-078-scheduler-bypass.test.mjs` | The old test that asserted the fallback ran is replaced by one that asserts the legacy tick is never called on a ledger refusal. |
 | `tests/ax-nexus-e2e.test.mjs` | Fixture now applies `0028_ax_tick_runs.sql` as well as `0033`, so the end-to-end exchange runs on the fenced path instead of the removed fallback. Test-only change; production migrations untouched. |
@@ -59,12 +59,32 @@ Refusal shape for an unreadable ledger:
 | Failed run-row write refuses | `a failed run-row write refuses execution even when the read succeeds` |
 | Valid empty ledger still ticks | `a valid empty ledger still executes and writes its run row` |
 | Recovery: malformed ledger is not empty and applies nothing | `a malformed ledger read is reported, never treated as empty, and applies nothing` |
+| Every invalid `begin()` answer refuses | `every invalid begin() answer refuses before the worker runs` (11 shapes, each exit 1, adapter 0, task queued, no reap) |
+| Recovery fails before the supervisor on malformed/missing/failed ledger | `an unreadable required tick ledger fails the pass before the supervisor: <mode>` (malformed, missing, query failure, reap failure): `ok:false`, exit 1, no cycle/decision rows, stale run and delivery untouched |
 | Legacy compatibility path cannot execute after any fencing failure | `the legacy compatibility path cannot execute after any fencing failure` (4 failure codes, legacy tick and recovery counters stay 0) |
 | Valid fenced execution unchanged | `a fenced success passes through…`; all 21 existing fencing tests; full suite |
 | No mission advancement or side effects after refusal | legacy tick/recovery counters 0; bounded `runOnce` counter 0 in the malformed-ledger test |
 
 Fencing, authentication, lock ownership, lease expiry and ledger-close checks were not weakened;
 no code in those paths was edited beyond the ledger-contract guards.
+
+### F-1E: result contracts and recovery fail-pass
+
+**F-1E-A** — `scripts/nexus-tick.mjs` validates the `begin()` result, not just its exception path.
+Rejected: `null`, non-objects, `{ok:false}`, `{duplicate:true}`, missing/blank `runId`, a run id that
+does not equal the submitted one, and non-boolean `ok`. All return exit 1 with
+`reason: tick_run_begin_rejected` before the engine exists. The reaper only runs after a valid row.
+
+`begin()` callers audited: the bounded scheduler (`ax-bounded-scheduler.mjs`) already refuses
+`ok:false`/`duplicate` as `tick_run_conflict`; the new validation is the one-shot path only. The
+repository method itself is unchanged.
+
+**F-1E-B** — `scripts/nexus-recovery.mjs` treats the tick ledger as a required read. A failed
+`verify()` returns `ok:false`, `exitCode:1` with `tick_run_schema_missing` or
+`tick_run_store_unavailable`; a failed `reapStale()` returns `tick_run_reap_failed`. The return
+happens before the supervisor repository is created, before `supervisor.cycle()`, and before any
+cycle or decision row is written. Recovery stays read-only: no task execution, no provider call,
+no applied recovery action.
 
 ### F-1D: the one-shot worker fails closed
 
@@ -164,15 +184,15 @@ Node v24.22.1. All tests are local; none connects to D1, Render, providers or pr
 | Command | Result | Exit |
 | --- | --- | --- |
 | `node --test tests/mission-072-f1-fail-closed.test.mjs` | 20 tests, 20 pass, 0 fail, 0 skipped | 0 |
-| Focused scheduler set (20-test suite + 078 bypass/gates + lock fencing + e2e + tick-runs + command routes + status wiring + intake + `nexus-tick` + `nexus-recovery`) | 169 tests, 169 pass, 0 fail, 0 skipped | 0 |
-| `npm test` | 2848 tests, 2848 pass, 0 fail, 0 cancelled, 0 skipped | 0 |
+| Focused scheduler set (20-test suite + 078 bypass/gates + lock fencing + e2e + tick-runs + command routes + status wiring + intake + `nexus-tick` + `nexus-recovery`) | 174 tests, 174 pass, 0 fail, 0 skipped | 0 |
+| `npm test` | 2853 tests, 2853 pass, 0 fail, 0 cancelled, 0 skipped | 0 |
 | `npm run check` | pass | 0 |
 
 Baseline before this branch: 2822 tests; the 20 new tests account for the difference.
 
 ### Diff hygiene
 
-- Cumulative diff vs base `a46f6dc2` (F-1, F-1B, F-1C, F-1D): **22 files, +1046 / −58**.
+- Cumulative diff vs base `a46f6dc2` (F-1, F-1B, F-1C, F-1D): **22 files, +1192 / −72**.
 - Changed code: `ax-scheduler-compat.mjs`, `ax-bounded-scheduler.mjs`, `ax-tick-run-repository.mjs`, `d1-strict-row-query.mjs` (new), `device-command-bridge.mjs`, `scripts/nexus-tick.mjs`, `scripts/nexus-recovery.mjs`.
 - Test-only changes: the new `tests/helpers/apply-tick-ledger.mjs` and seven fixtures that now create
   the 0028 table the way the staging runner does. The old test that expected execution without a
@@ -199,5 +219,6 @@ Baseline before this branch: 2822 tests; the 20 new tests account for the differ
    repositories, by decision. The scheduler never uses it for the tick ledger: all three production
    sites use `createStrictD1RowQuery`, and a static test pins that wiring.
 
-Verdict for this PR: F-1, F-1B, F-1C and F-1D are closed in code and covered by isolated tests.
-Gate 2R is still **NOT READY** until the fix is deployed and items 2–7 are resolved by the owner.
+Verdict for this PR: F-1, F-1B, F-1C, F-1D and F-1E are closed in code and covered by isolated
+tests. Gate 2R is still **NOT READY** until the fix is deployed and items 2–7 are resolved by the
+owner.
