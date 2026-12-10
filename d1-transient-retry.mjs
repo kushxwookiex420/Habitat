@@ -60,6 +60,12 @@ export function retryAfterMs(headers, now = Date.now()) {
  * @param {()=>number} [options.now]
  * @param {(event:object)=>void} [options.onRetry]
  */
+/**
+ * Startup-only wrapper. Call `.seal()` once startup initialisation is finished: from that moment
+ * every request is passed straight to the underlying fetch with no retry, even if a long-lived
+ * repository still holds this function. This is the boundary that keeps 5xx write retries out of
+ * runtime command, mission, gateway, scheduler, notification and cost-ledger operations.
+ */
 export function createRetryingD1Fetch({
   fetchImpl = fetch,
   attempts = D1_RETRY_DEFAULTS.attempts,
@@ -80,7 +86,11 @@ export function createRetryingD1Fetch({
     throw new Error("D1 retry delays must be non-negative numbers.");
   }
 
-  return async function retryingD1Fetch(input, init = {}) {
+  let sealed = false;
+
+  async function retryingD1Fetch(input, init = {}) {
+    // After startup the wrapper is inert: no retry, no delay, no extra request.
+    if (sealed) return fetchImpl(input, init);
     let response = null;
     let waitedMs = 0;
     for (let attempt = 1; attempt <= attempts; attempt += 1) {
@@ -104,5 +114,9 @@ export function createRetryingD1Fetch({
       if (delay > 0) await sleep(delay);
     }
     return response;
-  };
+  }
+
+  retryingD1Fetch.seal = () => { sealed = true; };
+  retryingD1Fetch.isSealed = () => sealed;
+  return retryingD1Fetch;
 }

@@ -2958,6 +2958,12 @@ const deviceCommandBridgeInit = await deviceCommandBridge.initialize();
 console.log("DEVICE_COMMAND_BRIDGE_STATUS", JSON.stringify({ ...deviceCommandBridge.status(), initialized: deviceCommandBridgeInit.ok }));
 contentStorageReady = contentStorageInit?.durable === true;
 
+// Startup is over. Seal the bounded-retry fetch: from here every D1 request goes straight through
+// with no retry, even though long-lived repositories still hold this function. A lost 5xx response
+// on a runtime write is therefore never retried, and the scheduler/ledger contracts stay unchanged.
+d1StartupFetch.seal();
+console.log("D1_STARTUP_RETRY_SEALED", JSON.stringify({ sealed: d1StartupFetch.isSealed() }));
+
 httpServer = app.listen(
   port,
   "0.0.0.0",

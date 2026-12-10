@@ -154,6 +154,64 @@ test("does not retry credential or validation failures", async () => {
   }
 });
 
+test("a second Retry-After that would exceed the cumulative cap returns the second 429 immediately", async () => {
+  let calls = 0;
+  const fetchImpl = async () => {
+    calls += 1;
+    return new Response("{}", { status: 429, headers: { "retry-after": "3" } });
+  };
+  const r = recorder();
+  const wrapped = createRetryingD1Fetch({ fetchImpl, sleep: r.sleep, random: r.random, now: r.now });
+  const res = await wrapped("https://d1.example/query");
+  assert.equal(res.status, 429);
+  assert.equal(calls, 2);
+  assert.deepEqual(r.waits, [3000]);
+  assert.equal(r.waits.reduce((sum, ms) => sum + ms, 0) <= 5000, true);
+});
+
+test("an invalid Retry-After falls back to bounded local backoff", async () => {
+  let calls = 0;
+  const fetchImpl = async () => {
+    calls += 1;
+    if (calls === 1) return new Response("{}", { status: 429, headers: { "retry-after": "soon" } });
+    return new Response("{}", { status: 200 });
+  };
+  const r = recorder();
+  const wrapped = createRetryingD1Fetch({ fetchImpl, sleep: r.sleep, random: r.random, now: r.now });
+  const res = await wrapped("https://d1.example/query");
+  assert.equal(res.status, 200);
+  assert.deepEqual(r.waits, [300]);
+});
+
+test("sealing stops retries: a 500 after seal makes exactly one request", async () => {
+  let calls = 0;
+  const fetchImpl = async () => { calls += 1; return new Response("{}", { status: 500 }); };
+  const wrapped = createRetryingD1Fetch({ fetchImpl, sleep: async () => {}, random: () => 0, now: () => 0 });
+  wrapped.seal();
+  assert.equal(wrapped.isSealed(), true);
+  const res = await wrapped("https://d1.example/query");
+  assert.equal(res.status, 500);
+  assert.equal(calls, 1);
+});
+
+test("a sealed startup wrapper retained by a runtime repository never retries a write", async () => {
+  let calls = 0;
+  let failAfterInit = false;
+  const fetchImpl = async () => {
+    calls += 1;
+    if (failAfterInit) return response(503);
+    return new Response(JSON.stringify({ success: true, result: [{ results: [] }] }), { status: 200 });
+  };
+  const startupFetch = createRetryingD1Fetch({ fetchImpl, sleep: async () => {}, random: () => 0, now: () => 0 });
+  const repo = createD1TaskRepository({ accountId: "a", databaseId: "d", apiToken: "t", fetchImpl: startupFetch });
+  await repo.initialize();
+  const afterInit = calls;
+  startupFetch.seal();
+  failAfterInit = true;
+  await assert.rejects(() => repo.create({ id: "task-1", status: "queued", updatedAt: "2026-12-10T00:00:00Z" }), /HTTP 503/);
+  assert.equal(calls, afterInit + 1, "runtime write must make one request, not a retry");
+});
+
 test("a Retry-After above the total wait cap stops instead of stalling startup", async () => {
   let calls = 0;
   const r = recorder();
