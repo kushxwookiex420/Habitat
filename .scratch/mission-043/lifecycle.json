@@ -1,11 +1,11 @@
 {
-  "at": "2026-12-10T03:17:18.734Z",
+  "at": "2026-12-06T22:29:56.032Z",
   "taskId": "cmd_94531ddf1f807276f5140d32",
   "digest": "16960f2e5feafc4586d17bab7d7ead682924210a500dd1801e0933411ce4ff7d",
   "verifierId": "verifier:independent",
   "artifactEvidence": "artifact:cmd_94531ddf1f807276f5140d32/result.txt#sha256:16960f2e5feafc4586d17bab7d7ead682924210a500dd1801e0933411ce4ff7d#bytes:31 | artifact.manifest:cmd_94531ddf1f807276f5140d32#objective_sha256:0bc095e145d15a59b133aa8297b71a80f7c4399e9410d25ae71bd18402fb130b",
   "worker": {
-    "pid": 11478,
+    "pid": 23641,
     "completed": 1,
     "claimed": 1,
     "failed": 0,
@@ -35,12 +35,12 @@
     {
       "name": "worker.separateProcess",
       "ok": true,
-      "detail": "worker pid 11478"
+      "detail": "worker pid 23641"
     },
     {
       "name": "worker.completed",
       "ok": true,
-      "detail": "{\"pid\":11478,\"completed\":1,\"claimed\":1,\"failed\":0,\"reason\":null}"
+      "detail": "{\"pid\":23641,\"completed\":1,\"claimed\":1,\"failed\":0,\"reason\":null}"
     },
     {
       "name": "task.status_done",
@@ -65,7 +65,7 @@
     {
       "name": "worker.noDuplicateExecution",
       "ok": true,
-      "detail": "{\"ok\":true,\"at\":\"2026-12-10T03:17:18.721Z\",\"finishedAt\":\"2026-12-10T03:17:18.728Z\",\"claimed\":0,\"completed\":0,\"failed\":0,\"recovered\":0,\"error\":null,\"stage\":\"complete\"}"
+      "detail": "{\"ok\":true,\"at\":\"2026-12-06T22:29:56.015Z\",\"finishedAt\":\"2026-12-06T22:29:56.023Z\",\"claimed\":0,\"completed\":0,\"failed\":0,\"recovered\":0,\"error\":null,\"stage\":\"complete\"}"
     },
     {
       "name": "verify.afterProcessExit",
@@ -80,12 +80,12 @@
     {
       "name": "verify.corruptionRejected",
       "ok": true,
-      "detail": "artifact.sha256:cmd_94531ddf1f807276f5140d32/result.txt, artifact.bytes:cmd_94531ddf1f807276f5140d32/result.txt, artifact.manifest_digest:cmd_94531ddf1f807276f5140d32, artifact.manifest_bytes:cmd_94531ddf1f807276f5140d32"
+      "detail": "artifact.sha256:cmd_94531ddf1f807276f5140d32/result.txt, artifact.bytes:cmd_94531ddf1f807276f5140d32/result.txt"
     },
     {
       "name": "verify.objectiveBindingRejected",
       "ok": true,
-      "detail": "artifact.sha256:cmd_94531ddf1f807276f5140d32/result.txt, artifact.bytes:cmd_94531ddf1f807276f5140d32/result.txt, artifact.objective:cmd_94531ddf1f807276f5140d32, artifact.manifest_objective:cmd_94531ddf1f807276f5140d32, artifact.manifest_digest:cmd_94531ddf1f807276f5140d32, artifact.manifest_bytes:c"
+      "detail": "artifact.sha256:cmd_94531ddf1f807276f5140d32/result.txt, artifact.bytes:cmd_94531ddf1f807276f5140d32/result.txt, artifact.objective:cmd_94531ddf1f807276f5140d32"
     }
   ],
   "passed": 15,
