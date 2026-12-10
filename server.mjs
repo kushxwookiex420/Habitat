@@ -49,6 +49,7 @@ import { databaseAllowed } from "./staging-guard.mjs";
 import { createExecutionControls } from "./ax-execution-controls.mjs";
 import { createQueryControlRepository } from "./ax-control-repository.mjs";
 import { createD1RowQuery } from "./nexus-runtime.mjs";
+import { createRetryingD1Fetch } from "./d1-transient-retry.mjs";
 import { AUTH_LEVELS, instrumentApp, markAuth, validateAuthConfiguration, verifyRouteTable } from "./ax-route-policy.mjs";
 import { createOwnerAuthority, createServiceAuthority } from "./ax-owner-authority.mjs";
 import { createModelGate, sendModelRefusal } from "./ax-model-guard.mjs";
@@ -108,13 +109,25 @@ let chatCommandAuthorizer = null;
 // receive this exact object. Without the D1 binding there is no plane, and every protected path refuses.
 const executionControlD1 = ["CLOUDFLARE_ACCOUNT_ID", "HABITAT_D1_DATABASE_ID", "HABITAT_D1_API_TOKEN"]
   .every(key => String(process.env[key] || "").trim());
+// One bounded retry wrapper for every startup D1 request. A transient 429/5xx is retried with
+// backoff; credentials, wrong database, schema and every other error still fail closed.
+const d1StartupFetch = createRetryingD1Fetch({ fetchImpl: fetch });
+const d1StartupRowQuery = executionControlD1
+  ? createD1RowQuery({
+      accountId: process.env.CLOUDFLARE_ACCOUNT_ID,
+      databaseId: process.env.HABITAT_D1_DATABASE_ID,
+      apiToken: process.env.HABITAT_D1_API_TOKEN,
+      fetchImpl: d1StartupFetch
+    })
+  : null;
 const executionControls = executionControlD1
   ? createExecutionControls({
       repository: createQueryControlRepository({
         query: createD1RowQuery({
           accountId: process.env.CLOUDFLARE_ACCOUNT_ID,
           databaseId: process.env.HABITAT_D1_DATABASE_ID,
-          apiToken: process.env.HABITAT_D1_API_TOKEN
+          apiToken: process.env.HABITAT_D1_API_TOKEN,
+          fetchImpl: d1StartupFetch
         })
       })
     })
@@ -125,7 +138,14 @@ const executionControls = executionControlD1
 // NEXUS_RUNTIME_ENABLED. Attaching the callbacks changes no route and no behavior while it is off.
 // Late-bound because the device bridge is registered below; the arrow is only called at request time.
 const verifyOwnerDevice = (deviceId, token) => deviceCommandBridge.verifyDevice({ deviceId, token });
-const workforceRuntime = createWorkforceRuntime({ env: process.env, controls: executionControls, verifyOwnerDevice });
+const workforceRuntime = createWorkforceRuntime({
+  env: process.env,
+  controls: executionControls,
+  verifyOwnerDevice,
+  // Started only after the retry wrapper is sealed.
+  startHeartbeatOnInitialize: false,
+  ...(d1StartupRowQuery ? { query: d1StartupRowQuery } : {})
+});
 // Missions are attached with their own flag, also off by default. No mission store is created while
 // HABITAT_MISSIONS_ENABLED is unset.
 const missionRuntime = createMissionRuntime({ env: process.env, controls: executionControls, verifyOwnerDevice, service: () => workforceRuntime.missionService() });
@@ -142,7 +162,8 @@ if (gatewayEnabled()) {
       const candidate = createD1GatewayRepository({
         accountId: process.env.CLOUDFLARE_ACCOUNT_ID,
         databaseId: process.env.HABITAT_D1_DATABASE_ID,
-        apiToken: process.env.HABITAT_D1_API_TOKEN
+        apiToken: process.env.HABITAT_D1_API_TOKEN,
+        fetchImpl: d1StartupFetch
       });
       const schema = await candidate.verifySchema();
       if (schema.ok) {
@@ -159,6 +180,9 @@ if (gatewayEnabled()) {
 // Habitat's own heartbeat and connection monitor. Independent of the gateway: it runs while the
 // integration is absent, queues meaningful changes once each, and only attempts an outbound webhook
 // when one is configured. Nothing here claims it can wake an inactive ChatGPT conversation.
+// Timers are created only after the startup D1 retry wrapper is sealed. A timer callback can then
+// never issue retry-enabled runtime work, even when startup takes longer than the timer interval.
+const postSealStarts = [];
 let heartbeatMonitor = null;
 // Why the monitor is absent, when the operator asked for it. Reported by /system/status so a missing
 // D1 binding is never described as "the flag is off".
@@ -173,7 +197,8 @@ if (heartbeatEnabled()) {
       const candidate = createD1HeartbeatRepository({
         accountId: process.env.CLOUDFLARE_ACCOUNT_ID,
         databaseId: process.env.HABITAT_D1_DATABASE_ID,
-        apiToken: process.env.HABITAT_D1_API_TOKEN
+        apiToken: process.env.HABITAT_D1_API_TOKEN,
+        fetchImpl: d1StartupFetch
       });
       const schema = await candidate.verifySchema();
       if (schema.ok) {
@@ -184,19 +209,21 @@ if (heartbeatEnabled()) {
           notifier: createWebhookNotifier({ url: process.env.AX_NOTIFY_WEBHOOK_URL, secret: process.env.AX_NOTIFY_WEBHOOK_SECRET }),
           log: console
         });
-        const timer = setInterval(async () => {
-          try {
-            const beat = await heartbeatMonitor.beat();
-            if (mcpEvents && beat?.events?.length) await mcpEvents.ingestHeartbeatEvents(beat.events);
-            // Dispatch on every beat, not only when this beat emitted something: a queued delivery from
-            // before a restart must still be attempted.
-            if (mcpEvents) await mcpEvents.dispatch();
-            await heartbeatMonitor.deliver();
-          } catch (error) {
-            console.warn("AX_HEARTBEAT_BEAT_FAILED", String(error?.message || error).slice(0, 160));
-          }
-        }, Number(process.env.AX_HEARTBEAT_INTERVAL_MS) > 0 ? Math.max(10_000, Number(process.env.AX_HEARTBEAT_INTERVAL_MS)) : HEARTBEAT_INTERVAL_MS);
-        timer.unref?.();
+        postSealStarts.push(() => {
+          const timer = setInterval(async () => {
+            try {
+              const beat = await heartbeatMonitor.beat();
+              if (mcpEvents && beat?.events?.length) await mcpEvents.ingestHeartbeatEvents(beat.events);
+              // Dispatch on every beat, not only when this beat emitted something: a queued delivery from
+              // before a restart must still be attempted.
+              if (mcpEvents) await mcpEvents.dispatch();
+              await heartbeatMonitor.deliver();
+            } catch (error) {
+              console.warn("AX_HEARTBEAT_BEAT_FAILED", String(error?.message || error).slice(0, 160));
+            }
+          }, Number(process.env.AX_HEARTBEAT_INTERVAL_MS) > 0 ? Math.max(10_000, Number(process.env.AX_HEARTBEAT_INTERVAL_MS)) : HEARTBEAT_INTERVAL_MS);
+          timer.unref?.();
+        });
       } else {
         heartbeatUnavailable = "schema_missing";
         console.warn("AX_HEARTBEAT_SCHEMA_MISSING", JSON.stringify({ migration: HEARTBEAT_MIGRATION, missing: schema.missing }));
@@ -226,7 +253,8 @@ if (mcpEnabled()) {
         accountId: process.env.CLOUDFLARE_ACCOUNT_ID,
         databaseId: process.env.HABITAT_D1_DATABASE_ID,
         apiToken: process.env.HABITAT_D1_API_TOKEN,
-        secretBox: mcpEncryption.box
+        secretBox: mcpEncryption.box,
+        fetchImpl: d1StartupFetch
       });
       const schema = await candidate.verifySchema();
       if (schema.ok) mcpEvents = createMcpEventsServer({ repository: candidate, owner: process.env.AX_MCP_DELIVERY_OWNER || "habitat-" + process.pid, log: console });
@@ -239,11 +267,13 @@ if (mcpEnabled()) {
 if (mcpEvents) {
   // Independent retry loop: MCP deliveries must make progress even when heartbeat is disabled or no new
   // mission event was produced this beat. Leases keep this safe across replicas.
-  const mcpDispatchTimer = setInterval(async () => {
-    try { await mcpEvents.dispatch(); }
-    catch (error) { console.warn("AX_MCP_DISPATCH_FAILED", String(error?.message || error).slice(0, 160)); }
-  }, Number(process.env.AX_MCP_DISPATCH_INTERVAL_MS) > 0 ? Math.max(10_000, Number(process.env.AX_MCP_DISPATCH_INTERVAL_MS)) : 30_000);
-  mcpDispatchTimer.unref?.();
+  postSealStarts.push(() => {
+    const mcpDispatchTimer = setInterval(async () => {
+      try { await mcpEvents.dispatch(); }
+      catch (error) { console.warn("AX_MCP_DISPATCH_FAILED", String(error?.message || error).slice(0, 160)); }
+    }, Number(process.env.AX_MCP_DISPATCH_INTERVAL_MS) > 0 ? Math.max(10_000, Number(process.env.AX_MCP_DISPATCH_INTERVAL_MS)) : 30_000);
+    mcpDispatchTimer.unref?.();
+  });
 }
 // Recovery supervisor: disabled unless explicitly enabled, and refused outright on an invalid
 // interval. A missing table or a transient D1 error is logged as a code and swallowed.
@@ -255,7 +285,7 @@ const taskSweeper = createTaskSweeper({
   intervalMs: sweeperConfig.intervalMs,
   log: console
 });
-taskSweeper.start();
+postSealStarts.push(() => taskSweeper.start());
 let httpServer = null;
 const shutdown = createShutdownHandler({
   stopSweeper: () => taskSweeper.stop(),
@@ -293,7 +323,8 @@ if (browserEnabled()) {
       const candidate = createD1AxBrowserRepository({
         accountId: process.env.CLOUDFLARE_ACCOUNT_ID,
         databaseId: process.env.HABITAT_D1_DATABASE_ID,
-        apiToken: process.env.HABITAT_D1_API_TOKEN
+        apiToken: process.env.HABITAT_D1_API_TOKEN,
+        fetchImpl: d1StartupFetch
       });
       const schema = await candidate.verifySchema();
       if (schema.ok) browserRepository = candidate;
@@ -323,7 +354,8 @@ if (String(process.env.CLOUDFLARE_ACCOUNT_ID || "").trim() && String(process.env
     const candidate = createD1CockpitRepository({
       accountId: process.env.CLOUDFLARE_ACCOUNT_ID,
       databaseId: process.env.HABITAT_D1_DATABASE_ID,
-      apiToken: process.env.HABITAT_D1_API_TOKEN
+      apiToken: process.env.HABITAT_D1_API_TOKEN,
+      fetchImpl: d1StartupFetch
     });
     const schema = await candidate.verifySchema();
     if (schema.ok) cockpitRepository = candidate;
@@ -392,7 +424,8 @@ if (String(process.env.CLOUDFLARE_ACCOUNT_ID || "").trim() && String(process.env
     const candidate = createD1OpportunityRepository({
       accountId: process.env.CLOUDFLARE_ACCOUNT_ID,
       databaseId: process.env.HABITAT_D1_DATABASE_ID,
-      apiToken: process.env.HABITAT_D1_API_TOKEN
+      apiToken: process.env.HABITAT_D1_API_TOKEN,
+      fetchImpl: d1StartupFetch
     });
     const schema = await candidate.verifySchema();
     if (schema.ok) pipelineRepository = candidate;
@@ -439,13 +472,14 @@ registerAxGateway(app, {
 // The durable provider gateway is attached here, before the bridge mounts its authenticated routes.
 // Initialization is deliberately asynchronous: a missing schema or credential must not stop the web
 // process from answering /health, it must make the gateway report itself unavailable.
-const providerRuntime = createDurableProviderRuntime({ env: process.env, log: console });
+const providerRuntime = createDurableProviderRuntime({ env: process.env, log: console, fetchImpl: d1StartupFetch });
 providerRuntime.initialize().catch(error => console.error("PROVIDER_RUNTIME_INIT_FAILED", String(error?.message || error)));
 const deviceCommandBridge = registerDeviceCommandBridge(app, {
   ownerVerifier,
   // The same plane the mission engine uses, not a second one built here.
   controls: executionControls,
   providerRuntime,
+  fetchImpl: d1StartupFetch,
   ownerAttestationEnforce: String(process.env.HABITAT_OWNER_ATTESTATION_ENFORCE || "").toLowerCase() === "true",
   // The improvement engine reads the real status report this process assembles, so its findings are
   // about observed state rather than a guess. It runs inside the existing scheduler tick.
@@ -1696,13 +1730,15 @@ async function initializeTaskStorage() {
   taskRepository = createD1TaskRepository({
     accountId: process.env.CLOUDFLARE_ACCOUNT_ID,
     databaseId: process.env.HABITAT_D1_DATABASE_ID,
-    apiToken: process.env.HABITAT_D1_API_TOKEN
+    apiToken: process.env.HABITAT_D1_API_TOKEN,
+    fetchImpl: d1StartupFetch
   });
   await taskRepository.initialize();
   dispatchLeaseRepository = createD1DispatchLeaseRepository({
     accountId: process.env.CLOUDFLARE_ACCOUNT_ID,
     databaseId: process.env.HABITAT_D1_DATABASE_ID,
-    apiToken: process.env.HABITAT_D1_API_TOKEN
+    apiToken: process.env.HABITAT_D1_API_TOKEN,
+    fetchImpl: d1StartupFetch
   });
   await dispatchLeaseRepository.initialize();
   dispatchLeaseReady = true;
@@ -2823,7 +2859,8 @@ const d1ContentConfigured = [process.env.CLOUDFLARE_ACCOUNT_ID, process.env.HABI
 const contentJobRepository = d1ContentConfigured ? createD1ContentJobRepository({
   accountId: process.env.CLOUDFLARE_ACCOUNT_ID,
   databaseId: process.env.HABITAT_D1_DATABASE_ID,
-  apiToken: process.env.HABITAT_D1_API_TOKEN
+  apiToken: process.env.HABITAT_D1_API_TOKEN,
+  fetchImpl: d1StartupFetch
 }) : null;
 const tokenEncryptionKey = String(process.env.HABITAT_TOKEN_ENCRYPTION_KEY || "").trim();
 const secretVaultConfigured = d1ContentConfigured && /^[a-f0-9]{64}$/i.test(tokenEncryptionKey);
@@ -2831,7 +2868,8 @@ const secretVault = secretVaultConfigured ? createD1SecretVault({
   accountId: process.env.CLOUDFLARE_ACCOUNT_ID,
   databaseId: process.env.HABITAT_D1_DATABASE_ID,
   apiToken: process.env.HABITAT_D1_API_TOKEN,
-  encryptionKey: tokenEncryptionKey
+  encryptionKey: tokenEncryptionKey,
+  fetchImpl: d1StartupFetch
 }) : null;
 registerTikTokOAuth(app, secretVault);
 registerShopifyOAuth(app, secretVault);
@@ -2925,9 +2963,29 @@ if (missionInit.state !== "disabled") {
   console.log("MISSIONS_STATUS", JSON.stringify(missionInit));
 }
 const contentStorageInit = await contentEngine.initialize();
-const deviceCommandBridgeInit = await deviceCommandBridge.initialize();
+const deviceCommandBridgeInit = await deviceCommandBridge.initialize({ startWorker: false });
 console.log("DEVICE_COMMAND_BRIDGE_STATUS", JSON.stringify({ ...deviceCommandBridge.status(), initialized: deviceCommandBridgeInit.ok }));
 contentStorageReady = contentStorageInit?.durable === true;
+
+// Startup is over. Seal the bounded-retry fetch: from here every D1 request goes straight through
+// with no retry, even though long-lived repositories still hold this function. A lost 5xx response
+// on a runtime write is therefore never retried, and the scheduler/ledger contracts stay unchanged.
+d1StartupFetch.seal();
+console.log("D1_STARTUP_RETRY_SEALED", JSON.stringify({ sealed: d1StartupFetch.isSealed() }));
+// Every timer and background worker starts after the seal, so none of them can issue a retried
+// request. Sealing is therefore independent of how long startup takes.
+for (const start of postSealStarts) {
+  try { start(); } catch (error) { console.warn("POST_SEAL_START_FAILED", String(error?.message || error).slice(0, 160)); }
+}
+try {
+  const heartbeatStarted = workforceRuntime.startHeartbeat();
+  if (heartbeatStarted) console.log("WORKFORCE_HEARTBEAT_STARTED");
+} catch (error) {
+  console.warn("WORKFORCE_HEARTBEAT_START_FAILED", String(error?.message || error).slice(0, 160));
+}
+deviceCommandBridge.startNexusWorker().then(result => {
+  if (result?.started) console.log("NEXUS_WORKER_STARTED");
+}).catch(error => console.warn("NEXUS_RUNTIME_START_FAILED", String(error?.message || error).slice(0, 160)));
 
 httpServer = app.listen(
   port,

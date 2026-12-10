@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import { DatabaseSync } from "node:sqlite";
 import { createWorkforceRuntime, workforceConfiguration, inspectWorkforceSchema } from "../ax-workforce-runtime.mjs";
 import { createWorkforceRepository } from "../d1-workforce-repository.mjs";
+import { createWorkforceV1Repository } from "../d1-workforce-v1-repository.mjs";
 import { createMissionRepository } from "../d1-mission-repository.mjs";
 import { createSchedulerService } from "../ax-scheduler.mjs";
 import { createMemorySchedulerRepository } from "../ax-scheduler-repository.mjs";
@@ -50,6 +51,24 @@ async function preparedDatabase() {
   await createMissionRepository({ query, now }).initialize();
   return { db, query };
 }
+
+test("the heartbeat loop can be deferred so the server starts it only after sealing retries", async () => {
+  const { query } = await preparedDatabase();
+  await createWorkforceV1Repository({ query, now }).initialize();
+  const runtime = createWorkforceRuntime({
+    controls: runningControls(),
+    env: { HABITAT_WORKFORCE_ENABLED: "true", ...CREDENTIALS },
+    query,
+    log: quiet,
+    startHeartbeatOnInitialize: false,
+    workerHeartbeatIntervalMs: 60_000
+  });
+  const status = await runtime.initialize();
+  assert.equal(status.state, "initialized");
+  // Deferred: no loop ran during initialisation. The server calls this after sealing the retry wrapper.
+  assert.equal(runtime.startHeartbeat(), true);
+  runtime.shutdown();
+});
 
 test("the flag is off by default and touches no database", async () => {
   const configuration = workforceConfiguration({ env: {} });

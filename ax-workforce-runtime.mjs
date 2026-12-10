@@ -174,7 +174,10 @@ export function createWorkforceRuntime({
   maxConcurrent = 2,
   // The lease layer refuses a worker whose persisted heartbeat is stale. Boot registration proves the
   // process was alive once, not that it is alive now; this interval keeps that proof current.
-  workerHeartbeatIntervalMs = WORKFORCE_V1_LIMITS.heartbeatIntervalMs
+  workerHeartbeatIntervalMs = WORKFORCE_V1_LIMITS.heartbeatIntervalMs,
+  // The server defers the heartbeat loop until after its startup D1 retry wrapper is sealed, so a
+  // timer can never run retry-enabled work. Tests and embedders keep the original default.
+  startHeartbeatOnInitialize = true
 } = {}) {
   const configuration = workforceConfiguration({ env });
   const state = {
@@ -284,7 +287,7 @@ export function createWorkforceRuntime({
         if (workforceV1) await registerWorkers(workforceV1, durable);
         // Registration only proves this process was alive at boot. Refresh every registered worker on a
         // bounded interval so the lease guard sees current liveness, not a boot-time snapshot.
-        startHeartbeatLoop();
+        if (startHeartbeatOnInitialize) startHeartbeatLoop();
         const recovered = durable.assignments().filter(item => item.state === "active");
         state.recoveredAssignments = recovered.length;
         intake = createWorkforceIntake({ workforce: durable, now, budgetCents, costPerTaskCents });
@@ -568,6 +571,8 @@ export function createWorkforceRuntime({
     missionService: () => missionProvider,
     workforceV1: () => workforceV1,
     heartbeatWorkers,
+    // Idempotent: starts the loop only when a durable lease store exists and no timer is running.
+    startHeartbeat: () => { startHeartbeatLoop(); return Boolean(state.heartbeatTimer); },
     shutdown: () => {
       stopHeartbeatLoop();
       try { missionProvider?.shutdown?.(); } catch { /* mission shutdown is best effort */ }
