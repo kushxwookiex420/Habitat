@@ -50,18 +50,50 @@ function harness({ directive = "ci.status " + SHA, runs = [{ name: "Build", head
   return { calls, fetchImpl, get state() { return state; } };
 }
 
-test("a non-staging host is refused before any request", async () => {
+test("missing and malformed base URLs are refused before any request", async () => {
+  let calls = 0;
+  const fetchImpl = async () => { calls += 1; return response(200, {}); };
+  const expectedBaseUrl = "https://habitat-staging-e3ie.onrender.com";
+
+  const missing = await runRemoteWorker({ baseUrl: "", token: TOKEN, repo: REPO, expectedBaseUrl, fetchImpl });
+  assert.equal(missing.code, "worker_configuration_incomplete");
+
+  for (const baseUrl of ["not-a-url", "ftp://habitat-staging-e3ie.onrender.com", "http://habitat-staging-e3ie.onrender.com"]) {
+    const result = await runRemoteWorker({ baseUrl, token: TOKEN, repo: REPO, expectedBaseUrl, fetchImpl });
+    assert.equal(result.code, "worker_base_url_invalid", baseUrl);
+  }
+  assert.equal(calls, 0);
+});
+
+test("production, lookalike and non-staging hosts are refused before any request", async () => {
+  let calls = 0;
+  const fetchImpl = async () => { calls += 1; return response(200, {}); };
+  const expectedBaseUrl = "https://habitat-staging-e3ie.onrender.com";
+
+  for (const baseUrl of [
+    "https://habitat.example.com",
+    "https://habitat-staging-e3ie.onrender.com.evil.test",
+    "https://habitat-staging-e3ie.onrender.com@evil.test",
+    "https://not-staging.example.test"
+  ]) {
+    const result = await runRemoteWorker({ baseUrl, token: TOKEN, repo: REPO, expectedBaseUrl, fetchImpl });
+    assert.equal(result.ok, false, baseUrl);
+    assert.equal(result.code, "worker_host_not_staging", baseUrl);
+  }
+  assert.equal(calls, 0, "no request may carry the token to another host");
+});
+
+test("the pinned host with a trailing slash is accepted", async () => {
   let calls = 0;
   const result = await runRemoteWorker({
-    baseUrl: "https://not-staging.example.test",
+    baseUrl: "https://habitat-staging-e3ie.onrender.com/",
     token: TOKEN,
     repo: REPO,
     expectedBaseUrl: "https://habitat-staging-e3ie.onrender.com",
-    fetchImpl: async () => { calls += 1; return response(200, {}); }
+    fetchImpl: async () => { calls += 1; return response(404, { error: "no_task" }); }
   });
-  assert.equal(result.ok, false);
-  assert.equal(result.code, "worker_host_not_staging");
-  assert.equal(calls, 0, "no request may carry the token to another host");
+  assert.equal(result.status, "idle");
+  assert.equal(calls, 1);
 });
 
 test("worker exit is an allowlist: only completed, idle and blocked can be green", () => {
