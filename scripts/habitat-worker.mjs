@@ -7,6 +7,7 @@
  */
 import { randomUUID } from "node:crypto";
 import { pathToFileURL } from "node:url";
+import { STAGING_BASE_URL } from "./habitat-worker-preflight.mjs";
 
 export function parseWorkerDirective(value) {
   const text = String(value || "").replace(/^\/habitat-task\s*/i, "").trim();
@@ -20,13 +21,18 @@ function jsonResponse(response) {
 
 export async function runRemoteWorker({
   baseUrl, token, workerId = "worker-unidentified", repo, fetchImpl = globalThis.fetch,
-  now = () => new Date().toISOString(), nonce = randomUUID
+  now = () => new Date().toISOString(), nonce = randomUUID, expectedBaseUrl = null
 } = {}) {
   const base = String(baseUrl || "").replace(/\/$/, "");
   const bearer = String(token || "");
   const repository = String(repo || "");
   if (!base || !bearer) return { ok: false, code: "worker_configuration_incomplete" };
   if (!/^https:\/\//i.test(base)) return { ok: false, code: "worker_base_url_invalid" };
+  // The live entrypoint passes the staging pin. A wrong secret must not send the worker token to
+  // another host, so this refuses before any request is built.
+  if (expectedBaseUrl && base !== String(expectedBaseUrl).replace(/\/$/, "")) {
+    return { ok: false, code: "worker_host_not_staging" };
+  }
   if (!/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(repository)) return { ok: false, code: "worker_repository_invalid" };
   if (typeof fetchImpl !== "function") return { ok: false, code: "worker_fetch_unavailable" };
 
@@ -169,7 +175,8 @@ async function main() {
     token: process.env.HABITAT_WORKER_TOKEN,
     workerId: process.env.WORKER_ID || "worker-unidentified",
     repo: process.env.HABITAT_GITHUB_REPO,
-    fetchImpl: globalThis.fetch
+    fetchImpl: globalThis.fetch,
+    expectedBaseUrl: STAGING_BASE_URL
   });
   console.log(JSON.stringify(result));
   process.exitCode = workerExitCode(result);

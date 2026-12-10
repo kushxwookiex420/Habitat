@@ -50,6 +50,20 @@ function harness({ directive = "ci.status " + SHA, runs = [{ name: "Build", head
   return { calls, fetchImpl, get state() { return state; } };
 }
 
+test("a non-staging host is refused before any request", async () => {
+  let calls = 0;
+  const result = await runRemoteWorker({
+    baseUrl: "https://not-staging.example.test",
+    token: TOKEN,
+    repo: REPO,
+    expectedBaseUrl: "https://habitat-staging-e3ie.onrender.com",
+    fetchImpl: async () => { calls += 1; return response(200, {}); }
+  });
+  assert.equal(result.ok, false);
+  assert.equal(result.code, "worker_host_not_staging");
+  assert.equal(calls, 0, "no request may carry the token to another host");
+});
+
 test("worker exit is an allowlist: only completed, idle and blocked can be green", () => {
   assert.equal(workerExitCode({ ok: true, status: "completed" }), 0);
   assert.equal(workerExitCode({ ok: true, status: "idle" }), 0);
