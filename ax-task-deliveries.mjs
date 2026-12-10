@@ -6,7 +6,7 @@ export const TASK_MIGRATION = "0025_ax_task_deliveries";
 // `queued`/`acknowledged` with an expired lease), so the legacy worker cannot execute a delivery
 // that was handed to the command executor.
 export const TASK_STATES = Object.freeze([
-  "queued", "acknowledged", "dispatched", "running", "blocked", "completed", "failed", "timed_out"
+  "prepared", "queued", "acknowledged", "dispatched", "running", "blocked", "completed", "failed", "timed_out"
 ]);
 export const TERMINAL_STATES = Object.freeze(["completed", "failed", "timed_out"]);
 export const ALLOWED_EVENTS = Object.freeze(["issue_comment", "pull_request_review_comment"]);
@@ -116,52 +116,83 @@ export async function intakeGithubEvent({
 }
 
 /**
- * Link one authenticated mission submission to exactly one durable delivery. The external id is
- * (client, idempotency key), so a retry returns the original task instead of a second one. The
- * task is inserted before the mission attachment is reported, but a failure is recoverable: the
- * same key recomputes the same mission and this function returns the stored row.
+ * Durable intent first: one `prepared` row exists before the mission is created, so a crash can
+ * never leave an accepted mission with no task record. The external id is (client, key), so a
+ * retry returns the same row. `prepared` is never claimable by the worker.
  */
-export async function enqueueMissionTask({
-  query, missionId, clientId, idempotencyKey, commit, now = () => new Date().toISOString(), id = () => randomUUID()
+export async function prepareMissionTask({
+  query, clientId, idempotencyKey, commit, now = () => new Date().toISOString(), id = () => randomUUID()
 } = {}) {
   const owner = String(clientId || "").trim();
   const key = String(idempotencyKey || "").trim();
-  const mission = String(missionId || "").trim();
   const sha = String(commit || "").trim().toLowerCase();
-  if (!mission || !owner || !key || !sha) return { ok: false, code: "mission_task_arguments_required" };
+  if (!owner || !key || !sha) return { ok: false, code: "mission_task_arguments_required" };
   if (!/^[0-9a-f]{7,40}$/.test(sha)) return { ok: false, code: "delivery_commit_invalid" };
 
   const source = "chatgpt";
   const externalId = source + ":" + owner + ":" + key;
   const taskId = "tsk_" + id();
-  const directive = DIRECTIVE_MARKER + " ci.status " + sha;
   const at = now();
   const inserted = await query(
     "INSERT INTO habitat_ax_task_deliveries " +
     "(delivery_id, source, github_delivery_id, actor_id, issue_number, kind, directive, state, mission_id, created_at, updated_at) " +
-    "VALUES (?, ?, ?, ?, NULL, 'ci.status', ?, 'queued', ?, ?, ?) " +
+    "VALUES (?, ?, ?, ?, NULL, 'ci.status', ?, 'prepared', NULL, ?, ?) " +
     "ON CONFLICT (source, github_delivery_id) DO NOTHING RETURNING delivery_id",
-    [taskId, source, externalId, owner, directive, mission, at, at]
+    [taskId, source, externalId, owner, DIRECTIVE_MARKER + " ci.status " + sha, at, at]
   );
-  if (Array.isArray(inserted) && inserted.length === 1) {
-    return { ok: true, taskId, state: "queued", replay: false, missionId: mission };
-  }
+  if (Array.isArray(inserted) && inserted.length === 1) return { ok: true, taskId, state: "prepared", replay: false };
   const rows = await query(
     "SELECT delivery_id, state, mission_id FROM habitat_ax_task_deliveries WHERE source = ? AND github_delivery_id = ? LIMIT 1",
     [source, externalId]
   );
   const row = rows?.[0];
   if (!row) return { ok: false, code: "delivery_unavailable" };
-  // The key is derived from the same authenticated identity, so a different mission is a conflict,
-  // never a silent second link.
-  if (row.mission_id && String(row.mission_id) !== mission) return { ok: false, code: "delivery_mission_mismatch" };
-  if (!row.mission_id) {
-    await query(
-      "UPDATE habitat_ax_task_deliveries SET mission_id = ?, updated_at = ? WHERE source = ? AND github_delivery_id = ? AND mission_id IS NULL",
-      [mission, at, source, externalId]
-    );
-  }
-  return { ok: true, taskId: row.delivery_id, state: row.state, replay: true, missionId: mission };
+  return { ok: true, taskId: row.delivery_id, state: row.state, missionId: row.mission_id || null, replay: true };
+}
+
+/** Promote prepared intent to a claimable queued task and bind its durable mission id. */
+export async function promoteMissionTask({ query, taskId, missionId, now = () => new Date().toISOString() } = {}) {
+  if (!taskId || !missionId) return { ok: false, code: "mission_task_arguments_required" };
+  const updated = await query(
+    "UPDATE habitat_ax_task_deliveries SET state = 'queued', mission_id = ?, updated_at = ? " +
+    "WHERE delivery_id = ? AND state = 'prepared' RETURNING delivery_id",
+    [String(missionId), now(), String(taskId)]
+  );
+  if (Array.isArray(updated) && updated.length === 1) return { ok: true, taskId, missionId, state: "queued" };
+  const rows = await query("SELECT state, mission_id FROM habitat_ax_task_deliveries WHERE delivery_id = ? LIMIT 1", [String(taskId)]);
+  const row = rows?.[0];
+  if (!row) return { ok: false, code: "task_not_found" };
+  if (row.mission_id && String(row.mission_id) !== String(missionId)) return { ok: false, code: "delivery_mission_mismatch" };
+  return { ok: true, taskId, missionId, state: row.state, promoted: false };
+}
+
+/** Keep a policy-blocked mission linked to its task, but never claimable. */
+export async function blockMissionTask({ query, taskId, missionId, reason, now = () => new Date().toISOString() } = {}) {
+  if (!taskId || !missionId) return { ok: false, code: "mission_task_arguments_required" };
+  const updated = await query(
+    "UPDATE habitat_ax_task_deliveries SET state = 'blocked', mission_id = ?, last_error = ?, updated_at = ? " +
+    "WHERE delivery_id = ? AND state IN ('prepared', 'queued') RETURNING delivery_id",
+    [String(missionId), String(reason || "approval_required").slice(0, 120), now(), String(taskId)]
+  );
+  if (Array.isArray(updated) && updated.length === 1) return { ok: true, taskId, missionId, state: "blocked" };
+  const rows = await query("SELECT state FROM habitat_ax_task_deliveries WHERE delivery_id = ? LIMIT 1", [String(taskId)]);
+  return rows?.[0] ? { ok: true, taskId, missionId, state: rows[0].state, blocked: false } : { ok: false, code: "task_not_found" };
+}
+
+/**
+ * Reconciliation for an interrupted submission. A prepared row whose mission was never promoted is
+ * terminal after the grace window; it stays visible with evidence instead of being stranded or
+ * executed later without its approval check.
+ */
+export async function reconcilePreparedTasks({ query, now = () => new Date().toISOString(), maxAgeMs = 15 * 60_000 } = {}) {
+  const at = Date.parse(now());
+  const cutoff = new Date(at - Math.max(60_000, Number(maxAgeMs) || 900_000)).toISOString();
+  const expired = await query(
+    "UPDATE habitat_ax_task_deliveries SET state = 'timed_out', last_error = 'mission_not_promoted', updated_at = ? " +
+    "WHERE state = 'prepared' AND created_at <= ? RETURNING delivery_id",
+    [now(), cutoff]
+  );
+  return { ok: true, expired: (expired || []).map((row) => row.delivery_id) };
 }
 
 export async function readTask({ query, taskId } = {}) {

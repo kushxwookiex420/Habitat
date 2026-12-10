@@ -28,6 +28,7 @@ import { createWorkforceRuntime } from "./ax-workforce-runtime.mjs";
 import { createMissionRuntime } from "./ax-mission-runtime.mjs";
 import { registerAxGateway, gatewayEnabled, GATEWAY_FLAG, resolveClientToken } from "./ax-gateway.mjs";
 import { createTaskSweeper, resolveSweeperConfig } from "./ax-task-sweeper.mjs";
+import { reconcilePreparedTasks, sweepExpiredLeases } from "./ax-task-deliveries.mjs";
 import { createShutdownHandler } from "./ax-shutdown.mjs";
 import { createMcpEventsServer, registerMcpEvents, mcpEnabled, MCP_FLAG, MCP_SCOPE } from "./ax-mcp-events.mjs";
 import { createD1McpRepository, MCP_MIGRATION } from "./d1-mcp-repository.mjs";
@@ -283,6 +284,12 @@ const taskSweeper = createTaskSweeper({
   query: gatewayRepository && typeof gatewayRepository.query === "function" ? gatewayRepository.query : null,
   enabled: sweeperConfig.enabled,
   intervalMs: sweeperConfig.intervalMs,
+  // Lease recovery and durable-intent reconciliation share one guarded, serialised sweep.
+  sweep: async ({ query, now }) => {
+    const leases = await sweepExpiredLeases({ query, now });
+    const prepared = await reconcilePreparedTasks({ query, now });
+    return { ...leases, prepared };
+  },
   log: console
 });
 postSealStarts.push(() => taskSweeper.start());

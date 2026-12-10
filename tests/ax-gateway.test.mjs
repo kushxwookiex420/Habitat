@@ -16,7 +16,7 @@ import { issueClientToken, registerAxGateway } from "../ax-gateway.mjs";
 import { createHeartbeatRepository } from "../d1-heartbeat-repository.mjs";
 import { createHeartbeatMonitor } from "../ax-heartbeat.mjs";
 import { validateSubmission, reserveSubmission } from "../ax-chatgpt-contract.mjs";
-import { claimNextTask, completeTask, readTask, recordProgress, startTask } from "../ax-task-deliveries.mjs";
+import { claimNextTask, completeTask, readTask, recordProgress, reconcilePreparedTasks, startTask } from "../ax-task-deliveries.mjs";
 
 const quiet = { log() {}, warn() {}, error() {} };
 const NOW = Date.parse("2026-11-24T18:00:00.000Z");
@@ -696,18 +696,18 @@ test("a mission with a pending approval does not queue its task", async () => {
     const response = await postChatgpt(h, issued.token, body);
     assert.equal(response.status, 202);
     const accepted = await response.json();
-    assert.equal(accepted.taskId, null);
-    assert.equal(accepted.delivery.state, "approval_required");
+    assert.ok(accepted.taskId, "the mission stays linked to its task");
+    assert.equal(accepted.delivery.state, "blocked");
     assert.ok(accepted.approvals.some(item => item.status === "pending"));
-    const rows = await h.query("SELECT COUNT(*) AS n FROM habitat_ax_task_deliveries");
-    assert.equal(Number(rows[0].n), 0, "no task may bypass an open approval");
+    const rows = await h.query("SELECT state FROM habitat_ax_task_deliveries");
+    assert.deepEqual(rows.map(row => row.state), ["blocked"], "no task may bypass an open approval");
   } finally {
     h.server.close();
     h.db.close();
   }
 });
 
-test("a task insert failure leaves a replayable mission and the retry creates one task", async () => {
+test("a task insert failure writes no mission, and the retry creates one mission and one task", async () => {
   const h = await harness();
   try {
     const issued = await client(h);
@@ -717,16 +717,63 @@ test("a task insert failure leaves a replayable mission and the retry creates on
     assert.equal(failed.status, 503);
     const failure = await failed.json();
     assert.equal(failure.code, "chatgpt_task_storage_unavailable");
-    assert.ok(failure.missionId, "the mission id survives the task failure");
+    assert.equal((await h.missionRuntime.missions({ limit: 10 })).missions.length, 0, "no mission exists without its task intent");
 
     h.db.exec(readFileSync(new URL("../migrations/0025_ax_task_deliveries.sql", import.meta.url), "utf8"));
     const retried = await (await postChatgpt(h, issued.token, body)).json();
-    assert.equal(retried.missionId, failure.missionId);
-    assert.equal(retried.duplicate, true);
+    assert.ok(retried.missionId);
     assert.ok(retried.taskId);
-    const rows = await h.query("SELECT COUNT(*) AS n, MIN(mission_id) AS mission_id FROM habitat_ax_task_deliveries");
+    const rows = await h.query("SELECT COUNT(*) AS n, MIN(mission_id) AS mission_id, MIN(state) AS state FROM habitat_ax_task_deliveries");
     assert.equal(Number(rows[0].n), 1);
-    assert.equal(rows[0].mission_id, failure.missionId);
+    assert.equal(rows[0].mission_id, retried.missionId);
+    assert.equal(rows[0].state, "queued");
+  } finally {
+    h.server.close();
+    h.db.close();
+  }
+});
+
+test("a rejected mission never queues work on replay", async () => {
+  const h = await harness();
+  try {
+    const issued = await client(h);
+    const body = chatgptSubmission("mission020_bridge_rejected_01");
+    body.spec.objective = "Deploy release 4.2.0 to production after analysis";
+    body.spec.acceptanceCriteria = ["Release prepared"];
+    const first = await (await postChatgpt(h, issued.token, body)).json();
+    assert.equal(first.delivery.state, "blocked");
+
+    const loaded = await h.missionStore.get(first.missionId);
+    const record = loaded.record;
+    record.status = "rejected";
+    for (const approval of record.approvals) approval.status = "rejected";
+    assert.equal((await h.missionStore.save(record, loaded.version)).ok, true);
+
+    const replay = await (await postChatgpt(h, issued.token, body)).json();
+    assert.equal(replay.taskId, first.taskId);
+    assert.equal(replay.delivery.state, "blocked");
+    const rows = await h.query("SELECT state FROM habitat_ax_task_deliveries");
+    assert.deepEqual(rows.map(row => row.state), ["blocked"], "a rejected mission cannot obtain work");
+  } finally {
+    h.server.close();
+    h.db.close();
+  }
+});
+
+test("a prepared task whose mission was never promoted becomes terminal, not stranded", async () => {
+  const h = await harness();
+  try {
+    const old = new Date(NOW - 60 * 60_000).toISOString();
+    await h.query(
+      "INSERT INTO habitat_ax_task_deliveries (delivery_id, source, github_delivery_id, actor_id, issue_number, kind, directive, state, mission_id, created_at, updated_at) " +
+      "VALUES ('tsk_orphan', 'chatgpt', 'chatgpt:c:k', 'c', NULL, 'ci.status', '/habitat-task ci.status a46f6dc2', 'prepared', NULL, ?, ?)",
+      [old, old]
+    );
+    const reconciled = await reconcilePreparedTasks({ query: h.query, now: () => new Date(NOW).toISOString(), maxAgeMs: 15 * 60_000 });
+    assert.deepEqual(reconciled.expired, ["tsk_orphan"]);
+    const row = (await h.query("SELECT state, last_error FROM habitat_ax_task_deliveries WHERE delivery_id = 'tsk_orphan'"))[0];
+    assert.equal(row.state, "timed_out");
+    assert.equal(row.last_error, "mission_not_promoted");
   } finally {
     h.server.close();
     h.db.close();
