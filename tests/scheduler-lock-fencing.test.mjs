@@ -498,8 +498,8 @@ test("the ownership table is provisioned by the reviewed migration, replayed twi
   const { readFileSync } = await import("node:fs");
   const { createQuerySchedulerStore } = await import("../ax-bounded-scheduler.mjs");
   assert.doesNotMatch(source, /SCHEDULER_FENCE_TABLE/, "the removed compatibility alias must not return");
-  assert.match(source, /provisioned only by[\\s\\S]*0033_ax_scheduler_fencing\\.sql/, "runtime documentation names the migration as the sole provisioning path");
-  assert.match(source, /runtime only probes it read-only/, "runtime documentation must not imply schema creation");
+  assert.match(rawSource, /provisioned only by[\\s\\S]*0033_ax_scheduler_fencing\\.sql/, "runtime documentation names the migration as the sole provisioning path");
+  assert.match(rawSource, /runtime only probes it read-only/, "runtime documentation must not imply schema creation");
 
   const sql = readFileSync(new URL("../migrations/0033_ax_scheduler_fencing.sql", import.meta.url), "utf8");
   const executable = sql.replace(/^--.*$/gm, "");
@@ -542,7 +542,8 @@ test("the ownership table is provisioned by the reviewed migration, replayed twi
 
 test("the migration is the only definition of the ownership table", async () => {
   const { readFileSync } = await import("node:fs");
-  const source = readFileSync(new URL("../ax-bounded-scheduler.mjs", import.meta.url), "utf8")
+  const rawSource = readFileSync(new URL("../ax-bounded-scheduler.mjs", import.meta.url), "utf8");
+  const source = rawSource
     .replace(/\/\*[\s\S]*?\*\//g, "")
     .replace(/^\s*\/\/.*$/gm, "");
   assert.doesNotMatch(source, /CREATE TABLE[^"]*scheduler_locks/i, "runtime code never defines the table");
