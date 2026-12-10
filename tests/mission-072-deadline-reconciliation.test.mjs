@@ -177,12 +177,14 @@ test("a later tick after a settled overrun is refused until the owner acknowledg
   let runs = 0;
   const { scheduler } = await enabled({
     maxTickDurationMs: 60,
-    settleGraceMs: 400,
+    settleGraceMs: 1_000,
     runOnce: async ({ signal }) => {
       runs += 1;
       if (runs === 1) {
-        // Deterministic overrun: the first run ends when the deadline aborts it.
+        // Deterministic overrun: the first run ends shortly after the deadline aborts it, so the
+        // recorded duration is strictly above the bound instead of rounding to equal.
         await new Promise(resolve => signal.addEventListener("abort", resolve, { once: true }));
+        await new Promise(resolve => setTimeout(resolve, 30));
       }
       return { ok: true };
     }
