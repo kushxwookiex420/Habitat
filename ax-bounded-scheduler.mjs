@@ -213,8 +213,19 @@ export function createMemorySchedulerStore() {
       if (fence !== undefined && fence !== null && Number(state.lock_fence) !== Number(fence)) {
         return { ok: false, code: "lock_lost" };
       }
+      // An expired lease cannot be renewed. Reviving it would let a worker that stopped renewing
+      // keep authority that a second worker is already entitled to take.
+      const expires = Date.parse(state.lock_expires_at || "");
+      if (!Number.isFinite(expires) || expires <= nowMs) return { ok: false, code: "lease_expired" };
       state.lock_expires_at = new Date(nowMs + ttlMs).toISOString();
       return { ok: true, owner, fence: Number(state.lock_fence) };
+    },
+    async assertOwned({ owner, fence, nowMs }) {
+      if (!owner || state.lock_owner !== owner) return { ok: false, code: "lock_lost" };
+      if (Number(state.lock_fence) !== Number(fence)) return { ok: false, code: "lock_lost" };
+      const expires = Date.parse(state.lock_expires_at || "");
+      if (!Number.isFinite(expires) || expires <= nowMs) return { ok: false, code: "lease_expired" };
+      return { ok: true, owner, fence: Number(state.lock_fence), expiresAt: state.lock_expires_at };
     },
     async release({ owner, fence }) {
       if (!owner || state.lock_owner !== owner) return { ok: false, code: "lock_lost" };
@@ -247,33 +258,14 @@ export function createQuerySchedulerStore({ query, now = () => new Date().toISOS
     return Array.isArray(result) ? result : [];
   };
   let initialized = null;
-  let lockReady = null;
-
-  function initializeLockTable() {
-    if (!lockReady) {
-      lockReady = (async () => {
-        await all(SCHEDULER_LOCK_TABLE_SQL);
-        await all(
-          "INSERT INTO " + SCHEDULER_LOCK_TABLE + " (id, owner, fence, expires_at, updated_at) " +
-          "VALUES ('global', NULL, 0, NULL, ?) ON CONFLICT (id) DO NOTHING",
-          [now()]
-        );
-        return { ok: true };
-      })().catch(error => {
-        lockReady = null;
-        throw error;
-      });
-    }
-    return lockReady;
-  }
 
   /**
-   * A real read, not an assumption: a database that refuses the additive DDL reports false and the
-   * scheduler refuses to tick. Nothing here ever alters an existing table.
+   * Read-only capability probe. The ownership table is provisioned only by the replay-safe additive
+   * migration `migrations/0033_ax_scheduler_fencing.sql`; this module never creates or alters a table
+   * on a live database. A missing migration is reported, and the scheduler refuses to tick.
    */
   async function fenceSupported() {
     try {
-      await initializeLockTable();
       await all("SELECT fence FROM " + SCHEDULER_LOCK_TABLE + " WHERE id = 'global' LIMIT 1");
       return true;
     } catch {
@@ -298,7 +290,6 @@ export function createQuerySchedulerStore({ query, now = () => new Date().toISOS
           "VALUES ('global', 0, ?, 0, ?) ON CONFLICT (id) DO NOTHING",
           [SCHEDULER_DEFAULTS.intervalMs, now()]
         );
-        await initializeLockTable();
         return { ok: true };
       })().catch(error => {
         initialized = null;
@@ -361,15 +352,31 @@ export function createQuerySchedulerStore({ query, now = () => new Date().toISOS
     async renew({ owner, fence, ttlMs, nowMs }) {
       const fenced = await fenceSupported();
       if (!fenced) return { ok: false, code: "fencing_unavailable" };
+      const nowIso = new Date(nowMs).toISOString();
       const expires = new Date(nowMs + ttlMs).toISOString();
+      // Renewal is accepted only while the lease it extends is still valid: a worker that stopped
+      // renewing cannot revive its authority after the window closed.
       const rows = await all(
         "UPDATE " + SCHEDULER_LOCK_TABLE + " SET expires_at = ?, updated_at = ? " +
-        "WHERE id = 'global' AND owner = ? AND fence = ? RETURNING fence",
-        [expires, new Date(nowMs).toISOString(), owner, fence]
+        "WHERE id = 'global' AND owner = ? AND fence = ? AND expires_at > ? RETURNING fence",
+        [expires, nowIso, owner, fence, nowIso]
       );
-      return rows.length
-        ? { ok: true, owner, fence: Number(rows[0].fence) }
-        : { ok: false, code: "lock_lost" };
+      if (rows.length) return { ok: true, owner, fence: Number(rows[0].fence) };
+      const current = await readLock();
+      if (current && current.owner === owner && Number(current.fence) === Number(fence)) {
+        return { ok: false, code: "lease_expired" };
+      }
+      return { ok: false, code: "lock_lost" };
+    },
+    async assertOwned({ owner, fence, nowMs }) {
+      const fenced = await fenceSupported();
+      if (!fenced) return { ok: false, code: "fencing_unavailable" };
+      const current = await readLock();
+      if (!current || !owner || current.owner !== owner) return { ok: false, code: "lock_lost" };
+      if (Number(current.fence) !== Number(fence)) return { ok: false, code: "lock_lost" };
+      const expires = Date.parse(current.expires_at || "");
+      if (!Number.isFinite(expires) || expires <= nowMs) return { ok: false, code: "lease_expired" };
+      return { ok: true, owner, fence: Number(current.fence), expiresAt: current.expires_at };
     },
     async release({ owner, fence }) {
       const fenced = await fenceSupported();
@@ -845,7 +852,14 @@ export function createBoundedScheduler({
           limits: facts.limits,
           deadlineMs: deadlineAt,
           signal: controller.signal,
-          trigger
+          trigger,
+          // Task-level writers can use this to refuse a write after ownership is gone. It is the
+          // scheduler's own token, not the per-task lease the command engine issues.
+          ownership: {
+            owner,
+            fence,
+            assertOwned: (atMs = nowMs()) => schedulerStore.assertOwned({ owner, fence, nowMs: Number(atMs) })
+          }
         });
         // A failed bounded run does not advance missions: the tick's own work did not complete, and
         // starting more work on top of a known failure hides it.
@@ -856,7 +870,12 @@ export function createBoundedScheduler({
             limit: Math.min(facts.limits.maxTasksPerTick, 10),
             signal: controller.signal,
             deadlineMs: deadlineAt,
-            runId: id
+            runId: id,
+            ownership: {
+              owner,
+              fence,
+              assertOwned: (atMs = nowMs()) => schedulerStore.assertOwned({ owner, fence, nowMs: Number(atMs) })
+            }
           });
         } catch (error) {
           missionReport = { ok: false, code: "mission_pass_failed", error: clean(error?.message, 200) };
@@ -944,7 +963,9 @@ export function createBoundedScheduler({
       // courtesy read: the ledger close below carries the same token.
       if (lostReason === null) {
         try {
-          const owned = await schedulerStore.renew({ owner, fence, ttlMs: holdMs, nowMs: nowMs() });
+          // Owner, fence AND an unexpired lease, in one read. A lease that lapsed cannot be revived
+          // by the close: the work may already have been superseded.
+          const owned = await schedulerStore.assertOwned({ owner, fence, nowMs: nowMs() });
           if (owned?.ok !== true) lostReason = clean(owned?.code, 60) || "lock_lost";
         } catch (error) {
           log.warn?.("SCHEDULER_FENCE_CHECK_FAILED " + clean(error?.message, 160));
@@ -953,7 +974,8 @@ export function createBoundedScheduler({
       }
       if (lostReason !== null) {
         outcome = "failed";
-        failureCode = "lock_lost";
+        // Keep the specific reason (lock_lost or lease_expired) instead of flattening both.
+        failureCode = clean(lostReason, 60) || "lock_lost";
       }
       phaseMs.run = Math.max(0, Math.round((monotonic() - tickStartedMono) / 1e6));
       // Settlement is this final section, so it is measured before it is written. `total` is the
@@ -977,6 +999,7 @@ export function createBoundedScheduler({
         detail,
         counters,
         checkpointStore: result?.checkpointStore || null,
+        owner,
         fence
       });
       if (closed?.ok === false) {

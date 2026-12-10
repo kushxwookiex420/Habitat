@@ -146,13 +146,14 @@ export function createQueryTickRuns({ query, now = () => new Date().toISOString(
       return { ok: true, runId: id, lane: laneName, startedAt: at, duplicate: rows.length === 0, fence: fenced };
     },
 
-    async finish({ runId, outcome, finishedAt = now(), stage = null, code = null, detail = null, counters = {}, checkpointStore = null, fence = null } = {}) {
+    async finish({ runId, outcome, finishedAt = now(), stage = null, code = null, detail = null, counters = {}, checkpointStore = null, owner = null, fence = null } = {}) {
       const id = clean(runId, 120);
       if (!id) throw new TickRunConflict("finish() needs a runId");
       if (!CLOSED_OUTCOMES.has(outcome)) throw new TickRunConflict("not a closing outcome: " + outcome);
       const fenced = fence === null || fence === undefined ? null : Number(fence);
       if (fenced !== null && !(await supportsFencing())) return { ok: false, code: "fencing_unavailable", runId: id };
       const counts = countersFrom(counters);
+      const at = timestamp(finishedAt) || now();
       const rows = fenced === null
         ? await all(
           "UPDATE habitat_ax_tick_runs SET outcome = ?, finished_at = ?, stage = ?, code = ?, detail = ?, " +
@@ -171,12 +172,15 @@ export function createQueryTickRuns({ query, now = () => new Date().toISOString(
           "tasks_claimed = ?, tasks_completed = ?, tasks_failed = ?, checkpoints_saved = ?, " +
           "checkpoints_failed = ?, handoffs_reconciled = ?, admissions_swept = ?, checkpoint_store = ? " +
           "WHERE run_id = ? AND outcome = 'running' AND EXISTS (SELECT 1 FROM " + TICK_FENCE_TABLE +
-          " WHERE " + TICK_FENCE_TABLE + ".id = 'global' AND " + TICK_FENCE_TABLE + ".fence = ?) RETURNING run_id",
+          " WHERE " + TICK_FENCE_TABLE + ".id = 'global' AND " + TICK_FENCE_TABLE + ".fence = ?" +
+          (owner === null ? "" : " AND " + TICK_FENCE_TABLE + ".owner = ? AND " + TICK_FENCE_TABLE + ".expires_at > ?") +
+          ") RETURNING run_id",
           [
-            outcome, timestamp(finishedAt) || now(), clean(stage, 40), clean(code, 60), clean(detail, 200),
+            outcome, at, clean(stage, 40), clean(code, 60), clean(detail, 200),
             counts.tasksClaimed, counts.tasksCompleted, counts.tasksFailed, counts.checkpointsSaved,
             counts.checkpointsFailed, counts.handoffsReconciled, counts.admissionsSwept,
-            clean(checkpointStore, 20), id, fenced
+            clean(checkpointStore, 20), id, fenced,
+            ...(owner === null ? [] : [clean(owner, 80), at])
           ]
         );
       if (!rows.length) {
@@ -296,12 +300,15 @@ export function createMemoryTickRuns({ now = () => new Date().toISOString() } = 
       return { ok: true, runId: id, lane: laneName, startedAt: at, duplicate: false, fence: token };
     },
 
-    async finish({ runId, outcome, finishedAt = now(), stage = null, code = null, detail = null, counters = {}, checkpointStore = null, fence = null } = {}) {
+    async finish({ runId, outcome, finishedAt = now(), stage = null, code = null, detail = null, counters = {}, checkpointStore = null, owner = null, fence = null } = {}) {
       const id = clean(runId, 120);
       if (!id) throw new TickRunConflict("finish() needs a runId");
       if (!CLOSED_OUTCOMES.has(outcome)) throw new TickRunConflict("not a closing outcome: " + outcome);
       const token = fence === null || fence === undefined ? null : Number(fence);
       const row = rows.get(id);
+      if (row && owner !== null && row.owner !== clean(owner, 60)) {
+        return { ok: false, code: "fence_mismatch", runId: id };
+      }
       if (!row || row.outcome !== "running") return { ok: false, code: token === null ? "tick_run_not_open" : "fence_mismatch", runId: id };
       if (token !== null && Number(row.fence) !== token) return { ok: false, code: "fence_mismatch", runId: id };
       const counts = countersFrom(counters);

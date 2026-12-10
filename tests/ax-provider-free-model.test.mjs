@@ -509,3 +509,83 @@ test("a running execution is visible and can be cancelled before it answers", as
   const after = await free.status("exec-cancel");
   assert.equal(after.state, "cancelled", "the late answer never overwrites the cancellation");
 });
+
+// H. research adapter, not a restart-resilient mission executor -----------------------------
+
+test("H: the adapter declares itself research-only and not restart-resilient", async () => {
+  const free = createFreeModelProvider({ apiKey: API_KEY, fetchImpl: recordingFetch() });
+  assert.deepEqual(free.capabilities(), ["research"]);
+  assert.equal(free.kind, "research.completion");
+  assert.equal(free.restartResilient, false);
+  assert.equal(free.missionExecution, false);
+  const health = await free.health();
+  assert.equal(health.kind, "research.completion");
+  assert.equal(health.restartResilient, false);
+  assert.equal(health.missionExecution, false);
+});
+
+test("H: a restart during an in-flight request cannot resume it and never resends", async () => {
+  const store = createMemoryExecutionStore();
+  let calls = 0;
+  let answer = null;
+  const hangingFetch = async () => {
+    calls += 1;
+    return new Promise(resolve => { answer = resolve; });
+  };
+  const first = gatewayFor({
+    store,
+    adapter: createFreeModelProvider({ apiKey: API_KEY, fetchImpl: hangingFetch, timeoutMs: 60_000 }),
+    verifier: acceptingVerifier()
+  });
+  const pending = first.submit(SUBMIT);
+  await new Promise(resolve => setTimeout(resolve, 30));
+  const rows = await store.listForTask({ taskId: SUBMIT.taskId });
+  assert.equal(rows.length, 1);
+  const executionId = rows[0].executionId;
+  assert.ok(["dispatching", "running"].includes(rows[0].state), "the request is genuinely in flight: " + rows[0].state);
+
+  // A replacement process starts while the first process's socket is still open.
+  const secondFetch = recordingFetch();
+  const second = gatewayFor({
+    store,
+    adapter: createFreeModelProvider({ apiKey: API_KEY, fetchImpl: secondFetch }),
+    verifier: acceptingVerifier()
+  });
+  const status = await second.status(executionId);
+  assert.equal(status.ok, false);
+  assert.equal(status.code, "dispatch_indeterminate", "an in-flight request is not a recoverable state");
+  assert.equal(status.executionId, executionId);
+  const replay = await second.submit(SUBMIT);
+  assert.equal(replay.ok, true);
+  assert.equal(replay.replay, true);
+  assert.equal(replay.adopted, false, "nothing completed, so nothing is adopted");
+  assert.equal(replay.ambiguous, true, "the record says the first attempt may still be running");
+  assert.equal(secondFetch.calls.length, 0, "the replacement never sends the request again");
+
+  // The recorded answer is what the gateway serves. It does not invent a recovered stream.
+  answer({ ok: true, status: 200, async json() { return { choices: [{ message: { content: "late answer" } }] }; } });
+  const late = await pending;
+  assert.equal(late.ok, true);
+  assert.equal(calls, 1, "exactly one upstream request for the whole sequence");
+  assert.equal(secondFetch.calls.length, 0);
+});
+
+test("H: after completion, a restart serves the durable answer and makes no provider call", async () => {
+  const store = createMemoryExecutionStore();
+  const firstFetch = recordingFetch();
+  const first = gatewayFor({ store, adapter: createFreeModelProvider({ apiKey: API_KEY, fetchImpl: firstFetch }), verifier: acceptingVerifier() });
+  const submitted = await first.submit(SUBMIT);
+  assert.equal(submitted.ok, true);
+  assert.equal((await first.result(submitted.executionId)).ok, true);
+  assert.equal(firstFetch.calls.length, 1);
+
+  const secondFetch = recordingFetch();
+  const second = gatewayFor({ store, adapter: createFreeModelProvider({ apiKey: API_KEY, fetchImpl: secondFetch }), verifier: acceptingVerifier() });
+  const status = await second.status(submitted.executionId);
+  assert.equal(status.ok, true);
+  assert.equal(status.state, "succeeded");
+  const rebuilt = await second.result(submitted.executionId);
+  assert.equal(rebuilt.ok, true);
+  assert.equal(rebuilt.summary, "bounded free-model answer");
+  assert.equal(secondFetch.calls.length, 0, "restart recovery comes from the ledger, not the adapter");
+});

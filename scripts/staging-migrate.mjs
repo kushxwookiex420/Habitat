@@ -146,6 +146,10 @@ export const MIGRATION_CREATES = Object.freeze({
       "habitat_ax_artifact_manifests_created",
       "habitat_ax_artifact_verifications_state"
     ])
+  }),
+  "0033_ax_scheduler_fencing.sql": Object.freeze({
+    tables: Object.freeze(["habitat_ax_scheduler_locks"]),
+    indexes: Object.freeze([])
   })
 });
 // 0022's own prerequisites (the 0021 cockpit objects) are part of the global pre-migration list,

@@ -109,9 +109,20 @@ function createSharedStore({ startMs = 1_800_000_000_000 } = {}) {
       if (state.lock_owner !== owner || Number(state.lock_fence) !== Number(fence)) {
         return { ok: false, code: "lock_lost" };
       }
+      const expires = Date.parse(state.lock_expires_at || "");
+      if (!Number.isFinite(expires) || expires <= nowMs) return { ok: false, code: "lease_expired" };
       state.lock_expires_at = new Date(nowMs + Math.max(1_000, Number(ttlMs) || 0)).toISOString();
       counters.renew += 1;
       return { ok: true, owner, fence: Number(state.lock_fence) };
+    },
+    async assertOwned({ owner, fence, nowMs }) {
+      if (renewFails) return { ok: false, code: "lock_lost" };
+      if (state.lock_owner !== owner || Number(state.lock_fence) !== Number(fence)) {
+        return { ok: false, code: "lock_lost" };
+      }
+      const expires = Date.parse(state.lock_expires_at || "");
+      if (!Number.isFinite(expires) || expires <= nowMs) return { ok: false, code: "lease_expired" };
+      return { ok: true, owner, fence: Number(state.lock_fence), expiresAt: state.lock_expires_at };
     },
     async release({ owner, fence }) {
       if (state.lock_owner !== owner || Number(state.lock_fence) !== Number(fence)) {
@@ -479,43 +490,62 @@ test("repeatable timing: five bounded ticks report monotonic phase timings withi
   assert.ok(max >= p95);
 });
 
-test("an empty database creates the fenced state table instead of refusing forever", async () => {
-  // Regression: the fence probe used to run before the state table existed, cache false, and make a
-  // brand-new database permanently unable to tick. The store now creates the idempotent table first
-  // and only caches a positive answer.
+test("the ownership table is provisioned by the reviewed migration, replayed twice", async () => {
+  // The scheduler used to create this table during runtime initialization. It no longer does: an
+  // un-migrated database must refuse to tick, and the table must come from the additive, replay-safe
+  // migration file that the reviewed runner applies after it has checked the target identity.
   const { DatabaseSync } = await import("node:sqlite");
+  const { readFileSync } = await import("node:fs");
   const { createQuerySchedulerStore } = await import("../ax-bounded-scheduler.mjs");
+  const sql = readFileSync(new URL("../migrations/0033_ax_scheduler_fencing.sql", import.meta.url), "utf8");
+  const executable = sql.replace(/^--.*$/gm, "");
+  assert.match(executable, /CREATE TABLE IF NOT EXISTS habitat_ax_scheduler_locks/);
+  assert.doesNotMatch(sql, /^\s*ALTER\s+TABLE/im, "the migration must not alter an existing table");
   const db = new DatabaseSync(":memory:");
-  const query = async (sql, params = []) => db.prepare(sql).all(...params);
+  const query = async (statement, params = []) => db.prepare(statement).all(...params);
   try {
     const store = createQuerySchedulerStore({ query });
-    assert.equal(await store.fenceSupported(), true);
+    assert.equal(await store.fenceSupported(), false, "runtime code does not create the table");
+    await assert.rejects(
+      () => store.acquire({ owner: "worker-a", ttlMs: 5_000, nowMs: 1_000 }),
+      /no such table|habitat_ax_scheduler_locks/,
+      "no lease without the migration"
+    );
+
+    db.exec(sql);
+    db.exec(sql); // replay: idempotent, and a second run must not fail
+    const tables = db.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?").all("habitat_ax_scheduler_locks");
+    assert.equal(tables.length, 1);
 
     const acquired = await store.acquire({ owner: "worker-a", ttlMs: 5_000, nowMs: 1_000 });
     assert.equal(acquired.ok, true);
     assert.equal(acquired.fence, 1, "the first owner gets token 1");
 
     const wrongToken = await store.renew({ owner: "worker-a", fence: 99, ttlMs: 5_000, nowMs: 1_100 });
-    assert.equal(wrongToken.ok, false);
     assert.equal(wrongToken.code, "lock_lost");
-
     const renewed = await store.renew({ owner: "worker-a", fence: 1, ttlMs: 9_000, nowMs: 1_200 });
     assert.equal(renewed.ok, true);
-    assert.equal(renewed.fence, 1);
 
     const wrongOwner = await store.release({ owner: "worker-b", fence: 1 });
-    assert.equal(wrongOwner.ok, false);
     assert.equal(wrongOwner.code, "lock_lost");
-
-    const released = await store.release({ owner: "worker-a", fence: 1 });
-    assert.equal(released.ok, true);
-
+    assert.equal((await store.release({ owner: "worker-a", fence: 1 })).ok, true);
     const second = await store.acquire({ owner: "worker-b", ttlMs: 5_000, nowMs: 2_000 });
-    assert.equal(second.ok, true);
     assert.equal(second.fence, 2, "every ownership change increments the token");
   } finally {
     db.close();
   }
+});
+
+test("the migration text and the exported constant cannot drift apart", async () => {
+  const { readFileSync } = await import("node:fs");
+  const { SCHEDULER_LOCK_TABLE_SQL } = await import("../ax-bounded-scheduler.mjs");
+  const sql = readFileSync(new URL("../migrations/0033_ax_scheduler_fencing.sql", import.meta.url), "utf8");
+  const body = sql.replace(/^--.*$/gm, "");
+  const statements = body.split(";").map(part => part.trim()).filter(Boolean);
+  const create = statements.find(part => /^CREATE TABLE/i.test(part));
+  assert.ok(create, "the migration creates the table");
+  const squash = text => text.replace(/\s+/g, " ").replace(/\s*\(\s*/g, "(").replace(/\s*\)/g, ")").trim();
+  assert.equal(squash(create), squash(SCHEDULER_LOCK_TABLE_SQL));
 });
 
 test("the production ledger refuses a superseded worker's close", async () => {
@@ -525,6 +555,7 @@ test("the production ledger refuses a superseded worker's close", async () => {
   const { createQueryTickRuns } = await import("../ax-tick-run-repository.mjs");
   const db = new DatabaseSync(":memory:");
   db.exec(readFileSync(new URL("../migrations/0028_ax_tick_runs.sql", import.meta.url), "utf8"));
+  db.exec(readFileSync(new URL("../migrations/0033_ax_scheduler_fencing.sql", import.meta.url), "utf8"));
   const query = async (sql, params = []) => db.prepare(sql).all(...params);
   const store = createQuerySchedulerStore({ query });
   const tickRuns = createQueryTickRuns({ query });
@@ -552,4 +583,133 @@ test("the production ledger refuses a superseded worker's close", async () => {
   const row = db.prepare("SELECT outcome, code FROM habitat_ax_tick_runs ORDER BY started_at DESC LIMIT 1").get();
   assert.equal(row.outcome, "running", "the superseded close was refused, the row was not closed as ok");
   db.close();
+});
+
+test("expiry without a takeover: a lapsed lease cannot be renewed and cannot close the tick", async () => {
+  // No second worker appears. The only thing that changed is time, and that alone must remove the
+  // right to renew and to report the work as done.
+  let clock = 1_800_000_000_000;
+  const store = createSharedStore({ startMs: clock });
+  const tickRuns = createMemoryTickRuns({ now: () => new Date(clock).toISOString() });
+  let lateRenewal = null;
+  let guardCode = null;
+  const { scheduler } = build({
+    store,
+    tickRuns,
+    nowMs: () => clock,
+    runOnce: async ({ ownership }) => {
+      clock += 300_000; // the lease is 30 s at most; the work ran past it
+      guardCode = (await ownership.assertOwned()).code;
+      lateRenewal = await store.renew({
+        owner: ownership.owner,
+        fence: ownership.fence,
+        ttlMs: 30_000,
+        nowMs: clock
+      });
+      return { ok: true };
+    }
+  });
+  await scheduler.configure({ enabled: true, maxTickDurationMs: 600_000 });
+  const result = await scheduler.tick({ trigger: "expiry" });
+  assert.equal(guardCode, "lease_expired", "the ownership guard reports expiry, not a takeover");
+  assert.equal(lateRenewal.ok, false);
+  assert.equal(lateRenewal.code, "lease_expired");
+  assert.equal(result.ok, false);
+  assert.equal(result.code, "lease_expired");
+  assert.equal(result.locked, false);
+  const latest = await tickRuns.latest();
+  assert.notEqual(latest.outcome, "ok", "an expired tick is never recorded as ok");
+});
+
+test("late renewal: an expired lease cannot be renewed, even by its own owner", async () => {
+  const store = createSharedStore();
+  const acquired = await store.acquire({ owner: "worker-a", ttlMs: 5_000, nowMs: 1_000 });
+  assert.equal(acquired.ok, true);
+  // Expiry is exclusive: 6_000 is already outside the 5 s window that started at 1_000.
+  const atBoundary = await store.renew({ owner: "worker-a", fence: acquired.fence, ttlMs: 5_000, nowMs: 6_000 });
+  assert.equal(atBoundary.ok, false);
+  assert.equal(atBoundary.code, "lease_expired");
+  assert.equal(store.state.lock_expires_at, new Date(6_000).toISOString(), "a refused renewal changed nothing");
+
+  const fresh = createSharedStore();
+  const second = await fresh.acquire({ owner: "worker-a", ttlMs: 5_000, nowMs: 1_000 });
+  const lastMoment = await fresh.renew({ owner: "worker-a", fence: second.fence, ttlMs: 5_000, nowMs: 5_999 });
+  assert.equal(lastMoment.ok, true, "one millisecond inside the window is accepted");
+
+  const stolen = createSharedStore();
+  const third = await stolen.acquire({ owner: "worker-a", ttlMs: 5_000, nowMs: 1_000 });
+  stolen.takeOver("worker-b", 6_000);
+  const late = await stolen.renew({ owner: "worker-a", fence: third.fence, ttlMs: 5_000, nowMs: 6_001 });
+  assert.equal(late.ok, false);
+  assert.equal(late.code, "lock_lost", "after a takeover the old token is simply not the owner");
+});
+
+test("takeover during task writes: the stale worker's guarded write is refused before it lands", async () => {
+  const store = createSharedStore();
+  let taskWrites = 0;
+  let guardBefore = null;
+  let guardAfter = null;
+  const { scheduler } = build({
+    store,
+    runOnce: async ({ ownership }) => {
+      guardBefore = await ownership.assertOwned();
+      store.takeOver("scheduler:new", Date.now());
+      guardAfter = await ownership.assertOwned();
+      if (guardAfter.ok) taskWrites += 1; // the guarded side effect
+      return { ok: true };
+    }
+  });
+  await scheduler.configure({ enabled: true });
+  const result = await scheduler.tick({ trigger: "takeover-during-write" });
+  assert.equal(guardBefore.ok, true);
+  assert.equal(guardAfter.ok, false);
+  assert.equal(guardAfter.code, "lock_lost");
+  assert.equal(taskWrites, 0, "the task-level write never happened under the stale token");
+  assert.equal(result.ok, false);
+  assert.equal(result.code, "lock_lost");
+});
+
+test("stale completion: a real ledger refuses a close whose lease expired, even if nobody took over", async () => {
+  const { DatabaseSync } = await import("node:sqlite");
+  const { readFileSync } = await import("node:fs");
+  const { createQuerySchedulerStore } = await import("../ax-bounded-scheduler.mjs");
+  const { createQueryTickRuns } = await import("../ax-tick-run-repository.mjs");
+  const db = new DatabaseSync(":memory:");
+  db.exec(readFileSync(new URL("../migrations/0028_ax_tick_runs.sql", import.meta.url), "utf8"));
+  db.exec(readFileSync(new URL("../migrations/0033_ax_scheduler_fencing.sql", import.meta.url), "utf8"));
+  const query = async (sql, params = []) => db.prepare(sql).all(...params);
+  try {
+    const store = createQuerySchedulerStore({ query });
+    const tickRuns = createQueryTickRuns({ query });
+    const base = 1_800_000_000_000;
+    const acquired = await store.acquire({ owner: "worker-a", ttlMs: 30_000, nowMs: base });
+    assert.equal(acquired.ok, true);
+    await tickRuns.begin({
+      runId: "tick_stale",
+      owner: "worker-a",
+      startedAt: new Date(base).toISOString(),
+      fence: acquired.fence
+    });
+    // The lease lapses; no takeover happens.
+    db.prepare("UPDATE habitat_ax_scheduler_locks SET expires_at = ? WHERE id = 'global'")
+      .run(new Date(base - 1).toISOString());
+
+    const guard = await store.assertOwned({ owner: "worker-a", fence: acquired.fence, nowMs: base + 1 });
+    assert.equal(guard.ok, false);
+    assert.equal(guard.code, "lease_expired");
+
+    const closed = await tickRuns.finish({
+      runId: "tick_stale",
+      outcome: "ok",
+      finishedAt: new Date(base + 1).toISOString(),
+      owner: "worker-a",
+      fence: acquired.fence
+    });
+    assert.equal(closed.ok, false);
+    assert.equal(closed.code, "fence_mismatch");
+    const row = db.prepare("SELECT outcome FROM habitat_ax_tick_runs WHERE run_id = 'tick_stale'").get();
+    assert.equal(row.outcome, "running", "the stale completion did not close the ledger");
+  } finally {
+    db.close();
+  }
 });

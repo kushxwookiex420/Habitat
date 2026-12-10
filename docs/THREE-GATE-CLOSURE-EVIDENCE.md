@@ -118,15 +118,30 @@ default was not changed.
 
 ### Tests
 
-`tests/ax-provider-free-model.test.mjs` — 19 tests, mocked transport: configuration refusal, free
+`tests/ax-provider-free-model.test.mjs` — 22 tests, mocked transport: configuration refusal, free
 default, paid-model refusal, exact request construction, timeout and a 429 with exactly one call,
 gateway submission, status and cancellation, restart adoption over the same durable store with zero
 new provider calls, an ambiguous `dispatching` row that is never resent, durable artifact + refusing
 verifier, independent verification only with a matching durable verdict, idempotency replay/conflict,
 and `executionEnabled:false` → `provider_execution_disabled` with zero fetches. A running request reports `running` and `cancel()` aborts it; the late answer never overwrites the cancellation.
 
+Restart is tested on both sides of completion:
+
+- **during an in-flight request**: the durable row says `dispatching`; a replacement gateway answers
+  `dispatch_indeterminate`, a repeated submit replays as `ambiguous` with `adopted:false`, and the
+  replacement makes **zero** provider calls. The first request is still exactly one upstream call.
+- **after completion**: a replacement gateway reports `succeeded` and serves the recorded summary and
+  verdict from the ledger, with zero provider calls.
+
+The adapter declares `kind: "research.completion"`, `restartResilient: false` and
+`missionExecution: false`, in both the object and its health report, and a test asserts it.
+
 ### Honest limits
 
+- This adapter is a **research completion adapter, not a mission execution adapter**. It has no
+  durable state of its own and cannot resume a request after its process exits. A restart can report
+  the recorded state and adopt a finished answer; it cannot continue an unfinished one. Nothing here
+  claims restart recovery for mission work, and nothing claims coding-agent capability.
 - A chat completion is not a persistent execution engine. One call returns or fails. The durable
   identity is the gateway's execution row; a crash after dispatch leaves it `dispatching`, and the
   gateway answers `dispatch_indeterminate` rather than resending. That is tested.
@@ -139,7 +154,7 @@ and `executionEnabled:false` → `provider_execution_disabled` with zero fetches
 | level | reached |
 | --- | --- |
 | IMPLEMENTED | yes |
-| UNIT TESTED | yes (19) |
+| UNIT TESTED | yes (22) |
 | INTEGRATION TESTED | yes, in-process: real gateway + durable store + verifier, mocked transport |
 | STAGING VERIFIED | no (not deployed; execution flag off) |
 | LIVE EXECUTION VERIFIED | no |
@@ -152,11 +167,19 @@ and `executionEnabled:false` → `provider_execution_disabled` with zero fetches
 ### What changed
 
 - `ax-bounded-scheduler.mjs`
-  - ownership moved to the additive `habitat_ax_scheduler_locks` row (`owner`, `fence`,
-    `expires_at`), created with the same idempotent `CREATE TABLE IF NOT EXISTS` the module already
-    used for its state row — no `ALTER TABLE`, no migration;
+  - ownership lives in the additive `habitat_ax_scheduler_locks` row (`owner`, `fence`,
+    `expires_at`). The table is provisioned **only** by the replay-safe migration
+    `migrations/0033_ax_scheduler_fencing.sql` (`CREATE TABLE IF NOT EXISTS` only; no `ALTER TABLE`,
+    no `DROP`, no seed). Runtime code never creates or alters it: it runs a read-only capability probe
+    and refuses to tick with `fencing_unavailable` when the migration is absent. The reviewed runner
+    `scripts/staging-migrate.mjs` verifies the target identity and refuses production before any
+    schema statement;
   - `acquire()` is one conditional UPSERT that increments `fence`; `renew()` and `release()` require
     both owner and fence, so a superseded worker cannot renew or release;
+  - `renew()` is accepted **only while the lease is still unexpired** (`expires_at > now` in the same
+    UPDATE). An expired lease cannot be revived by its holder; it answers `lease_expired`;
+  - `assertOwned({owner, fence, nowMs})` answers for all three conditions at once, and the last
+    ownership check before the close uses it;
   - a renewal heartbeat (every `min(hold/3, 5 s)`, at least 250 ms) extends the lease while the tick
     runs; a refused renewal aborts the work signal and records `lock_lost`;
   - a last ownership check runs immediately before the ledger close, and the close itself is fenced;
@@ -165,8 +188,9 @@ and `executionEnabled:false` → `provider_execution_disabled` with zero fetches
   - monotonic (`process.hrtime.bigint`) phase timings: preflight, maintenance, run, mission, settle,
     total. They are returned to the caller and written to the ledger detail when the tick records
     anything other than a pristine `ok`.
-- `ax-tick-run-repository.mjs` — `begin({fence})` records the token, `finish({fence})` closes only
-  while that token is still the current lock (`EXISTS` on the ownership row), otherwise
+- `ax-tick-run-repository.mjs` — `begin({owner, fence})` records the token, and
+  `finish({owner, fence})` closes only while that row still holds the same owner, the same fence and
+  an **unexpired lease** (`EXISTS … owner=? AND fence=? AND expires_at > ?`), otherwise
   `fence_mismatch`; `reapStale({isOwnerLive})` never reaps a run whose owner still holds an
   unexpired lease.
 - `device-command-bridge.mjs` wiring is unchanged: the same store, the same ledger, the same single
@@ -174,15 +198,38 @@ and `executionEnabled:false` → `provider_execution_disabled` with zero fetches
 
 ### Adversarial tests
 
-`tests/scheduler-lock-fencing.test.mjs` — 16 tests: two simultaneous ticks, competing acquire,
-renewal during a long tick, refused renewal that aborts and is not `ok`, owner and fence mismatch on
-release, expired-lease takeover, stale close after takeover (`fence_mismatch`, ledger unchanged),
-executor ignoring `AbortSignal` (lock retained, next tick refused), settlement past the grace,
-process death + reap + no duplicate mission pass, restart over a live unsettled tick (not reaped),
-both `fencing_unavailable` refusals, an empty database that creates the fenced table, and a
-repeatable timing run, and the production SQL path: the real query store plus the real
-  `createQueryTickRuns` over SQLite, where a lease takeover mid-tick makes the superseded close return
-  `fence_mismatch` and the ledger row stays open.
+`tests/scheduler-lock-fencing.test.mjs` — 21 tests over three layers: a shared-contract fake with the
+production methods, the real memory stores, and real SQLite with the production query store,
+`createQueryTickRuns` and the reviewed migration.
+
+The four cases the second review asked for:
+
+| case | proof |
+| --- | --- |
+| expiry without takeover | clock jumps past the lease; `assertOwned` → `lease_expired`, `renew` → `lease_expired`, tick is not `ok`, ledger is not closed `ok` |
+| late renewal | renewal at the exact expiry instant is refused (`lease_expired`) and changes nothing; one millisecond earlier is accepted; after a takeover it is `lock_lost` |
+| takeover during task writes | `runOnce` receives `ownership`; a guarded task write after the takeover is refused (`lock_lost`) and the write counter stays 0; the tick is not `ok` |
+| stale completion | real SQLite ledger: lease lapses with no takeover; `finish({owner, fence})` returns `fence_mismatch` and the row stays `running` |
+
+Also covered: two simultaneous ticks, competing acquire, renewal during a long tick, refused renewal
+that aborts and is not `ok`, owner/fence mismatch on release, expired-lease takeover, stale close
+after takeover, an executor that ignores `AbortSignal` (lock retained, next tick refused), settlement
+past the grace, process death + reap + no duplicate mission pass, restart over a live unsettled tick,
+both `fencing_unavailable` refusals, the migration replaying twice on a fresh database, the migration
+text matching the exported constant (no drift), and the production path where a takeover mid-tick makes
+the superseded close return `fence_mismatch` while the row stays open.
+
+### Task-level fencing: exact limitation
+
+The tick token is now available to task writers as `ownership` (`owner`, `fence`,
+`assertOwned(nowMs)`) on both `runOnce` and `missions.advance`. That is a **guard the writer must
+call**. The existing command engine still issues its own per-task lease and does not consult the tick
+token, so this branch does **not** claim universal no-overlap for task-level side effects.
+
+What is proven: the token is correct and a writer that checks it before committing is refused after
+a takeover or expiry, before the write lands. What is not proven: that every existing task write path
+checks it. Closing that gap means threading the ownership guard through every mutating task writer,
+which is a separate change with its own review.
 
 ### Measured timings
 
@@ -200,7 +247,7 @@ honest statement about staging duration remains the Gate 2 measurement above.
 | level | reached |
 | --- | --- |
 | IMPLEMENTED | yes |
-| UNIT TESTED | yes (16 new + 30 existing bounded-scheduler tests) |
+| UNIT TESTED | yes (21 new + 30 existing bounded-scheduler tests) |
 | INTEGRATION TESTED | partly: two schedulers over one shared store, and the real D1 SQL path on SQLite; not two OS processes for this lock |
 | STAGING VERIFIED | no (not deployed; no tick) |
 | LIVE EXECUTION VERIFIED | no |
@@ -213,13 +260,15 @@ honest statement about staging duration remains the Gate 2 measurement above.
 | command | result |
 | --- | --- |
 | `npm run check` | exit 0 |
-| `npm test` (full suite) | 2801 tests, 2801 pass, 0 fail |
-| `node --test tests/ax-provider-free-model.test.mjs` | 19 pass |
-| `node --test tests/scheduler-lock-fencing.test.mjs` | 16 pass |
+| `npm test` (full suite) | 2809 tests, 2809 pass, 0 fail |
+| `node --test tests/ax-provider-free-model.test.mjs` | 22 pass |
+| `node --test tests/scheduler-lock-fencing.test.mjs` | 21 pass |
 | `node --test tests/staging-credential-inventory.test.mjs` | 15 pass |
 | `node --test tests/command-routes.test.mjs` | 21 pass |
 | `node --test tests/staging-migrate.test.mjs` | 14 pass |
-| `node scripts/migration-check.mjs` | 98 checks, 98 pass |
+| `node --test tests/ax-nexus-e2e.test.mjs` | 4 pass (fixture applies the reviewed migration) |
+| `node --test tests/migration-rollback.test.mjs` | 2 pass (0033 drops and recreates cleanly) |
+| `node scripts/migration-check.mjs` | 98 checks, 98 pass, including `0033_ax_scheduler_fencing.sql` |
 | `node scripts/staging-credential-inventory.mjs` (live, partial credentials) | exit 1, 10 PASS / 3 FAIL (missing credentials) |
 
 ## Independent review

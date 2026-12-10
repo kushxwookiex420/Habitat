@@ -4,6 +4,7 @@ import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
+import { readFileSync } from "node:fs";
 import { registerDeviceCommandBridge } from "../device-command-bridge.mjs";
 import { createD1RowQuery } from "../nexus-runtime.mjs";
 import { enableTestExecutionControls } from "./helpers/enable-test-execution-controls.mjs";
@@ -30,6 +31,17 @@ const OPENAI_KEY = "sk-mock-" + "0".repeat(32);
 const OWNER_DEVICE = "owner-s26-ultra";
 
 const quiet = { log() {}, warn() {}, error() {} };
+
+/**
+ * Production never creates the scheduler ownership table at runtime: the reviewed additive migration
+ * does. This fixture therefore applies it explicitly, exactly as the staging runner would.
+ */
+const SCHEDULER_MIGRATION = readFileSync(new URL("../migrations/0033_ax_scheduler_fencing.sql", import.meta.url), "utf8");
+function freshDb() {
+  const db = new DatabaseSync(":memory:");
+  db.exec(SCHEDULER_MIGRATION);
+  return db;
+}
 
 function envFor(overrides = {}) {
   return {
@@ -154,7 +166,7 @@ const PLAN = [{ objective: "report runtime health", adapter: "runtime.health" }]
 // ------------------------------------------------------------------ 1. the 15-point exchange
 
 test("Ax and NEXUS complete an authenticated, persisted, idempotent exchange end to end", async () => {
-  const db = new DatabaseSync(":memory:");
+  const db = freshDb();
   const first = await mountBridge({ db, plan: PLAN });
   const correlationId = "mission14-e2e-exchange";
 
@@ -289,7 +301,7 @@ test("Ax and NEXUS complete an authenticated, persisted, idempotent exchange end
 // ------------------------------------------------- 2. autonomous objective execution
 
 test("NEXUS advances a low-risk planned objective without an owner in the loop", async () => {
-  const db = new DatabaseSync(":memory:");
+  const db = freshDb();
   const h = await mountBridge({ db, plan: PLAN });
 
   const created = await invoke(h.app, "POST /ax/command/objectives", {
@@ -350,7 +362,7 @@ test("NEXUS advances a low-risk planned objective without an owner in the loop",
 // ------------------------------------------------- 3. approval boundaries stay enforced
 
 test("an approval-gated objective is never started autonomously and the command token cannot approve it", async () => {
-  const db = new DatabaseSync(":memory:");
+  const db = freshDb();
   const h = await mountBridge({ db, plan: PLAN });
 
   const created = await invoke(h.app, "POST /ax/command/objectives", {
@@ -427,7 +439,7 @@ test("the scheduler completes an agent-oriented mission autonomously and verifie
     "# Evidence\n\nThe runtime persists objectives and evidence before it reports a verified result.\n"
   );
   try {
-    const db = new DatabaseSync(":memory:");
+    const db = freshDb();
     const h = await mountBridge({ db, plan: PLAN, envOverrides: { AX_AGENT_LOCAL_ROOT: root } });
 
     const created = await invoke(h.app, "POST /ax/command/objectives", {

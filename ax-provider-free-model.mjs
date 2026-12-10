@@ -83,6 +83,9 @@ function redact(value, secret) {
  * @param {number} [options.maxTokens]
  * @param {number} [options.maxPromptChars]
  */
+/** The adapter kind the docs and tests use to tell research from mission execution. */
+export const ADAPTER_KIND = "research.completion";
+
 export function createFreeModelProvider({
   apiKey = "",
   model = FREE_MODEL_DEFAULT,
@@ -284,6 +287,9 @@ export function createFreeModelProvider({
       requestedModel,
       modelApproved: isApprovedFreeModel(requestedModel),
       allowedModels: FREE_OPENROUTER_MODELS.length,
+      kind: ADAPTER_KIND,
+      restartResilient: false,
+      missionExecution: false,
       endpoint,
       missing: [...missing],
       refusal,
@@ -293,7 +299,14 @@ export function createFreeModelProvider({
 
   return Object.freeze({
     id: FREE_MODEL_PROVIDER_ID,
-    description: "OpenRouter free-model execution (one bounded completion); no durable state of its own",
+    // This is a research-completion adapter, not a mission execution adapter. It keeps no durable
+    // state and cannot resume a request after its process exits; the gateway's ledger can report an
+    // interrupted dispatch, but only the gateway can adopt a recorded answer. It cannot edit a
+    // workspace, run tests or open a branch.
+    kind: ADAPTER_KIND,
+    restartResilient: false,
+    missionExecution: false,
+    description: "OpenRouter free-model completions (one bounded request, research only); no durable state of its own",
     configured,
     missing: Object.freeze([...missing]),
     refusal,
