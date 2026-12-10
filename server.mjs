@@ -142,6 +142,8 @@ const workforceRuntime = createWorkforceRuntime({
   env: process.env,
   controls: executionControls,
   verifyOwnerDevice,
+  // Started only after the retry wrapper is sealed.
+  startHeartbeatOnInitialize: false,
   ...(d1StartupRowQuery ? { query: d1StartupRowQuery } : {})
 });
 // Missions are attached with their own flag, also off by default. No mission store is created while
@@ -178,6 +180,9 @@ if (gatewayEnabled()) {
 // Habitat's own heartbeat and connection monitor. Independent of the gateway: it runs while the
 // integration is absent, queues meaningful changes once each, and only attempts an outbound webhook
 // when one is configured. Nothing here claims it can wake an inactive ChatGPT conversation.
+// Timers are created only after the startup D1 retry wrapper is sealed. A timer callback can then
+// never issue retry-enabled runtime work, even when startup takes longer than the timer interval.
+const postSealStarts = [];
 let heartbeatMonitor = null;
 // Why the monitor is absent, when the operator asked for it. Reported by /system/status so a missing
 // D1 binding is never described as "the flag is off".
@@ -204,19 +209,21 @@ if (heartbeatEnabled()) {
           notifier: createWebhookNotifier({ url: process.env.AX_NOTIFY_WEBHOOK_URL, secret: process.env.AX_NOTIFY_WEBHOOK_SECRET }),
           log: console
         });
-        const timer = setInterval(async () => {
-          try {
-            const beat = await heartbeatMonitor.beat();
-            if (mcpEvents && beat?.events?.length) await mcpEvents.ingestHeartbeatEvents(beat.events);
-            // Dispatch on every beat, not only when this beat emitted something: a queued delivery from
-            // before a restart must still be attempted.
-            if (mcpEvents) await mcpEvents.dispatch();
-            await heartbeatMonitor.deliver();
-          } catch (error) {
-            console.warn("AX_HEARTBEAT_BEAT_FAILED", String(error?.message || error).slice(0, 160));
-          }
-        }, Number(process.env.AX_HEARTBEAT_INTERVAL_MS) > 0 ? Math.max(10_000, Number(process.env.AX_HEARTBEAT_INTERVAL_MS)) : HEARTBEAT_INTERVAL_MS);
-        timer.unref?.();
+        postSealStarts.push(() => {
+          const timer = setInterval(async () => {
+            try {
+              const beat = await heartbeatMonitor.beat();
+              if (mcpEvents && beat?.events?.length) await mcpEvents.ingestHeartbeatEvents(beat.events);
+              // Dispatch on every beat, not only when this beat emitted something: a queued delivery from
+              // before a restart must still be attempted.
+              if (mcpEvents) await mcpEvents.dispatch();
+              await heartbeatMonitor.deliver();
+            } catch (error) {
+              console.warn("AX_HEARTBEAT_BEAT_FAILED", String(error?.message || error).slice(0, 160));
+            }
+          }, Number(process.env.AX_HEARTBEAT_INTERVAL_MS) > 0 ? Math.max(10_000, Number(process.env.AX_HEARTBEAT_INTERVAL_MS)) : HEARTBEAT_INTERVAL_MS);
+          timer.unref?.();
+        });
       } else {
         heartbeatUnavailable = "schema_missing";
         console.warn("AX_HEARTBEAT_SCHEMA_MISSING", JSON.stringify({ migration: HEARTBEAT_MIGRATION, missing: schema.missing }));
@@ -260,11 +267,13 @@ if (mcpEnabled()) {
 if (mcpEvents) {
   // Independent retry loop: MCP deliveries must make progress even when heartbeat is disabled or no new
   // mission event was produced this beat. Leases keep this safe across replicas.
-  const mcpDispatchTimer = setInterval(async () => {
-    try { await mcpEvents.dispatch(); }
-    catch (error) { console.warn("AX_MCP_DISPATCH_FAILED", String(error?.message || error).slice(0, 160)); }
-  }, Number(process.env.AX_MCP_DISPATCH_INTERVAL_MS) > 0 ? Math.max(10_000, Number(process.env.AX_MCP_DISPATCH_INTERVAL_MS)) : 30_000);
-  mcpDispatchTimer.unref?.();
+  postSealStarts.push(() => {
+    const mcpDispatchTimer = setInterval(async () => {
+      try { await mcpEvents.dispatch(); }
+      catch (error) { console.warn("AX_MCP_DISPATCH_FAILED", String(error?.message || error).slice(0, 160)); }
+    }, Number(process.env.AX_MCP_DISPATCH_INTERVAL_MS) > 0 ? Math.max(10_000, Number(process.env.AX_MCP_DISPATCH_INTERVAL_MS)) : 30_000);
+    mcpDispatchTimer.unref?.();
+  });
 }
 // Recovery supervisor: disabled unless explicitly enabled, and refused outright on an invalid
 // interval. A missing table or a transient D1 error is logged as a code and swallowed.
@@ -276,7 +285,7 @@ const taskSweeper = createTaskSweeper({
   intervalMs: sweeperConfig.intervalMs,
   log: console
 });
-taskSweeper.start();
+postSealStarts.push(() => taskSweeper.start());
 let httpServer = null;
 const shutdown = createShutdownHandler({
   stopSweeper: () => taskSweeper.stop(),
@@ -2954,7 +2963,7 @@ if (missionInit.state !== "disabled") {
   console.log("MISSIONS_STATUS", JSON.stringify(missionInit));
 }
 const contentStorageInit = await contentEngine.initialize();
-const deviceCommandBridgeInit = await deviceCommandBridge.initialize();
+const deviceCommandBridgeInit = await deviceCommandBridge.initialize({ startWorker: false });
 console.log("DEVICE_COMMAND_BRIDGE_STATUS", JSON.stringify({ ...deviceCommandBridge.status(), initialized: deviceCommandBridgeInit.ok }));
 contentStorageReady = contentStorageInit?.durable === true;
 
@@ -2963,6 +2972,20 @@ contentStorageReady = contentStorageInit?.durable === true;
 // on a runtime write is therefore never retried, and the scheduler/ledger contracts stay unchanged.
 d1StartupFetch.seal();
 console.log("D1_STARTUP_RETRY_SEALED", JSON.stringify({ sealed: d1StartupFetch.isSealed() }));
+// Every timer and background worker starts after the seal, so none of them can issue a retried
+// request. Sealing is therefore independent of how long startup takes.
+for (const start of postSealStarts) {
+  try { start(); } catch (error) { console.warn("POST_SEAL_START_FAILED", String(error?.message || error).slice(0, 160)); }
+}
+try {
+  const heartbeatStarted = workforceRuntime.startHeartbeat();
+  if (heartbeatStarted) console.log("WORKFORCE_HEARTBEAT_STARTED");
+} catch (error) {
+  console.warn("WORKFORCE_HEARTBEAT_START_FAILED", String(error?.message || error).slice(0, 160));
+}
+deviceCommandBridge.startNexusWorker().then(result => {
+  if (result?.started) console.log("NEXUS_WORKER_STARTED");
+}).catch(error => console.warn("NEXUS_RUNTIME_START_FAILED", String(error?.message || error).slice(0, 160)));
 
 httpServer = app.listen(
   port,

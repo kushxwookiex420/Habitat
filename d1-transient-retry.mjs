@@ -95,6 +95,9 @@ export function createRetryingD1Fetch({
     let waitedMs = 0;
     for (let attempt = 1; attempt <= attempts; attempt += 1) {
       response = await fetchImpl(input, init);
+      // Seal can happen while this request is in flight. Re-check after every await so a late
+      // 429/5xx response is returned unchanged instead of entering the retry path.
+      if (sealed) return response;
       if (!isRetryableD1Status(response.status) || attempt === attempts) return response;
 
       const requested = retryAfterMs(response.headers, now());
@@ -112,6 +115,8 @@ export function createRetryingD1Fetch({
       waitedMs += delay;
       onRetry?.({ attempt, status: response.status, delayMs: delay, requestedDelayMs: requested });
       if (delay > 0) await sleep(delay);
+      // Seal can happen during the backoff. Do not issue another request after it.
+      if (sealed) return response;
     }
     return response;
   }

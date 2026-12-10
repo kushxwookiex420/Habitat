@@ -183,6 +183,41 @@ test("an invalid Retry-After falls back to bounded local backoff", async () => {
   assert.deepEqual(r.waits, [300]);
 });
 
+test("seal during an in-flight request returns that 429 unchanged, with one request", async () => {
+  let calls = 0;
+  let resolveFetch;
+  const fetchImpl = () => {
+    calls += 1;
+    return new Promise(resolve => { resolveFetch = resolve; });
+  };
+  const wrapped = createRetryingD1Fetch({ fetchImpl, sleep: async () => {}, random: () => 0, now: () => 0 });
+  const pending = wrapped("https://d1.example/query");
+  wrapped.seal();
+  resolveFetch(new Response("{}", { status: 429 }));
+  const res = await pending;
+  assert.equal(res.status, 429);
+  assert.equal(calls, 1);
+});
+
+test("seal during the retry sleep stops the next attempt", async () => {
+  let calls = 0;
+  let resolveSleep;
+  const fetchImpl = async () => { calls += 1; return new Response("{}", { status: 429 }); };
+  const wrapped = createRetryingD1Fetch({
+    fetchImpl,
+    sleep: () => new Promise(resolve => { resolveSleep = resolve; }),
+    random: () => 0,
+    now: () => 0
+  });
+  const pending = wrapped("https://d1.example/query");
+  while (!resolveSleep) await new Promise(resolve => setTimeout(resolve, 0));
+  wrapped.seal();
+  resolveSleep();
+  const res = await pending;
+  assert.equal(res.status, 429);
+  assert.equal(calls, 1);
+});
+
 test("sealing stops retries: a 500 after seal makes exactly one request", async () => {
   let calls = 0;
   const fetchImpl = async () => { calls += 1; return new Response("{}", { status: 500 }); };
