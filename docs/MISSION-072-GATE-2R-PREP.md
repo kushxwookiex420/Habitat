@@ -91,7 +91,7 @@ Safety reasoning, item by item:
 | Allowed range | `SCHEDULER_BOUNDS.maxTickDurationMs` is 1 000–300 000 ms. 180 000 is inside it. |
 | Lock TTL | `holdMs = maxTickDurationMs + graceMs` = 190 s. That is above the 30 s floor and below the 900 s ceiling. |
 | Stale-run reaper | `reapStale` runs with `maxAgeMs = holdMs` = 190 s and only closes rows older than that. A live 180 s tick is never reaped. |
-| Overlapping ticks | The lock is one conditional `UPDATE ... WHERE lock_owner IS NULL OR lock_expires_at <= now`. Two callers cannot both win. A second tick gets `overlap` (HTTP 409). The workflow also has `concurrency: staging-scheduler-tick` with `cancel-in-progress: false`. |
+| Overlapping ticks | The conditional lock excludes a second caller while its TTL is live, and the workflow serializes dispatches. The TTL is bound + grace, not a hard kill of an executor. A task/verifier that outlives that window can outlive tick ownership; the engine lease limits duplicate task claims but does not prove that no tick work overlaps. Gate 2R is one manual tick with recurring scheduling off. Do not generalize this to a no-overlap guarantee. |
 | Lock expiry during settlement | The TTL covers the bound **plus** the 10 s settlement grace. It cannot expire while the tick is still closing (test 7 and test 8 of the deadline suite). |
 | Detached work | The tick waits, bounded, for the work to stop before it writes the ledger. If the work does not stop, it keeps the lock and records `unsettled`; the next tick is refused with `overlap` until the TTL expires. |
 | Worker shutdown and cancellation | The engine checks `stopReason()` before each mission, before each task and after each task. The lease keeper renews every 20 s against a 60 s lease and halts before release. There is no forced kill of an in-flight executor, which is exactly why settlement and lock retention exist. |
@@ -249,8 +249,10 @@ The essential workflow hunk:
    plan-only findings. If those change, the measured budget changes with them.
 6. The evidence collector's duplicate checks read the last 50 mission events. For a one-task mission
    that is complete coverage; a long mission could hide an older event. The bundle records that limit.
-7. An operator must still acknowledge the Gate 2 overrun: the scheduler refuses the next tick with
-   `duration_exceeded` until then. That acknowledgement does not change any recorded verdict.
+7. The Gate 2 tick took about 60.658 s. The scheduler's overrun refusal compares the previous
+   duration with the current bound. If the bound is raised to 180 s first, that prior run is inside
+   the new bound, so no acknowledgement is required and `acknowledge_overrun=true` is a no-op.
+   Do not perform an acknowledgement as part of this plan.
 
 ## 8. Owner approvals required, in order and separately
 
@@ -259,9 +261,9 @@ The essential workflow hunk:
 3. **Align `HABITAT_EXPECTED_STAGING_COMMIT`** to the deployed SHA. Not done.
 4. **Change `maxTickDurationMs` from 60000 to 180000** in the staging control plane as an audited
    owner action. Not done; the live value is still 60000.
-5. **Acknowledge the Gate 2 overrun** for the Gate 2R dispatch. Not done; the scheduler still refuses.
-6. **Dispatch the Gate 2R tick** (one mission, one tick). Not done.
-7. Gate 3, recurring execution, production and any further timeout change each need their own
+5. **Dispatch the Gate 2R tick** (one mission, one tick). Not done. No overrun acknowledgement
+   is required after the 180 s limit change; the prior 60.658 s run is below that bound.
+6. Gate 3, recurring execution, production and any further timeout change each need their own
    approval.
 
 Suggested Gate 2R dispatch after approvals 1–5:
@@ -269,7 +271,7 @@ Suggested Gate 2R dispatch after approvals 1–5:
 ```bash
 gh workflow run staging-scheduler-tick.yml --repo kushxwookiex420/Habitat --ref staging/integration \
   -f confirm=tick -f first_mission=submit-first \
-  -f idempotency_key=mission-072r-20261210 -f acknowledge_overrun=true
+  -f idempotency_key=mission-072r-20261210
 ```
 
 Then read `evidence.json`, `verdict.json` and `summary.md` from the `first-staging-mission`
