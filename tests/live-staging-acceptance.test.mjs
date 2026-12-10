@@ -133,6 +133,29 @@ test("no mission completion, verification, failure or artifact evidence is inven
   assert.equal(classifyCapability("migration_0032_artifacts", snap).status, STATUS.BLOCKED);
 });
 
+test("artifact storage published by /health is not called absent", () => {
+  const status = baseStatus();
+  delete status.components.artifacts;
+  const verified = {
+    providerGateway: {
+      artifacts: { durable: "initialized", schema: { verified: true, migration: "0032_ax_artifacts", missing: [] } }
+    }
+  };
+  const live = classifyCapability("migration_0032_artifacts", snapshot(status, { health: verified }));
+  assert.equal(live.status, STATUS.STAGING);
+  assert.equal(live.blocker, null);
+
+  const unverified = {
+    providerGateway: { artifacts: { durable: "initialized", schema: { verified: false, missing: ["habitat_ax_artifact_objects"] } } }
+  };
+  const degraded = classifyCapability("migration_0032_artifacts", snapshot(status, { health: unverified }));
+  assert.equal(degraded.status, STATUS.DEGRADED);
+  assert.equal(degraded.blocker, "artifact_subsystem_present_but_not_ready");
+
+  // No status component and no health evidence is still an honest BLOCKED.
+  assert.equal(classifyCapability("migration_0032_artifacts", snapshot(status)).status, STATUS.BLOCKED);
+});
+
 test("the report carries the required fields and never contains the credential", () => {
   const token = "sentinel-token-that-must-never-be-written";
   const report = buildReport({

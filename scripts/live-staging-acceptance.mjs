@@ -97,7 +97,7 @@ const component = (status, key) => status?.components?.[key] || null;
  * Map live facts onto one capability. Every branch states the evidence it used, so a reader can
  * check the claim instead of trusting the label.
  */
-export function classifyCapability(id, { status, scheduler, schedulerAuth }) {
+export function classifyCapability(id, { status, scheduler, schedulerAuth, health }) {
   const env = component(status, "environment");
   const live = {
     stagingIdentity: env
@@ -144,7 +144,12 @@ export function classifyCapability(id, { status, scheduler, schedulerAuth }) {
     }
 
     case "migration_0032_artifacts": {
-      const artifacts = component(status, "artifacts");
+      // `/system/status` omits artifacts on this build, but `/health` publishes the durable store.
+      // Reading only the status endpoint reported a deployed subsystem as absent.
+      const artifacts = component(status, "artifacts")
+        || health?.providerGateway?.artifacts
+        || health?.artifacts
+        || null;
       if (!artifacts) {
         return {
           status: STATUS.BLOCKED,
@@ -153,7 +158,8 @@ export function classifyCapability(id, { status, scheduler, schedulerAuth }) {
           ownerAction: "Merge and deploy the durable-artifact stack, then dispatch the manual 0032 staging migration."
         };
       }
-      const ok = artifacts.ready === true || artifacts.state === "ready";
+      const ok = artifacts.ready === true || artifacts.state === "ready" ||
+        (artifacts.durable === "initialized" && artifacts.schema?.verified === true);
       return {
         status: ok ? STATUS.STAGING : STATUS.DEGRADED,
         evidence: artifacts,
