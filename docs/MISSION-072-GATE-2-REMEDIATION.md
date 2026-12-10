@@ -45,7 +45,8 @@ then finished 11 s later, after the ledger had already recorded `interrupted`.
 | Tick to mission advance | A fresh `now + bound` deadline. | One absolute `deadlineAt` computed once and given to both phases. |
 | Mission engine | Correct: `stopReason` before each mission, before each task, after each task, and a completed mission is never relabelled interrupted. | Unchanged. |
 | Ledger close | Written while work was live. | Written after the work stops, or after a bounded grace. |
-| Lock release | Released while work was live, so a second tick could start on top of it. | Released only when the work stopped. If it did not stop inside the grace, the lock is kept and expires by its own TTL. |
+| Lock release | Released while work was live, so a second tick could start on top of it. | Released only when the work stopped. If it did not stop inside the grace, the lock is kept and no second tick can take it. |
+| Lock and stale-run window | Set to the tick bound alone, so both expired exactly when settlement began. | Set to the bound plus the settlement grace, so neither the lock nor the reaper can act while the tick is still closing. |
 
 ## 3. Why the ledger said interrupted while the mission said completed
 
@@ -131,14 +132,14 @@ of the mission.
 | `ax-bounded-scheduler.mjs` | One absolute `deadlineAt` for maintenance and advance; the tick waits, bounded by `settleGraceMs`, for in-flight work to stop before writing the ledger; ledger detail records `settled_after_deadline` / `unsettled` and `missions_advanced:N`; the lock is retained when the work did not stop; the result reports `deadlineAt` and `settled`. |
 | `device-command-bridge.mjs` | The bounded scheduler's `runOnce` passes `trigger`, `signal` and `deadlineMs` into the legacy tick instead of dropping them. |
 | `ax-scheduler.mjs` | `tick({ trigger, signal, deadlineMs })` checks between phases and stops with `deadline_exceeded` or `advance_aborted`; a cut-off pass returns `ok:false`, `stopped:true` and records a `degraded` completion. |
-| `tests/mission-072-deadline-reconciliation.test.mjs` | Six regression tests, isolated fixtures only. |
+| `tests/mission-072-deadline-reconciliation.test.mjs` | Nine regression tests, isolated fixtures only. |
 
 Execution authorization is unchanged: every path still starts with `executionRefusal(controls)` and
 refuses on a missing, unreadable or non-`running` control plane.
 
 ## 8. Regression tests
 
-All six use the real in-memory tick ledger and fake controls. No network, no D1, no staging.
+All nine use the real in-memory tick ledger and fake controls. No network, no D1, no staging.
 
 1. The advance receives the tick's absolute deadline, not a fresh window (fails on the old code:
    the advance deadline was `runStart + 520 ms` instead of `runStart + 400 ms`).
@@ -151,6 +152,12 @@ All six use the real in-memory tick ledger and fake controls. No network, no D1,
 5. Maintenance with an already-expired deadline starts no phase, returns `deadline_exceeded`, and
    records a `degraded` completion.
 6. An aborted signal starts no phase and returns `advance_aborted`.
+7. With a 45 s bound and a 10 s grace, the lock is requested for 55 s and the stale-run window is
+   55 s. On the previous commit both were 45 s, so both expired when settlement started.
+8. A second owner cannot take the lock between the deadline and settlement; it is released only
+   after the work stops.
+9. Work that never settles leaves a lock that is still held and not expired, so the next tick is
+   refused with `overlap` rather than running on top of it.
 
 ## 9. Proposed acceptance test (Gate 2R)
 

@@ -219,3 +219,75 @@ test("an aborted signal stops maintenance before its first phase", async () => {
   assert.equal(result.stopped, true);
   assert.equal(recoveryCalls, 0);
 });
+
+test("the lock and the stale-run window outlive the tick by its settlement grace", async () => {
+  // A bound above the 30 s lock floor, so the computed window is visible. The tick itself is instant:
+  // this test is about the numbers the scheduler asks for, not about waiting.
+  const { scheduler, tickRuns } = await enabled({
+    maxTickDurationMs: 45_000,
+    settleGraceMs: 10_000,
+    runOnce: async () => ({ ok: true })
+  });
+  const store = scheduler.store;
+  let ttlMs = null;
+  const acquire = store.acquire.bind(store);
+  store.acquire = async options => {
+    ttlMs = options.ttlMs;
+    return acquire(options);
+  };
+  let reapedMaxAgeMs = null;
+  const reapStale = tickRuns.reapStale.bind(tickRuns);
+  tickRuns.reapStale = async options => {
+    reapedMaxAgeMs = options.maxAgeMs;
+    return reapStale(options);
+  };
+
+  const tick = await scheduler.tick({ trigger: "lock-window" });
+
+  assert.equal(tick.ok, true);
+  assert.equal(ttlMs, 55_000, "the lock must cover the bound plus the settlement grace");
+  assert.equal(reapedMaxAgeMs, 55_000, "the stale-run window must not reap a tick that is still settling");
+});
+
+test("a second owner cannot take the lock while the first tick is settling", async () => {
+  const bound = 400;
+  const grace = 600; // clamped to the bound, so settlement runs from 400 ms to 800 ms
+  const { scheduler } = await enabled({
+    maxTickDurationMs: bound,
+    settleGraceMs: grace,
+    runOnce: async () => {
+      await sleep(520);
+      return { ok: true };
+    }
+  });
+
+  const running = scheduler.tick({ trigger: "settling" });
+  await sleep(480); // after the deadline, before the work stops
+  const stolen = await scheduler.store.acquire({ owner: "second", ttlMs: 30_000, nowMs: Date.now() });
+  assert.equal(stolen.ok, false, "the lock must still be held during the settlement window");
+  assert.equal(stolen.code, "lock_held");
+
+  const tick = await running;
+  assert.equal(tick.settled, true, "the work stopped inside the grace");
+  const after = await scheduler.store.acquire({ owner: "after", ttlMs: 30_000, nowMs: Date.now() });
+  assert.equal(after.ok, true, "the lock is released once the work has stopped");
+  await scheduler.store.release({ owner: "after" });
+});
+
+test("work that never settles keeps a lock that is still valid", async () => {
+  const { scheduler } = await enabled({
+    maxTickDurationMs: 300,
+    settleGraceMs: 200,
+    runOnce: () => new Promise(() => {})
+  });
+
+  const tick = await scheduler.tick({ trigger: "unsettled-lock" });
+  assert.equal(tick.settled, false);
+  assert.equal(tick.outcome, "interrupted");
+  const row = await scheduler.store.load();
+  assert.ok(row.lock_owner, "the lock is still held");
+  assert.ok(Date.parse(row.lock_expires_at) > Date.now(), "the held lock has not already expired");
+  const stolen = await scheduler.store.acquire({ owner: "second", ttlMs: 30_000, nowMs: Date.now() });
+  assert.equal(stolen.ok, false, "an unsettled tick leaves no lock a second tick can take");
+  assert.equal(stolen.code, "lock_held");
+});

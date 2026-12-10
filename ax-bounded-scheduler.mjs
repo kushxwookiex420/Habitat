@@ -522,12 +522,19 @@ export function createBoundedScheduler({
       }
     }
 
+    // The lock and the stale-run window must outlive the tick, not only its bound: after the deadline
+    // the tick may still be settling in-flight work. A TTL equal to the bound expires exactly when
+    // that settling starts, so a second tick could take the lock while the first is still closing its
+    // ledger. Both windows therefore cover the bound plus the grace, never less.
+    const graceMs = Math.max(0, Math.min(settleGraceMs, facts.limits.maxTickDurationMs));
+    const holdMs = facts.limits.maxTickDurationMs + graceMs;
+
     const owner = "scheduler:" + randomUUID();
     let acquired;
     try {
       acquired = await schedulerStore.acquire({
         owner,
-        ttlMs: Math.max(facts.limits.maxTickDurationMs, SCHEDULER_BOUNDS.lockTtlMs.min),
+        ttlMs: Math.max(holdMs, SCHEDULER_BOUNDS.lockTtlMs.min),
         nowMs: nowMs()
       });
     } catch (error) {
@@ -566,7 +573,7 @@ export function createBoundedScheduler({
         try {
           const reaped = await tickRuns.reapStale({
             lane: "nexus_tick",
-            maxAgeMs: facts.limits.maxTickDurationMs,
+            maxAgeMs: holdMs,
             finishedAt: startedAt
           });
           // The ledger answers { ok, reaped, runIds }; older callers returned a bare array. Both are
@@ -640,8 +647,7 @@ export function createBoundedScheduler({
           // The deadline rejects the race, not the work. Wait, bounded, for the work to stop before the
           // ledger is written and the lock is released. Without this the ledger could record
           // "interrupted" while the mission it started was still running and later completed.
-          const grace = Math.max(0, Math.min(settleGraceMs, facts.limits.maxTickDurationMs));
-          const settled = await settleWithin(inner, grace);
+          const settled = await settleWithin(inner, graceMs);
           settledAfterDeadline = settled.settled;
           if (settled.settled && settled.value && typeof settled.value === "object") {
             result = settled.value;
