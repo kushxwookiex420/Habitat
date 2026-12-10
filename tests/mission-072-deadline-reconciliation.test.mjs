@@ -106,8 +106,9 @@ test("work that finishes after the deadline is awaited before the ledger is writ
     settleGraceMs: 500,
     runOnce: async () => ({ ok: true }),
     missions: {
-      advance: async () => {
-        await sleep(140);
+      advance: async ({ signal }) => {
+        // Deterministic: the work notices the abort, rather than racing a sleep under CI load.
+        await new Promise(resolve => signal.addEventListener("abort", resolve, { once: true }));
         order.push("advance");
         return { ok: true, recovered: 1 };
       }
@@ -155,10 +156,9 @@ test("work that honors cancellation is interrupted and needs recovery", async ()
     runOnce: async () => ({ ok: true }),
     missions: {
       advance: async ({ signal }) => {
-        await sleep(120);
         // A cooperative task notices the abort and stops with its own incomplete verdict.
-        if (signal.aborted) return { ok: false, code: "advance_aborted" };
-        return { ok: true, recovered: 1 };
+        await new Promise(resolve => signal.addEventListener("abort", resolve, { once: true }));
+        return { ok: false, code: "advance_aborted" };
       }
     }
   });
@@ -177,10 +177,15 @@ test("a later tick after a settled overrun is refused until the owner acknowledg
   let runs = 0;
   const { scheduler } = await enabled({
     maxTickDurationMs: 60,
-    settleGraceMs: 400,
-    runOnce: async () => {
+    settleGraceMs: 1_000,
+    runOnce: async ({ signal }) => {
       runs += 1;
-      await sleep(runs === 1 ? 120 : 1);
+      if (runs === 1) {
+        // Deterministic overrun: the first run ends shortly after the deadline aborts it, so the
+        // recorded duration is strictly above the bound instead of rounding to equal.
+        await new Promise(resolve => signal.addEventListener("abort", resolve, { once: true }));
+        await new Promise(resolve => setTimeout(resolve, 30));
+      }
       return { ok: true };
     }
   });

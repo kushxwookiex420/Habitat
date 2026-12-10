@@ -1,5 +1,8 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { mkdtemp, readFile, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import path from "node:path";
 
 import {
   CAPABILITY_IDS,
@@ -8,7 +11,10 @@ import {
   STATUS,
   buildReport,
   classifyCapability,
-  resolveOrigin
+  liveSnapshot,
+  main,
+  resolveOrigin,
+  snapshotFromSaved
 } from "../scripts/live-staging-acceptance.mjs";
 
 function baseStatus(overrides = {}) {
@@ -131,6 +137,66 @@ test("no mission completion, verification, failure or artifact evidence is inven
   assert.equal(classifyCapability("independent_verification", snap).status, STATUS.BLOCKED);
   assert.equal(classifyCapability("failure_retry", snap).status, STATUS.BLOCKED);
   assert.equal(classifyCapability("migration_0032_artifacts", snap).status, STATUS.BLOCKED);
+});
+
+test("artifact storage published by /health is not called absent", () => {
+  const status = baseStatus();
+  delete status.components.artifacts;
+  const verified = {
+    providerGateway: {
+      artifacts: { durable: "initialized", schema: { verified: true, migration: "0032_ax_artifacts", missing: [] } }
+    }
+  };
+  const live = classifyCapability("migration_0032_artifacts", snapshot(status, { health: verified }));
+  assert.equal(live.status, STATUS.STAGING);
+  assert.equal(live.blocker, null);
+  const liveReport = buildReport({ snapshot: snapshot(status, { health: verified }), gitSha: "a".repeat(40), expectedCommit: null, now: "2026-12-10T00:00:00.000Z" });
+  assert.equal(liveReport.migrations["0032"].ready, true, "the summary agrees with the capability");
+  assert.equal(liveReport.migrations["0032"].schema.verified, true);
+
+  const unverified = {
+    providerGateway: { artifacts: { durable: "initialized", schema: { verified: false, missing: ["habitat_ax_artifact_objects"] } } }
+  };
+  const degraded = classifyCapability("migration_0032_artifacts", snapshot(status, { health: unverified }));
+  assert.equal(degraded.status, STATUS.DEGRADED);
+  assert.equal(degraded.blocker, "artifact_subsystem_present_but_not_ready");
+  assert.equal(buildReport({ snapshot: snapshot(status, { health: unverified }), gitSha: null, expectedCommit: null, now: "2026-12-10T00:00:00.000Z" }).migrations["0032"].ready, false);
+
+  // No status component and no health evidence is still an honest BLOCKED.
+  assert.equal(classifyCapability("migration_0032_artifacts", snapshot(status)).status, STATUS.BLOCKED);
+  assert.equal(buildReport({ snapshot: snapshot(status), gitSha: null, expectedCommit: null, now: "2026-12-10T00:00:00.000Z" }).migrations["0032"], null);
+});
+
+test("a saved snapshot keeps /health and offline replay uses the same artifact evidence", async () => {
+  const status = baseStatus();
+  delete status.components.artifacts;
+  const health = {
+    providerGateway: {
+      artifacts: { durable: "initialized", schema: { verified: true, migration: "0032_ax_artifacts", missing: [] } }
+    }
+  };
+  const live = liveSnapshot({ origin: "https://" + STAGING_HOST, health, status });
+  assert.deepEqual(live.health, health, "the live snapshot keeps the health payload");
+  const saved = JSON.parse(JSON.stringify({ ...live, capturedAt: "2026-12-10T00:00:00.000Z" }));
+  const replay = snapshotFromSaved(saved);
+  assert.deepEqual(replay.health, health, "offline reconstruction keeps it too");
+
+  const report = buildReport({ snapshot: replay, gitSha: "a".repeat(40), expectedCommit: null, now: "2026-12-10T00:00:00.000Z" });
+  assert.equal(report.capabilities.find(capability => capability.id === "migration_0032_artifacts").status, STATUS.STAGING);
+  assert.equal(report.migrations["0032"].ready, true);
+
+  const dir = await mkdtemp(path.join(tmpdir(), "habitat-offline-"));
+  await writeFile(path.join(dir, "snapshot.json"), JSON.stringify(saved));
+  const cwd = process.cwd();
+  process.chdir(dir);
+  try {
+    assert.equal(await main(["--offline", "snapshot.json", "--out", "report.json"]), 0);
+    const written = JSON.parse(await readFile(path.join(dir, "report.json"), "utf8"));
+    assert.equal(written.capabilities.find(capability => capability.id === "migration_0032_artifacts").status, STATUS.STAGING);
+    assert.equal(written.migrations["0032"].ready, true);
+  } finally {
+    process.chdir(cwd);
+  }
 });
 
 test("the report carries the required fields and never contains the credential", () => {
