@@ -90,6 +90,16 @@ export const ARTIFACT_INDEXES = Object.freeze([
   "habitat_ax_artifact_verifications_state"
 ]);
 
+/**
+ * 0033 is the scheduler's additive ownership table. It is not part of P1, so it is removed before the
+ * pre-0008 comparison and must come back when the later migrations are replayed.
+ */
+export const SCHEDULER_LOCK_TABLES = Object.freeze(["habitat_ax_scheduler_locks"]);
+
+export function schedulerLockRollbackStatements() {
+  return SCHEDULER_LOCK_TABLES.map(name => "DROP TABLE IF EXISTS " + name);
+}
+
 export function artifactRollbackStatements() {
   return [
     ...ARTIFACT_INDEXES.map(name => "DROP INDEX IF EXISTS " + name),
@@ -587,6 +597,8 @@ export async function runRollbackChecks() {
     check("0031 rollback removes the provider execution ledger and its indexes",
       PROVIDER_EXECUTION_TABLES.every(name => !tables(db).includes(name)) &&
       PROVIDER_EXECUTION_INDEXES.every(name => objects(db).every(item => item !== "index:" + name)));
+    for (const statement of schedulerLockRollbackStatements()) db.exec(statement);
+    check("0033 rollback removes the scheduler lock table", SCHEDULER_LOCK_TABLES.every(name => !tables(db).includes(name)));
     for (const statement of SUPERVISOR_INDEXES.map(name => "DROP INDEX IF EXISTS " + name)) db.exec(statement);
     for (const statement of SUPERVISOR_TABLES.map(name => "DROP TABLE IF EXISTS " + name)) db.exec(statement);
 
@@ -611,6 +623,7 @@ export async function runRollbackChecks() {
     check("provider execution records can be recreated after rollback",
       PROVIDER_EXECUTION_TABLES.every(name => tables(db).includes(name)) &&
       PROVIDER_EXECUTION_INDEXES.every(name => objects(db).includes("index:" + name)));
+    check("scheduler lock table can be recreated after rollback", SCHEDULER_LOCK_TABLES.every(name => tables(db).includes(name)));
     check("artifact tables can be recreated after rollback",
       ARTIFACT_TABLES.every(name => tables(db).includes(name)) &&
       ARTIFACT_INDEXES.every(name => objects(db).includes("index:" + name)));

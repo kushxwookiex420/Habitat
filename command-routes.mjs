@@ -1920,7 +1920,11 @@ export function registerUniversalCommandRoutes(app, {
     res.json(current);
   }));
 
-  route.get("/ax/command/scheduler/status", requireAx, serviceGuard(async (_req, res) => {
+  // Read-only scheduler status. It accepts the same two credentials as the tick: the Ax command
+  // bearer credential, or the scheduler token in `x-scheduler-token`. The scheduler token was
+  // previously usable only for a tick, which left the credential with no read-only way to be
+  // verified; this adds no new authority (a tick is strictly stronger) and performs no work.
+  route.get("/ax/command/scheduler/status", requireScheduler, serviceGuard(async (_req, res) => {
     const scheduler = resolveService(schedulerProvider);
     if (!scheduler) return capabilityUnavailable(res, "scheduler_not_configured", "The scheduler contract is not mounted on this service.");
     res.json(await scheduler.status());

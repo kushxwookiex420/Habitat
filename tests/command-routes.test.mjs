@@ -534,3 +534,34 @@ test("the task route accepts planner signals and derives a suggested priority", 
   assert.equal(explicit.body.task.priority, 3, "an explicit priority wins over signals");
   assert.equal(explicit.body.task.prioritySource, "owner");
 });
+
+test("the read-only scheduler status accepts the scheduler token and refuses an unknown one", async () => {
+  const app = makeApp();
+  const reads = [];
+  registerUniversalCommandRoutes(app, {
+    env: { HABITAT_AX_BRIDGE_TOKEN: "ax-test-secret", AX_SCHEDULER_TOKEN: "scheduler-test-secret" },
+    registry: registry(),
+    schedulerProvider: {
+      status: async () => {
+        reads.push(1);
+        return { ok: true, state: "disabled" };
+      }
+    }
+  });
+
+  // No credential is still refused, and the scheduler itself is never consulted for a refusal.
+  const anonymous = await invoke(app, "GET /ax/command/scheduler/status", { headers: {} });
+  assert.equal(anonymous.statusCode, 401);
+  assert.equal(reads.length, 0);
+
+  const wrong = await invoke(app, "GET /ax/command/scheduler/status", { headers: { "x-scheduler-token": "not-the-token" } });
+  assert.equal(wrong.statusCode, 401, "an unknown scheduler token must not reach the scheduler");
+  assert.equal(reads.length, 0);
+
+  // The credential Gate 1 must verify read-only: it is accepted, and the read performs no work.
+  const allowed = await invoke(app, "GET /ax/command/scheduler/status", { headers: { "x-scheduler-token": "scheduler-test-secret" } });
+  assert.equal(allowed.statusCode, 200);
+  assert.equal(allowed.body.ok, true);
+  assert.equal(allowed.body.state, "disabled");
+  assert.equal(reads.length, 1);
+});
