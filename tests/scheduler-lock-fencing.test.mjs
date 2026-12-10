@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { createBoundedScheduler, SCHEDULER_FENCE_TABLE } from "../ax-bounded-scheduler.mjs";
+import { createBoundedScheduler } from "../ax-bounded-scheduler.mjs";
 import { createMemoryTickRuns } from "../ax-tick-run-repository.mjs";
 
 /**
@@ -497,10 +497,6 @@ test("the ownership table is provisioned by the reviewed migration, replayed twi
   const { DatabaseSync } = await import("node:sqlite");
   const { readFileSync } = await import("node:fs");
   const { createQuerySchedulerStore } = await import("../ax-bounded-scheduler.mjs");
-  assert.doesNotMatch(source, /SCHEDULER_FENCE_TABLE/, "the removed compatibility alias must not return");
-  assert.match(rawSource, /provisioned only by[\\s\\S]*0033_ax_scheduler_fencing\\.sql/, "runtime documentation names the migration as the sole provisioning path");
-  assert.match(rawSource, /runtime only probes it read-only/, "runtime documentation must not imply schema creation");
-
   const sql = readFileSync(new URL("../migrations/0033_ax_scheduler_fencing.sql", import.meta.url), "utf8");
   const executable = sql.replace(/^--.*$/gm, "");
   assert.match(executable, /CREATE TABLE IF NOT EXISTS habitat_ax_scheduler_locks/);
@@ -548,6 +544,9 @@ test("the migration is the only definition of the ownership table", async () => 
     .replace(/^\s*\/\/.*$/gm, "");
   assert.doesNotMatch(source, /CREATE TABLE[^"]*scheduler_locks/i, "runtime code never defines the table");
   assert.doesNotMatch(source, /ALTER\s+TABLE/i, "runtime code never alters a table");
+  assert.doesNotMatch(source, /SCHEDULER_FENCE_TABLE/, "the removed compatibility alias must not return");
+  assert.match(rawSource, /provisioned only by[\\s\\S]*0033_ax_scheduler_fencing\\.sql/, "runtime documentation names the migration as the sole provisioning path");
+  assert.match(rawSource, /runtime only probes it read-only/, "runtime documentation must not imply schema creation");
 
   const sql = readFileSync(new URL("../migrations/0033_ax_scheduler_fencing.sql", import.meta.url), "utf8");
   const body = sql.replace(/^--.*$/gm, "");
