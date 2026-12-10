@@ -108,6 +108,40 @@ test("supervisor is mounted from env D1 alone, without an injected query", async
   assert.equal(res.body.autonomy.level, 0);
 });
 
+test("an unreadable decision ledger is a 503, never an empty success", async () => {
+  // Every read succeeds except the durable decisions table. The route must not answer 200 with an
+  // empty list: that would read as "nothing needs the owner" while the evidence was unreadable.
+  const env = {
+    HABITAT_AX_COMMAND_TOKEN: AX_TOKEN,
+    CLOUDFLARE_ACCOUNT_ID: ACCOUNT,
+    HABITAT_D1_DATABASE_ID: DATABASE,
+    HABITAT_D1_API_TOKEN: "d1-api-token"
+  };
+  const fetchImpl = async (_url, options = {}) => {
+    const body = String(options.body || "");
+    const broken = /habitat_ax_recovery_decisions/.test(body);
+    return {
+      ok: true,
+      status: 200,
+      async json() {
+        return broken
+          ? { success: false, errors: [{ code: 7500, message: "no such table: habitat_ax_recovery_decisions" }], result: [] }
+          : { success: true, result: [{ results: [], success: true, meta: { changes: 0 } }] };
+      },
+      async text() { return ""; }
+    };
+  };
+  const app = makeApp();
+  registerDeviceCommandBridge(app, { env, fetchImpl, handleSignals: false });
+  const res = await invoke(app, "GET /ax/command/supervisor", supervisorRequest("GET"));
+  assert.equal(res.statusCode, 503, JSON.stringify(res.body));
+  assert.equal(res.body.ok, false);
+  assert.equal(res.body.code, "supervisor_history_unavailable");
+  assert.deepEqual(res.body.unavailable, ["decisions"]);
+  assert.equal(res.body.decisions, null, "unread decisions are null, never an empty list");
+  assert.equal(res.body.recoveryRequired, null);
+});
+
 test("supervisor routes still require the command credential when mounted", async () => {
   const { app } = deployedBridge();
   const anonymous = await invoke(app, "GET /ax/command/supervisor", supervisorRequest("GET", null));

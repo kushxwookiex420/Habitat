@@ -81,6 +81,28 @@ function clean(value, max = 200) {
   return text ? text.slice(0, max) : null;
 }
 
+/**
+ * Wait, bounded, for a promise to settle. Used after the tick deadline so the ledger is written
+ * after the work it started has stopped. A promise that never settles is reported as unsettled;
+ * it is never awaited without a bound.
+ */
+function settleWithin(promise, ms) {
+  return new Promise(resolve => {
+    let done = false;
+    const finish = (settled, value) => {
+      if (done) return;
+      done = true;
+      clearTimeout(timer);
+      resolve({ settled, value });
+    };
+    const timer = setTimeout(() => finish(false, null), Math.max(0, Number(ms) || 0));
+    Promise.resolve(promise).then(
+      value => finish(true, value),
+      () => finish(true, null)
+    );
+  });
+}
+
 function boundedInteger(value, bounds, fallback) {
   const number = Number(value);
   if (!Number.isFinite(number) || !Number.isInteger(number)) return { ok: false, code: "not_an_integer" };
@@ -271,6 +293,9 @@ export function createBoundedScheduler({
   store = null,
   now = () => new Date().toISOString(),
   nowMs = () => Date.now(),
+  // How long the tick waits for in-flight work to stop after its deadline. The ledger is written
+  // after that wait, so it can never say "interrupted" while the work it started is still running.
+  settleGraceMs = 10_000,
   log = console
 } = {}) {
   if (!controls || typeof controls.snapshot !== "function") {
@@ -497,12 +522,19 @@ export function createBoundedScheduler({
       }
     }
 
+    // The lock and the stale-run window must outlive the tick, not only its bound: after the deadline
+    // the tick may still be settling in-flight work. A TTL equal to the bound expires exactly when
+    // that settling starts, so a second tick could take the lock while the first is still closing its
+    // ledger. Both windows therefore cover the bound plus the grace, never less.
+    const graceMs = Math.max(0, Math.min(settleGraceMs, facts.limits.maxTickDurationMs));
+    const holdMs = facts.limits.maxTickDurationMs + graceMs;
+
     const owner = "scheduler:" + randomUUID();
     let acquired;
     try {
       acquired = await schedulerStore.acquire({
         owner,
-        ttlMs: Math.max(facts.limits.maxTickDurationMs, SCHEDULER_BOUNDS.lockTtlMs.min),
+        ttlMs: Math.max(holdMs, SCHEDULER_BOUNDS.lockTtlMs.min),
         nowMs: nowMs()
       });
     } catch (error) {
@@ -522,6 +554,9 @@ export function createBoundedScheduler({
     let result = null;
     let missionReport = null;
     let counters = {};
+    let deadlineAt = null;
+    // null = no deadline fired; true = the work stopped inside the grace; false = it did not.
+    let settledAfterDeadline = null;
 
     try {
       const begun = await tickRuns.begin({ runId: id, lane: "nexus_tick", owner: "bounded-scheduler", startedAt });
@@ -538,7 +573,7 @@ export function createBoundedScheduler({
         try {
           const reaped = await tickRuns.reapStale({
             lane: "nexus_tick",
-            maxAgeMs: facts.limits.maxTickDurationMs,
+            maxAgeMs: holdMs,
             finishedAt: startedAt
           });
           // The ledger answers { ok, reaped, runIds }; older callers returned a bare array. Both are
@@ -558,6 +593,12 @@ export function createBoundedScheduler({
         }
       }
 
+      // One absolute deadline for the whole tick, computed once and given to both the maintenance
+      // pass and the mission advance. Recomputing it after maintenance handed the advance a fresh
+      // window, which is how a tick could overrun while its own advance believed it had the full
+      // bound left.
+      deadlineAt = nowMs() + facts.limits.maxTickDurationMs;
+      let inner = null;
       const deadline = new Promise((_, reject) => {
         timer = setTimeout(() => {
           controller.abort();
@@ -565,55 +606,67 @@ export function createBoundedScheduler({
         }, facts.limits.maxTickDurationMs);
       });
 
+      inner = Promise.resolve().then(async () => {
+        const report = await runOnce({
+          runId: id,
+          limits: facts.limits,
+          deadlineMs: deadlineAt,
+          signal: controller.signal,
+          trigger
+        });
+        // A failed bounded run does not advance missions: the tick's own work did not complete, and
+        // starting more work on top of a known failure hides it.
+        if (!missions || report?.ok === false) return report;
+        try {
+          missionReport = await missions.advance({
+            limit: Math.min(facts.limits.maxTasksPerTick, 10),
+            signal: controller.signal,
+            deadlineMs: deadlineAt,
+            runId: id
+          });
+        } catch (error) {
+          missionReport = { ok: false, code: "mission_pass_failed", error: clean(error?.message, 200) };
+        }
+        // A mission pass that could not even read its queue is a real fault, not "nothing to do".
+        if (missionReport && missionReport.ok === false) {
+          return { ...report, ok: false, code: missionReport.code || "mission_pass_failed", missions: missionReport };
+        }
+        return { ...report, missions: missionReport };
+      });
+      // The race may abandon this promise. Observe it so a later rejection is never unhandled.
+      inner.catch(() => null);
+
       try {
-        result = await Promise.race([
-          Promise.resolve().then(async () => {
-            const report = await runOnce({
-              runId: id,
-              limits: facts.limits,
-              deadlineMs: nowMs() + facts.limits.maxTickDurationMs,
-              signal: controller.signal,
-              trigger
-            });
-            // A failed bounded run does not advance missions: the tick's own work did not complete, and
-            // starting more work on top of a known failure hides it.
-            if (!missions || report?.ok === false) return report;
-            try {
-              missionReport = await missions.advance({
-                limit: Math.min(facts.limits.maxTasksPerTick, 10),
-                signal: controller.signal,
-                deadlineMs: nowMs() + facts.limits.maxTickDurationMs,
-                runId: id
-              });
-            } catch (error) {
-              missionReport = { ok: false, code: "mission_pass_failed", error: clean(error?.message, 200) };
-            }
-            // A mission pass that could not even read its queue is a real fault, not "nothing to do".
-            if (missionReport && missionReport.ok === false) {
-              return { ...report, ok: false, code: missionReport.code || "mission_pass_failed", missions: missionReport };
-            }
-            return { ...report, missions: missionReport };
-          }),
-          deadline
-        ]);
+        result = await Promise.race([inner, deadline]);
         const failed = result?.ok === false;
         outcome = failed ? "failed" : "ok";
         failureCode = failed ? clean(result?.code || result?.reason || "run_failed", 60) : null;
-        counters = {
-          tasksClaimed: Number(result?.counters?.tasksClaimed || result?.tasksClaimed || 0),
-          tasksCompleted: Number(result?.counters?.tasksCompleted || result?.tasksCompleted || 0),
-          tasksFailed: Number(result?.counters?.tasksFailed || result?.tasksFailed || 0),
-          checkpointsSaved: Number(result?.counters?.checkpointsSaved || 0),
-          checkpointsFailed: Number(result?.counters?.checkpointsFailed || 0)
-        };
       } catch (error) {
         const timedOut = /exceeded/.test(String(error?.message || ""));
+        if (timedOut) {
+          // The deadline rejects the race, not the work. Wait, bounded, for the work to stop before the
+          // ledger is written and the lock is released. Without this the ledger could record
+          // "interrupted" while the mission it started was still running and later completed.
+          const settled = await settleWithin(inner, graceMs);
+          settledAfterDeadline = settled.settled;
+          if (settled.settled && settled.value && typeof settled.value === "object") {
+            result = settled.value;
+            missionReport = settled.value.missions || missionReport;
+          }
+        }
         outcome = timedOut ? "interrupted" : "failed";
         failureCode = timedOut ? "duration_exceeded" : "run_threw";
-        result = { ok: false, code: failureCode, error: clean(error?.message, 200) };
+        if (!result) result = { ok: false, code: failureCode, error: clean(error?.message, 200) };
       } finally {
         if (timer) clearTimeout(timer);
       }
+      counters = {
+        tasksClaimed: Number(result?.counters?.tasksClaimed || result?.tasksClaimed || 0),
+        tasksCompleted: Number(result?.counters?.tasksCompleted || result?.tasksCompleted || 0),
+        tasksFailed: Number(result?.counters?.tasksFailed || result?.tasksFailed || 0),
+        checkpointsSaved: Number(result?.counters?.checkpointsSaved || 0),
+        checkpointsFailed: Number(result?.counters?.checkpointsFailed || 0)
+      };
 
       // The reaped ids and the maintenance verdict are durable on this run, so "what maintenance
       // changed" is answerable from the ledger instead of from logs.
@@ -625,6 +678,13 @@ export function createBoundedScheduler({
       const missionDetail = missionReport && Number(missionReport.failed || 0) > 0
         ? "missions_failed:" + Number(missionReport.failed)
         : null;
+      const missionAdvanced = missionReport && Number(missionReport.recovered || 0) > 0
+        ? "missions_advanced:" + Number(missionReport.recovered)
+        : null;
+      // Reconciliation: says whether the work this tick started had stopped when the ledger closed.
+      const settleDetail = settledAfterDeadline === true
+        ? "settled_after_deadline"
+        : settledAfterDeadline === false ? "unsettled" : null;
       // A maintenance failure decided earlier must not be undone by a successful runOnce: the tick
       // did not complete its own lifecycle, so it stays failed.
       if (!maintenance.ok) {
@@ -637,7 +697,7 @@ export function createBoundedScheduler({
         outcome,
         stage: outcome === "ok" ? "complete" : "run",
         code: failureCode,
-        detail: [failureCode, maintenanceDetail, missionDetail].filter(Boolean).join(";") || null,
+        detail: [failureCode, maintenanceDetail, missionDetail, missionAdvanced, settleDetail].filter(Boolean).join(";") || null,
         counters,
         checkpointStore: result?.checkpointStore || null
       });
@@ -646,10 +706,16 @@ export function createBoundedScheduler({
       outcome = "failed";
       log.error?.("SCHEDULER_TICK_FAILED " + clean(error?.message, 160));
     } finally {
-      try {
-        await schedulerStore.release({ owner });
-      } catch (error) {
-        log.warn?.("SCHEDULER_UNLOCK_FAILED " + clean(error?.message, 160));
+      if (settledAfterDeadline === false) {
+        // The work did not stop inside the grace window. Keep the lock so a second tick cannot start on
+        // top of a live run; it expires by its own TTL and the next tick is refused until then.
+        log.warn?.("SCHEDULER_LOCK_RETAINED_UNSETTLED");
+      } else {
+        try {
+          await schedulerStore.release({ owner });
+        } catch (error) {
+          log.warn?.("SCHEDULER_UNLOCK_FAILED " + clean(error?.message, 160));
+        }
       }
     }
 
@@ -679,6 +745,8 @@ export function createBoundedScheduler({
       result,
       missions: missionReport,
       counters,
+      deadlineAt,
+      settled: settledAfterDeadline,
       consecutiveFailures: failures,
       emergencyStop: emergency,
       trigger
