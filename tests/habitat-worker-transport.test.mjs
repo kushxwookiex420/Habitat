@@ -2,7 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { runRemoteWorker, parseWorkerDirective, workerExitCode } from "../scripts/habitat-worker.mjs";
 
-const BASE = "https://staging.example.test";
+const BASE = "https://habitat-staging-e3ie.onrender.com";
 const TOKEN = "axg_worker_" + "x".repeat(32);
 const REPO = "kushxwookiex420/Habitat";
 const SHA = "a".repeat(40);
@@ -53,13 +53,11 @@ function harness({ directive = "ci.status " + SHA, runs = [{ name: "Build", head
 test("missing and malformed base URLs are refused before any request", async () => {
   let calls = 0;
   const fetchImpl = async () => { calls += 1; return response(200, {}); };
-  const expectedBaseUrl = "https://habitat-staging-e3ie.onrender.com";
-
-  const missing = await runRemoteWorker({ baseUrl: "", token: TOKEN, repo: REPO, expectedBaseUrl, fetchImpl });
+  const missing = await runRemoteWorker({ baseUrl: "", token: TOKEN, repo: REPO, fetchImpl });
   assert.equal(missing.code, "worker_configuration_incomplete");
 
   for (const baseUrl of ["not-a-url", "ftp://habitat-staging-e3ie.onrender.com", "http://habitat-staging-e3ie.onrender.com"]) {
-    const result = await runRemoteWorker({ baseUrl, token: TOKEN, repo: REPO, expectedBaseUrl, fetchImpl });
+    const result = await runRemoteWorker({ baseUrl, token: TOKEN, repo: REPO, fetchImpl });
     assert.equal(result.code, "worker_base_url_invalid", baseUrl);
   }
   assert.equal(calls, 0);
@@ -68,19 +66,32 @@ test("missing and malformed base URLs are refused before any request", async () 
 test("production, lookalike and non-staging hosts are refused before any request", async () => {
   let calls = 0;
   const fetchImpl = async () => { calls += 1; return response(200, {}); };
-  const expectedBaseUrl = "https://habitat-staging-e3ie.onrender.com";
-
   for (const baseUrl of [
     "https://habitat.example.com",
     "https://habitat-staging-e3ie.onrender.com.evil.test",
     "https://habitat-staging-e3ie.onrender.com@evil.test",
     "https://not-staging.example.test"
   ]) {
-    const result = await runRemoteWorker({ baseUrl, token: TOKEN, repo: REPO, expectedBaseUrl, fetchImpl });
+    const result = await runRemoteWorker({ baseUrl, token: TOKEN, repo: REPO, fetchImpl });
     assert.equal(result.ok, false, baseUrl);
     assert.equal(result.code, "worker_host_not_staging", baseUrl);
   }
   assert.equal(calls, 0, "no request may carry the token to another host");
+});
+
+test("the pin is unconditional: no extra argument is needed to reject another host", async () => {
+  let calls = 0;
+  const fetchImpl = async () => { calls += 1; return response(200, {}); };
+  for (const baseUrl of [
+    "https://habitat.example.com",
+    "https://habitat-staging-e3ie.onrender.com.evil.test",
+    "https://not-staging.example.test"
+  ]) {
+    const result = await runRemoteWorker({ baseUrl, token: TOKEN, repo: REPO, fetchImpl });
+    assert.equal(result.ok, false, baseUrl);
+    assert.equal(result.code, "worker_host_not_staging", baseUrl);
+  }
+  assert.equal(calls, 0);
 });
 
 test("the pinned host with a trailing slash is accepted", async () => {
@@ -89,7 +100,6 @@ test("the pinned host with a trailing slash is accepted", async () => {
     baseUrl: "https://habitat-staging-e3ie.onrender.com/",
     token: TOKEN,
     repo: REPO,
-    expectedBaseUrl: "https://habitat-staging-e3ie.onrender.com",
     fetchImpl: async () => { calls += 1; return response(404, { error: "no_task" }); }
   });
   assert.equal(result.status, "idle");
