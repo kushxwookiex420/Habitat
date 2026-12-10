@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { runRemoteWorker, parseWorkerDirective } from "../scripts/habitat-worker.mjs";
+import { runRemoteWorker, parseWorkerDirective, workerExitCode } from "../scripts/habitat-worker.mjs";
 
 const BASE = "https://staging.example.test";
 const TOKEN = "axg_worker_" + "x".repeat(32);
@@ -49,6 +49,24 @@ function harness({ directive = "ci.status " + SHA, runs = [{ name: "Build", head
   };
   return { calls, fetchImpl, get state() { return state; } };
 }
+
+test("worker exit is an allowlist: only completed, idle and blocked can be green", () => {
+  assert.equal(workerExitCode({ ok: true, status: "completed" }), 0);
+  assert.equal(workerExitCode({ ok: true, status: "idle" }), 0);
+  assert.equal(workerExitCode({ ok: false, status: "blocked" }), 0, "waiting for another cycle is not a failure");
+
+  assert.equal(workerExitCode({ ok: true, status: "failed" }), 1, "failed work must not look green even if ok is true");
+  assert.equal(workerExitCode({ ok: false, status: "failed" }), 1);
+  assert.equal(workerExitCode({ ok: true, status: "unknown" }), 1, "an unknown status is not success");
+  assert.equal(workerExitCode({ ok: false, status: "completed" }), 1, "completed without ok is not success");
+  assert.equal(workerExitCode({ ok: false, status: "acknowledged", code: "task_start_failed" }), 1);
+  assert.equal(workerExitCode({ ok: true }), 1, "a missing status is not success");
+  assert.equal(workerExitCode({ status: "completed" }), 1, "a missing ok is not success");
+  assert.equal(workerExitCode({ ok: true, status: 42 }), 1, "a malformed status is not success");
+  assert.equal(workerExitCode(null), 1);
+  assert.equal(workerExitCode(undefined), 1);
+  assert.equal(workerExitCode("completed"), 1);
+});
 
 test("directive parser treats everything after the kind as data", () => {
   assert.deepEqual(parseWorkerDirective("/habitat-task ci.status " + SHA), { kind: "ci.status", args: SHA });

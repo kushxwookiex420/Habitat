@@ -150,6 +150,19 @@ export async function runRemoteWorker({
   }
 }
 
+/**
+ * A run's exit code. Idle and blocked are valid bounded outcomes (nothing to do, or waiting), but a
+ * task that ended `failed` must fail the run. Treating it as green hid failed work behind a
+ * successful workflow.
+ */
+export function workerExitCode(result) {
+  if (!result || typeof result !== "object") return 1;
+  // An allowlist, not a default: a status this build does not know must never look green.
+  if (result.status === "completed") return result.ok === true ? 0 : 1;
+  if (result.status === "idle" || result.status === "blocked") return 0;
+  return 1;
+}
+
 async function main() {
   const result = await runRemoteWorker({
     baseUrl: process.env.HABITAT_BASE_URL,
@@ -159,7 +172,7 @@ async function main() {
     fetchImpl: globalThis.fetch
   });
   console.log(JSON.stringify(result));
-  if (!result.ok && result.status !== "idle" && result.status !== "blocked" && result.status !== "failed") process.exitCode = 1;
+  process.exitCode = workerExitCode(result);
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
