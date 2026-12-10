@@ -322,7 +322,7 @@ test("an owner authorization is not enough while the plane is paused", async () 
   } finally { plane.db.close(); }
 });
 
-test("the legacy fallback cannot execute while paused", async () => {
+test("an unavailable tick ledger is refused; the legacy tick never runs", async () => {
   const plane = await pausedPlane();
   const calls = { legacyTick: 0, recovery: 0 };
   const legacy = createSchedulerService({
@@ -347,7 +347,10 @@ test("the legacy fallback cannot execute while paused", async () => {
     const result = await compat.tick({ trigger: "manual" });
     assert.equal(result.ok, false);
     assert.equal(calls.recovery, 0);
-    assert.equal(result.degraded === true || result.bounded?.degraded === true, true, "the response says it degraded");
+    assert.equal(result.code, "tick_ledger_unavailable");
+    assert.equal(result.ran, false);
+    assert.equal(result.bounded?.fallback, null, "there is no unfenced fallback");
+    assert.equal(calls.legacyTick, 0, "the legacy tick is never called");
     assert.deepEqual(store.configured, []);
   } finally { plane.db.close(); }
 });

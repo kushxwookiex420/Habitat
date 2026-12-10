@@ -663,6 +663,14 @@ export function createBoundedScheduler({
       log.warn?.("SCHEDULER_TICK_LEDGER_READ_FAILED " + clean(error?.message, 160));
       return { ok: false, ran: false, code: "tick_ledger_unavailable", trigger };
     }
+    // A ledger read that succeeds with something other than a run row (or null) is not evidence that
+    // no tick is running. Refuse instead of guessing: the fence and the stale-run window both depend
+    // on a ledger this process can read.
+    if (previous !== null && previous !== undefined &&
+        (typeof previous !== "object" || Array.isArray(previous))) {
+      log.warn?.("SCHEDULER_TICK_LEDGER_MALFORMED");
+      return { ok: false, ran: false, code: "tick_ledger_unavailable", trigger };
+    }
     if (previous?.startedAt && previous?.finishedAt) {
       const duration = Date.parse(previous.finishedAt) - Date.parse(previous.startedAt);
       if (Number.isFinite(duration) && duration > facts.limits.maxTickDurationMs) {

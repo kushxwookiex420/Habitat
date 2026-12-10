@@ -19,7 +19,8 @@ export const MISSED_TICK_WINDOW = 144;
 
 const FAILURE_CODES = new Set([
   "disabled", "stopped", "paused", "overlap", "tick_run_conflict", "lock_unavailable",
-  "duration_exceeded", "failure_threshold", "tick_ledger_unavailable", "scheduler_not_configured"
+  "duration_exceeded", "failure_threshold", "tick_ledger_unavailable", "scheduler_not_configured",
+  "scheduler_unavailable", "scheduler_protocol_error"
 ]);
 
 function isObject(value) {
@@ -29,7 +30,9 @@ function isObject(value) {
 /**
  * @param {object} options
  * @param {object} options.bounded     the bounded scheduler ({ tick, status, configure })
- * @param {Function} options.legacy    () => legacy scheduler, used for status fields only
+ * @param {Function} options.legacy    () => legacy scheduler, read-only status fields only. The
+ *        legacy tick is never called: without the durable ledger there is no fence, so execution
+ *        must be refused instead of falling back to an unfenced scheduler.
  * @param {boolean} [options.autoEnable] opt in to on-demand enabling. Off by default: a manual tick
  *        must never turn recurring scheduling on.
  * @param {Function} [options.authorizeEnable] explicit owner authorization for enabling. Without it,
@@ -61,36 +64,53 @@ export function createSchedulerCompat({ bounded, legacy = null, autoEnable = fal
   }
 
   /**
+   * Drive the bounded scheduler exactly once and reject a missing or malformed answer. A scheduler
+   * that throws or returns something that is not an object cannot prove it ran a fenced tick, so
+   * the caller gets a structured refusal instead of an unexamined value.
+   */
+  async function drive(options) {
+    let outcome;
+    try {
+      outcome = await bounded.tick(options);
+    } catch (error) {
+      log.warn?.("SCHEDULER_TICK_DRIVE_FAILED " + String(error?.message || error).slice(0, 160));
+      return { ok: false, ran: false, code: "scheduler_unavailable" };
+    }
+    if (!isObject(outcome)) {
+      log.warn?.("SCHEDULER_TICK_MALFORMED_OUTCOME");
+      return { ok: false, ran: false, code: "scheduler_protocol_error" };
+    }
+    return outcome;
+  }
+
+  /**
    * One tick. The bounded scheduler is authoritative; the legacy tick runs inside it as runOnce, so
    * there is still exactly one maintenance implementation.
    */
   async function tick({ trigger = "manual", acknowledgeOverrun = false } = {}) {
-    let outcome = await bounded.tick({ trigger, acknowledgeOverrun });
+    let outcome = await drive({ trigger, acknowledgeOverrun });
     let configuredOnDemand = false;
     if (outcome?.ok === false && outcome.code === "disabled" && await enableScheduling()) {
       configuredOnDemand = true;
-      outcome = await bounded.tick({ trigger, acknowledgeOverrun });
+      outcome = await drive({ trigger, acknowledgeOverrun });
     }
 
     // The bounded scheduler owns the tick only where its durable ledger exists. Without migration
-    // 0028 it refuses with `tick_ledger_unavailable`; falling back to the legacy scheduler keeps the
-    // single maintenance implementation running, and the response says so instead of reporting a
-    // bounded success that did not happen.
-    let fallback = null;
-    if (outcome?.ok === false && outcome.code === "tick_ledger_unavailable" && typeof legacy === "function") {
-      const legacyScheduler = await Promise.resolve().then(legacy).catch(() => null);
-      if (legacyScheduler && typeof legacyScheduler.tick === "function") {
-        const legacyOutcome = await legacyScheduler.tick({ trigger });
-        fallback = "legacy_tick_ledger_unavailable";
-        return {
-          ...(isObject(legacyOutcome) ? legacyOutcome : {}),
-          ok: legacyOutcome?.ok === true,
-          tickId: legacyOutcome?.tickId || null,
-          trigger,
-          ran: legacyOutcome?.ok === true,
-          bounded: { version: SCHEDULER_COMPAT_VERSION, code: "tick_ledger_unavailable", degraded: true, fallback }
-        };
-      }
+    // 0028 it refuses with `tick_ledger_unavailable`. There is deliberately no fallback: the legacy
+    // tick path has no fence, so running it here would let an unreadable ledger turn into an
+    // unfenced tick. The refusal is returned before any maintenance or mission work starts.
+    if (outcome?.ok === false && outcome.code === "tick_ledger_unavailable") {
+      log.warn?.("SCHEDULER_REFUSED_TICK_LEDGER_UNAVAILABLE");
+      return {
+        ok: false,
+        ran: false,
+        tickId: null,
+        trigger,
+        code: "tick_ledger_unavailable",
+        reason: "tick_ledger_unavailable",
+        error: "The scheduler refused to run: the durable tick ledger is unavailable. Fenced execution requires it, and the unfenced legacy path is disabled.",
+        bounded: { version: SCHEDULER_COMPAT_VERSION, code: "tick_ledger_unavailable", degraded: false, fallback: null }
+      };
     }
 
     const inner = isObject(outcome?.result) ? outcome.result : null;
