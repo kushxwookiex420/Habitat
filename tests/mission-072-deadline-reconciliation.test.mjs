@@ -116,7 +116,7 @@ test("work that finishes after the deadline is awaited before the ledger is writ
 
   const result = await scheduler.tick();
   assert.equal(result.outcome, "interrupted", "the tick still overran its bound");
-  assert.equal(result.code, "duration_exceeded");
+  assert.equal(result.code, "duration_exceeded_settled", "the work finished after the bound, so recovery is not implied");
   assert.equal(result.settled, true, "the work stopped inside the grace window");
   assert.deepEqual(order, ["advance", "finish"], "the ledger is written after the work stopped");
 
@@ -135,6 +135,7 @@ test("work that never stops is not awaited forever, and the lock is kept", async
 
   const result = await scheduler.tick();
   assert.equal(result.outcome, "interrupted");
+  assert.equal(result.code, "duration_exceeded_unsettled", "still-live work needs recovery");
   assert.equal(result.settled, false, "the work did not stop inside the grace window");
 
   const latest = await scheduler.status();
@@ -145,6 +146,57 @@ test("work that never stops is not awaited forever, and the lock is kept", async
   const second = await scheduler.tick({ acknowledgeOverrun: true });
   assert.equal(second.ran, false);
   assert.equal(second.code, "overlap");
+});
+
+test("work that honors cancellation is interrupted and needs recovery", async () => {
+  const { scheduler, tickRuns } = await enabled({
+    maxTickDurationMs: 80,
+    settleGraceMs: 500,
+    runOnce: async () => ({ ok: true }),
+    missions: {
+      advance: async ({ signal }) => {
+        await sleep(120);
+        // A cooperative task notices the abort and stops with its own incomplete verdict.
+        if (signal.aborted) return { ok: false, code: "advance_aborted" };
+        return { ok: true, recovered: 1 };
+      }
+    }
+  });
+
+  const result = await scheduler.tick();
+  assert.equal(result.outcome, "interrupted");
+  assert.equal(result.settled, true, "the task did stop inside the grace window");
+  assert.equal(result.code, "duration_exceeded_unsettled", "stopping is not finishing; recovery is still required");
+  assert.equal(result.ok, false);
+  const latest = await tickRuns.latest();
+  assert.equal(latest.code, "duration_exceeded_unsettled");
+  assert.match(latest.detail, /settled_after_deadline/);
+});
+
+test("a later tick after a settled overrun is refused until the owner acknowledges it", async () => {
+  let runs = 0;
+  const { scheduler } = await enabled({
+    maxTickDurationMs: 60,
+    settleGraceMs: 400,
+    runOnce: async () => {
+      runs += 1;
+      await sleep(runs === 1 ? 120 : 1);
+      return { ok: true };
+    }
+  });
+
+  const first = await scheduler.tick();
+  assert.equal(first.code, "duration_exceeded_settled");
+  assert.equal(runs, 1);
+
+  const second = await scheduler.tick();
+  assert.equal(second.ran, false, "an overrun is not self-acknowledged");
+  assert.equal(second.code, "duration_exceeded");
+  assert.equal(runs, 1, "the later tick is refused before any work starts");
+
+  const ack = await scheduler.tick({ acknowledgeOverrun: true, trigger: "owner-ack" });
+  assert.equal(ack.ran, true, "only the explicit owner acknowledgement lets it run");
+  assert.equal(runs, 2);
 });
 
 test("a tick that finishes inside its bound records ok and releases the lock", async () => {

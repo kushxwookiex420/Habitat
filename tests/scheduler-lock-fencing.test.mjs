@@ -337,7 +337,7 @@ test("an executor that ignores AbortSignal: the tick is interrupted, the lock is
   const result = await scheduler.tick();
   assert.equal(result.ok, false);
   assert.equal(result.outcome, "interrupted");
-  assert.equal(result.code, "duration_exceeded");
+  assert.equal(result.code, "duration_exceeded_unsettled");
   assert.equal(result.settled, false, "the work did not stop inside the grace window");
   assert.equal(result.locked, false);
   assert.equal(store.state.lock_owner !== null, true, "the lock was retained, not released");
@@ -378,7 +378,7 @@ test("a settlement that outlives the grace window keeps the lock and never close
   assert.equal(result.locked, false);
   const latest = await tickRuns.latest();
   assert.equal(latest.outcome, "interrupted");
-  assert.equal(latest.code, "duration_exceeded");
+  assert.equal(latest.code, "duration_exceeded_unsettled");
   assert.equal(store.state.lock_owner !== null, true);
 });
 

@@ -403,5 +403,5 @@ test("an overrun is recorded as interrupted, not as a successful tick", async ()
   assert.equal(exitCode, 1);
   const row = d1.db.prepare("SELECT outcome, code FROM habitat_ax_tick_runs").get();
   assert.equal(row.outcome, "interrupted");
-  assert.equal(row.code, "duration_exceeded");
+  assert.equal(row.code, "duration_exceeded_settled");
 });

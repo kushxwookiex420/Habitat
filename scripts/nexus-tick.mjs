@@ -352,9 +352,11 @@ export async function runTick({ env = process.env, fetchImpl = fetch, rootDir = 
       ...(await closeTickRun({
         tickRuns,
         runRecord,
-        outcome: overrun ? "interrupted" : tickFailed ? "failed" : "ok",
+        outcome: overrun ? (tickFailed ? "failed" : "interrupted") : tickFailed ? "failed" : "ok",
         stage: overrun ? "run" : tickFailed ? (tick?.stage || "tick") : "complete",
-        code: overrun ? "duration_exceeded" : tickFailed ? "tick_failed" : null,
+        code: overrun
+          ? (tickFailed ? "duration_exceeded_unsettled" : "duration_exceeded_settled")
+          : tickFailed ? "tick_failed" : null,
         detail: overrun
           ? "elapsed " + tickElapsedMs + "ms exceeded " + tickLimitMs + "ms"
           : tickFailed ? String(tick?.error || "tick reported failure").slice(0, 200) : null,

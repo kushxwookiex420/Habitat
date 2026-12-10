@@ -950,8 +950,14 @@ export function createBoundedScheduler({
             result = settled.value;
             missionReport = settled.value.missions || missionReport;
           }
+          // Three different facts, three different codes:
+          //   settled and the work reported success  -> exceeded the bound, nothing to recover
+          //   settled and the work reported failure  -> exceeded the bound, recovery is needed
+          //   never settled                          -> still live (or dead) work, recovery is needed
+          const finishedCleanly = settled.settled === true && result &&
+            typeof result === "object" && result.ok !== false;
           outcome = "interrupted";
-          failureCode = "duration_exceeded";
+          failureCode = finishedCleanly ? "duration_exceeded_settled" : "duration_exceeded_unsettled";
         } else {
           outcome = "failed";
           failureCode = "run_threw";

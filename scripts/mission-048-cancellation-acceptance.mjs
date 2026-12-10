@@ -426,7 +426,7 @@ async function run() {
     const latest = await tickRuns.latest();
 
     push("scheduler.timeoutAbortsAndRecords",
-      tick.ok === false && tick.outcome === "interrupted" && tick.code === "duration_exceeded" &&
+      tick.ok === false && tick.outcome === "interrupted" && tick.code === "duration_exceeded_unsettled" &&
       observed?.signal.aborted === true && Number.isFinite(observed.deadlineMs) &&
       observed.runId === tick.runId && latest?.outcome === "interrupted" && latest?.runId === tick.runId,
       { tick, observed, latest });
