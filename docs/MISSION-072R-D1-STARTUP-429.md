@@ -5,7 +5,7 @@ Failed deployment: `dep-dcd3p1c0916s73b92qqg`
 Commit: `07a2cfc8a7b432c5a049207df0e33966e60d8986`
 Prior live deployment retained: `a46f6dc27eaf0205e1b36a429613534350ed1432`
 Remediation PR: https://github.com/kushxwookiex420/Habitat/pull/282
-Code head: `579dfcd9faad286ac455a921d51e94dddc240165` (this document is the next commit on the same
+Code head: `b19d7378eb241a5e002f914014746ed238bd59e2` (this document is the next commit on the same
 branch; the PR shows the exact final head).
 
 No deploy, restart, tick, mission, D1 write, migration, credential or variable change was made.
@@ -75,14 +75,33 @@ traffic:
 - runtime: one request, original response returned to the repository, no retry of a write whose 5xx
   response may have been lost.
 
-Regression test: a task repository initialised with the wrapper, then `seal()`, then a failing write
-must make exactly one request and reject. A second test proves a sealed wrapper makes one request on
-500.
+Sealing also stops retries that are already in flight:
 
-Limitation: timers that start during initialisation (heartbeat loop, workforce heartbeat) use the
-same inert-after-seal function. Their first tick can fall in the short window before `seal()`; after
-that they cannot retry. They are not startup probes, so this window is the only exposure and it is
-bounded by the fact that all of them wait at least their own interval (≥10 s) before the first tick.
+- `sealed` is re-checked immediately after every awaited fetch, before status inspection, so a late
+  429/5xx returns unchanged instead of entering the retry path;
+- `sealed` is re-checked after every awaited backoff and before the next attempt;
+- calls that begin after sealing take the fast path: one ordinary fetch, no inspection;
+- a request that began before sealing is never retried after sealing.
+
+Tests: a held fetch sealed mid-flight makes exactly one request and returns the original 429; a held
+backoff sealed mid-sleep makes no second request; a task repository initialised with the wrapper,
+then sealed, then a failing write makes exactly one request and rejects; a sealed wrapper makes one
+request on 500.
+
+### Pre-seal timers
+
+Interval length is not used as a guarantee. **Every timer and background worker starts only after
+`seal()`**:
+
+- server heartbeat monitor interval;
+- MCP dispatch interval;
+- task sweeper (`taskSweeper.start()`);
+- workforce heartbeat loop (`startHeartbeatOnInitialize: false`, then `startHeartbeat()` after seal);
+- Nexus worker (`initialize({ startWorker: false })`, then `startNexusWorker()` after seal).
+
+They are queued in `postSealStarts` and run immediately after the seal line, before `app.listen()`.
+No timer can therefore call D1 before retries are disabled, even when startup takes longer than the
+timer interval. Workforce deferral has a regression test.
 
 ## 4. Startup D1 consumer coverage matrix
 
@@ -140,10 +159,14 @@ are untouched and still refuse on an unreadable ledger.
 
 ## 6. Tests
 
-`tests/d1-transient-retry.test.mjs` — 17 deterministic tests:
+`tests/d1-transient-retry.test.mjs` — 19 deterministic tests, plus 1 deferred-heartbeat test in
+`tests/ax-workforce-runtime.test.mjs`:
 
 | Test | Proves |
 | --- | --- |
+| seal during in-flight fetch | original 429 returned, exactly one request |
+| seal during retry sleep | no second request, original 429 returned |
+| workforce heartbeat deferred | loop starts only when `startHeartbeat()` is called after seal |
 | 429 then success | one retry completes |
 | Retry-After 1 s, 3 s, 4 s | used unchanged, above the 2 s backoff cap |
 | Retry-After HTTP-date | parsed; 3 s used unchanged |
@@ -161,9 +184,10 @@ are untouched and still refuse on an unreadable ledger.
 
 | Command | Result | Exit |
 | --- | --- | --- |
-| `node --test tests/d1-transient-retry.test.mjs` | 17 / 17 pass | 0 |
+| `node --test tests/d1-transient-retry.test.mjs` | 19 / 19 pass | 0 |
+| `node --test tests/ax-workforce-runtime.test.mjs` | 13 / 13 pass | 0 |
 | `node --test tests/nexus-tick.test.mjs tests/nexus-recovery.test.mjs` | 40 / 40 pass | 0 |
-| `npm test` | 2870 / 2870 pass, 0 fail, 0 skipped | 0 |
+| `npm test` | 2873 / 2873 pass, 0 fail, 0 skipped | 0 |
 | `npm run check` | pass | 0 |
 
 ## 7. Limitations
@@ -180,10 +204,12 @@ are untouched and still refuse on an unreadable ledger.
    and do not batch or deduplicate probes.
 6. During startup only, a 5xx retry can repeat a write whose response was lost. Every startup write is
    idempotent (`IF NOT EXISTS`, upserts, deterministic ids, task id primary key). After `seal()` no
-   write is ever retried, so runtime command, mission, gateway, scheduler, notification, MCP and
-   cost-ledger writes are never duplicated by this wrapper.
-7. The mission runtime fallback store and standalone scripts are not wired to the retry wrapper.
-8. The PR is not deployed. Deployed SHA remains `a46f6dc2`.
+   write is ever retried, in flight or new, so runtime command, mission, gateway, scheduler,
+   notification, MCP and cost-ledger writes are never duplicated by this wrapper.
+7. Timers and workers are all started after the seal. If a future timer is added before the seal,
+   the seal re-checks still stop in-flight retries, but the timer would be outside this guarantee.
+8. The mission runtime fallback store and standalone scripts are not wired to the retry wrapper.
+9. The PR is not deployed. Deployed SHA remains `a46f6dc2`.
 
 ## 8. Verdict
 
