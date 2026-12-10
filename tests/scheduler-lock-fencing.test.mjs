@@ -545,7 +545,7 @@ test("the migration is the only definition of the ownership table", async () => 
   assert.doesNotMatch(source, /CREATE TABLE[^"]*scheduler_locks/i, "runtime code never defines the table");
   assert.doesNotMatch(source, /ALTER\s+TABLE/i, "runtime code never alters a table");
   assert.doesNotMatch(source, /SCHEDULER_FENCE_TABLE/, "the removed compatibility alias must not return");
-  assert.match(rawSource, /provisioned only by[\\s\\S]*0033_ax_scheduler_fencing\\.sql/, "runtime documentation names the migration as the sole provisioning path");
+  assert.ok(rawSource.includes("provisioned only by") && rawSource.includes("0033_ax_scheduler_fencing.sql"), "runtime documentation names the migration as the sole provisioning path");
   assert.match(rawSource, /runtime only probes it read-only/, "runtime documentation must not imply schema creation");
 
   const sql = readFileSync(new URL("../migrations/0033_ax_scheduler_fencing.sql", import.meta.url), "utf8");
