@@ -218,7 +218,11 @@ export function evaluateEvidence(input = {}) {
       const verified = events.filter((event) => event?.type === "task.verified" && clean(eventPayload(event).taskId, 80) === taskId);
       if (assigned.length !== 1) reasons.push("assignment_event_count:" + taskId + ":" + assigned.length);
       if (verified.length !== 1) reasons.push("verification_event_count:" + taskId + ":" + verified.length);
-      const rows = assignments.filter((row) => clean(row?.task_id, 80) === taskId);
+      const assignmentId = clean(task?.assignmentId, 80);
+      if (!assignmentId) reasons.push("assignment_id_missing:" + taskId);
+      const rows = assignmentId
+        ? assignments.filter((row) => clean(row?.id, 80) === assignmentId)
+        : [];
       if (rows.length !== 1) reasons.push("assignment_rows:" + taskId + ":" + rows.length);
       if (rows.some((row) => Number(row?.attempts) > 1)) reasons.push("assignment_attempts:" + taskId);
     }
@@ -244,15 +248,19 @@ export function evaluateEvidence(input = {}) {
   }
 
   for (const name of REQUIRED_SECTIONS) {
-    if (sections[name] && sections[name].ok !== true) reasons.push("evidence_incomplete:" + name);
+    if (sections[name]?.ok !== true) reasons.push("evidence_incomplete:" + name);
   }
-  if (requireMission && sections.mission && sections.mission.ok !== true) reasons.push("evidence_incomplete:mission");
+  if (requireMission) {
+    for (const name of ["mission", "assignments"]) {
+      if (sections[name]?.ok !== true) reasons.push("evidence_incomplete:" + name);
+    }
+  }
 
   const finalReasons = unique(reasons);
-  const accepted = finalReasons.length === 0;
-  const state = accepted ? "ACCEPTED" : (httpError || !response ? "INCONCLUSIVE" : "FAILED");
   const evidenceComplete = REQUIRED_SECTIONS.every((name) => sections[name]?.ok === true) &&
-    (!requireMission || sections.mission?.ok === true);
+    (!requireMission || (sections.mission?.ok === true && sections.assignments?.ok === true));
+  const accepted = finalReasons.length === 0 && evidenceComplete;
+  const state = accepted ? "ACCEPTED" : (httpError || !response ? "INCONCLUSIVE" : "FAILED");
 
   return {
     state,
