@@ -453,6 +453,10 @@ test("the Gate 2R workflow saves the tick body and collects evidence after a fai
   assert.match(workflow, /node scripts\/staging-tick-evidence\.mjs "\$\{args\[@\]\}"/);
   assert.match(workflow, /--require-mission/);
   assert.match(workflow, /--max-time 240/);
+  // The collector step must use the exact expected-commit variable it exports; with set -u,
+  // a mismatch would abort before evidence collection starts.
+  assert.match(workflow, /HABITAT_EXPECTED_STAGING_COMMIT: \\$\\{\\{ vars\\.HABITAT_EXPECTED_STAGING_COMMIT \\}\\}/);
+  assert.match(workflow, /--expected-commit "\\$\\{HABITAT_EXPECTED_STAGING_COMMIT\\}"/);
 });
 
 test("evaluateEvidence keeps the tick verdict separate from the mission verdict", () => {
