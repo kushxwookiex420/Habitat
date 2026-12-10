@@ -442,10 +442,16 @@ export function registerDeviceCommandBridge(app, {
         controls,
         tickRuns: tickRunStore,
         store: controlRowQuery ? createQuerySchedulerStore({ query: controlRowQuery }) : undefined,
-        runOnce: async () => {
+        runOnce: async (context = {}) => {
           const scheduler = resolveScheduler();
           if (!scheduler) return { ok: false, code: "scheduler_not_configured" };
-          return scheduler.tick();
+          // The tick's own deadline and abort signal travel into the maintenance pass. Dropping them
+          // here let maintenance spend the whole bound with no way to notice it had run out.
+          return scheduler.tick({
+            trigger: context.trigger,
+            signal: context.signal || null,
+            deadlineMs: context.deadlineMs ?? null
+          });
         },
         // The only mission advancement call in a bounded tick. `missionTick` is the mission
         // runtime's advance contract (limit, signal, deadlineMs, runId); it is not a second engine.

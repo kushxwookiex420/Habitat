@@ -256,8 +256,19 @@ export function createSchedulerService({
     };
   }
 
-  async function tick({ trigger = "manual" } = {}) {
+  async function tick({ trigger = "manual", signal = null, deadlineMs = null } = {}) {
     const tickId = "tick_" + Math.random().toString(36).slice(2, 12);
+    // The bounded scheduler owns the deadline. Maintenance honours it between phases, so it cannot
+    // spend the whole bound and then hand mission advancement a fresh window.
+    const deadline = deadlineMs === null || deadlineMs === undefined || deadlineMs === "" ? null : Number(deadlineMs);
+    const hasDeadline = Number.isFinite(deadline);
+    let stopped = null;
+    const stop = () => {
+      if (stopped) return stopped;
+      if (signal?.aborted) stopped = "advance_aborted";
+      else if (hasDeadline && nowMs() >= deadline) stopped = "deadline_exceeded";
+      return stopped;
+    };
     // Fail-closed before anything else: no lease, no recovery scan, no approval expiry, no mission
     // advancement, no autonomy callback, no provider call.
     let refusal = null;
@@ -289,7 +300,7 @@ export function createSchedulerService({
     const findings = [];
     let recoveryResult = null;
     try {
-      if (recovery) {
+      if (!stop() && recovery) {
         recoveryResult = await recovery.scanAndRecord();
         if (recoveryResult?.ok === false) {
           findings.push({
@@ -319,7 +330,7 @@ export function createSchedulerService({
       // Only provably dead reservations are released; an unbound reservation is stale, a bound one
       // is released only when the run store confirms it does not exist.
       let reconciled = 0;
-      if (objectives && typeof objectives.reconcileReservations === "function") {
+      if (!stop() && objectives && typeof objectives.reconcileReservations === "function") {
         let rows = [];
         try { rows = await objectives.list({ limit: SCHEDULER_LIMITS.maxObjectives }); } catch { rows = []; }
         const activeStatuses = ["executing", "verifying", "interrupted", "recovery_required"];
@@ -353,7 +364,7 @@ export function createSchedulerService({
       // Mission coordination is the last step inside the lease, so recovery finishes before new
       // mission work starts. A disabled runtime refuses without touching storage.
       let missionResult = null;
-      if (typeof mission === "function") {
+      if (!stop() && typeof mission === "function") {
         try {
           missionResult = await mission();
         } catch (error) {
@@ -373,7 +384,7 @@ export function createSchedulerService({
         }
       }
       let autonomyResult = null;
-      if (typeof autonomy === "function") {
+      if (!stop() && typeof autonomy === "function") {
         try {
           autonomyResult = await autonomy();
           if (autonomyResult && autonomyResult.ok === false) {
@@ -412,15 +423,19 @@ export function createSchedulerService({
           });
         }
       }
-      findings.push(...await stuckObjectives());
-      findings.push(...await expiredApprovals());
-      const approvalMonitor = await approvalExpiryFindings();
-      findings.push(...approvalMonitor.findings);
-      const improvementMonitor = await improvementFindings();
-      findings.push(...improvementMonitor.findings);
+      let approvalMonitor = { findings: [], report: null };
+      let improvementMonitor = { findings: [], report: null };
+      if (!stop()) {
+        findings.push(...await stuckObjectives());
+        findings.push(...await expiredApprovals());
+        approvalMonitor = await approvalExpiryFindings();
+        findings.push(...approvalMonitor.findings);
+        improvementMonitor = await improvementFindings();
+        findings.push(...improvementMonitor.findings);
+      }
       const workforceTasks = [];
       let workforceRun = null;
-      if (typeof workforceIntake === "function" && improvementMonitor.findings.length > 0) {
+      if (!stop() && typeof workforceIntake === "function" && improvementMonitor.findings.length > 0) {
         for (const finding of improvementMonitor.findings) {
           try {
             const intake = await workforceIntake(finding);
@@ -493,7 +508,7 @@ export function createSchedulerService({
         notificationFailed = true;
         log.error?.("AX_SCHEDULER_NOTIFY_UNAVAILABLE", "notification dependency has no notify or record method");
       }
-      const laneFailed = notificationFailed ||
+      const laneFailed = Boolean(stopped) || notificationFailed ||
         recoveryResult?.ok === false ||
         missionResult?.ok === false ||
         autonomyResult?.ok === false ||
@@ -502,7 +517,10 @@ export function createSchedulerService({
         workforceRun?.ok === false ||
         workforceTasks.some(item => Boolean(item.code));
       const status = high.length || laneFailed ? "degraded" : "ok";
-      const detail = findings.length ? findings.length + " finding(s), " + high.length + " high" : "no findings";
+      const detail = [
+        findings.length ? findings.length + " finding(s), " + high.length + " high" : "no findings",
+        stopped ? "stopped:" + stopped : null
+      ].filter(Boolean).join("; ");
       const completion = await ticks.complete({ tickId, status, detail, nowIso: now() });
       if (!completion?.ok) {
         return {
@@ -518,7 +536,11 @@ export function createSchedulerService({
         };
       }
       return {
-        ok: true,
+        // A maintenance pass cut off by its own deadline did not finish its work. It reports that,
+        // so the caller never advances missions on top of a half-run pass.
+        ok: !stopped,
+        code: stopped || null,
+        stopped: Boolean(stopped),
         tickId,
         trigger: clean(trigger, 80) || "manual",
         status,
