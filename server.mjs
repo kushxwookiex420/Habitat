@@ -287,6 +287,9 @@ const taskSweeper = createTaskSweeper({
 });
 postSealStarts.push(() => taskSweeper.start());
 let httpServer = null;
+// False until every startup step has finished. The socket binds before the slow D1/storage work, so
+// the platform can detect the port; /health stays 503 "starting" until the process is really ready.
+let startupReady = false;
 const shutdown = createShutdownHandler({
   stopSweeper: () => taskSweeper.stop(),
   // The workforce owns the persistent worker-heartbeat loop. Stop it through the one existing shutdown
@@ -1066,6 +1069,15 @@ app.get("/device/status", async (req, res) => {
 });
 
 app.get("/health", (req, res) => {
+  if (!startupReady) {
+    return res.status(503).json({
+      ok: false,
+      habitat: "starting",
+      backend: "starting",
+      commit: process.env.RENDER_GIT_COMMIT || process.env.GIT_COMMIT || process.env.HABITAT_COMMIT || null,
+      startedAt: new Date(Date.now() - Math.round(process.uptime() * 1000)).toISOString()
+    });
+  }
   const deviceBridge = deviceCommandBridge.status();
   res.json({
     habitat: "online",
@@ -2935,6 +2947,17 @@ if (String(process.env.AX_ROUTE_POLICY_PROBE || "") === "1") {
   process.exit(0);
 }
 
+// Bind before the slow startup work. A storage call that stalls can no longer hide the port from
+// the platform; readiness is gated by /health instead of by the listener's existence.
+httpServer = app.listen(port, "0.0.0.0", () => {
+  console.log(`Habitat Ax Core listening on port ${port}`);
+  startProviderProbe();
+});
+httpServer.on("error", (error) => {
+  console.error("HTTP_LISTEN_FAILED", String(error?.message || error).slice(0, 160));
+  process.exit(1);
+});
+
 await initializeTaskStorage();
 if (secretVault) {
   await secretVault.initialize();
@@ -2972,6 +2995,13 @@ contentStorageReady = contentStorageInit?.durable === true;
 // on a runtime write is therefore never retried, and the scheduler/ledger contracts stay unchanged.
 d1StartupFetch.seal();
 console.log("D1_STARTUP_RETRY_SEALED", JSON.stringify({ sealed: d1StartupFetch.isSealed() }));
+// Test-only slow-start hook. It runs after the socket is bound but before readiness, so the
+// regression test can prove that a delayed startup does not look like a closed port. Zero and
+// unset are identical.
+const startupDelayMs = Math.max(0, Math.min(30_000, Number(process.env.HABITAT_STARTUP_DELAY_MS) || 0));
+if (startupDelayMs > 0) await new Promise(resolve => setTimeout(resolve, startupDelayMs));
+startupReady = true;
+console.log("STARTUP_READY", JSON.stringify({ port, commit: process.env.RENDER_GIT_COMMIT || null }));
 // Every timer and background worker starts after the seal, so none of them can issue a retried
 // request. Sealing is therefore independent of how long startup takes.
 for (const start of postSealStarts) {
@@ -2987,17 +3017,10 @@ deviceCommandBridge.startNexusWorker().then(result => {
   if (result?.started) console.log("NEXUS_WORKER_STARTED");
 }).catch(error => console.warn("NEXUS_RUNTIME_START_FAILED", String(error?.message || error).slice(0, 160)));
 
-httpServer = app.listen(
-  port,
-  "0.0.0.0",
-  () => {
-    console.log(
-      `Habitat Ax Core listening on port ${port}`
-    );
-
-    // Safe startup verification: prove whether the Render runtime can
-    // actually authenticate to OpenRouter without ever logging the secret.
-    setTimeout(async () => {
+// Safe startup verification: prove whether the Render runtime can actually authenticate to
+// OpenRouter without ever logging the secret. Started from the listen callback.
+function startProviderProbe() {
+  setTimeout(async () => {
       const at = new Date().toISOString();
       if (!apiKey) {
         // The three failure classes stay distinct: nothing to authenticate with, a refused
@@ -3046,6 +3069,5 @@ httpServer = app.listen(
         providerProbe = { at, provider: "openrouter", ok: false, status: null, modelRequested: model, modelListed: null, error: "network_error" };
         console.error("PROVIDER_AUTH_CHECK: FAIL — " + String(error?.message || error));
       }
-    }, 1500);
-  }
-);
+  }, 1500);
+}
