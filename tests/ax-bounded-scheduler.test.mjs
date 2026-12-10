@@ -238,11 +238,11 @@ test("a run that overruns the bound is closed as interrupted, not ok", async () 
   const result = await scheduler.tick();
   assert.equal(result.ok, false);
   assert.equal(result.ran, true);
-  assert.equal(result.code, "duration_exceeded");
+  assert.equal(result.code, "duration_exceeded_unsettled");
   assert.equal(result.outcome, "interrupted");
   const latest = await tickRuns.latest();
   assert.equal(latest.outcome, "interrupted");
-  assert.equal(latest.code, "duration_exceeded");
+  assert.equal(latest.code, "duration_exceeded_unsettled");
 });
 
 test("status computes missed ticks, staleness and the next expected run from the ledger", async () => {
@@ -351,7 +351,7 @@ test("scheduler propagates its abort signal, deadline and run ID into mission ad
   await scheduler.configure({ enabled: true, maxTickDurationMs: 1_000, failureThreshold: 10 });
   const result = await scheduler.tick({ trigger: "bounded-stop-contract" });
   assert.equal(result.ok, false);
-  assert.equal(result.code, "duration_exceeded");
+  assert.equal(result.code, "duration_exceeded_unsettled");
   assert.equal(result.outcome, "interrupted");
   assert.ok(received);
   assert.equal(received.signal.aborted, true);
