@@ -94,6 +94,40 @@ async function getJson(origin, pathname, { token = null, timeoutMs = 90_000 } = 
 const component = (status, key) => status?.components?.[key] || null;
 
 /**
+/**
+ * The snapshot written after a live read. /health is part of it because the artifact schema is
+ * published there, not on /system/status.
+ */
+export function liveSnapshot({ origin = null, health = null, status = null, scheduler = null, schedulerAuth = "absent" } = {}) {
+  return { origin: origin || null, health: health || null, status: status || null, scheduler: scheduler || null, schedulerAuth };
+}
+
+/** Rebuild a saved snapshot for --offline. Anything the save did not keep stays absent. */
+export function snapshotFromSaved(saved = {}) {
+  return {
+    origin: saved.origin || null,
+    health: saved.health || null,
+    status: saved.status || null,
+    scheduler: saved.scheduler || null,
+    schedulerAuth: saved.schedulerAuth || "absent"
+  };
+}
+
+/** Status first, health as the fallback. One source for the capability and the migration summary. */
+export function artifactEvidence({ status = null, health = null } = {}) {
+  return component(status, "artifacts")
+    || health?.providerGateway?.artifacts
+    || health?.artifacts
+    || null;
+}
+
+export function artifactReadiness(artifacts) {
+  const ready = Boolean(artifacts) && (artifacts.ready === true || artifacts.state === "ready" ||
+    (artifacts.durable === "initialized" && artifacts.schema?.verified === true));
+  return { ready, artifacts: artifacts || null };
+}
+
+/**
  * Map live facts onto one capability. Every branch states the evidence it used, so a reader can
  * check the claim instead of trusting the label.
  */
@@ -146,10 +180,7 @@ export function classifyCapability(id, { status, scheduler, schedulerAuth, healt
     case "migration_0032_artifacts": {
       // `/system/status` omits artifacts on this build, but `/health` publishes the durable store.
       // Reading only the status endpoint reported a deployed subsystem as absent.
-      const artifacts = component(status, "artifacts")
-        || health?.providerGateway?.artifacts
-        || health?.artifacts
-        || null;
+      const artifacts = artifactEvidence({ status, health });
       if (!artifacts) {
         return {
           status: STATUS.BLOCKED,
@@ -158,8 +189,7 @@ export function classifyCapability(id, { status, scheduler, schedulerAuth, healt
           ownerAction: "Merge and deploy the durable-artifact stack, then dispatch the manual 0032 staging migration."
         };
       }
-      const ok = artifacts.ready === true || artifacts.state === "ready" ||
-        (artifacts.durable === "initialized" && artifacts.schema?.verified === true);
+      const ok = artifactReadiness(artifacts).ready;
       return {
         status: ok ? STATUS.STAGING : STATUS.DEGRADED,
         evidence: artifacts,
@@ -462,7 +492,10 @@ export function buildReport({ snapshot, gitSha, expectedCommit, now, simulated =
     },
     migrations: {
       "0031": component(status, "providerGateway")?.schema || null,
-      "0032": component(status, "artifacts") || null
+      "0032": (() => {
+        const evidence = artifactReadiness(artifactEvidence({ status, health: snapshot.health }));
+        return evidence.artifacts ? { ...evidence.artifacts, ready: evidence.ready } : null;
+      })()
     },
     evidence: {
       durableWriteRead: capabilities.find((c) => c.id === "durable_task_store")?.evidence || null,
@@ -533,7 +566,7 @@ export async function main(argv = process.argv.slice(2), env = process.env) {
       console.error("refused: the offline file is not a staging snapshot (expected a { status } object)");
       return 3;
     }
-    snapshot = { origin: saved.origin || null, status: saved.status || null, scheduler: saved.scheduler || null, schedulerAuth: saved.schedulerAuth || "absent" };
+    snapshot = snapshotFromSaved(saved);
   } else {
     const target = resolveOrigin(args.base);
     if (!target.ok) {
@@ -560,13 +593,13 @@ export async function main(argv = process.argv.slice(2), env = process.env) {
         schedulerAuth = "http_" + (tickStatus.status || "error");
       }
     }
-    snapshot = {
+    snapshot = liveSnapshot({
       origin: target.origin,
       health: health.ok ? health.body : null,
       status: status.body,
       scheduler,
       schedulerAuth
-    };
+    });
     // Replayable evidence. The credential is not part of the snapshot, so this file is safe to keep.
     const snapshotPath = path.join(process.cwd(), ".scratch", "mission-055", "snapshot.json");
     await mkdir(path.dirname(snapshotPath), { recursive: true });
