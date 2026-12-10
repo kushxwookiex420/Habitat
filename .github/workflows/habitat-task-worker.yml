@@ -38,25 +38,13 @@ jobs:
         with:
           node-version: "22"
 
-      - name: Refuse an unset or non-staging target
+      # Missing or wrong configuration fails the run. A green skip would hide a broken unattended
+      # loop; no task is claimed before this step passes.
+      - name: Refuse an unset, incomplete, or non-staging target
         env:
-          BASE: ${{ secrets.HABITAT_BASE_URL }}
-          TOKEN: ${{ secrets.HABITAT_STAGING_TASKS_TOKEN }}
-        run: |
-          set -euo pipefail
-          base="${BASE%/}"
-          if [ -z "$base" ] || [ -z "$TOKEN" ]; then
-            if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
-              echo "::error::worker configuration is incomplete: HABITAT_BASE_URL and HABITAT_STAGING_TASKS_TOKEN are required"
-              exit 1
-            fi
-            echo "::notice::scheduled worker skipped: owner secrets are not set"
-            exit 0
-          fi
-          if [ "$base" != "https://habitat-staging-e3ie.onrender.com" ]; then
-            echo "::error::HABITAT_BASE_URL is not the exact staging service; refusing"
-            exit 1
-          fi
+          HABITAT_BASE_URL: ${{ secrets.HABITAT_BASE_URL }}
+          HABITAT_STAGING_TASKS_TOKEN: ${{ secrets.HABITAT_STAGING_TASKS_TOKEN }}
+        run: node scripts/habitat-worker-preflight.mjs
 
       - name: Run one bounded worker tick
         env:
@@ -67,8 +55,4 @@ jobs:
           WORKER_ID: worker-${{ github.run_id }}-${{ inputs.worker || 'scheduled' }}
         run: |
           set -euo pipefail
-          if [ -z "${HABITAT_BASE_URL:-}" ] || [ -z "${HABITAT_WORKER_TOKEN:-}" ]; then
-            echo "::notice::worker skipped: owner secrets are not set"
-            exit 0
-          fi
           node scripts/habitat-worker.mjs 2>&1 | sed -E 's/(token|secret|authorization)[^ ]*/\1=[redacted]/Ig'
