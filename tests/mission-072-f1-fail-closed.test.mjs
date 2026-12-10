@@ -1,8 +1,8 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { createSchedulerCompat } from "../ax-scheduler-compat.mjs";
-import { createBoundedScheduler } from "../ax-bounded-scheduler.mjs";
-import { createMemoryTickRuns } from "../ax-tick-run-repository.mjs";
+import { createBoundedScheduler, createMemorySchedulerStore } from "../ax-bounded-scheduler.mjs";
+import { createMemoryTickRuns, createQueryTickRuns } from "../ax-tick-run-repository.mjs";
 
 /**
  * Mission 072 / F-1 regression: the compatibility adapter must never run an unfenced tick.
@@ -199,4 +199,145 @@ test("the bounded scheduler refuses malformed ledger data before it acquires the
   assert.equal(result.ran, false);
   assert.equal(result.code, "tick_ledger_unavailable");
   assert.equal(runOnceCalls, 0, "no maintenance or mission work starts");
+});
+
+/* ─────────────── F-1B: the ledger contract itself must be proven, not assumed ─────────────── */
+
+function controlPlane() {
+  return {
+    async snapshot() {
+      return {
+        ok: true,
+        state: "running",
+        limits: {
+          maxConcurrentTasks: 1, maxTaskDurationMs: 120_000, maxAttempts: 3,
+          retryBackoffMs: 30_000, maxQueueSize: 100, maxTasksPerTick: 1,
+          maxTickDurationMs: 60_000, failureThreshold: 5, staleWorkerMs: 120_000
+        }
+      };
+    },
+    async audit() { return { ok: true }; },
+    async emergencyStop() { return { ok: true }; }
+  };
+}
+
+function countingStore() {
+  const base = createMemorySchedulerStore();
+  const calls = { acquire: 0, release: 0 };
+  return {
+    calls,
+    store: {
+      ...base,
+      async acquire(input) { calls.acquire += 1; return base.acquire(input); },
+      async release(input) { calls.release += 1; return base.release(input); }
+    }
+  };
+}
+
+function buildLedgerScheduler({ tickRuns, runOnce, store }) {
+  return createBoundedScheduler({
+    controls: controlPlane(),
+    tickRuns,
+    store,
+    runOnce,
+    log: quiet
+  });
+}
+
+test("a missing latest() is a ledger refusal, not an empty ledger", async () => {
+  const { calls, store } = countingStore();
+  let runOnceCalls = 0;
+  const scheduler = buildLedgerScheduler({
+    tickRuns: {
+      begin: async () => ({ ok: true }),
+      finish: async () => ({ ok: true }),
+      supportsFencing: async () => true
+    },
+    store,
+    runOnce: async () => { runOnceCalls += 1; return { ok: true }; }
+  });
+  await scheduler.configure({ enabled: true });
+
+  const result = await scheduler.tick({ trigger: "manual" });
+  assert.equal(result.ok, false);
+  assert.equal(result.ran, false);
+  assert.equal(result.code, "tick_ledger_unavailable");
+  assert.equal(calls.acquire, 0, "the lock is not acquired");
+  assert.equal(runOnceCalls, 0, "no maintenance or mission work starts");
+  assert.equal(calls.release, 0);
+});
+
+test("a non-array query response is rejected instead of becoming an empty result", async () => {
+  const runs = createQueryTickRuns({ query: async () => ({ result: [], results: [] }) });
+  await assert.rejects(() => runs.latest({ lane: "nexus_tick" }), /malformed/);
+  await assert.rejects(() => runs.verify(), /malformed/);
+  assert.equal(await runs.supportsFencing(), false, "the probe cannot prove the table readable");
+});
+
+test("a malformed ownership-probe response refuses before any lock is acquired", async () => {
+  const { calls, store } = countingStore();
+  let runOnceCalls = 0;
+  const tickRuns = createQueryTickRuns({ query: async () => "not-an-array" });
+  const scheduler = buildLedgerScheduler({
+    tickRuns,
+    store,
+    runOnce: async () => { runOnceCalls += 1; return { ok: true }; }
+  });
+  await scheduler.configure({ enabled: true });
+
+  const result = await scheduler.tick({ trigger: "manual" });
+  assert.equal(result.ok, false);
+  assert.equal(result.ran, false);
+  assert.equal(result.code, "fencing_unavailable");
+  assert.equal(calls.acquire, 0);
+  assert.equal(runOnceCalls, 0);
+});
+
+test("a malformed latest-run summary refuses before any lock is acquired", async () => {
+  const summaries = [
+    { lane: "nexus_tick", outcome: "ok", startedAt: "2026-12-10T00:00:00.000Z" },
+    { runId: "tick_1", outcome: "ok", startedAt: "2026-12-10T00:00:00.000Z" },
+    { runId: "tick_1", lane: "nexus_tick", outcome: "ok" },
+    { runId: "tick_1", lane: "nexus_tick", outcome: "ok", startedAt: "not-a-date" },
+    { runId: "tick_1", lane: "nexus_tick", outcome: "ok", startedAt: "2026-12-10T00:00:00.000Z", finishedAt: "not-a-date" },
+    { runId: " ", lane: "nexus_tick", outcome: "ok", startedAt: "2026-12-10T00:00:00.000Z" }
+  ];
+  for (const summary of summaries) {
+    const { calls, store } = countingStore();
+    let runOnceCalls = 0;
+    const scheduler = buildLedgerScheduler({
+      tickRuns: {
+        begin: async () => ({ ok: true }),
+        finish: async () => ({ ok: true }),
+        supportsFencing: async () => true,
+        latest: async () => summary
+      },
+      store,
+      runOnce: async () => { runOnceCalls += 1; return { ok: true }; }
+    });
+    await scheduler.configure({ enabled: true });
+    const result = await scheduler.tick({ trigger: "manual" });
+    assert.equal(result.ok, false, JSON.stringify(summary));
+    assert.equal(result.code, "tick_ledger_unavailable", JSON.stringify(summary));
+    assert.equal(calls.acquire, 0, "no lock for " + JSON.stringify(summary));
+    assert.equal(runOnceCalls, 0, "no work for " + JSON.stringify(summary));
+  }
+});
+
+test("a genuinely empty, valid ledger still permits the fenced path", async () => {
+  const tickRuns = createMemoryTickRuns();
+  let runOnceCalls = 0;
+  const scheduler = buildLedgerScheduler({
+    tickRuns,
+    store: countingStore().store,
+    runOnce: async () => { runOnceCalls += 1; return { ok: true, advanced: 1 }; }
+  });
+  await scheduler.configure({ enabled: true });
+
+  assert.equal(await tickRuns.latest({ lane: "nexus_tick" }), null, "the ledger is empty");
+  const result = await scheduler.tick({ trigger: "manual" });
+  assert.equal(result.ok, true, JSON.stringify(result));
+  assert.equal(result.ran, true);
+  assert.equal(runOnceCalls, 1);
+  assert.notEqual(await tickRuns.latest({ lane: "nexus_tick" }), null, "the fenced tick wrote its row");
 });

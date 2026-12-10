@@ -13,8 +13,9 @@ The executor stays disabled.
 | File | Change |
 | --- | --- |
 | `ax-scheduler-compat.mjs` | Removed the legacy fallback tick. A `tick_ledger_unavailable` answer now returns a structured refusal before any work. Added `drive()` so a thrown call or a non-object answer refuses instead of executing (`scheduler_unavailable`, `scheduler_protocol_error`). `legacy` is now documented and used for read-only status fields only. |
-| `ax-bounded-scheduler.mjs:667-673` | New guard: a ledger read that returns a non-object/non-null value (malformed data) refuses with `tick_ledger_unavailable` before lock acquisition, maintenance or mission work. |
-| `tests/mission-072-f1-fail-closed.test.mjs` | New regression suite (8 tests) for the F-1 contract. |
+| `ax-bounded-scheduler.mjs` | Guard 1: a ledger read that returns a non-object/non-null value refuses with `tick_ledger_unavailable` before lock acquisition, maintenance or mission work. Guard 2 (F-1B): a missing `tickRuns.latest` is a refusal, not `null`; a non-null summary must carry a non-empty `runId`, a `lane`, a known `outcome`, a parseable `startedAt` and (when present) `finishedAt`, or the tick refuses. Only a valid `null` means "empty ledger". |
+| `ax-tick-run-repository.mjs` | F-1B: the internal `all()` now throws `TickRunConflict` on a non-array query response instead of returning `[]`; `latest()` refuses a row without a run id or usable start time. `supportsFencing()` therefore returns false for a malformed probe response, because the throw lands in its existing catch. |
+| `tests/mission-072-f1-fail-closed.test.mjs` | Regression suite for F-1 and F-1B (13 tests). |
 | `tests/mission-078-scheduler-bypass.test.mjs` | The old test that asserted the fallback ran is replaced by one that asserts the legacy tick is never called on a ledger refusal. |
 | `tests/ax-nexus-e2e.test.mjs` | Fixture now applies `0028_ax_tick_runs.sql` as well as `0033`, so the end-to-end exchange runs on the fenced path instead of the removed fallback. Test-only change; production migrations untouched. |
 
@@ -35,12 +36,29 @@ Refusal shape for an unreadable ledger:
 | Ledger read fails → execution refused | `an unreadable ledger refuses execution and does not call the legacy tick` |
 | Ledger table missing → execution refused | `a missing ownership/ledger table (fencing_unavailable) refuses execution` |
 | Ledger malformed/unexpected → refused | `a malformed or unexpected scheduler answer refuses instead of executing`; `the bounded scheduler refuses malformed ledger data before it acquires the lock` |
+| Missing `latest()` → refused before work | `a missing latest() is a ledger refusal, not an empty ledger` (lock acquire counter 0) |
+| Non-array query response → refused | `a non-array query response is rejected instead of becoming an empty result` (`latest()` and `verify()` reject; probe false) |
+| Malformed ownership-probe response → refused | `a malformed ownership-probe response refuses before any lock is acquired` |
+| Malformed latest-run summary → refused | `a malformed latest-run summary refuses before any lock is acquired` (6 shapes: no runId, no lane, no startedAt, bad startedAt, bad finishedAt, blank runId) |
+| Valid empty ledger → fenced path still runs | `a genuinely empty, valid ledger still permits the fenced path` (tick ok, one run, ledger row written) |
 | Legacy compatibility path cannot execute after any fencing failure | `the legacy compatibility path cannot execute after any fencing failure` (4 failure codes, legacy tick and recovery counters stay 0) |
 | Valid fenced execution unchanged | `a fenced success passes through…`; all 21 existing fencing tests; full suite |
 | No mission advancement or side effects after refusal | legacy tick/recovery counters 0; bounded `runOnce` counter 0 in the malformed-ledger test |
 
 Fencing, authentication, lock ownership, lease expiry and ledger-close checks were not weakened;
-no code in those paths was edited beyond the new malformed-ledger guard.
+no code in those paths was edited beyond the ledger-contract guards.
+
+### F-1B: ledger contract hardening
+
+| Hole | Fix |
+| --- | --- |
+| `typeof tickRuns.latest !== "function"` silently became `null` (empty ledger) | Refuse `tick_ledger_unavailable` before probe completion, lock acquisition or work |
+| `all()` in `createQueryTickRuns` turned any non-array answer into `[]` | Throw `TickRunConflict`; `supportsFencing()` then returns false through its catch |
+| `latest()` mapped a partial row into a summary | Reject a row without `run_id` or a parseable `started_at` |
+| A non-null but partial summary was treated as a normal previous run | Require `runId`, `lane`, known `outcome`, parseable `startedAt`, and valid `finishedAt` when present |
+
+All four guards run before `schedulerStore.acquire`; the tests assert the acquire counter is 0
+and the run callback is 0 after every refusal. There is still no legacy execution path.
 
 ## 2. Database-variable consumer matrix (read-only)
 
@@ -94,16 +112,16 @@ Node v24.22.1. All tests are local; none connects to D1, Render, providers or pr
 
 | Command | Result | Exit |
 | --- | --- | --- |
-| `node --test tests/mission-072-f1-fail-closed.test.mjs` | 8 tests, 8 pass, 0 fail, 0 skipped | 0 |
-| `node --test tests/mission-072-f1-fail-closed.test.mjs tests/mission-078-scheduler-bypass.test.mjs tests/mission-078-scheduler-gates.test.mjs tests/scheduler-lock-fencing.test.mjs tests/ax-nexus-e2e.test.mjs tests/command-routes.test.mjs tests/scheduler-status-wiring.test.mjs` | 89 tests, 89 pass, 0 fail, 0 skipped | 0 |
-| `npm test` | 2830 tests, 2830 pass, 0 fail, 0 cancelled, 0 skipped | 0 |
+| `node --test tests/mission-072-f1-fail-closed.test.mjs` | 13 tests, 13 pass, 0 fail, 0 skipped | 0 |
+| `node --test tests/mission-072-f1-fail-closed.test.mjs tests/mission-078-scheduler-bypass.test.mjs tests/mission-078-scheduler-gates.test.mjs tests/scheduler-lock-fencing.test.mjs tests/ax-nexus-e2e.test.mjs tests/ax-tick-runs.test.mjs tests/command-routes.test.mjs tests/scheduler-status-wiring.test.mjs` | 109 tests, 109 pass, 0 fail, 0 skipped | 0 |
+| `npm test` | 2835 tests, 2835 pass, 0 fail, 0 cancelled, 0 skipped | 0 |
 | `npm run check` | pass | 0 |
 
-Baseline before this change: 2822 tests; the 8 new tests account for the difference.
+Baseline before this branch: 2822 tests; the 13 new tests account for the difference.
 
 ### Diff hygiene
 
-- Changed code: `ax-scheduler-compat.mjs`, `ax-bounded-scheduler.mjs` only.
+- Changed code: `ax-scheduler-compat.mjs`, `ax-bounded-scheduler.mjs`, `ax-tick-run-repository.mjs`.
 - Changed tests: 3 files; docs: this file.
 - Secret/identifier scan of the diff (`ghp_`, `github_pat`, `axcmd_`, `axbridge_`, `axnexus_`,
   `sk-…`, UUID pattern): no matches.
@@ -122,6 +140,9 @@ Baseline before this change: 2822 tests; the 8 new tests account for the differe
 5. **Scheduler state** remains `failed`/`duration_exceeded` from the 00:22Z run; the first new tick
    needs the audited overrun acknowledgement.
 6. **Variable collision** remains until the owner runs the plan in §2.
+7. **Residual adapter note (F-1B scope):** `createD1RowQuery` (`nexus-runtime.mjs:241-245`) still flattens a
+   malformed D1 envelope into `[]` for shared non-scheduler callers. The scheduler path is guarded by
+   `all()` and the summary validation above, but the shared adapter itself was not changed in this PR.
 
-Verdict for this PR: F-1 is closed in code and covered by isolated tests. Gate 2R is still
-**NOT READY** until the fix is deployed and items 2–6 are resolved by the owner.
+Verdict for this PR: F-1 and F-1B are closed in code and covered by isolated tests. Gate 2R is
+still **NOT READY** until the fix is deployed and items 2–7 are resolved by the owner.
