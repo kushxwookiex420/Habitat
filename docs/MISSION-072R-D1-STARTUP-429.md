@@ -5,8 +5,8 @@ Failed deployment: `dep-dcd3p1c0916s73b92qqg`
 Commit: `07a2cfc8a7b432c5a049207df0e33966e60d8986`
 Prior live deployment retained: `a46f6dc27eaf0205e1b36a429613534350ed1432`
 Remediation PR: https://github.com/kushxwookiex420/Habitat/pull/282
-Head: `faaa8344` (code + tests) on branch `fix/gate2r-d1-startup-retry`; this document is the next
-commit on the same branch. The PR shows the exact final head SHA.
+Code head: `579dfcd9faad286ac455a921d51e94dddc240165` (this document is the next commit on the same
+branch; the PR shows the exact final head).
 
 No deploy, restart, tick, mission, D1 write, migration, credential or variable change was made.
 Providers and recurring scheduling stayed off.
@@ -40,6 +40,7 @@ initializeTaskStorage()               task table, index, lease table, index, lis
   -> missionRuntime.initialize()      adopts the same service (no second engine)   (optional, caught)
   -> contentEngine.initialize()       content table, index, list                     (unguarded)
   -> deviceCommandBridge.initialize() command store + 8 additive stores + identity + pairing
+seal retry wrapper                    no retry is possible after this line
 server.listen()
 ```
 
@@ -55,107 +56,140 @@ single 429 threw, Node exited 1, Render restarted, and the full burst repeated.
 store from PR #281). `server.mjs` and every startup repository are identical. PR #281 did not cause
 the 429; the merge exposed a latent crash-on-transient-error defect.
 
-## 3. Startup D1 consumer coverage matrix
+## 3. Startup-only retry boundary
 
-"Wired" means the repository receives `d1StartupFetch` in `server.mjs` or `fetchImpl` in the bridge.
-"Degrades" means the initializer catches its own error and the server still starts.
+The retry wrapper exists **only for startup initialisation**. It is created at the top of
+`server.mjs`, passed to the startup construction sites, and **sealed before `app.listen()`**:
 
-| Consumer | Created at startup | Fetch path after this PR | Failure behaviour | Required? |
+```
+d1StartupFetch.seal();
+console.log("D1_STARTUP_RETRY_SEALED", ...);
+```
+
+After `seal()` the returned function passes every request straight to the underlying `fetch`. It
+makes no extra request, waits for nothing and inspects no status. Long-lived repositories may still
+hold the function; it is inert. This is the enforced boundary between startup retry and runtime
+traffic:
+
+- startup: bounded retry of 429/500/502/503/504, for schema probes and idempotent DDL/DML only;
+- runtime: one request, original response returned to the repository, no retry of a write whose 5xx
+  response may have been lost.
+
+Regression test: a task repository initialised with the wrapper, then `seal()`, then a failing write
+must make exactly one request and reject. A second test proves a sealed wrapper makes one request on
+500.
+
+Limitation: timers that start during initialisation (heartbeat loop, workforce heartbeat) use the
+same inert-after-seal function. Their first tick can fall in the short window before `seal()`; after
+that they cannot retry. They are not startup probes, so this window is the only exposure and it is
+bounded by the fact that all of them wait at least their own interval (≥10 s) before the first tick.
+
+## 4. Startup D1 consumer coverage matrix
+
+"Startup retry" means the repository receives the wrapper and its **initialisation** call can retry.
+Every one becomes ordinary fetch after `seal()`.
+
+| Consumer | Created at startup | Startup fetch | Failure behaviour | Required? |
 | --- | --- | --- | --- | --- |
-| Execution controls (`createQueryControlRepository`) | yes | **wired** (`d1StartupFetch`) | caught in bridge, reports `control_store_unavailable` | required for execution gating; startup continues |
-| Task store + dispatch leases | yes | **wired** | throws, no catch | **required, fail closed** |
-| Secret vault | when key valid | **wired** | throws in main chain | optional by design, but fatal today (unchanged) |
-| Content-job storage | when D1 configured | **wired** | throws in main chain | optional by design, but fatal today (unchanged) |
-| Workforce runtime (agents, leases, heartbeat) | when enabled | **wired** via shared `d1StartupRowQuery` | caught, logs `WORKFORCE_INITIALIZATION_FAILED` | optional, degrades |
+| Execution controls (`createQueryControlRepository`) | yes | startup retry | caught in bridge, reports `control_store_unavailable` | required for gating; startup continues |
+| Task store + dispatch leases | yes | startup retry | throws, no catch | **required, fail closed** |
+| Secret vault | when key valid | startup retry | throws in main chain | optional by design, fatal today |
+| Content-job storage | when D1 configured | startup retry | throws in main chain | optional by design, fatal today |
+| Workforce runtime (agents, leases, heartbeat) | when enabled | startup retry via `d1StartupRowQuery` | caught, logs `WORKFORCE_INITIALIZATION_FAILED` | optional, degrades |
 | Mission service / runtime | when enabled | shares the workforce query | caught, logs `MISSION_RUNTIME_FAILED` | optional, degrades |
-| Mission runtime fallback store | only if no shared service | **not wired** (own `createD1RowQuery`) | caught | optional, degrades |
-| Integration gateway | when flag on | **wired** | caught, logs `AX_GATEWAY_STORAGE_UNAVAILABLE` | optional, degrades |
-| Heartbeat monitor repository | when flag on | **wired** | caught, logs `AX_HEARTBEAT_STORAGE_UNAVAILABLE` | optional, degrades |
-| MCP events repository | when flag on | **wired** | caught, logs `AX_MCP_STORAGE_UNAVAILABLE` | optional, degrades |
-| Ax browser repository | when flag on | **wired** | caught, logs `AX_BROWSER_STORAGE_UNAVAILABLE` | optional, degrades |
-| Cockpit repository | when D1 configured | **wired** | caught, logs `AX_COCKPIT_STORAGE_UNAVAILABLE` | optional, degrades |
-| Opportunity pipeline repository | when D1 configured | **wired** | caught, logs `AX_PIPELINE_STORAGE_UNAVAILABLE` | optional, degrades |
-| Device command store | yes | **wired** | `store.initialize()` throws, no catch | required for the bridge, fail closed |
-| Additive bridge stores: memory, notifications, objectives, incidents, security events, scheduler, messages, screenshots | yes | **wired** | each caught in its own loop iteration | optional, degrades |
-| Tick-run ledger (strict) | yes | **wired** (`createStrictD1RowQuery`) | read-only queries; strict empty/malformed contract unchanged | required for scheduler proof; not written here |
-| Nexus runtime / command-task query | when bridge starts | **wired** via `fetchImpl` and `runtimeQuery` | init catch, deferred retry | optional, degrades |
-| Bridge cost ledger | lazily | **wired** (`createD1CostLedgerStoreFromEnv(env, { fetchImpl })`) | lazy queries only | optional |
-| Provider runtime schema probe | yes | **wired** (`fetchImpl`) | caught, logs `PROVIDER_RUNTIME_INIT_FAILED` | optional, degrades |
+| Mission runtime fallback store | only if no shared service | **ordinary fetch** (own `createD1RowQuery`) | caught | optional, degrades |
+| Integration gateway | when flag on | startup retry | caught, `AX_GATEWAY_STORAGE_UNAVAILABLE` | optional, degrades |
+| Heartbeat monitor repository | when flag on | startup retry | caught, `AX_HEARTBEAT_STORAGE_UNAVAILABLE` | optional, degrades |
+| MCP events repository | when flag on | startup retry | caught, `AX_MCP_STORAGE_UNAVAILABLE` | optional, degrades |
+| Ax browser repository | when flag on | startup retry | caught, `AX_BROWSER_STORAGE_UNAVAILABLE` | optional, degrades |
+| Cockpit repository | when D1 configured | startup retry | caught, `AX_COCKPIT_STORAGE_UNAVAILABLE` | optional, degrades |
+| Opportunity pipeline repository | when D1 configured | startup retry | caught, `AX_PIPELINE_STORAGE_UNAVAILABLE` | optional, degrades |
+| Device command store | yes | startup retry | `store.initialize()` throws, no catch | required for the bridge, fail closed |
+| Additive bridge stores: memory, notifications, objectives, incidents, security events, scheduler, messages, screenshots | yes | startup retry | each caught in its own loop iteration | optional, degrades |
+| Tick-run ledger (strict) | yes | startup retry during construction | read-only queries later; strict contract unchanged | required for scheduler proof; never written here |
+| Nexus runtime / command-task query | when bridge starts | startup retry during init | init catch, deferred retry | optional, degrades |
+| Bridge cost ledger | lazily | startup retry; ordinary after seal | lazy queries only | optional |
+| Provider runtime schema probe | yes | startup retry | caught, `PROVIDER_RUNTIME_INIT_FAILED` | optional, degrades |
 
-Not claimed: every D1 request is not covered. The two known gaps are the mission runtime fallback
-store (only when no shared workforce service exists) and repositories built outside the server
-startup path (standalone scripts, tick and recovery entry points). They keep their existing
-fail-closed behaviour and do not retry.
+Intentionally on ordinary fetch (no retry at all):
 
-## 4. Retry contract
+- mission runtime fallback store (only when no shared workforce service exists);
+- standalone scripts, including `scripts/nexus-tick.mjs`, `scripts/nexus-recovery.mjs` and the
+  staging acceptance scripts;
+- any repository built outside `server.mjs` and the bridge.
 
-Implemented in `d1-transient-retry.mjs`:
+These keep their existing fail-closed behaviour. The strict ledger and recovery paths from PR #281
+are untouched and still refuse on an unreadable ledger.
 
-- Retryable: **429, 500, 502, 503, 504 only**.
-- Everything else (400, 401, 403, 404, …) is returned immediately. No retry.
-- At most **3 attempts per request**; backoff 300 ms then 600 ms with jitter.
-- **Retry-After is used unchanged** when it is valid:
-  - seconds and HTTP-date are both parsed;
-  - a value above `maxTotalWaitMs` (5 s) returns the original response **without retrying and without
-    sleeping**;
-  - a value that would push the cumulative wait over the cap does the same;
-  - `maxDelayMs` (2 s) applies **only** to locally calculated backoff when Retry-After is absent or
-    unparseable.
-- Total wait is capped per request; startup cannot hang.
-- Exhaustion returns the original response. The repository then throws its own error. No failed read
+## 5. Retry contract
+
+- Retryable: **429, 500, 502, 503, 504 only**, and only before `seal()`.
+- Everything else (400, 401, 403, 404, …) returns immediately. No retry.
+- At most **3 attempts per request**; local backoff 300 ms then 600 ms with jitter.
+- **Retry-After is used unchanged** (seconds or HTTP-date).
+  - above the 5 s total cap: return the original response without retry and without sleeping;
+  - would push cumulative wait over the cap: same, even on a later attempt. A first 3 s wait followed
+    by a second 3 s Retry-After returns the second 429 immediately, total wait 3 s;
+  - `maxDelayMs` (2 s) applies only to local backoff when the header is absent or invalid.
+- Invalid Retry-After falls back to bounded local backoff.
+- Exhaustion returns the original response; the repository throws its own error. No failed read
   becomes an empty success.
-- Network throw (fetch rejects): **not retried**; it propagates exactly as before. The wrapper only
-  inspects HTTP responses.
-- The optional `onRetry` callback receives `{ attempt, status, delayMs, requestedDelayMs }` only —
-  no SQL, URL, credentials, database id or response body. It is not used in production wiring.
+- A thrown network error is **not retried**; it propagates as before.
+- `onRetry` receives only `{ attempt, status, delayMs, requestedDelayMs }` — no SQL, URL,
+  credentials, database id or body.
 
-## 5. Tests
+## 6. Tests
 
-`tests/d1-transient-retry.test.mjs` — 13 deterministic tests:
+`tests/d1-transient-retry.test.mjs` — 17 deterministic tests:
 
 | Test | Proves |
 | --- | --- |
 | 429 then success | one retry completes |
-| Retry-After 1 s | server delay used |
-| Retry-After 3 s and 4 s | used unchanged, above the 2 s backoff cap |
-| Retry-After HTTP-date | parsed; 3 s date used unchanged |
-| Retry-After exactly 5 s | honoured at the total cap |
-| Retry-After 600 s | no retry, no wait, fail closed |
+| Retry-After 1 s, 3 s, 4 s | used unchanged, above the 2 s backoff cap |
+| Retry-After HTTP-date | parsed; 3 s used unchanged |
+| Retry-After exactly 5 s | honoured at the cap |
+| Retry-After 600 s | no retry, no wait |
+| two 3 s Retry-After responses | second 429 returned immediately; total wait 3 s ≤ 5 s |
+| invalid Retry-After | bounded local backoff (300 ms) |
 | exhaustion | 3 attempts, 429 returned |
 | 400/401/403/404 | one attempt, no wait |
 | concurrent startup requests | separate budgets, both complete |
-| shared startup fetch | task + lease + list + content + vault initializers all complete with one 429 retried; exactly 9 requests |
-| repository exhaustion | `createD1TaskRepository.initialize()` rejects with HTTP 429 |
+| shared startup fetch | task + lease + list + content + vault complete with one 429; 9 requests |
+| sealed wrapper, 500 | exactly one request |
+| sealed wrapper retained by task repo | runtime write makes one request and rejects with HTTP 503 |
+| repository exhaustion | `initialize()` rejects with HTTP 429 |
 
 | Command | Result | Exit |
 | --- | --- | --- |
-| `node --test tests/d1-transient-retry.test.mjs` | 13 / 13 pass | 0 |
+| `node --test tests/d1-transient-retry.test.mjs` | 17 / 17 pass | 0 |
 | `node --test tests/nexus-tick.test.mjs tests/nexus-recovery.test.mjs` | 40 / 40 pass | 0 |
-| `npm test` | 2866 / 2866 pass, 0 fail, 0 skipped | 0 |
+| `npm test` | 2870 / 2870 pass, 0 fail, 0 skipped | 0 |
 | `npm run check` | pass | 0 |
 
-## 6. Limitations
+## 7. Limitations
 
 1. Exact Render log timestamps, order and first failing initializer are not available. The defect is
    order-independent: any 429 on any startup request aborted the process.
 2. A sustained D1 overload beyond the retry budget still fails startup and keeps the old deployment
-   live. That is intended fail-closed behaviour.
-3. Optional store failures still degrade (as designed); required stores still throw. This PR does not
-   turn optional services into required services.
+   live. Intended fail-closed behaviour.
+3. Optional store failures still degrade; required stores still throw. This PR does not turn optional
+   services into required services.
 4. The vault and content-job initializers are optional in name but remain unguarded in the startup
-   chain, so their failure is still fatal. Changing that would change durable-write semantics; it is
-   deliberately out of scope.
+   chain, so failure is still fatal. Changing that would change durable-write semantics; out of scope.
 5. Startup still issues the same 45–55 statements; retries add at most 2 requests per failed request
    and do not batch or deduplicate probes.
-6. 5xx retries can repeat a write whose response was lost. Startup writes are idempotent
-   (`IF NOT EXISTS`, upserts, task id primary key).
+6. During startup only, a 5xx retry can repeat a write whose response was lost. Every startup write is
+   idempotent (`IF NOT EXISTS`, upserts, deterministic ids, task id primary key). After `seal()` no
+   write is ever retried, so runtime command, mission, gateway, scheduler, notification, MCP and
+   cost-ledger writes are never duplicated by this wrapper.
 7. The mission runtime fallback store and standalone scripts are not wired to the retry wrapper.
 8. The PR is not deployed. Deployed SHA remains `a46f6dc2`.
 
-## 7. Verdict
+## 8. Verdict
 
-**DEFECT FIXED IN CODE, TESTS GREEN, PR OPEN, NOT MERGED.**
+**DEFECT FIXED IN CODE, STARTUP/RUNTIME RETRY BOUNDARY ENFORCED, TESTS GREEN, PR OPEN, NOT MERGED.**
 
 Root cause: cold-start burst of ~45–55 unbatched D1 HTTP requests, no retry, no guard around
-required awaits; one transient 429 exited the process. Retry-After is now never shortened, retry is
-bounded and fail-closed, and the scheduler ledger contract from PR #281 is untouched.
+required awaits; one transient 429 exited the process. Retry is now startup-only and sealed before
+the server accepts traffic, Retry-After is never shortened, and the strict ledger contract from
+PR #281 is unchanged.
