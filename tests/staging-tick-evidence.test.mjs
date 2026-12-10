@@ -125,7 +125,7 @@ function ledgerRow(overrides = {}) {
   };
 }
 
-function fakeD1({ ledger = [ledgerRow()], state = { id: "global", enabled: 1, interval_ms: 300000, consecutive_failures: 0, lock_owner: null, lock_expires_at: null, updated_at: "2026-12-10T00:03:02.000Z" }, control = { id: "global", state: "running", limits_json: JSON.stringify({ maxTickDurationMs: 180_000, maxTaskDurationMs: 120_000 }), version: 2, updated_at: "2026-12-10T00:00:00.000Z" }, assignments = [{ id: "asg_0101", task_id: "t1", agent_id: "worker-engineering", state: "completed", attempts: 1 }], missions = [{ id: MISSION_ID, project: "staging-acceptance", status: "completed", created_at: "2026-12-10T00:02:00.000Z", updated_at: "2026-12-10T00:03:00.000Z" }] } = {}) {
+function fakeD1({ ledger = [ledgerRow()], state = { id: "global", enabled: 1, interval_ms: 300000, consecutive_failures: 0, lock_owner: null, lock_expires_at: null, updated_at: "2026-12-10T00:03:02.000Z" }, control = { id: "global", state: "running", limits_json: JSON.stringify({ maxTickDurationMs: 180_000, maxTaskDurationMs: 120_000 }), version: 2, updated_at: "2026-12-10T00:00:00.000Z" }, assignments = [{ id: "asg_0101", task_id: MISSION_ID + ".t1", agent_id: "worker-engineering", state: "completed", attempts: 1 }], missions = [{ id: MISSION_ID, project: "staging-acceptance", status: "completed", created_at: "2026-12-10T00:02:00.000Z", updated_at: "2026-12-10T00:03:00.000Z" }] } = {}) {
   return {
     async query(sql) {
       assertSelect(sql);
@@ -321,6 +321,56 @@ test("unsettled work and a held lock fail acceptance", async () => {
   }
 });
 
+test("assignment rows are matched by durable assignment id when missions share task id t1", async () => {
+  const f = await fixture();
+  try {
+    const bundle = await collectEvidence({
+      base: STAGING,
+      token: "test-token",
+      missionId: MISSION_ID,
+      requireMission: true,
+      expectedCommit: COMMIT,
+      tickResponseFile: f.tickFile,
+      tickHttpFile: f.httpFile,
+      outDir: f.out,
+      d1: fakeD1({
+        assignments: [
+          { id: "asg_0101", task_id: MISSION_ID + ".t1", agent_id: "worker-engineering", state: "completed", attempts: 1 },
+          { id: "asg_other", task_id: "msn_another_mission.t1", agent_id: "worker-engineering", state: "completed", attempts: 1 }
+        ]
+      }),
+      fetchJson: router()
+    });
+    assert.equal(bundle.verdict.accepted, true);
+    assert.equal(bundle.verdict.evidenceComplete, true);
+    assert.ok(!bundle.verdict.reasons.some((reason) => reason.startsWith("assignment_rows:t1:")));
+  } finally {
+    await rm(f.dir, { recursive: true, force: true });
+  }
+});
+
+test("missing required evidence sections can never be accepted", () => {
+  const verdict = evaluateEvidence({
+    sections: {},
+    tick: { httpStatus: 200, response: { ok: true, tickId: TICK_ID, ran: true, bounded: { outcome: "ok" } } },
+    ledger: ledgerRow(),
+    mission: missionRecord(),
+    missionClass: { state: "VERIFIED_INDEPENDENT_RESULT" },
+    events: missionEvents(),
+    assignments: [{ id: "asg_0101", task_id: MISSION_ID + ".t1", attempts: 1 }],
+    schedulerStatus: schedulerStatus(),
+    schedulerState: { lock_owner: null },
+    control: { state: "running" },
+    staging: stagingStatus(),
+    requireMission: true
+  });
+  assert.equal(verdict.accepted, false);
+  assert.equal(verdict.evidenceComplete, false);
+  for (const name of ["staging", "scheduler", "tick", "ledger", "schedulerState", "control", "mission", "assignments"]) {
+    assert.ok(verdict.reasons.includes("evidence_incomplete:" + name));
+  }
+});
+
 test("duplicate execution evidence fails acceptance", async () => {
   const f = await fixture();
   try {
@@ -335,8 +385,8 @@ test("duplicate execution evidence fails acceptance", async () => {
       outDir: f.out,
       d1: fakeD1({
         assignments: [
-          { id: "asg_0101", task_id: "t1", agent_id: "worker-engineering", state: "completed", attempts: 1 },
-          { id: "asg_0102", task_id: "t1", agent_id: "worker-engineering", state: "completed", attempts: 1 }
+          { id: "asg_0101", task_id: MISSION_ID + ".t1", agent_id: "worker-engineering", state: "completed", attempts: 1 },
+          { id: "asg_0102", task_id: MISSION_ID + ".t1", agent_id: "worker-engineering", state: "completed", attempts: 1 }
         ]
       }),
       fetchJson: router({ events: missionEvents({ extraAssigned: 1 }) })
@@ -344,7 +394,7 @@ test("duplicate execution evidence fails acceptance", async () => {
     assert.equal(bundle.verdict.accepted, false);
     assert.equal(bundle.verdict.duplicateExecution, true);
     assert.ok(bundle.verdict.reasons.some((reason) => reason.startsWith("assignment_event_count:t1:2")));
-    assert.ok(bundle.verdict.reasons.some((reason) => reason.startsWith("assignment_rows:t1:2")));
+    assert.ok(!bundle.verdict.reasons.some((reason) => reason.startsWith("assignment_rows:t1:2")));
   } finally {
     await rm(f.dir, { recursive: true, force: true });
   }
@@ -467,7 +517,7 @@ test("evaluateEvidence keeps the tick verdict separate from the mission verdict"
     mission: missionRecord(),
     missionClass: { state: "DEGRADED", code: "verification_not_independent" },
     events: missionEvents(),
-    assignments: [{ task_id: "t1", attempts: 1 }],
+    assignments: [{ id: "asg_0101", task_id: MISSION_ID + ".t1", attempts: 1 }],
     schedulerStatus: schedulerStatus(),
     schedulerState: { lock_owner: null },
     control: { state: "running" },

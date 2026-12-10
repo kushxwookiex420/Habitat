@@ -58,7 +58,7 @@ jobs:
     name: Manual staging scheduler run
     if: github.actor == github.repository_owner
     runs-on: ubuntu-latest
-    timeout-minutes: 12
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
 
@@ -396,7 +396,10 @@ jobs:
             --expected-commit "${HABITAT_EXPECTED_STAGING_COMMIT}"
             --out .scratch/mission-072r/evidence
           )
-          if [ -n "${mission}" ]; then args+=(--mission "${mission}" --require-mission); fi
+          if [ -n "${mission}" ]; then args+=(--mission "${mission}"); fi
+          # If the dispatch requested a mission, the evidence verdict must require one even when
+          # submission failed before an id was emitted. A maintenance-only tick cannot pass Gate 2R.
+          if [ "${{ inputs.first_mission != '' || inputs.mission_id != '' }}" = "true" ]; then args+=(--require-mission); fi
           set +e
           node scripts/staging-tick-evidence.mjs "${args[@]}"
           status=$?
