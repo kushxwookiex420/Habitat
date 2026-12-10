@@ -536,16 +536,23 @@ test("the ownership table is provisioned by the reviewed migration, replayed twi
   }
 });
 
-test("the migration text and the exported constant cannot drift apart", async () => {
+test("the migration is the only definition of the ownership table", async () => {
   const { readFileSync } = await import("node:fs");
-  const { SCHEDULER_LOCK_TABLE_SQL } = await import("../ax-bounded-scheduler.mjs");
+  const source = readFileSync(new URL("../ax-bounded-scheduler.mjs", import.meta.url), "utf8")
+    .replace(/\/\*[\s\S]*?\*\//g, "")
+    .replace(/^\s*\/\/.*$/gm, "");
+  assert.doesNotMatch(source, /CREATE TABLE[^"]*scheduler_locks/i, "runtime code never defines the table");
+  assert.doesNotMatch(source, /ALTER\s+TABLE/i, "runtime code never alters a table");
+
   const sql = readFileSync(new URL("../migrations/0033_ax_scheduler_fencing.sql", import.meta.url), "utf8");
   const body = sql.replace(/^--.*$/gm, "");
-  const statements = body.split(";").map(part => part.trim()).filter(Boolean);
-  const create = statements.find(part => /^CREATE TABLE/i.test(part));
+  const create = body.split(";").map(part => part.trim()).find(part => /^CREATE TABLE/i.test(part));
   assert.ok(create, "the migration creates the table");
-  const squash = text => text.replace(/\s+/g, " ").replace(/\s*\(\s*/g, "(").replace(/\s*\)/g, ")").trim();
-  assert.equal(squash(create), squash(SCHEDULER_LOCK_TABLE_SQL));
+  for (const column of ["id", "owner", "fence", "expires_at", "updated_at"]) {
+    assert.match(create, new RegExp("\\b" + column + "\\b"), "missing column " + column);
+  }
+  assert.match(create, /PRIMARY KEY/);
+  assert.match(create, /IF NOT EXISTS/);
 });
 
 test("the production ledger refuses a superseded worker's close", async () => {

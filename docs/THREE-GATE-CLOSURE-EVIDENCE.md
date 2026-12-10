@@ -173,7 +173,10 @@ The adapter declares `kind: "research.completion"`, `restartResilient: false` an
     no `DROP`, no seed). Runtime code never creates or alters it: it runs a read-only capability probe
     and refuses to tick with `fencing_unavailable` when the migration is absent. The reviewed runner
     `scripts/staging-migrate.mjs` verifies the target identity and refuses production before any
-    schema statement;
+    schema statement. The owner-dispatch workflow
+    `.github/workflows/staging-d1-0033-scheduler-fencing.yml` (with
+    `scripts/staging-d1-0033-gate.mjs`) applies exactly this one file, matching the 0029–0032
+    convention, and reads the table back without writing a row;
   - `acquire()` is one conditional UPSERT that increments `fence`; `renew()` and `release()` require
     both owner and fence, so a superseded worker cannot renew or release;
   - `renew()` is accepted **only while the lease is still unexpired** (`expires_at > now` in the same
@@ -260,16 +263,17 @@ honest statement about staging duration remains the Gate 2 measurement above.
 | command | result |
 | --- | --- |
 | `npm run check` | exit 0 |
-| `npm test` (full suite) | 2809 tests, 2809 pass, 0 fail |
+| `npm test` (full suite) | 2816 tests, 2816 pass, 0 fail |
 | `node --test tests/ax-provider-free-model.test.mjs` | 22 pass |
 | `node --test tests/scheduler-lock-fencing.test.mjs` | 21 pass |
 | `node --test tests/staging-credential-inventory.test.mjs` | 15 pass |
 | `node --test tests/command-routes.test.mjs` | 21 pass |
 | `node --test tests/staging-migrate.test.mjs` | 14 pass |
+| `node --test tests/staging-d1-0033-gate.test.mjs` | 7 pass |
 | `node --test tests/ax-nexus-e2e.test.mjs` | 4 pass (fixture applies the reviewed migration) |
 | `node --test tests/migration-rollback.test.mjs` | 2 pass (0033 drops and recreates cleanly) |
 | `node scripts/migration-check.mjs` | 98 checks, 98 pass, including `0033_ax_scheduler_fencing.sql` |
-| `node scripts/staging-credential-inventory.mjs` (live, partial credentials) | exit 1, 10 PASS / 3 FAIL (missing credentials) |
+| `node scripts/staging-credential-inventory.mjs` (live, partial credentials) | exit 1, 13 PASS / 5 FAIL / 2 SKIP (the only live run on record; all five failures are missing credentials) |
 
 ## Independent review
 
@@ -292,7 +296,9 @@ detail always said `settle:0ms`. They are now measured before the detail is rend
 2. The credential workflow can only run after it is on the default branch.
 3. Command and scheduler credentials stay unverified until that run exists.
 4. Scheduler fencing is only observable in staging after this branch is deployed and a tick is
-   separately authorized.
+   separately authorized. **Order matters:** after a deploy, ticks fail closed with
+   `fencing_unavailable` until an owner dispatches the 0033 migration. That is safe, but it is the
+   next operational step and it must not be mistaken for a broken scheduler.
 5. No provider activation, no recurring schedule, no limit change was requested or performed.
 
 ## Rollback

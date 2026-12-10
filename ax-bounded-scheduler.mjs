@@ -78,21 +78,16 @@ export const SCHEDULER_STATE_TABLE_SQL =
  *
  * The stopgap used to be two new columns. `ALTER TABLE ... ADD COLUMN` is not replayable, and this
  * repository's migration check runs every migration twice, so a column would break the harness (see
- * migration 0016, which chose a separate lease table for the same reason). A table created with
- * `CREATE TABLE IF NOT EXISTS` is additive and idempotent: the same statement can run on every boot,
- * on an empty database and on a populated one.
+ * migration 0016, which chose a separate lease table for the same reason).
+ *
+ * This module does not create the table. `migrations/0033_ax_scheduler_fencing.sql` is the only
+ * source of truth, applied by the reviewed runner after it has checked the target identity. Runtime
+ * code only reads the row, so an un-migrated database fails closed instead of mutating its own schema.
  *
  * `fence` is the monotonic ownership token. It increments on every successful acquire, including a
  * takeover of an expired lease, so a superseded worker can prove it lost ownership by comparing it.
  */
 export const SCHEDULER_LOCK_TABLE = "habitat_ax_scheduler_locks";
-export const SCHEDULER_LOCK_TABLE_SQL =
-  "CREATE TABLE IF NOT EXISTS " + SCHEDULER_LOCK_TABLE + " (" +
-  "id TEXT PRIMARY KEY NOT NULL, " +
-  "owner TEXT, " +
-  "fence INTEGER NOT NULL DEFAULT 0, " +
-  "expires_at TEXT, " +
-  "updated_at TEXT NOT NULL)";
 
 /**
  * Renewal and fencing.
