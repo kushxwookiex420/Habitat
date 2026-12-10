@@ -49,6 +49,7 @@ import { databaseAllowed } from "./staging-guard.mjs";
 import { createExecutionControls } from "./ax-execution-controls.mjs";
 import { createQueryControlRepository } from "./ax-control-repository.mjs";
 import { createD1RowQuery } from "./nexus-runtime.mjs";
+import { createRetryingD1Fetch } from "./d1-transient-retry.mjs";
 import { AUTH_LEVELS, instrumentApp, markAuth, validateAuthConfiguration, verifyRouteTable } from "./ax-route-policy.mjs";
 import { createOwnerAuthority, createServiceAuthority } from "./ax-owner-authority.mjs";
 import { createModelGate, sendModelRefusal } from "./ax-model-guard.mjs";
@@ -108,13 +109,25 @@ let chatCommandAuthorizer = null;
 // receive this exact object. Without the D1 binding there is no plane, and every protected path refuses.
 const executionControlD1 = ["CLOUDFLARE_ACCOUNT_ID", "HABITAT_D1_DATABASE_ID", "HABITAT_D1_API_TOKEN"]
   .every(key => String(process.env[key] || "").trim());
+// One bounded retry wrapper for every startup D1 request. A transient 429/5xx is retried with
+// backoff; credentials, wrong database, schema and every other error still fail closed.
+const d1StartupFetch = createRetryingD1Fetch({ fetchImpl: fetch });
+const d1StartupRowQuery = executionControlD1
+  ? createD1RowQuery({
+      accountId: process.env.CLOUDFLARE_ACCOUNT_ID,
+      databaseId: process.env.HABITAT_D1_DATABASE_ID,
+      apiToken: process.env.HABITAT_D1_API_TOKEN,
+      fetchImpl: d1StartupFetch
+    })
+  : null;
 const executionControls = executionControlD1
   ? createExecutionControls({
       repository: createQueryControlRepository({
         query: createD1RowQuery({
           accountId: process.env.CLOUDFLARE_ACCOUNT_ID,
           databaseId: process.env.HABITAT_D1_DATABASE_ID,
-          apiToken: process.env.HABITAT_D1_API_TOKEN
+          apiToken: process.env.HABITAT_D1_API_TOKEN,
+          fetchImpl: d1StartupFetch
         })
       })
     })
@@ -125,7 +138,12 @@ const executionControls = executionControlD1
 // NEXUS_RUNTIME_ENABLED. Attaching the callbacks changes no route and no behavior while it is off.
 // Late-bound because the device bridge is registered below; the arrow is only called at request time.
 const verifyOwnerDevice = (deviceId, token) => deviceCommandBridge.verifyDevice({ deviceId, token });
-const workforceRuntime = createWorkforceRuntime({ env: process.env, controls: executionControls, verifyOwnerDevice });
+const workforceRuntime = createWorkforceRuntime({
+  env: process.env,
+  controls: executionControls,
+  verifyOwnerDevice,
+  ...(d1StartupRowQuery ? { query: d1StartupRowQuery } : {})
+});
 // Missions are attached with their own flag, also off by default. No mission store is created while
 // HABITAT_MISSIONS_ENABLED is unset.
 const missionRuntime = createMissionRuntime({ env: process.env, controls: executionControls, verifyOwnerDevice, service: () => workforceRuntime.missionService() });
@@ -446,6 +464,7 @@ const deviceCommandBridge = registerDeviceCommandBridge(app, {
   // The same plane the mission engine uses, not a second one built here.
   controls: executionControls,
   providerRuntime,
+  fetchImpl: d1StartupFetch,
   ownerAttestationEnforce: String(process.env.HABITAT_OWNER_ATTESTATION_ENFORCE || "").toLowerCase() === "true",
   // The improvement engine reads the real status report this process assembles, so its findings are
   // about observed state rather than a guess. It runs inside the existing scheduler tick.
@@ -1696,13 +1715,15 @@ async function initializeTaskStorage() {
   taskRepository = createD1TaskRepository({
     accountId: process.env.CLOUDFLARE_ACCOUNT_ID,
     databaseId: process.env.HABITAT_D1_DATABASE_ID,
-    apiToken: process.env.HABITAT_D1_API_TOKEN
+    apiToken: process.env.HABITAT_D1_API_TOKEN,
+    fetchImpl: d1StartupFetch
   });
   await taskRepository.initialize();
   dispatchLeaseRepository = createD1DispatchLeaseRepository({
     accountId: process.env.CLOUDFLARE_ACCOUNT_ID,
     databaseId: process.env.HABITAT_D1_DATABASE_ID,
-    apiToken: process.env.HABITAT_D1_API_TOKEN
+    apiToken: process.env.HABITAT_D1_API_TOKEN,
+    fetchImpl: d1StartupFetch
   });
   await dispatchLeaseRepository.initialize();
   dispatchLeaseReady = true;
@@ -2823,7 +2844,8 @@ const d1ContentConfigured = [process.env.CLOUDFLARE_ACCOUNT_ID, process.env.HABI
 const contentJobRepository = d1ContentConfigured ? createD1ContentJobRepository({
   accountId: process.env.CLOUDFLARE_ACCOUNT_ID,
   databaseId: process.env.HABITAT_D1_DATABASE_ID,
-  apiToken: process.env.HABITAT_D1_API_TOKEN
+  apiToken: process.env.HABITAT_D1_API_TOKEN,
+  fetchImpl: d1StartupFetch
 }) : null;
 const tokenEncryptionKey = String(process.env.HABITAT_TOKEN_ENCRYPTION_KEY || "").trim();
 const secretVaultConfigured = d1ContentConfigured && /^[a-f0-9]{64}$/i.test(tokenEncryptionKey);
@@ -2831,7 +2853,8 @@ const secretVault = secretVaultConfigured ? createD1SecretVault({
   accountId: process.env.CLOUDFLARE_ACCOUNT_ID,
   databaseId: process.env.HABITAT_D1_DATABASE_ID,
   apiToken: process.env.HABITAT_D1_API_TOKEN,
-  encryptionKey: tokenEncryptionKey
+  encryptionKey: tokenEncryptionKey,
+  fetchImpl: d1StartupFetch
 }) : null;
 registerTikTokOAuth(app, secretVault);
 registerShopifyOAuth(app, secretVault);
