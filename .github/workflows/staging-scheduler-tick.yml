@@ -393,7 +393,7 @@ jobs:
             --tick-response .scratch/mission-072r/tick-response.json
             --tick-http .scratch/mission-072r/tick-http-code.txt
             --tick-error .scratch/mission-072r/tick-error.txt
-            --expected-commit "${EXPECTED_STAGING_COMMIT}"
+            --expected-commit "${HABITAT_EXPECTED_STAGING_COMMIT}"
             --out .scratch/mission-072r/evidence
           )
           if [ -n "${mission}" ]; then args+=(--mission "${mission}" --require-mission); fi
