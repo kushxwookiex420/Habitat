@@ -157,7 +157,8 @@ export async function runRemoteWorker({
  */
 export function workerExitCode(result) {
   if (!result || typeof result !== "object") return 1;
-  if (result.ok === true) return 0;
+  // An allowlist, not a default: a status this build does not know must never look green.
+  if (result.status === "completed") return result.ok === true ? 0 : 1;
   if (result.status === "idle" || result.status === "blocked") return 0;
   return 1;
 }
