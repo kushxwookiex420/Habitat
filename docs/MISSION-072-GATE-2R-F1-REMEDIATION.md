@@ -13,8 +13,10 @@ The executor stays disabled.
 | File | Change |
 | --- | --- |
 | `ax-scheduler-compat.mjs` | Removed the legacy fallback tick. A `tick_ledger_unavailable` answer now returns a structured refusal before any work. Added `drive()` so a thrown call or a non-object answer refuses instead of executing (`scheduler_unavailable`, `scheduler_protocol_error`). `legacy` is now documented and used for read-only status fields only. |
-| `ax-bounded-scheduler.mjs` | Guard 1: a ledger read that returns a non-object/non-null value refuses with `tick_ledger_unavailable` before lock acquisition, maintenance or mission work. Guard 2 (F-1B): a missing `tickRuns.latest` is a refusal, not `null`; a non-null summary must carry a non-empty `runId`, a `lane`, a known `outcome`, a parseable `startedAt` and (when present) `finishedAt`, or the tick refuses. Only a valid `null` means "empty ledger". |
+| `ax-bounded-scheduler.mjs` | Guard 1: a ledger read that returns a non-object/non-null value refuses with `tick_ledger_unavailable` before lock acquisition, maintenance or mission work. Guard 2 (F-1B): a missing `tickRuns.latest` is a refusal, not `null`; a non-null summary must carry a non-empty `runId`, a `lane`, a known `outcome` and a parseable `startedAt`. Guard 3 (F-1C): a closed outcome (`ok`, `failed`, `interrupted`, `incomplete`) must also carry a parseable `finishedAt`; a close earlier than the start is refused; a `running` row may omit `finishedAt`. Only a valid `null` means "empty ledger". |
 | `ax-tick-run-repository.mjs` | F-1B: the internal `all()` now throws `TickRunConflict` on a non-array query response instead of returning `[]`; `latest()` refuses a row without a run id or usable start time. `supportsFencing()` therefore returns false for a malformed probe response, because the throw lands in its existing catch. |
+| `d1-strict-row-query.mjs` (new) | F-1C: scheduler-only strict adapter. It rejects a missing `result` array, a non-array envelope, and any result item without a `results` array. A genuine empty SELECT still returns `[]`. The shared `createD1RowQuery` is unchanged. |
+| `device-command-bridge.mjs`, `scripts/nexus-tick.mjs`, `scripts/nexus-recovery.mjs` | F-1C: every production tick-ledger query is built with `createStrictD1RowQuery`. Other repositories keep the shared adapter. |
 | `tests/mission-072-f1-fail-closed.test.mjs` | Regression suite for F-1 and F-1B (13 tests). |
 | `tests/mission-078-scheduler-bypass.test.mjs` | The old test that asserted the fallback ran is replaced by one that asserts the legacy tick is never called on a ledger refusal. |
 | `tests/ax-nexus-e2e.test.mjs` | Fixture now applies `0028_ax_tick_runs.sql` as well as `0033`, so the end-to-end exchange runs on the fenced path instead of the removed fallback. Test-only change; production migrations untouched. |
@@ -41,12 +43,35 @@ Refusal shape for an unreadable ledger:
 | Malformed ownership-probe response → refused | `a malformed ownership-probe response refuses before any lock is acquired` |
 | Malformed latest-run summary → refused | `a malformed latest-run summary refuses before any lock is acquired` (6 shapes: no runId, no lane, no startedAt, bad startedAt, bad finishedAt, blank runId) |
 | Valid empty ledger → fenced path still runs | `a genuinely empty, valid ledger still permits the fenced path` (tick ok, one run, ledger row written) |
+| Malformed D1 envelope → no empty ownership table | `a malformed strict D1 envelope cannot become an empty ownership table` (4 envelope shapes) |
+| Malformed D1 envelope → no empty tick ledger | `a malformed strict D1 envelope cannot become an empty tick ledger or evade the refusal` (probe false, acquire 0, run 0) |
+| Valid empty SELECT stays valid | `a valid empty SELECT stays valid under the strict adapter` |
+| D1 HTTP/query errors fail closed | `D1 HTTP and query errors stay fail-closed` (HTTP 500, thrown fetch) |
+| Closed outcome without `finishedAt` refused | `a malformed latest-run summary refuses before any lock is acquired` (adds `ok`/`failed` without close time) |
+| Running outcome without `finishedAt` accepted | `a running summary without finishedAt is valid and permits the tick` |
+| Invalid timestamp ordering refused | summary test case `finishedAt < startedAt` |
+| All production sites are strict | `every production scheduler ledger query is constructed in strict mode` |
+| Non-scheduler repositories unchanged | `non-strict repositories keep their existing empty-array behaviour` |
 | Legacy compatibility path cannot execute after any fencing failure | `the legacy compatibility path cannot execute after any fencing failure` (4 failure codes, legacy tick and recovery counters stay 0) |
 | Valid fenced execution unchanged | `a fenced success passes through…`; all 21 existing fencing tests; full suite |
 | No mission advancement or side effects after refusal | legacy tick/recovery counters 0; bounded `runOnce` counter 0 in the malformed-ledger test |
 
 Fencing, authentication, lock ownership, lease expiry and ledger-close checks were not weakened;
 no code in those paths was edited beyond the ledger-contract guards.
+
+### F-1C: D1 envelope and closed-summary hardening
+
+| Hole | Fix |
+| --- | --- |
+| `createD1Query` returned `payload.result || []`; `createD1RowQuery` flattened a missing result array to `[]` | New `d1-strict-row-query.mjs` throws on a missing/non-array `result` or an item without `results`; valid empty SELECT still `[]` |
+| Scheduler used the shared adapter | Bridge, `nexus-tick` and `nexus-recovery` now build the tick ledger from the strict adapter; a static test pins all three |
+| Closed summary without `finishedAt` skipped the overrun check | `isValidRunSummary` requires `finishedAt` for `ok`/`failed`/`interrupted`/`incomplete`, and refuses a close earlier than the start; `running` may omit it |
+| Unknown outcome or bad timestamps | Refused with `tick_ledger_unavailable` before the lock |
+
+F-1C regression coverage: malformed envelope → ownership probe false; malformed envelope → ledger
+refusal; valid empty SELECT accepted; HTTP 500 and thrown fetch fail closed; closed-without-
+`finishedAt` refused; running-without-`finishedAt` accepted; reversed ordering refused; non-strict
+repositories keep `[]`; all three production sites use the strict adapter.
 
 ### F-1B: ledger contract hardening
 
@@ -56,6 +81,8 @@ no code in those paths was edited beyond the ledger-contract guards.
 | `all()` in `createQueryTickRuns` turned any non-array answer into `[]` | Throw `TickRunConflict`; `supportsFencing()` then returns false through its catch |
 | `latest()` mapped a partial row into a summary | Reject a row without `run_id` or a parseable `started_at` |
 | A non-null but partial summary was treated as a normal previous run | Require `runId`, `lane`, known `outcome`, parseable `startedAt`, and valid `finishedAt` when present |
+| A malformed D1 envelope became `[]` inside `createD1RowQuery` before ledger validation | New strict scheduler adapter rejects it; wiring audit covers all three production sites |
+| A closed summary without `finishedAt` skipped the overrun acknowledgement gate | Closed outcomes now require a valid `finishedAt`; impossible ordering is refused |
 
 All four guards run before `schedulerStore.acquire`; the tests assert the acquire counter is 0
 and the run callback is 0 after every refusal. There is still no legacy execution path.
@@ -112,16 +139,16 @@ Node v24.22.1. All tests are local; none connects to D1, Render, providers or pr
 
 | Command | Result | Exit |
 | --- | --- | --- |
-| `node --test tests/mission-072-f1-fail-closed.test.mjs` | 13 tests, 13 pass, 0 fail, 0 skipped | 0 |
-| `node --test tests/mission-072-f1-fail-closed.test.mjs tests/mission-078-scheduler-bypass.test.mjs tests/mission-078-scheduler-gates.test.mjs tests/scheduler-lock-fencing.test.mjs tests/ax-nexus-e2e.test.mjs tests/ax-tick-runs.test.mjs tests/command-routes.test.mjs tests/scheduler-status-wiring.test.mjs` | 109 tests, 109 pass, 0 fail, 0 skipped | 0 |
-| `npm test` | 2835 tests, 2835 pass, 0 fail, 0 cancelled, 0 skipped | 0 |
+| `node --test tests/mission-072-f1-fail-closed.test.mjs` | 20 tests, 20 pass, 0 fail, 0 skipped | 0 |
+| `node --test tests/mission-072-f1-fail-closed.test.mjs tests/mission-078-scheduler-bypass.test.mjs tests/mission-078-scheduler-gates.test.mjs tests/scheduler-lock-fencing.test.mjs tests/ax-nexus-e2e.test.mjs tests/ax-tick-runs.test.mjs tests/command-routes.test.mjs tests/scheduler-status-wiring.test.mjs tests/ax-command-intake.test.mjs` | 134 tests, 134 pass, 0 fail, 0 skipped | 0 |
+| `npm test` | 2842 tests, 2842 pass, 0 fail, 0 cancelled, 0 skipped | 0 |
 | `npm run check` | pass | 0 |
 
-Baseline before this branch: 2822 tests; the 13 new tests account for the difference.
+Baseline before this branch: 2822 tests; the 20 new tests account for the difference.
 
 ### Diff hygiene
 
-- Changed code: `ax-scheduler-compat.mjs`, `ax-bounded-scheduler.mjs`, `ax-tick-run-repository.mjs`.
+- Changed code: `ax-scheduler-compat.mjs`, `ax-bounded-scheduler.mjs`, `ax-tick-run-repository.mjs`, `d1-strict-row-query.mjs` (new), `device-command-bridge.mjs`, `scripts/nexus-tick.mjs`, `scripts/nexus-recovery.mjs`.
 - Changed tests: 3 files; docs: this file.
 - Secret/identifier scan of the diff (`ghp_`, `github_pat`, `axcmd_`, `axbridge_`, `axnexus_`,
   `sk-…`, UUID pattern): no matches.
@@ -140,9 +167,9 @@ Baseline before this branch: 2822 tests; the 13 new tests account for the differ
 5. **Scheduler state** remains `failed`/`duration_exceeded` from the 00:22Z run; the first new tick
    needs the audited overrun acknowledgement.
 6. **Variable collision** remains until the owner runs the plan in §2.
-7. **Residual adapter note (F-1B scope):** `createD1RowQuery` (`nexus-runtime.mjs:241-245`) still flattens a
-   malformed D1 envelope into `[]` for shared non-scheduler callers. The scheduler path is guarded by
-   `all()` and the summary validation above, but the shared adapter itself was not changed in this PR.
+7. **Shared adapter:** `createD1RowQuery` still flattens a malformed envelope into `[]` for unrelated
+   repositories, by decision. The scheduler never uses it for the tick ledger: all three production
+   sites use `createStrictD1RowQuery`, and a static test pins that wiring.
 
-Verdict for this PR: F-1 and F-1B are closed in code and covered by isolated tests. Gate 2R is
-still **NOT READY** until the fix is deployed and items 2–7 are resolved by the owner.
+Verdict for this PR: F-1, F-1B and F-1C are closed in code and covered by isolated tests. Gate 2R
+is still **NOT READY** until the fix is deployed and items 2–7 are resolved by the owner.

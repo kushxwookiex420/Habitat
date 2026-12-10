@@ -34,6 +34,7 @@
  */
 import { pathToFileURL } from "node:url";
 import { createD1RowQuery } from "../nexus-runtime.mjs";
+import { createStrictD1RowQuery } from "../d1-strict-row-query.mjs";
 import { createQuerySupervisorRepository } from "../ax-supervisor-repository.mjs";
 import { createSupervisorService } from "../ax-supervisor-service.mjs";
 import { createQueryTickRuns } from "../ax-tick-run-repository.mjs";
@@ -176,6 +177,12 @@ export async function runRecovery({ env = process.env, query = null, now = () =>
     databaseId: config.databaseId,
     apiToken: config.apiToken
   });
+  // The tick ledger gets a strict view: a malformed D1 envelope must not look like an empty ledger.
+  const tickRowQuery = query || createStrictD1RowQuery({
+    accountId: config.accountId,
+    databaseId: config.databaseId,
+    apiToken: config.apiToken
+  });
   const startedAt = now().toISOString();
   const iso = () => now().toISOString();
 
@@ -198,7 +205,7 @@ export async function runRecovery({ env = process.env, query = null, now = () =>
 
   let tickRuns = { available: false, reaped: 0, code: null };
   try {
-    const runs = createQueryTickRuns({ query: rowQuery, now: iso });
+    const runs = createQueryTickRuns({ query: tickRowQuery, now: iso });
     await runs.verify();
     const reaped = await runs.reapStale({ lane: "nexus_tick", maxAgeMs: STALE_TICK_RUN_MS });
     tickRuns = { available: true, reaped: Number(reaped.reaped || 0), code: null };

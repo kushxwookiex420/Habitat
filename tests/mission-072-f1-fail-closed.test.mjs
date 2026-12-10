@@ -1,5 +1,8 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import { createD1RowQuery } from "../nexus-runtime.mjs";
+import { createStrictD1RowQuery } from "../d1-strict-row-query.mjs";
 import { createSchedulerCompat } from "../ax-scheduler-compat.mjs";
 import { createBoundedScheduler, createMemorySchedulerStore } from "../ax-bounded-scheduler.mjs";
 import { createMemoryTickRuns, createQueryTickRuns } from "../ax-tick-run-repository.mjs";
@@ -300,7 +303,13 @@ test("a malformed latest-run summary refuses before any lock is acquired", async
     { runId: "tick_1", lane: "nexus_tick", outcome: "ok" },
     { runId: "tick_1", lane: "nexus_tick", outcome: "ok", startedAt: "not-a-date" },
     { runId: "tick_1", lane: "nexus_tick", outcome: "ok", startedAt: "2026-12-10T00:00:00.000Z", finishedAt: "not-a-date" },
-    { runId: " ", lane: "nexus_tick", outcome: "ok", startedAt: "2026-12-10T00:00:00.000Z" }
+    { runId: " ", lane: "nexus_tick", outcome: "ok", startedAt: "2026-12-10T00:00:00.000Z" },
+    // F-1C: a closed run without finishedAt cannot skip the overrun acknowledgement gate.
+    { runId: "tick_1", lane: "nexus_tick", outcome: "ok", startedAt: "2026-12-10T00:00:00.000Z" },
+    { runId: "tick_1", lane: "nexus_tick", outcome: "failed", startedAt: "2026-12-10T00:00:00.000Z" },
+    // Impossible ordering: the close precedes the start.
+    { runId: "tick_1", lane: "nexus_tick", outcome: "ok", startedAt: "2026-12-10T00:00:00.000Z", finishedAt: "2026-12-09T23:59:00.000Z" },
+    { runId: "tick_1", lane: "nexus_tick", outcome: "unknown-outcome", startedAt: "2026-12-10T00:00:00.000Z", finishedAt: "2026-12-10T00:01:00.000Z" }
   ];
   for (const summary of summaries) {
     const { calls, store } = countingStore();
@@ -340,4 +349,110 @@ test("a genuinely empty, valid ledger still permits the fenced path", async () =
   assert.equal(result.ran, true);
   assert.equal(runOnceCalls, 1);
   assert.notEqual(await tickRuns.latest({ lane: "nexus_tick" }), null, "the fenced tick wrote its row");
+});
+
+/* ───────── F-1C: the D1 envelope must be proven, and closed runs must be closed ───────── */
+
+const D1_CONFIG = { accountId: "acct-test", databaseId: "db-test", apiToken: "test-token" };
+
+function d1Fetch({ status = 200, ok = true, payload } = {}) {
+  return async () => ({
+    ok,
+    status,
+    async json() { return payload; }
+  });
+}
+
+function strictQuery(options) {
+  return createStrictD1RowQuery({ ...D1_CONFIG, fetchImpl: d1Fetch(options) });
+}
+
+test("a running summary without finishedAt is valid and permits the tick", async () => {
+  const { calls, store } = countingStore();
+  let runOnceCalls = 0;
+  const scheduler = buildLedgerScheduler({
+    tickRuns: {
+      begin: async () => ({ ok: true }),
+      finish: async () => ({ ok: true }),
+      supportsFencing: async () => true,
+      latest: async () => ({
+        runId: "tick_live", lane: "nexus_tick", outcome: "running",
+        startedAt: new Date(Date.now() - 1_000).toISOString(), finishedAt: null
+      })
+    },
+    store,
+    runOnce: async () => { runOnceCalls += 1; return { ok: true }; }
+  });
+  await scheduler.configure({ enabled: true });
+
+  const result = await scheduler.tick({ trigger: "manual" });
+  assert.equal(result.ok, true, JSON.stringify(result));
+  assert.equal(result.ran, true);
+  assert.equal(calls.acquire, 1);
+  assert.equal(runOnceCalls, 1);
+});
+
+test("a malformed strict D1 envelope cannot become an empty ownership table", async () => {
+  for (const payload of [
+    { success: true },
+    { success: true, result: {} },
+    { success: true, result: [{ notRows: [] }] },
+    { success: true, result: [null] }
+  ]) {
+    const tickRuns = createQueryTickRuns({ query: strictQuery({ payload }) });
+    assert.equal(await tickRuns.supportsFencing(), false, JSON.stringify(payload));
+  }
+});
+
+test("a malformed strict D1 envelope cannot become an empty tick ledger or evade the refusal", async () => {
+  const { calls, store } = countingStore();
+  let runOnceCalls = 0;
+  const tickRuns = createQueryTickRuns({ query: strictQuery({ payload: { success: true, result: {} } }) });
+  await assert.rejects(() => tickRuns.latest({ lane: "nexus_tick" }));
+  const scheduler = buildLedgerScheduler({
+    tickRuns,
+    store,
+    runOnce: async () => { runOnceCalls += 1; return { ok: true }; }
+  });
+  await scheduler.configure({ enabled: true });
+  const result = await scheduler.tick({ trigger: "manual" });
+  assert.equal(result.ok, false);
+  assert.equal(result.code, "fencing_unavailable");
+  assert.equal(calls.acquire, 0);
+  assert.equal(runOnceCalls, 0);
+});
+
+test("a valid empty SELECT stays valid under the strict adapter", async () => {
+  const tickRuns = createQueryTickRuns({ query: strictQuery({ payload: { success: true, result: [{ results: [] }] } }) });
+  assert.equal(await tickRuns.supportsFencing(), true);
+  assert.equal(await tickRuns.latest({ lane: "nexus_tick" }), null);
+});
+
+test("D1 HTTP and query errors stay fail-closed", async () => {
+  const httpError = createQueryTickRuns({ query: strictQuery({ status: 500, ok: false, payload: {} }) });
+  assert.equal(await httpError.supportsFencing(), false);
+  await assert.rejects(() => httpError.latest({ lane: "nexus_tick" }), /D1 runtime query failed/);
+
+  const rejected = createQueryTickRuns({
+    query: createStrictD1RowQuery({ ...D1_CONFIG, fetchImpl: async () => { throw new Error("network down"); } })
+  });
+  assert.equal(await rejected.supportsFencing(), false);
+  await assert.rejects(() => rejected.latest({ lane: "nexus_tick" }), /network down/);
+});
+
+test("non-strict repositories keep their existing empty-array behaviour", async () => {
+  const query = createD1RowQuery({ ...D1_CONFIG, fetchImpl: d1Fetch({ payload: { success: true, result: {} } }) });
+  assert.deepEqual(await query("SELECT 1"), []);
+  const partial = createD1RowQuery({ ...D1_CONFIG, fetchImpl: d1Fetch({ payload: { success: true, result: [{ results: [{ n: 1 }] }, {}] } }) });
+  assert.deepEqual(await partial("SELECT 1"), [{ n: 1 }]);
+});
+
+test("every production scheduler ledger query is constructed in strict mode", () => {
+  const bridge = readFileSync(new URL("../device-command-bridge.mjs", import.meta.url), "utf8");
+  assert.match(bridge, /createQueryTickRuns\(\{[\s\S]{0,300}?query: createStrictD1RowQuery\(/, "bridge tick ledger is strict");
+  for (const file of ["../scripts/nexus-tick.mjs", "../scripts/nexus-recovery.mjs"]) {
+    const source = readFileSync(new URL(file, import.meta.url), "utf8");
+    assert.match(source, /const tickRowQuery = (?:query \|\| )?createStrictD1RowQuery\(/, file + " builds a strict ledger query");
+    assert.match(source, /createQueryTickRuns\(\{ query: tickRowQuery/, file + " uses the strict ledger query");
+  }
 });

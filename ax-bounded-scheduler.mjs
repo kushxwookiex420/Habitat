@@ -392,19 +392,27 @@ export function createQuerySchedulerStore({ query, now = () => new Date().toISOS
 }
 
 const TICK_RUN_OUTCOMES = new Set(["running", "ok", "failed", "interrupted", "incomplete"]);
+const CLOSED_RUN_OUTCOMES = new Set(["ok", "failed", "interrupted", "incomplete"]);
 
 /**
  * A ledger summary is trusted only when every field the tick lifecycle reads is present and valid.
  * `null` is handled by the caller as the one valid "empty ledger" answer.
+ *
+ * A closed run must carry a usable finishedAt: without it the overrun check has no duration to
+ * compare and a malformed row could skip the acknowledgement gate. A running row may omit it.
  */
 function isValidRunSummary(run) {
   if (!run || typeof run !== "object" || Array.isArray(run)) return false;
   if (typeof run.runId !== "string" || run.runId.trim() === "") return false;
   if (typeof run.lane !== "string" || run.lane.trim() === "") return false;
   if (!TICK_RUN_OUTCOMES.has(run.outcome)) return false;
-  if (!Number.isFinite(Date.parse(String(run.startedAt || "")))) return false;
-  if (run.finishedAt !== null && run.finishedAt !== undefined &&
-      !Number.isFinite(Date.parse(String(run.finishedAt)))) return false;
+  const started = Date.parse(String(run.startedAt || ""));
+  if (!Number.isFinite(started)) return false;
+  const hasFinished = run.finishedAt !== null && run.finishedAt !== undefined;
+  const finished = hasFinished ? Date.parse(String(run.finishedAt)) : null;
+  if (hasFinished && !Number.isFinite(finished)) return false;
+  if (finished !== null && finished < started) return false;
+  if (CLOSED_RUN_OUTCOMES.has(run.outcome) && !hasFinished) return false;
   return true;
 }
 

@@ -8,6 +8,7 @@ import { createSupervisorService, signalsFromSystemStatus } from "./ax-superviso
 import { createOperationalSignalReader, operationalVerdict } from "./ax-supervisor-operational-reader.mjs";
 import { createQuerySupervisorRepository } from "./ax-supervisor-repository.mjs";
 import { createD1Query, createD1RowQuery, registerNexusRuntime } from "./nexus-runtime.mjs";
+import { createStrictD1RowQuery } from "./d1-strict-row-query.mjs";
 import { createFailureEscalator } from "./ax-failure-escalation.mjs";
 import { createSchedulerCompat } from "./ax-scheduler-compat.mjs";
 import { buildReadOnlyNexusAdapters, READ_ONLY_ADAPTER_NAMES, READ_ONLY_ADAPTER_PREFIXES } from "./nexus-adapter-registration.mjs";
@@ -273,7 +274,8 @@ export function registerDeviceCommandBridge(app, {
   }) : null);
   const securityEvents = securityStore ? createSecurityEventService({ repository: securityStore, log }) : null;
   const tickRunStore = tickRunRepository || (hasD1 ? createQueryTickRuns({
-    query: createD1RowQuery({
+    // Strict: the tick ledger must prove it is readable. A malformed D1 envelope may not look empty.
+    query: createStrictD1RowQuery({
       accountId: env.CLOUDFLARE_ACCOUNT_ID,
       databaseId: env.HABITAT_D1_DATABASE_ID,
       apiToken: env.HABITAT_D1_API_TOKEN,

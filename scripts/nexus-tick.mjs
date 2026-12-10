@@ -10,6 +10,7 @@ import {
   resolveNexusConfig,
   NEXUS_HEARTBEAT_TABLE_SQL
 } from "../nexus-runtime.mjs";
+import { createStrictD1RowQuery } from "../d1-strict-row-query.mjs";
 import { createUniversalCommandEngine } from "../universal-command-engine.mjs";
 import { createToolRegistry } from "../tool-registry.mjs";
 import { reconcileCommandHandoffs } from "../ax-command-intake.mjs";
@@ -164,6 +165,8 @@ export async function runTick({ env = process.env, fetchImpl = fetch, rootDir = 
     const query = createD1Query({ ...d1, fetchImpl });
     // Row-shaped view for the delivery ledger; the task repository consumes the raw D1 shape.
     const rowQuery = createD1RowQuery({ ...d1, fetchImpl });
+    // The tick ledger gets a strict view: a malformed D1 envelope must not look like an empty ledger.
+    const tickRowQuery = createStrictD1RowQuery({ ...d1, fetchImpl });
     // Idempotent DDL: a first run against an empty database is a supported case.
     await repository.initialize();
     await query(NEXUS_HEARTBEAT_TABLE_SQL);
@@ -207,7 +210,7 @@ export async function runTick({ env = process.env, fetchImpl = fetch, rootDir = 
 
     // Durable tick ledger. A database without 0028 is reported and the tick proceeds exactly as
     // before, so an un-migrated staging database never blocks real work.
-    tickRuns = tickRunsOverride || createQueryTickRuns({ query: rowQuery });
+    tickRuns = tickRunsOverride || createQueryTickRuns({ query: tickRowQuery });
     try {
       await tickRuns.verify();
       runState = { available: true, code: null };
