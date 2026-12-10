@@ -18,6 +18,8 @@
  */
 
 export const TICK_LANES = Object.freeze(["nexus_tick"]);
+/** Additive ownership-token table for run closes (migration 0033). Never altered at runtime. */
+export const TICK_FENCE_TABLE = "habitat_ax_tick_run_fences";
 export const TICK_OUTCOMES = Object.freeze(["running", "ok", "failed", "interrupted", "incomplete"]);
 const CLOSED_OUTCOMES = new Set(["ok", "failed", "interrupted", "incomplete"]);
 
@@ -83,6 +85,11 @@ function summaryOf(row) {
 
 /**
  * Row-query-backed ledger (deployment path: Cloudflare D1 over HTTP).
+ *
+ * Fencing: migration 0033 adds the additive `habitat_ax_tick_run_fences` table. It is never created
+ * here. `supportsFencing()` probes for it, `begin()` records the owning worker's token and `finish()`
+ * refuses to close a row whose token differs, so a worker whose lease was taken over cannot commit
+ * its result. A caller that asks for a fenced close without 0033 gets `fencing_unavailable`.
  */
 export function createQueryTickRuns({ query, now = () => new Date().toISOString() } = {}) {
   if (typeof query !== "function") throw new TickRunConflict("a row query function is required");
@@ -90,11 +97,25 @@ export function createQueryTickRuns({ query, now = () => new Date().toISOString(
     const result = await query(sql, params);
     return Array.isArray(result) ? result : [];
   };
+  let fenceProbe = null;
+  async function supportsFencing() {
+    if (fenceProbe === true) return true;
+    try {
+      await all("SELECT fence FROM " + TICK_FENCE_TABLE + " LIMIT 1");
+      fenceProbe = true;
+    } catch {
+      // Not cached: this repository never creates a table, so a missing 0033 must be reported again
+      // to a later caller instead of becoming a permanent no after the owner applies it.
+      fenceProbe = false;
+    }
+    return fenceProbe === true;
+  }
 
   return {
     adapter: "d1",
     durable: true,
     table: "habitat_ax_tick_runs",
+    supportsFencing,
 
     /** Cheap existence probe: a missing 0028 table is reported, never assumed. */
     async verify() {
@@ -102,39 +123,78 @@ export function createQueryTickRuns({ query, now = () => new Date().toISOString(
       return { ok: true };
     },
 
-    async begin({ runId, lane = "nexus_tick", owner = "nexus-tick", startedAt = now() } = {}) {
+    async begin({ runId, lane = "nexus_tick", owner = "nexus-tick", startedAt = now(), fence = null } = {}) {
       const id = clean(runId, 120);
       const laneName = clean(lane, 40);
       if (!id || !laneName) throw new TickRunConflict("a tick run needs a runId and a lane");
       if (!TICK_LANES.includes(laneName)) throw new TickRunConflict("unknown tick lane: " + laneName);
       const at = timestamp(startedAt) || now();
+      const fenced = fence === null || fence === undefined ? null : Number(fence);
+      if (fenced !== null) {
+        if (!Number.isInteger(fenced) || fenced <= 0) throw new TickRunConflict("a fence must be a positive integer");
+        if (!(await supportsFencing())) return { ok: false, code: "fencing_unavailable", runId: id };
+      }
       const rows = await all(
         "INSERT INTO habitat_ax_tick_runs (run_id, lane, owner, started_at, outcome, created_at) " +
         "VALUES (?, ?, ?, ?, 'running', ?) ON CONFLICT (run_id) DO NOTHING RETURNING run_id",
         [id, laneName, clean(owner, 60) || "nexus-tick", at, at]
       );
-      return { ok: true, runId: id, lane: laneName, startedAt: at, duplicate: rows.length === 0 };
+      const duplicate = rows.length === 0;
+      // The token is recorded beside the run, in the additive 0033 table. A duplicate begin writes
+      // nothing at all, so a retry cannot replace the token the first attempt owns.
+      if (!duplicate && fenced !== null) {
+        await all(
+          "INSERT INTO " + TICK_FENCE_TABLE + " (run_id, fence, created_at) VALUES (?, ?, ?) " +
+          "ON CONFLICT (run_id) DO NOTHING",
+          [id, fenced, at]
+        );
+      }
+      return { ok: true, runId: id, lane: laneName, startedAt: at, duplicate, fence: fenced };
     },
 
-    async finish({ runId, outcome, finishedAt = now(), stage = null, code = null, detail = null, counters = {}, checkpointStore = null } = {}) {
+    async finish({ runId, outcome, finishedAt = now(), stage = null, code = null, detail = null, counters = {}, checkpointStore = null, fence = null } = {}) {
       const id = clean(runId, 120);
       if (!id) throw new TickRunConflict("finish() needs a runId");
       if (!CLOSED_OUTCOMES.has(outcome)) throw new TickRunConflict("not a closing outcome: " + outcome);
+      const fenced = fence === null || fence === undefined ? null : Number(fence);
+      if (fenced !== null && !(await supportsFencing())) return { ok: false, code: "fencing_unavailable", runId: id };
       const counts = countersFrom(counters);
-      const rows = await all(
-        "UPDATE habitat_ax_tick_runs SET outcome = ?, finished_at = ?, stage = ?, code = ?, detail = ?, " +
-        "tasks_claimed = ?, tasks_completed = ?, tasks_failed = ?, checkpoints_saved = ?, " +
-        "checkpoints_failed = ?, handoffs_reconciled = ?, admissions_swept = ?, checkpoint_store = ? " +
-        "WHERE run_id = ? AND outcome = 'running' RETURNING run_id",
-        [
-          outcome, timestamp(finishedAt) || now(), clean(stage, 40), clean(code, 60), clean(detail, 200),
-          counts.tasksClaimed, counts.tasksCompleted, counts.tasksFailed, counts.checkpointsSaved,
-          counts.checkpointsFailed, counts.handoffsReconciled, counts.admissionsSwept,
-          clean(checkpointStore, 20), id
-        ]
-      );
-      if (!rows.length) return { ok: false, code: "tick_run_not_open", runId: id };
-      return { ok: true, runId: id, outcome };
+      const rows = fenced === null
+        ? await all(
+          "UPDATE habitat_ax_tick_runs SET outcome = ?, finished_at = ?, stage = ?, code = ?, detail = ?, " +
+          "tasks_claimed = ?, tasks_completed = ?, tasks_failed = ?, checkpoints_saved = ?, " +
+          "checkpoints_failed = ?, handoffs_reconciled = ?, admissions_swept = ?, checkpoint_store = ? " +
+          "WHERE run_id = ? AND outcome = 'running' RETURNING run_id",
+          [
+            outcome, timestamp(finishedAt) || now(), clean(stage, 40), clean(code, 60), clean(detail, 200),
+            counts.tasksClaimed, counts.tasksCompleted, counts.tasksFailed, counts.checkpointsSaved,
+            counts.checkpointsFailed, counts.handoffsReconciled, counts.admissionsSwept,
+            clean(checkpointStore, 20), id
+          ]
+        )
+        : await all(
+          "UPDATE habitat_ax_tick_runs SET outcome = ?, finished_at = ?, stage = ?, code = ?, detail = ?, " +
+          "tasks_claimed = ?, tasks_completed = ?, tasks_failed = ?, checkpoints_saved = ?, " +
+          "checkpoints_failed = ?, handoffs_reconciled = ?, admissions_swept = ?, checkpoint_store = ? " +
+          "WHERE run_id = ? AND outcome = 'running' AND EXISTS (SELECT 1 FROM " + TICK_FENCE_TABLE +
+          " WHERE " + TICK_FENCE_TABLE + ".run_id = ? AND " + TICK_FENCE_TABLE + ".fence = ?) RETURNING run_id",
+          [
+            outcome, timestamp(finishedAt) || now(), clean(stage, 40), clean(code, 60), clean(detail, 200),
+            counts.tasksClaimed, counts.tasksCompleted, counts.tasksFailed, counts.checkpointsSaved,
+            counts.checkpointsFailed, counts.handoffsReconciled, counts.admissionsSwept,
+            clean(checkpointStore, 20), id, id, fenced
+          ]
+        );
+      if (!rows.length) {
+        // Distinguish "already closed" from "a superseded worker tried to close it". Both refuse the
+        // write; only the second is a loss of ownership, and the caller must not report it as ok.
+        if (fenced === null) return { ok: false, code: "tick_run_not_open", runId: id };
+        const closed = await all("SELECT outcome FROM habitat_ax_tick_runs WHERE run_id = ? LIMIT 1", [id]);
+        if (!closed.length) return { ok: false, code: "tick_run_not_open", runId: id };
+        if (closed[0].outcome !== "running") return { ok: false, code: "tick_run_not_open", runId: id };
+        return { ok: false, code: "fence_mismatch", runId: id };
+      }
+      return { ok: true, runId: id, outcome, fence: fenced };
     },
 
     async latest({ lane = "nexus_tick" } = {}) {
@@ -152,16 +212,44 @@ export function createQueryTickRuns({ query, now = () => new Date().toISOString(
      * Close runs whose process vanished. `maxAgeMs` should exceed the longest legitimate tick; a row
      * younger than that is still presumed live and is left alone.
      */
-    async reapStale({ lane = "nexus_tick", maxAgeMs = 10 * 60 * 1000, finishedAt = now() } = {}) {
+    async reapStale({ lane = "nexus_tick", maxAgeMs = 10 * 60 * 1000, finishedAt = now(), isOwnerLive = null } = {}) {
       const at = timestamp(finishedAt) || now();
       const cutoff = new Date(Date.parse(at) - Math.max(1, Number(maxAgeMs) || 0)).toISOString();
-      const rows = await all(
-        "UPDATE habitat_ax_tick_runs SET outcome = 'interrupted', finished_at = ?, stage = 'reaped', " +
-        "code = 'tick_interrupted', detail = 'the process did not close this run' " +
-        "WHERE lane = ? AND outcome = 'running' AND started_at < ? RETURNING run_id",
-        [at, clean(lane, 40) || "nexus_tick", cutoff]
+      const laneName = clean(lane, 40) || "nexus_tick";
+      if (typeof isOwnerLive !== "function") {
+        const rows = await all(
+          "UPDATE habitat_ax_tick_runs SET outcome = 'interrupted', finished_at = ?, stage = 'reaped', " +
+          "code = 'tick_interrupted', detail = 'the process did not close this run' " +
+          "WHERE lane = ? AND outcome = 'running' AND started_at < ? RETURNING run_id",
+          [at, laneName, cutoff]
+        );
+        return { ok: true, reaped: rows.length, runIds: rows.map(row => row.run_id) };
+      }
+      // Ownership-aware reaping: only rows whose owner can be shown dead are closed. A live lease
+      // means the work may still be running even though its own start time is older than the window.
+      const candidates = await all(
+        "SELECT run_id, owner FROM habitat_ax_tick_runs WHERE lane = ? AND outcome = 'running' " +
+        "AND started_at < ? ORDER BY started_at ASC LIMIT 100",
+        [laneName, cutoff]
       );
-      return { ok: true, reaped: rows.length, runIds: rows.map(row => row.run_id) };
+      const reaped = [];
+      for (const candidate of candidates) {
+        let live = true;
+        try {
+          live = (await isOwnerLive(candidate.owner)) === true;
+        } catch {
+          live = true;
+        }
+        if (live) continue;
+        const rows = await all(
+          "UPDATE habitat_ax_tick_runs SET outcome = 'interrupted', finished_at = ?, stage = 'reaped', " +
+          "code = 'tick_interrupted', detail = 'the process did not close this run' " +
+          "WHERE run_id = ? AND outcome = 'running' RETURNING run_id",
+          [at, candidate.run_id]
+        );
+        if (rows.length) reaped.push(candidate.run_id);
+      }
+      return { ok: true, reaped: reaped.length, runIds: reaped };
     },
 
     /** Bounded retention: only diagnostics older than `keepDays` are removed. */
@@ -192,29 +280,36 @@ export function createMemoryTickRuns({ now = () => new Date().toISOString() } = 
       return { ok: true };
     },
 
-    async begin({ runId, lane = "nexus_tick", owner = "nexus-tick", startedAt = now() } = {}) {
+    async supportsFencing() {
+      return true;
+    },
+
+    async begin({ runId, lane = "nexus_tick", owner = "nexus-tick", startedAt = now(), fence = null } = {}) {
       const id = clean(runId, 120);
       const laneName = clean(lane, 40);
       if (!id || !laneName) throw new TickRunConflict("a tick run needs a runId and a lane");
       if (!TICK_LANES.includes(laneName)) throw new TickRunConflict("unknown tick lane: " + laneName);
       if (rows.has(id)) return { ok: true, runId: id, lane: laneName, startedAt: rows.get(id).started_at, duplicate: true };
       const at = timestamp(startedAt) || now();
+      const token = fence === null || fence === undefined ? null : Number(fence);
       rows.set(id, {
         run_id: id, lane: laneName, owner: clean(owner, 60) || "nexus-tick", started_at: at,
         finished_at: null, outcome: "running", stage: null, code: null, detail: null,
         tasks_claimed: 0, tasks_completed: 0, tasks_failed: 0, checkpoints_saved: 0,
         checkpoints_failed: 0, handoffs_reconciled: 0, admissions_swept: 0,
-        checkpoint_store: null, created_at: at
+        checkpoint_store: null, created_at: at, fence: token
       });
-      return { ok: true, runId: id, lane: laneName, startedAt: at, duplicate: false };
+      return { ok: true, runId: id, lane: laneName, startedAt: at, duplicate: false, fence: token };
     },
 
-    async finish({ runId, outcome, finishedAt = now(), stage = null, code = null, detail = null, counters = {}, checkpointStore = null } = {}) {
+    async finish({ runId, outcome, finishedAt = now(), stage = null, code = null, detail = null, counters = {}, checkpointStore = null, fence = null } = {}) {
       const id = clean(runId, 120);
       if (!id) throw new TickRunConflict("finish() needs a runId");
       if (!CLOSED_OUTCOMES.has(outcome)) throw new TickRunConflict("not a closing outcome: " + outcome);
+      const token = fence === null || fence === undefined ? null : Number(fence);
       const row = rows.get(id);
-      if (!row || row.outcome !== "running") return { ok: false, code: "tick_run_not_open", runId: id };
+      if (!row || row.outcome !== "running") return { ok: false, code: token === null ? "tick_run_not_open" : "fence_mismatch", runId: id };
+      if (token !== null && Number(row.fence) !== token) return { ok: false, code: "fence_mismatch", runId: id };
       const counts = countersFrom(counters);
       Object.assign(row, {
         outcome, finished_at: timestamp(finishedAt) || now(), stage: clean(stage, 40),
@@ -234,7 +329,7 @@ export function createMemoryTickRuns({ now = () => new Date().toISOString() } = 
       return summaryOf(candidates[0] || null);
     },
 
-    async reapStale({ lane = "nexus_tick", maxAgeMs = 10 * 60 * 1000, finishedAt = now() } = {}) {
+    async reapStale({ lane = "nexus_tick", maxAgeMs = 10 * 60 * 1000, finishedAt = now(), isOwnerLive = null } = {}) {
       const at = timestamp(finishedAt) || now();
       const cutoff = new Date(Date.parse(at) - Math.max(1, Number(maxAgeMs) || 0)).toISOString();
       const reaped = [];
@@ -242,6 +337,11 @@ export function createMemoryTickRuns({ now = () => new Date().toISOString() } = 
         if (row.lane !== (clean(lane, 40) || "nexus_tick")) continue;
         if (row.outcome !== "running") continue;
         if (!(row.started_at < cutoff)) continue;
+        if (typeof isOwnerLive === "function") {
+          let live = true;
+          try { live = (await isOwnerLive(row.owner)) === true; } catch { live = true; }
+          if (live) continue;
+        }
         Object.assign(row, {
           outcome: "interrupted", finished_at: at, stage: "reaped",
           code: "tick_interrupted", detail: "the process did not close this run"

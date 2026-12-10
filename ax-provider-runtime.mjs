@@ -23,6 +23,7 @@
 import path from "node:path";
 import { createTaskVerifier, INDEPENDENT_VERIFIER_ID } from "./ax-task-verifier.mjs";
 import { createAgentProviderGateway } from "./ax-agent-provider.mjs";
+import { createFreeModelProvider, FREE_MODEL_DEFAULT } from "./ax-provider-free-model.mjs";
 import { createArtifactStore } from "./ax-artifact-store.mjs";
 import { createD1ArtifactBackend, ARTIFACT_MIGRATION, ARTIFACT_OBJECT_TABLE } from "./d1-artifact-store.mjs";
 import { createDurableArtifactVerifier, DURABLE_VERIFIER_ID } from "./ax-durable-artifact-verifier.mjs";
@@ -125,6 +126,31 @@ function emptyStatus(config, extra = {}) {
 }
 
 /**
+ * The built-in free-first execution adapter.
+ *
+ * Registering it is not enabling it: the gateway still refuses every dispatch unless
+ * HABITAT_PROVIDER_EXECUTION_ENABLED is exactly "true", and the adapter itself is only `configured`
+ * with an OpenRouter key AND a model on the free allowlist. With no key nothing is registered, so a
+ * deployment that has not been given one reports `provider_adapters_missing` instead of a provider
+ * that could not work. `HABITAT_FREE_MODEL_PROVIDER=off` removes it even when a key exists.
+ */
+export function resolveDefaultProviders(env = process.env) {
+  const value = name => String(env[name] || "").trim();
+  if (value("HABITAT_FREE_MODEL_PROVIDER").toLowerCase() === "off") return [];
+  const apiKey = value("OPENROUTER_API_KEY");
+  if (!apiKey) return [];
+  return [
+    createFreeModelProvider({
+      apiKey,
+      model: value("HABITAT_FREE_MODEL") || value("AX_OPENROUTER_MODEL") || FREE_MODEL_DEFAULT,
+      timeoutMs: Number(value("HABITAT_FREE_MODEL_TIMEOUT_MS")) || undefined,
+      maxTokens: Number(value("HABITAT_FREE_MODEL_MAX_TOKENS")) || undefined,
+      maxPromptChars: Number(value("HABITAT_FREE_MODEL_MAX_PROMPT_CHARS")) || undefined
+    })
+  ];
+}
+
+/**
  * @param {object} options
  * @param {object} [options.env]              process environment
  * @param {object} [options.store]            injected execution store (tests/embedders); live uses D1
@@ -138,7 +164,7 @@ function emptyStatus(config, extra = {}) {
 export function createDurableProviderRuntime({
   env = process.env,
   store = null,
-  providers = [],
+  providers = null,
   verifier = null,
   artifactBackend = null,
   fetchImpl = fetch,
@@ -146,7 +172,8 @@ export function createDurableProviderRuntime({
   log = console
 } = {}) {
   const config = resolveProviderRuntimeConfig(env);
-  const approvedProviders = Array.isArray(providers) ? providers.filter(Boolean) : [];
+  // An explicit injection wins outright, including an empty list (tests and embedders rely on that).
+  const approvedProviders = Array.isArray(providers) ? providers.filter(Boolean) : resolveDefaultProviders(env);
   let current = emptyStatus(config, { reasons: ["not_initialized"] });
   let gateway = null;
   let executionStore = null;

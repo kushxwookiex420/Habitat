@@ -1,0 +1,519 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import { createBoundedScheduler, SCHEDULER_FENCE_MIGRATION } from "../ax-bounded-scheduler.mjs";
+import { createMemoryTickRuns } from "../ax-tick-run-repository.mjs";
+
+/**
+ * Adversarial lock-safety evidence for the bounded scheduler.
+ *
+ * The question these tests answer is narrow and hostile: after a worker loses ownership of the
+ * tick lock, can its work still be recorded as the outcome? Every test below either forces a
+ * takeover or removes the fence, and asserts that success is impossible afterwards.
+ *
+ * The store is a shared in-process fake with the exact production contract (acquire / renew /
+ * release / ownerLive / fenceSupported). It lives in one object, so two "processes" are two
+ * scheduler instances over the same state, which is what the D1 conditional UPDATE serialises.
+ */
+
+function fakeControls({ state = "running", limits = {} } = {}) {
+  const calls = { setLimits: [], audit: [], emergencyStop: [] };
+  const current = {
+    state,
+    limits: {
+      maxConcurrentTasks: 1,
+      maxTaskDurationMs: 120_000,
+      maxAttempts: 3,
+      retryBackoffMs: 30_000,
+      maxQueueSize: 100,
+      maxTasksPerTick: 1,
+      maxTickDurationMs: 60_000,
+      failureThreshold: 5,
+      staleWorkerMs: 120_000,
+      ...limits
+    }
+  };
+  return {
+    calls,
+    current,
+    async snapshot() {
+      return { ok: true, state: current.state, stoppedAt: null, limits: { ...current.limits } };
+    },
+    async setLimits(patch) {
+      calls.setLimits.push(patch);
+      Object.assign(current.limits, patch);
+      return { ok: true, limits: { ...current.limits } };
+    },
+    async audit(event) {
+      calls.audit.push(event);
+      return { ok: true };
+    },
+    async emergencyStop(input) {
+      calls.emergencyStop.push(input);
+      current.state = "stopped";
+      return { ok: true, state: "stopped" };
+    }
+  };
+}
+
+/** Shared store with the production contract; ownership is one row, exactly like D1. */
+function createSharedStore({ startMs = 1_800_000_000_000 } = {}) {
+  const state = {
+    id: "global",
+    enabled: 1,
+    interval_ms: 300_000,
+    consecutive_failures: 0,
+    lock_owner: null,
+    lock_fence: 0,
+    lock_expires_at: null,
+    updated_at: new Date(startMs).toISOString()
+  };
+  const counters = { acquire: 0, renew: 0, release: 0, refused: 0 };
+  let renewFails = false;
+  const store = {
+    adapter: "shared-fake",
+    durable: true,
+    state,
+    counters,
+    async fenceSupported() {
+      return true;
+    },
+    async initialize() {
+      return { ok: true };
+    },
+    async load() {
+      return { ...state };
+    },
+    async saveSettings({ enabled, intervalMs, consecutiveFailures, nowIso }) {
+      if (typeof enabled === "boolean") state.enabled = enabled ? 1 : 0;
+      if (Number.isFinite(Number(intervalMs))) state.interval_ms = Number(intervalMs);
+      if (Number.isFinite(Number(consecutiveFailures))) state.consecutive_failures = Number(consecutiveFailures);
+      state.updated_at = nowIso;
+      return { ok: true, row: { ...state } };
+    },
+    async acquire({ owner, ttlMs, nowMs }) {
+      if (state.lock_owner) {
+        const expires = Date.parse(state.lock_expires_at || "");
+        if (Number.isFinite(expires) && expires > nowMs) {
+          counters.refused += 1;
+          return { ok: false, code: "lock_held", holder: state.lock_owner, expiresAt: state.lock_expires_at };
+        }
+      }
+      state.lock_fence = Number(state.lock_fence || 0) + 1;
+      state.lock_owner = owner;
+      state.lock_expires_at = new Date(nowMs + Math.max(1_000, Number(ttlMs) || 0)).toISOString();
+      counters.acquire += 1;
+      return { ok: true, owner, fence: state.lock_fence };
+    },
+    async renew({ owner, fence, ttlMs, nowMs }) {
+      if (renewFails) return { ok: false, code: "lock_lost" };
+      if (state.lock_owner !== owner || Number(state.lock_fence) !== Number(fence)) {
+        return { ok: false, code: "lock_lost" };
+      }
+      state.lock_expires_at = new Date(nowMs + Math.max(1_000, Number(ttlMs) || 0)).toISOString();
+      counters.renew += 1;
+      return { ok: true, owner, fence: Number(state.lock_fence) };
+    },
+    async release({ owner, fence }) {
+      if (state.lock_owner !== owner || Number(state.lock_fence) !== Number(fence)) {
+        return { ok: false, code: "lock_lost" };
+      }
+      state.lock_owner = null;
+      state.lock_expires_at = null;
+      counters.release += 1;
+      return { ok: true };
+    },
+    async ownerLive({ owner, nowMs }) {
+      if (state.lock_owner !== owner) return false;
+      const expires = Date.parse(state.lock_expires_at || "");
+      return Number.isFinite(expires) && expires > nowMs;
+    },
+    // --- test controls -------------------------------------------------------
+    setRenewFailure(value) {
+      renewFails = value === true;
+    },
+    /** A competing owner takes the lock, as an expired-lease takeover does. */
+    takeOver(owner, atMs) {
+      state.lock_fence = Number(state.lock_fence || 0) + 1;
+      state.lock_owner = owner;
+      state.lock_expires_at = new Date(atMs + 600_000).toISOString();
+      return state.lock_fence;
+    },
+    expireLock(atMs) {
+      if (state.lock_owner) state.lock_expires_at = new Date(atMs - 1).toISOString();
+    }
+  };
+  return store;
+}
+
+function build({ store = createSharedStore(), nowMs = () => Date.now(), tickRuns = createMemoryTickRuns({ now: () => new Date(nowMs()).toISOString() }), controls = fakeControls(), runOnce = async () => ({ ok: true }), missions = null, settleGraceMs } = {}) {
+  const scheduler = createBoundedScheduler({
+    controls,
+    tickRuns,
+    store,
+    runOnce,
+    missions,
+    settleGraceMs,
+    now: () => new Date(nowMs()).toISOString(),
+    nowMs,
+    log: { log() {}, warn() {}, error() {} }
+  });
+  return { scheduler, controls, store, tickRuns };
+}
+
+const pause = ms => new Promise(resolve => setTimeout(resolve, ms));
+
+test("two simultaneous ticks: exactly one acquires, the other is refused as overlap", async () => {
+  const store = createSharedStore();
+  let release;
+  const gate = new Promise(resolve => { release = resolve; });
+  let started = 0;
+  const { scheduler } = build({
+    store,
+    runOnce: async () => { started += 1; await gate; return { ok: true }; }
+  });
+  await scheduler.configure({ enabled: true });
+
+  const first = scheduler.tick({ trigger: "first" });
+  await pause(20);
+  const second = await scheduler.tick({ trigger: "second" });
+  assert.equal(second.ok, false);
+  assert.equal(second.ran, false);
+  assert.equal(second.code, "overlap");
+  assert.equal(started, 1);
+
+  release();
+  const result = await first;
+  assert.equal(result.ok, true);
+  assert.equal(store.state.lock_owner, null, "the winner released its own lock");
+});
+
+test("competing acquisition of the same lease: the second owner is refused, not queued", async () => {
+  const store = createSharedStore();
+  const first = await store.acquire({ owner: "scheduler:a", ttlMs: 60_000, nowMs: 1_000 });
+  assert.equal(first.ok, true);
+  assert.equal(first.fence, 1);
+  const second = await store.acquire({ owner: "scheduler:b", ttlMs: 60_000, nowMs: 1_000 });
+  assert.equal(second.ok, false);
+  assert.equal(second.code, "lock_held");
+  assert.equal(second.holder, "scheduler:a");
+  assert.equal(store.state.lock_fence, 1, "a refused acquire never advances the fence");
+});
+
+test("a long tick renews its lease and keeps one fence for the whole run", async () => {
+  const clock = 1_000_000;
+  const store = createSharedStore();
+  const { scheduler } = build({
+    store,
+    nowMs: () => clock,
+    settleGraceMs: 400,
+    controls: fakeControls({ limits: { maxTickDurationMs: 1_200 } }),
+    runOnce: async ({ signal }) => {
+      await pause(900);
+      assert.equal(signal.aborted, false, "the renewal kept the tick's own deadline from being the only bound");
+      return { ok: true };
+    }
+  });
+  await scheduler.configure({ enabled: true, maxTickDurationMs: 1_200, failureThreshold: 10 });
+  const result = await scheduler.tick();
+  assert.equal(result.ok, true, JSON.stringify(result));
+  assert.ok(store.counters.renew >= 1, "the lease was renewed while work was running");
+  assert.equal(result.fence, 1, "one acquire, one fence, for the whole run");
+  assert.equal(store.state.lock_owner, null);
+});
+
+test("a refused renewal aborts the work and can never be reported as success", async () => {
+  const clock = 1_000_000;
+  const store = createSharedStore();
+  const tickRuns = createMemoryTickRuns();
+  let renewed = false;
+  const { scheduler } = build({
+    tickRuns,
+    store,
+    nowMs: () => clock,
+    settleGraceMs: 300,
+    controls: fakeControls({ limits: { maxTickDurationMs: 1_000 } }),
+    runOnce: async ({ signal }) => {
+      // The second renewal is refused, after the first one succeeded.
+      while (!renewed) {
+        if (store.counters.renew >= 1) {
+          store.setRenewFailure(true);
+          renewed = true;
+        }
+        await pause(20);
+      }
+      await pause(200);
+      assert.equal(signal.aborted, true, "losing ownership aborts the work");
+      return { ok: true, counters: { tasksCompleted: 1 } };
+    }
+  });
+  await scheduler.configure({ enabled: true, maxTickDurationMs: 1_000, failureThreshold: 10 });
+  const result = await scheduler.tick();
+  assert.equal(result.ok, false);
+  assert.equal(result.ran, true);
+  assert.equal(result.code, "lock_lost");
+  assert.equal(result.lockLost, "lock_lost");
+  assert.equal(result.outcome, "failed");
+  assert.equal(result.locked, false);
+  const latest = await tickRuns.latest();
+  assert.equal(latest.outcome, "failed");
+  assert.equal(latest.code, "lock_lost");
+  assert.notEqual(latest.outcome, "ok", "a lost lease never produces an ok row");
+  assert.match(String(latest.detail), /timings=pre:\d+ms/, "phase timings are durable on a recorded tick");
+});
+
+test("release by a different owner or fence is refused and leaves the lock untouched", async () => {
+  const store = createSharedStore();
+  const held = await store.acquire({ owner: "scheduler:a", ttlMs: 60_000, nowMs: 1_000 });
+  const wrongOwner = await store.release({ owner: "scheduler:b", fence: held.fence });
+  assert.equal(wrongOwner.ok, false);
+  assert.equal(wrongOwner.code, "lock_lost");
+  const wrongFence = await store.release({ owner: "scheduler:a", fence: held.fence + 1 });
+  assert.equal(wrongFence.ok, false);
+  assert.equal(store.state.lock_owner, "scheduler:a", "a refused release does not clear the row");
+  const correct = await store.release({ owner: "scheduler:a", fence: held.fence });
+  assert.equal(correct.ok, true);
+});
+
+test("an expired lease is taken over and the fence advances", async () => {
+  const store = createSharedStore();
+  const first = await store.acquire({ owner: "scheduler:old", ttlMs: 1_000, nowMs: 1_000 });
+  assert.equal(first.ok, true);
+  const early = await store.acquire({ owner: "scheduler:new", ttlMs: 1_000, nowMs: 1_500 });
+  assert.equal(early.ok, false, "an unexpired lease is not stolen");
+  const takeover = await store.acquire({ owner: "scheduler:new", ttlMs: 1_000, nowMs: 2_100 });
+  assert.equal(takeover.ok, true);
+  assert.equal(takeover.fence, first.fence + 1, "takeover increments the token");
+  const stale = await store.renew({ owner: "scheduler:old", fence: first.fence, ttlMs: 1_000, nowMs: 2_200 });
+  assert.equal(stale.ok, false, "the previous owner cannot renew");
+  assert.equal(stale.code, "lock_lost");
+});
+
+test("after a takeover and reap, the old worker's fenced close is refused and the ledger is unchanged", async () => {
+  const store = createSharedStore();
+  const tickRuns = createMemoryTickRuns();
+  const oldFence = (await store.acquire({ owner: "scheduler:old", ttlMs: 60_000, nowMs: 1_000 })).fence;
+  await tickRuns.begin({ runId: "tick_old", owner: "scheduler:old", startedAt: new Date(1_000).toISOString(), fence: oldFence });
+  const newFence = store.takeOver("scheduler:new", 2_000);
+  assert.equal(newFence, oldFence + 1);
+
+  // The new owner's reaper proves the old owner dead and closes the row as interrupted.
+  const reaped = await tickRuns.reapStale({
+    maxAgeMs: 100,
+    finishedAt: new Date(3_000).toISOString(),
+    isOwnerLive: owner => store.ownerLive({ owner, nowMs: 3_000 })
+  });
+  assert.deepEqual(reaped.runIds, ["tick_old"]);
+  const staleClose = await tickRuns.finish({ runId: "tick_old", outcome: "ok", fence: oldFence });
+  assert.equal(staleClose.ok, false);
+  assert.equal(staleClose.code, "fence_mismatch");
+  assert.equal((await tickRuns.latest()).outcome, "interrupted", "the stale worker did not overwrite the reaper's verdict");
+});
+
+test("an executor that ignores AbortSignal: the tick is interrupted, the lock is retained, no ok is claimed", async () => {
+  let clock = 1_000_000;
+  const store = createSharedStore();
+  let release;
+  const gate = new Promise(resolve => { release = resolve; });
+  let executions = 0;
+  const { scheduler } = build({
+    store,
+    nowMs: () => clock,
+    settleGraceMs: 250,
+    controls: fakeControls({ limits: { maxTickDurationMs: 400 } }),
+    runOnce: async () => { executions += 1; await gate; return { ok: true, counters: { tasksCompleted: 5 } }; }
+  });
+  await scheduler.configure({ enabled: true, maxTickDurationMs: 400, failureThreshold: 10 });
+  const result = await scheduler.tick();
+  assert.equal(result.ok, false);
+  assert.equal(result.outcome, "interrupted");
+  assert.equal(result.code, "duration_exceeded");
+  assert.equal(result.settled, false, "the work did not stop inside the grace window");
+  assert.equal(result.locked, false);
+  assert.equal(store.state.lock_owner !== null, true, "the lock was retained, not released");
+
+  // A second tick cannot start on top of the live run, even though the process is still holding it.
+  // It is refused either for the retained lock or for the overrun verdict; both are refusals, and
+  // neither starts work.
+  const blocked = await scheduler.tick();
+  assert.equal(blocked.ran, false);
+  assert.ok(["overlap", "duration_exceeded"].includes(blocked.code), "refusal code: " + blocked.code);
+  assert.equal(executions, 1, "no second execution started");
+
+  release();
+  await pause(50);
+  // Once the TTL has passed, ownership is provably gone and the next tick may run and reap.
+  clock += 31_000;
+  const next = await scheduler.tick({ trigger: "after-ttl" });
+  assert.equal(next.ran, true);
+  assert.equal(next.ok, true, JSON.stringify(next));
+});
+
+test("a settlement that outlives the grace window keeps the lock and never closes as ok", async () => {
+  const clock = 1_000_000;
+  const store = createSharedStore();
+  const { scheduler, tickRuns } = build({
+    store,
+    nowMs: () => clock,
+    settleGraceMs: 200,
+    controls: fakeControls({ limits: { maxTickDurationMs: 300 } }),
+    // Ignores the signal and resolves long after both the deadline and the grace.
+    runOnce: async () => { await pause(800); return { ok: true }; }
+  });
+  await scheduler.configure({ enabled: true, maxTickDurationMs: 300, failureThreshold: 10 });
+  const result = await scheduler.tick();
+  assert.equal(result.ok, false);
+  assert.equal(result.outcome, "interrupted");
+  assert.equal(result.settled, false);
+  assert.equal(result.locked, false);
+  const latest = await tickRuns.latest();
+  assert.equal(latest.outcome, "interrupted");
+  assert.equal(latest.code, "duration_exceeded");
+  assert.equal(store.state.lock_owner !== null, true);
+});
+
+test("process termination mid-execution: a later tick reaps the dead run and does not repeat missions", async () => {
+  const tickRuns = createMemoryTickRuns();
+  const store = createSharedStore();
+  const deadFence = (await store.acquire({ owner: "scheduler:dead", ttlMs: 30_000, nowMs: 1_000 })).fence;
+  await tickRuns.begin({
+    runId: "tick_dead",
+    owner: "scheduler:dead",
+    startedAt: new Date(1_000).toISOString(),
+    fence: deadFence
+  });
+  store.expireLock(2_000);
+  let advanced = 0;
+  const { scheduler } = build({
+    store,
+    tickRuns,
+    nowMs: () => 100_000,
+    missions: { advance: async () => { advanced += 1; return { ok: true, recovered: 1 }; } }
+  });
+  await scheduler.configure({ enabled: true, failureThreshold: 10 });
+  const result = await scheduler.tick();
+  assert.equal(result.ok, true, JSON.stringify(result));
+  assert.equal(advanced, 1, "exactly one mission pass for the new tick");
+  const latest = await tickRuns.latest();
+  assert.equal(latest.runId, result.runId);
+  assert.match(String(latest.detail), /reaped:1\(tick_dead\)/);
+});
+
+test("restart with an unsettled live tick: the reaper leaves it alone and the next tick is refused", async () => {
+  const tickRuns = createMemoryTickRuns();
+  const store = createSharedStore();
+  const liveFence = (await store.acquire({ owner: "scheduler:live", ttlMs: 600_000, nowMs: 1_000 })).fence;
+  await tickRuns.begin({ runId: "tick_live", owner: "scheduler:live", startedAt: new Date(1_000).toISOString(), fence: liveFence });
+
+  const { scheduler } = build({ store, tickRuns, nowMs: () => 500_000 });
+  await scheduler.configure({ enabled: true });
+  const refused = await scheduler.tick();
+  assert.equal(refused.ran, false);
+  assert.equal(refused.code, "overlap");
+  const still = await tickRuns.latest();
+  assert.equal(still.runId, "tick_live");
+  assert.equal(still.outcome, "running", "elapsed age alone never kills a live lease");
+});
+
+test("tick refuses with fencing_unavailable when the lock store cannot fence", async () => {
+  const store = createSharedStore();
+  store.fenceSupported = async () => false;
+  let called = 0;
+  const { scheduler } = build({ store, runOnce: async () => { called += 1; return { ok: true }; } });
+  await scheduler.configure({ enabled: true });
+  const result = await scheduler.tick();
+  assert.equal(result.ok, false);
+  assert.equal(result.ran, false);
+  assert.equal(result.code, "fencing_unavailable");
+  assert.equal(result.migration, SCHEDULER_FENCE_MIGRATION);
+  assert.equal(result.storeFenced, false);
+  assert.equal(called, 0);
+});
+
+test("tick refuses with fencing_unavailable when the ledger cannot fence", async () => {
+  const store = createSharedStore();
+  const tickRuns = createMemoryTickRuns();
+  tickRuns.supportsFencing = async () => false;
+  let called = 0;
+  const { scheduler } = build({ store, tickRuns, runOnce: async () => { called += 1; return { ok: true }; } });
+  await scheduler.configure({ enabled: true });
+  const result = await scheduler.tick();
+  assert.equal(result.code, "fencing_unavailable");
+  assert.equal(result.ledgerFenced, false);
+  assert.equal(called, 0);
+});
+
+test("repeatable timing: five bounded ticks report monotonic phase timings within bound + grace", async () => {
+  const clock = 1_000_000;
+  const store = createSharedStore();
+  let ticks = 0;
+  const { scheduler, tickRuns } = build({
+    store,
+    nowMs: () => clock + ticks * 10_000,
+    settleGraceMs: 1_000,
+    controls: fakeControls({ limits: { maxTickDurationMs: 5_000 } }),
+    runOnce: async () => { await pause(20); return { ok: true }; }
+  });
+  await scheduler.configure({ enabled: true, maxTickDurationMs: 5_000, failureThreshold: 10 });
+  const totals = [];
+  for (let index = 0; index < 5; index += 1) {
+    const result = await scheduler.tick({ trigger: "timing-" + index });
+    assert.equal(result.ok, true, JSON.stringify(result));
+    assert.equal(typeof result.timings.run, "number");
+    assert.equal(typeof result.timings.preflight, "number");
+    assert.equal(typeof result.timings.mission, "number");
+    assert.equal(Number.isFinite(result.timings.total), true);
+    const row = await tickRuns.latest();
+    // A pristine ok tick keeps its historical null detail; the caller still gets the timings.
+    assert.equal(row.detail, null);
+    assert.ok(result.timings.total <= 5_000 + 1_000, "total " + result.timings.total + "ms exceeded bound + grace");
+    totals.push(result.timings.total);
+    ticks += 1;
+  }
+  const sorted = [...totals].sort((a, b) => a - b);
+  const pick = fraction => sorted[Math.min(sorted.length - 1, Math.floor(fraction * (sorted.length - 1)))];
+  const p50 = pick(0.5);
+  const p95 = pick(0.95);
+  const max = sorted[sorted.length - 1];
+  console.log("SCHEDULER_TIMING p50=" + p50 + "ms p95=" + p95 + "ms max=" + max + "ms n=" + sorted.length);
+  assert.ok(p95 >= p50);
+  assert.ok(max >= p95);
+});
+
+test("an empty database creates the fenced state table instead of refusing forever", async () => {
+  // Regression: the fence probe used to run before the state table existed, cache false, and make a
+  // brand-new database permanently unable to tick. The store now creates the idempotent table first
+  // and only caches a positive answer.
+  const { DatabaseSync } = await import("node:sqlite");
+  const { createQuerySchedulerStore } = await import("../ax-bounded-scheduler.mjs");
+  const db = new DatabaseSync(":memory:");
+  const query = async (sql, params = []) => db.prepare(sql).all(...params);
+  try {
+    const store = createQuerySchedulerStore({ query });
+    assert.equal(await store.fenceSupported(), true);
+
+    const acquired = await store.acquire({ owner: "worker-a", ttlMs: 5_000, nowMs: 1_000 });
+    assert.equal(acquired.ok, true);
+    assert.equal(acquired.fence, 1, "the first owner gets token 1");
+
+    const wrongToken = await store.renew({ owner: "worker-a", fence: 99, ttlMs: 5_000, nowMs: 1_100 });
+    assert.equal(wrongToken.ok, false);
+    assert.equal(wrongToken.code, "lock_lost");
+
+    const renewed = await store.renew({ owner: "worker-a", fence: 1, ttlMs: 9_000, nowMs: 1_200 });
+    assert.equal(renewed.ok, true);
+    assert.equal(renewed.fence, 1);
+
+    const wrongOwner = await store.release({ owner: "worker-b", fence: 1 });
+    assert.equal(wrongOwner.ok, false);
+    assert.equal(wrongOwner.code, "lock_lost");
+
+    const released = await store.release({ owner: "worker-a", fence: 1 });
+    assert.equal(released.ok, true);
+
+    const second = await store.acquire({ owner: "worker-b", ttlMs: 5_000, nowMs: 2_000 });
+    assert.equal(second.ok, true);
+    assert.equal(second.fence, 2, "every ownership change increments the token");
+  } finally {
+    db.close();
+  }
+});
