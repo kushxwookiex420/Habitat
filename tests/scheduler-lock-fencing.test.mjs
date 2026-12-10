@@ -497,6 +497,10 @@ test("the ownership table is provisioned by the reviewed migration, replayed twi
   const { DatabaseSync } = await import("node:sqlite");
   const { readFileSync } = await import("node:fs");
   const { createQuerySchedulerStore } = await import("../ax-bounded-scheduler.mjs");
+  assert.doesNotMatch(source, /SCHEDULER_FENCE_TABLE/, "the removed compatibility alias must not return");
+  assert.match(source, /provisioned only by[\\s\\S]*0033_ax_scheduler_fencing\\.sql/, "runtime documentation names the migration as the sole provisioning path");
+  assert.match(source, /runtime only probes it read-only/, "runtime documentation must not imply schema creation");
+
   const sql = readFileSync(new URL("../migrations/0033_ax_scheduler_fencing.sql", import.meta.url), "utf8");
   const executable = sql.replace(/^--.*$/gm, "");
   assert.match(executable, /CREATE TABLE IF NOT EXISTS habitat_ax_scheduler_locks/);
