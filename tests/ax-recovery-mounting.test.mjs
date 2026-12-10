@@ -15,7 +15,7 @@ import { enableTestExecutionControls } from "./helpers/enable-test-execution-con
  * boundary, and resume after an interruption. NOT a live Cloudflare D1 test.
  */
 
-const MIGRATIONS = ["0025_ax_task_deliveries.sql", "0026_ax_run_checkpoints.sql", "0027_ax_wake_admissions.sql"];
+const MIGRATIONS = ["0025_ax_task_deliveries.sql", "0026_ax_run_checkpoints.sql", "0027_ax_wake_admissions.sql", "0028_ax_tick_runs.sql"];
 const CREDS = {
   CLOUDFLARE_ACCOUNT_ID: "acct-recovery",
   HABITAT_D1_DATABASE_ID: "db-recovery-0001",

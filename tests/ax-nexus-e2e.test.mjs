@@ -33,12 +33,15 @@ const OWNER_DEVICE = "owner-s26-ultra";
 const quiet = { log() {}, warn() {}, error() {} };
 
 /**
- * Production never creates the scheduler ownership table at runtime: the reviewed additive migration
- * does. This fixture therefore applies it explicitly, exactly as the staging runner would.
+ * Production never creates the scheduler tables at runtime: the reviewed additive migrations do.
+ * This fixture therefore applies both explicitly, exactly as the staging runner would. The ledger
+ * (0028) is required: without it the scheduler now refuses instead of using the unfenced legacy tick.
  */
+const TICK_LEDGER_MIGRATION = readFileSync(new URL("../migrations/0028_ax_tick_runs.sql", import.meta.url), "utf8");
 const SCHEDULER_MIGRATION = readFileSync(new URL("../migrations/0033_ax_scheduler_fencing.sql", import.meta.url), "utf8");
 function freshDb() {
   const db = new DatabaseSync(":memory:");
+  db.exec(TICK_LEDGER_MIGRATION);
   db.exec(SCHEDULER_MIGRATION);
   return db;
 }

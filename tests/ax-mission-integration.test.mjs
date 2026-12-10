@@ -1,6 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { DatabaseSync } from "node:sqlite";
+import { applyTickLedger } from "./helpers/apply-tick-ledger.mjs";
 import { registerUniversalCommandRoutes } from "../command-routes.mjs";
 import { createD1CommandTaskRepository } from "../d1-command-task-repository.mjs";
 import { createD1AxRunRepository } from "../d1-ax-run-repository.mjs";
@@ -138,7 +139,7 @@ const ownerBridgeAuth = { ...ownerAuth, authorization: "Bearer " + BRIDGE_TOKEN 
 
 function harness({ env: envOverrides = {}, plan, openaiStatus = 200, execute = true, memoryOverride = null } = {}) {
   const env = baseEnv(envOverrides);
-  const db = new DatabaseSync(":memory:");
+  const db = applyTickLedger(new DatabaseSync(":memory:"));
   const modelRequests = [];
   const fetchImpl = d1Fetch({ db, plan, openaiStatus, modelRequests });
   const d1 = { accountId: env.CLOUDFLARE_ACCOUNT_ID, databaseId: env.HABITAT_D1_DATABASE_ID, apiToken: env.HABITAT_D1_API_TOKEN, fetchImpl };

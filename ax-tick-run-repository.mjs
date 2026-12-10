@@ -99,7 +99,12 @@ export function createQueryTickRuns({ query, now = () => new Date().toISOString(
   if (typeof query !== "function") throw new TickRunConflict("a row query function is required");
   const all = async (sql, params = []) => {
     const result = await query(sql, params);
-    return Array.isArray(result) ? result : [];
+    // A malformed answer is not an empty result. Treating it as [] would let an unreadable ledger or
+    // ownership probe look like a clean, empty database and downgrade the fence to "no rows".
+    if (!Array.isArray(result)) {
+      throw new TickRunConflict("the tick-run query returned a malformed response (expected an array of rows)");
+    }
+    return result;
   };
   let fenceProbe = null;
   async function supportsFencing() {
@@ -203,7 +208,19 @@ export function createQueryTickRuns({ query, now = () => new Date().toISOString(
         "FROM habitat_ax_tick_runs WHERE lane = ? ORDER BY started_at DESC, rowid DESC LIMIT 1",
         [clean(lane, 40) || "nexus_tick"]
       );
-      return summaryOf(rows[0] || null);
+      const row = rows[0] || null;
+      // Only a genuine row may become a summary. A row without the fields the lifecycle reads is a
+      // malformed ledger answer, not an empty one, so it must throw rather than map to null/partial.
+      if (row !== null && (typeof row !== "object" || Array.isArray(row))) {
+        throw new TickRunConflict("the latest tick run row is malformed");
+      }
+      if (row !== null && (typeof row.run_id !== "string" || row.run_id.trim() === "")) {
+        throw new TickRunConflict("the latest tick run row has no run id");
+      }
+      if (row !== null && !Number.isFinite(Date.parse(String(row.started_at || "")))) {
+        throw new TickRunConflict("the latest tick run row has no usable start time");
+      }
+      return summaryOf(row);
     },
 
     /**

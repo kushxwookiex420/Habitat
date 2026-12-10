@@ -1,6 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { DatabaseSync } from "node:sqlite";
+import { applyTickLedger } from "./helpers/apply-tick-ledger.mjs";
 import { runTick } from "../scripts/nexus-tick.mjs";
 import { createD1CommandTaskRepository } from "../d1-command-task-repository.mjs";
 import { createD1Query, createD1RowQuery, createNexusWorker, NEXUS_HEARTBEAT_TABLE_SQL } from "../nexus-runtime.mjs";
@@ -27,7 +28,7 @@ const CREDS = {
 const quiet = { log() {}, warn() {}, error() {} };
 
 function sqliteD1() {
-  const db = new DatabaseSync(":memory:");
+  const db = applyTickLedger(new DatabaseSync(":memory:"));
   const fetchImpl = async (_url, init = {}) => {
     const { sql, params = [] } = JSON.parse(init.body || "{}");
     const rows = db.prepare(sql).all(...params);

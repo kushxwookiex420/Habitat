@@ -98,6 +98,74 @@ test("recovery mounts without NEXUS_RUNTIME_ENABLED and reaps a stale tick run",
   assert.equal(row.outcome, "interrupted");
 });
 
+test("a malformed ledger read is reported, never treated as empty, and applies nothing", async () => {
+  const db = openDb();
+  insertStaleTickRun(db);
+  insertDelivery(db);
+  const base = queryFrom(db);
+  const malformed = async (sql, params = []) => {
+    if (/habitat_ax_tick_runs/i.test(sql) && /^\s*select/i.test(sql)) return { notRows: true };
+    return base(sql, params);
+  };
+
+  const report = await runRecovery({
+    env: ENV, query: malformed, now: () => new Date(NOW), log: { log() {}, warn() {}, error() {} }
+  });
+
+  assert.equal(report.tickRuns.available, false);
+  assert.equal(report.tickRuns.reaped, 0);
+  assert.equal(report.tickRuns.code, "tick_run_store_unavailable");
+  assert.equal(report.repaired, 0, "nothing is applied from an unreadable ledger");
+  assert.equal(report.tasksClaimed, 0);
+  assert.equal(db.prepare("SELECT outcome FROM habitat_ax_tick_runs WHERE run_id = 'tick_stale'").get().outcome, "running");
+  assert.equal(db.prepare("SELECT state FROM habitat_ax_task_deliveries WHERE delivery_id = 'del_1'").get().state, "queued");
+});
+
+async function ledgerFailurePass(db, mode) {
+  insertStaleTickRun(db);
+  insertDelivery(db);
+  const base = queryFrom(db);
+  const writes = { supervisor: 0 };
+  const query = async (sql, params = []) => {
+    if (/INSERT[\s\S]*habitat_ax_supervisor_(cycles|decisions)/i.test(sql)) writes.supervisor += 1;
+    if (/habitat_ax_tick_runs/i.test(sql)) {
+      if (mode === "missing") throw new Error("no such table: habitat_ax_tick_runs");
+      if (mode === "malformed") return { notRows: true };
+      if (mode === "query-failure") throw new Error("d1 unavailable");
+      if (mode === "reap-failure" && /^\s*update/i.test(sql)) throw new Error("reap unavailable");
+    }
+    return base(sql, params);
+  };
+  const report = await runRecovery({
+    env: ENV, query, now: () => new Date(NOW), log: { log() {}, warn() {}, error() {} }
+  });
+  return { report, writes };
+}
+
+for (const [mode, reason] of [
+  ["malformed", "tick_run_store_unavailable"],
+  ["missing", "tick_run_schema_missing"],
+  ["query-failure", "tick_run_store_unavailable"],
+  ["reap-failure", "tick_run_reap_failed"]
+]) {
+  test("an unreadable required tick ledger fails the pass before the supervisor: " + mode, async () => {
+    const db = openDb();
+    const { report, writes } = await ledgerFailurePass(db, mode);
+
+    assert.equal(report.ok, false, JSON.stringify(report));
+    assert.equal(report.exitCode, 1);
+    assert.equal(report.tickRuns.available, false);
+    assert.equal(report.tickRuns.code, reason);
+    assert.equal(report.cycleId ?? null, null, "no cycle was started");
+    assert.equal(writes.supervisor, 0, "no cycle or decision row was written");
+    assert.deepEqual(report.decisions, []);
+    assert.equal(report.tasksClaimed, 0);
+    assert.equal(report.providerInvocations, 0);
+    assert.equal(db.prepare("SELECT outcome FROM habitat_ax_tick_runs WHERE run_id = 'tick_stale'").get().outcome, "running");
+    assert.equal(db.prepare("SELECT state FROM habitat_ax_task_deliveries WHERE delivery_id = 'del_1'").get().state, "queued");
+  });
+}
+
 test("no task is claimed or started", async () => {
   const db = openDb();
   insertDelivery(db, { state: "queued" });

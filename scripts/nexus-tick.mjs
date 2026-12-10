@@ -10,6 +10,7 @@ import {
   resolveNexusConfig,
   NEXUS_HEARTBEAT_TABLE_SQL
 } from "../nexus-runtime.mjs";
+import { createStrictD1RowQuery } from "../d1-strict-row-query.mjs";
 import { createUniversalCommandEngine } from "../universal-command-engine.mjs";
 import { createToolRegistry } from "../tool-registry.mjs";
 import { reconcileCommandHandoffs } from "../ax-command-intake.mjs";
@@ -58,6 +59,25 @@ function commandD1(env) {
 
 function reportOf(extra) {
   return { schemaVersion: SCHEMA_VERSION, ...extra };
+}
+
+/**
+ * A tick that cannot prove its durable run record exists must not execute. This is an execution
+ * entrypoint: the one-shot worker claims and runs tasks, so an unavailable ledger is a hard refusal,
+ * not a diagnostic. Return before the engine, worker or adapters are constructed.
+ */
+function ledgerRefusal(code, startedAt) {
+  return {
+    exitCode: 1,
+    report: reportOf({
+      ok: false,
+      state: "tick_ledger_unavailable",
+      reason: code,
+      tickStartedAt: startedAt,
+      finishedAt: new Date().toISOString(),
+      tickRun: { available: false, code }
+    })
+  };
 }
 
 /**
@@ -164,6 +184,8 @@ export async function runTick({ env = process.env, fetchImpl = fetch, rootDir = 
     const query = createD1Query({ ...d1, fetchImpl });
     // Row-shaped view for the delivery ledger; the task repository consumes the raw D1 shape.
     const rowQuery = createD1RowQuery({ ...d1, fetchImpl });
+    // The tick ledger gets a strict view: a malformed D1 envelope must not look like an empty ledger.
+    const tickRowQuery = createStrictD1RowQuery({ ...d1, fetchImpl });
     // Idempotent DDL: a first run against an empty database is a supported case.
     await repository.initialize();
     await query(NEXUS_HEARTBEAT_TABLE_SQL);
@@ -205,31 +227,40 @@ export async function runTick({ env = process.env, fetchImpl = fetch, rootDir = 
       };
     }
 
-    // Durable tick ledger. A database without 0028 is reported and the tick proceeds exactly as
-    // before, so an un-migrated staging database never blocks real work.
-    tickRuns = tickRunsOverride || createQueryTickRuns({ query: rowQuery });
+    // Durable tick ledger. This is an execution path: a database without 0028, a malformed D1
+    // envelope and a failed query are all hard refusals. Continuing without a run record would let
+    // this one-shot worker claim and run tasks with no durable evidence that a tick happened.
+    tickRuns = tickRunsOverride || createQueryTickRuns({ query: tickRowQuery });
     try {
       await tickRuns.verify();
       runState = { available: true, code: null };
     } catch (error) {
-      runState = {
-        available: false,
-        code: /no such table/i.test(String(error?.message || error)) ? "tick_run_schema_missing" : "tick_run_store_unavailable"
-      };
-      tickRuns = null;
+      const code = /no such table/i.test(String(error?.message || error)) ? "tick_run_schema_missing" : "tick_run_store_unavailable";
+      return ledgerRefusal(code, startedAt);
     }
-    if (tickRuns) {
-      try {
-        const begun = await tickRuns.begin({ runId: "tick_" + randomUUID(), lane: "nexus_tick", owner: "nexus-tick", startedAt });
-        runRecord = { id: begun.runId, duplicate: begun.duplicate === true };
-        // A row still 'running' past twice the lease window means the previous process vanished.
-        // Close it as interrupted before this tick adds its own row.
-        const stale = await tickRuns.reapStale({ lane: "nexus_tick", maxAgeMs: Math.max(config.leaseMs * 2, 60_000) });
-        reapedRuns = stale.reaped;
-      } catch {
-        runRecord = null;
-        runState = { available: false, code: "tick_run_begin_failed" };
-      }
+    // The ledger answer is part of the safety contract: only a fresh, matching run row proves this
+    // tick owns a durable record. A rejected, duplicate, malformed or mismatched answer must refuse
+    // before the engine exists.
+    const runId = "tick_" + randomUUID();
+    let begun;
+    try {
+      begun = await tickRuns.begin({ runId, lane: "nexus_tick", owner: "nexus-tick", startedAt });
+    } catch {
+      return ledgerRefusal("tick_run_begin_failed", startedAt);
+    }
+    const begunValid = begun !== null && typeof begun === "object" && !Array.isArray(begun) &&
+      begun.ok === true && begun.duplicate !== true &&
+      typeof begun.runId === "string" && begun.runId.trim() !== "" && begun.runId === runId;
+    if (!begunValid) return ledgerRefusal("tick_run_begin_rejected", startedAt);
+    runRecord = { id: begun.runId, duplicate: false };
+    // A row still 'running' past twice the lease window means the previous process vanished.
+    // Close it as interrupted before this tick adds its own row.
+    try {
+      const stale = await tickRuns.reapStale({ lane: "nexus_tick", maxAgeMs: Math.max(config.leaseMs * 2, 60_000) });
+      reapedRuns = stale.reaped;
+    } catch {
+      // The run row exists; a failed reap is reported but does not remove the record.
+      runState = { available: true, code: "tick_run_reap_failed" };
     }
 
     const engine = createUniversalCommandEngine({ repository, registry: createToolRegistry({ env }) });
@@ -259,7 +290,7 @@ export async function runTick({ env = process.env, fetchImpl = fetch, rootDir = 
       checkpointState = { store: "injected", reason: null };
     } else {
       const candidate = createQueryCheckpoints({ query: rowQuery });
-      try {
+    try {
         await candidate.verify();
         checkpoints = candidate;
         checkpointState = { store: "d1", reason: null };

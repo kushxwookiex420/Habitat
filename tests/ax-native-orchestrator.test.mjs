@@ -1,6 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { DatabaseSync } from "node:sqlite";
+import { applyTickLedger } from "./helpers/apply-tick-ledger.mjs";
 import { registerUniversalCommandRoutes } from "../command-routes.mjs";
 import { createD1CommandTaskRepository } from "../d1-command-task-repository.mjs";
 import { createD1Query, createD1RowQuery, createNexusWorker, NEXUS_HEARTBEAT_TABLE_SQL } from "../nexus-runtime.mjs";
@@ -58,7 +59,7 @@ function planPayload(steps, { prompt = 900, completion = 220 } = {}) {
 }
 
 function harness({ replies = [], env = CREDS } = {}) {
-  const db = new DatabaseSync(":memory:");
+  const db = applyTickLedger(new DatabaseSync(":memory:"));
   const modelRequests = [];
   const queued = [...replies];
   const fetchImpl = async (url, init = {}) => {
