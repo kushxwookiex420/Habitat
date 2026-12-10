@@ -98,12 +98,11 @@ export const SCHEDULER_LOCK_TABLE = "habitat_ax_scheduler_locks";
  * token is no longer current cannot renew, cannot release and cannot close its ledger row, so its
  * work becomes unobservable rather than authoritative.
  *
- * The token lives in the additive `habitat_ax_scheduler_locks` row, created by the same idempotent
- * DDL this module already uses for its state row (no ALTER, no migration). If a database refuses that
- * DDL, the store reports `fenceSupported() === false` and the scheduler refuses to tick with
+ * The token lives in the additive `habitat_ax_scheduler_locks` row, provisioned only by
+ * `migrations/0033_ax_scheduler_fencing.sql`. Runtime code performs a read-only capability probe;
+ * if the migration has not been applied, the scheduler refuses to tick with
  * `fencing_unavailable` instead of running unfenced.
  */
-export const SCHEDULER_FENCE_TABLE = SCHEDULER_LOCK_TABLE;
 
 const MEMORY_STATE = Object.freeze({ id: "global" });
 
@@ -627,12 +626,12 @@ export function createBoundedScheduler({
     if (!facts.policy.enabled) return { ok: false, ran: false, code: "disabled", trigger };
 
     // Fencing preflight. An unfenced tick cannot prove that a superseded worker will not commit, so
-    // it is refused rather than run with the weaker guarantee. The ownership table is additive and
-    // created by the store itself; a database that refuses it is detected and reported.
+    // it is refused rather than run with the weaker guarantee. Migration 0033 provisions the
+    // ownership table; runtime only probes it read-only and fails closed when it is absent.
     let storeFenced = false;
     let ledgerFenced = false;
     try {
-      // The ledger reads the same ownership table, so the store must create it before either probe.
+      // The ledger reads the same ownership table; both probes are read-only and require migration 0033.
       if (typeof schedulerStore.initialize === "function") await schedulerStore.initialize();
       storeFenced = typeof schedulerStore.fenceSupported === "function" ? (await schedulerStore.fenceSupported()) === true : false;
       ledgerFenced = typeof tickRuns.supportsFencing === "function"
