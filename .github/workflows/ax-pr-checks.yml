@@ -60,7 +60,6 @@ jobs:
           node --check ax-durable-artifact-verifier.mjs
           node --check ax-agent-task-worker.mjs
           node --check scripts/habitat-worker.mjs
-          node --check scripts/habitat-worker-preflight.mjs
           node --check scripts/habitat-agent-worker.mjs
           node --check ax-task-deliveries.mjs
           node --check ax-gateway.mjs
