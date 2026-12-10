@@ -36,7 +36,7 @@ const MIGRATIONS = [
   "0028_ax_tick_runs.sql",
   "0029_ax_supervisor.sql",
   "0031_ax_provider_executions.sql",
-  "0032_ax_artifacts.sql", "0033_ax_scheduler_fencing.sql"
+  "0032_ax_artifacts.sql"
 ];
 const QUIET = { log() {}, warn() {}, error() {} };
 

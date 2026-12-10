@@ -245,7 +245,9 @@ function bounded({ controls, tickOutcome = null }) {
   const store = createMemorySchedulerStore();
   const real = createBoundedScheduler({
     controls,
-    tickRuns: { begin: async () => ({ ok: true, runId: "run" }), finish: async () => ({ ok: true }), latest: async () => null },
+    // The stand-in declares the fenced-ledger capability the real ledger gains from the scheduler's
+    // ownership table; a tick refuses to run unfenced.
+    tickRuns: { begin: async () => ({ ok: true, runId: "run" }), finish: async () => ({ ok: true }), latest: async () => null, supportsFencing: async () => true },
     runOnce: async () => ({ ok: true }),
     store,
     log: quiet

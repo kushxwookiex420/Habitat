@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { createBoundedScheduler, SCHEDULER_FENCE_MIGRATION } from "../ax-bounded-scheduler.mjs";
+import { createBoundedScheduler, SCHEDULER_FENCE_TABLE } from "../ax-bounded-scheduler.mjs";
 import { createMemoryTickRuns } from "../ax-tick-run-repository.mjs";
 
 /**
@@ -424,7 +424,7 @@ test("tick refuses with fencing_unavailable when the lock store cannot fence", a
   assert.equal(result.ok, false);
   assert.equal(result.ran, false);
   assert.equal(result.code, "fencing_unavailable");
-  assert.equal(result.migration, SCHEDULER_FENCE_MIGRATION);
+  assert.equal(result.ownershipTable, SCHEDULER_FENCE_TABLE);
   assert.equal(result.storeFenced, false);
   assert.equal(called, 0);
 });

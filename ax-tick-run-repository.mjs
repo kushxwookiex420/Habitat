@@ -18,8 +18,12 @@
  */
 
 export const TICK_LANES = Object.freeze(["nexus_tick"]);
-/** Additive ownership-token table for run closes (migration 0033). Never altered at runtime. */
-export const TICK_FENCE_TABLE = "habitat_ax_tick_run_fences";
+/**
+ * The scheduler's additive ownership table. It is created by `ax-bounded-scheduler.mjs` with the same
+ * idempotent `CREATE TABLE IF NOT EXISTS` it already uses for its state row; this ledger never
+ * creates it. A fenced close is accepted only while this row still carries the caller's token.
+ */
+export const TICK_FENCE_TABLE = "habitat_ax_scheduler_locks";
 export const TICK_OUTCOMES = Object.freeze(["running", "ok", "failed", "interrupted", "incomplete"]);
 const CLOSED_OUTCOMES = new Set(["ok", "failed", "interrupted", "incomplete"]);
 
@@ -86,10 +90,10 @@ function summaryOf(row) {
 /**
  * Row-query-backed ledger (deployment path: Cloudflare D1 over HTTP).
  *
- * Fencing: migration 0033 adds the additive `habitat_ax_tick_run_fences` table. It is never created
- * here. `supportsFencing()` probes for it, `begin()` records the owning worker's token and `finish()`
- * refuses to close a row whose token differs, so a worker whose lease was taken over cannot commit
- * its result. A caller that asks for a fenced close without 0033 gets `fencing_unavailable`.
+ * Fencing: `supportsFencing()` probes the scheduler's ownership table, `begin()` records the owning
+ * worker's token and `finish()` refuses to close a row unless that token is still the current lock.
+ * A worker whose lease was taken over therefore cannot commit its result. The table is created by
+ * the scheduler store, never here; without it a fenced close returns `fencing_unavailable`.
  */
 export function createQueryTickRuns({ query, now = () => new Date().toISOString() } = {}) {
   if (typeof query !== "function") throw new TickRunConflict("a row query function is required");
@@ -101,11 +105,11 @@ export function createQueryTickRuns({ query, now = () => new Date().toISOString(
   async function supportsFencing() {
     if (fenceProbe === true) return true;
     try {
-      await all("SELECT fence FROM " + TICK_FENCE_TABLE + " LIMIT 1");
+      await all("SELECT fence FROM " + TICK_FENCE_TABLE + " WHERE id = 'global' LIMIT 1");
       fenceProbe = true;
     } catch {
-      // Not cached: this repository never creates a table, so a missing 0033 must be reported again
-      // to a later caller instead of becoming a permanent no after the owner applies it.
+      // Not cached: this repository never creates a table, so a missing ownership table must be
+      // reported again to a later caller instead of becoming a permanent no.
       fenceProbe = false;
     }
     return fenceProbe === true;
@@ -139,17 +143,7 @@ export function createQueryTickRuns({ query, now = () => new Date().toISOString(
         "VALUES (?, ?, ?, ?, 'running', ?) ON CONFLICT (run_id) DO NOTHING RETURNING run_id",
         [id, laneName, clean(owner, 60) || "nexus-tick", at, at]
       );
-      const duplicate = rows.length === 0;
-      // The token is recorded beside the run, in the additive 0033 table. A duplicate begin writes
-      // nothing at all, so a retry cannot replace the token the first attempt owns.
-      if (!duplicate && fenced !== null) {
-        await all(
-          "INSERT INTO " + TICK_FENCE_TABLE + " (run_id, fence, created_at) VALUES (?, ?, ?) " +
-          "ON CONFLICT (run_id) DO NOTHING",
-          [id, fenced, at]
-        );
-      }
-      return { ok: true, runId: id, lane: laneName, startedAt: at, duplicate, fence: fenced };
+      return { ok: true, runId: id, lane: laneName, startedAt: at, duplicate: rows.length === 0, fence: fenced };
     },
 
     async finish({ runId, outcome, finishedAt = now(), stage = null, code = null, detail = null, counters = {}, checkpointStore = null, fence = null } = {}) {
@@ -177,12 +171,12 @@ export function createQueryTickRuns({ query, now = () => new Date().toISOString(
           "tasks_claimed = ?, tasks_completed = ?, tasks_failed = ?, checkpoints_saved = ?, " +
           "checkpoints_failed = ?, handoffs_reconciled = ?, admissions_swept = ?, checkpoint_store = ? " +
           "WHERE run_id = ? AND outcome = 'running' AND EXISTS (SELECT 1 FROM " + TICK_FENCE_TABLE +
-          " WHERE " + TICK_FENCE_TABLE + ".run_id = ? AND " + TICK_FENCE_TABLE + ".fence = ?) RETURNING run_id",
+          " WHERE " + TICK_FENCE_TABLE + ".id = 'global' AND " + TICK_FENCE_TABLE + ".fence = ?) RETURNING run_id",
           [
             outcome, timestamp(finishedAt) || now(), clean(stage, 40), clean(code, 60), clean(detail, 200),
             counts.tasksClaimed, counts.tasksCompleted, counts.tasksFailed, counts.checkpointsSaved,
             counts.checkpointsFailed, counts.handoffsReconciled, counts.admissionsSwept,
-            clean(checkpointStore, 20), id, id, fenced
+            clean(checkpointStore, 20), id, fenced
           ]
         );
       if (!rows.length) {
