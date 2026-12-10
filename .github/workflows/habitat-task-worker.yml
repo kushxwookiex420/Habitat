@@ -2,6 +2,10 @@ name: Habitat task worker
 
 # Deterministic, bounded task execution. This is a cron-driven job, not an AI agent: it can claim
 # allowlisted tasks and report evidence, and it blocks anything that needs reasoning.
+#
+# GitHub only schedules a workflow that exists on the default branch, so this file lives on main.
+# The job still checks out `staging/integration`, the branch the staging service runs, so the worker
+# transport it executes is the one that matches the deployed gateway. It does not deploy or merge.
 on:
   workflow_dispatch:
     inputs:
@@ -23,15 +27,40 @@ permissions:
 jobs:
   worker:
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v4
+      - name: Check out the staging branch the deployed service runs
+        uses: actions/checkout@v4
+        with:
+          ref: staging/integration
+
       - uses: actions/setup-node@v4
         with:
           node-version: "22"
+
+      - name: Refuse an unset or non-staging target
+        env:
+          BASE: ${{ secrets.HABITAT_BASE_URL }}
+          TOKEN: ${{ secrets.HABITAT_STAGING_TASKS_TOKEN }}
+        run: |
+          set -euo pipefail
+          base="${BASE%/}"
+          if [ -z "$base" ] || [ -z "$TOKEN" ]; then
+            if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+              echo "::error::worker configuration is incomplete: HABITAT_BASE_URL and HABITAT_STAGING_TASKS_TOKEN are required"
+              exit 1
+            fi
+            echo "::notice::scheduled worker skipped: owner secrets are not set"
+            exit 0
+          fi
+          if [ "$base" != "https://habitat-staging-e3ie.onrender.com" ]; then
+            echo "::error::HABITAT_BASE_URL is not the exact staging service; refusing"
+            exit 1
+          fi
+
       - name: Run one bounded worker tick
         env:
-          HABITAT_BASE_URL: ${{ secrets.HABITAT_STAGING_BASE_URL }}
+          HABITAT_BASE_URL: ${{ secrets.HABITAT_BASE_URL }}
           HABITAT_WORKER_TOKEN: ${{ secrets.HABITAT_STAGING_TASKS_TOKEN }}
           HABITAT_GITHUB_REPO: kushxwookiex420/Habitat
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -39,8 +68,7 @@ jobs:
         run: |
           set -euo pipefail
           if [ -z "${HABITAT_BASE_URL:-}" ] || [ -z "${HABITAT_WORKER_TOKEN:-}" ]; then
-            echo "Staging task worker is inert: owner configuration is not present."
+            echo "::notice::worker skipped: owner secrets are not set"
             exit 0
           fi
-          case "$HABITAT_BASE_URL" in https://*) ;; *) echo "::error::staging base URL must use HTTPS"; exit 1;; esac
           node scripts/habitat-worker.mjs 2>&1 | sed -E 's/(token|secret|authorization)[^ ]*/\1=[redacted]/Ig'
