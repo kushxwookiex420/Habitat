@@ -118,6 +118,11 @@ function summarizeMission(mission) {
  * Create one integration client. The plaintext token is returned once and never stored.
  * Admin action by design: there is no HTTP route that mints credentials.
  */
+function ciTaskCommit(directive) {
+  const match = /(?:^|\s)(?:\/habitat-task\s+)?ci\.status\s+([0-9a-f]{7,40})(?:\s|$)/i.exec(String(directive || ""));
+  return match ? match[1].toLowerCase() : null;
+}
+
 export async function resolveClientToken({ repository, authorization, scope = null, now = () => Date.now() } = {}) {
   if (!repository) return { ok: false, code: "gateway_not_configured", status: 503 };
   const header = String(authorization || "");
@@ -154,6 +159,10 @@ export function registerAxGateway(app, {
   // Durable provider ledger reconciliation. A provider-backed task may not complete through the
   // generic route unless this is attached and the ledger proves a terminal, durable execution.
   providerReconcile = null,
+  // Independent CI verification for `ci.status` tasks. Completion requires a terminal successful
+  // workflow run for the exact commit. Absent means those tasks cannot complete, never that any
+  // worker text is accepted.
+  ciVerifier = null,
   heartbeat = null,
   // Workforce v1 lease layer: an object, or a provider called per request so a lazily-initialised runtime
   // does not leave the routes permanently detached.
@@ -595,6 +604,25 @@ export function registerAxGateway(app, {
     // as in the worker, so no caller reaches completion without a terminal, durable execution.
     const existing = await readTask({ query: repository.query, taskId: req.params.id });
     if (!existing.ok) return fail(res, req, 404, existing.code || "task_not_found");
+    // A deterministic CI task completes only on independently verified CI evidence. The worker's
+    // text is ignored for this kind; only the verifier's record is stored.
+    const ciCommit = ciTaskCommit(existing.task?.directive);
+    if (ciCommit && outcome === "completed") {
+      if (typeof ciVerifier !== "function") return fail(res, req, 503, "ci_verification_unavailable");
+      let verified;
+      try {
+        verified = await ciVerifier({ commit: ciCommit, taskId: req.params.id });
+      } catch {
+        verified = { ok: false, code: "ci_verifier_unavailable" };
+      }
+      if (!verified || verified.ok !== true) {
+        const code = verified?.code || "ci_verification_unavailable";
+        // An outage or an unfinished run is retryable. A missing, foreign, or failed run is not.
+        const retryable = ["ci_verifier_unavailable", "ci_verifier_invalid_response", "ci_run_not_terminal"].includes(code);
+        return fail(res, req, retryable ? 503 : 409, code, { taskId: req.params.id, retryable });
+      }
+      body.evidence = verified.evidence;
+    }
     // Accept the kind with or without the `/habitat-task` prefix, because the worker parses both.
     if (isProviderAgentDirective(existing.task?.directive)) {
       if (typeof providerReconcile !== "function") {
@@ -618,11 +646,19 @@ export function registerAxGateway(app, {
       taskId: req.params.id,
       owner: taskOwner(req),
       state: outcome,
-      evidence,
+      evidence: typeof body.evidence === "string" ? body.evidence : JSON.stringify(body.evidence || {}),
       missionId: body.missionId,
       now: () => new Date(now()).toISOString()
     });
-    if (!completed.ok) return fail(res, req, 409, completed.code || "task_not_completable");
+    if (!completed.ok) {
+      // Idempotent close-out: the same owner repeating the same terminal state is a replay, not an
+      // error, and it never rewrites evidence or the completion time.
+      const current = await readTask({ query: repository.query, taskId: req.params.id });
+      if (current.ok && current.task?.state === outcome && current.task?.lease_owner === taskOwner(req)) {
+        return ok(res, req, { taskId: req.params.id, state: outcome, replay: true }, 200, "task_completed");
+      }
+      return fail(res, req, 409, completed.code || "task_not_completable");
+    }
     return ok(res, req, completed, 200, "task_completed");
   });
 

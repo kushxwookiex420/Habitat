@@ -27,6 +27,7 @@ import { createChatCommandAuthorizer } from "./command-auth.mjs";
 import { createWorkforceRuntime } from "./ax-workforce-runtime.mjs";
 import { createMissionRuntime } from "./ax-mission-runtime.mjs";
 import { registerAxGateway, gatewayEnabled, GATEWAY_FLAG, resolveClientToken } from "./ax-gateway.mjs";
+import { createGithubCiVerifier } from "./ax-ci-verifier.mjs";
 import { createTaskSweeper, resolveSweeperConfig } from "./ax-task-sweeper.mjs";
 import { reconcilePreparedTasks, sweepExpiredLeases } from "./ax-task-deliveries.mjs";
 import { createShutdownHandler } from "./ax-shutdown.mjs";
@@ -466,6 +467,15 @@ registerAxGateway(app, {
     ? () => deviceCommandBridge.commandEngine()
     : null,
   ownerVerifier,
+  // Completion of a `ci.status` task needs a terminal successful workflow run for the exact commit.
+  // Without a read token this still works against the public API, within its rate limit.
+  ciVerifier: createGithubCiVerifier({
+    repository: process.env.HABITAT_GITHUB_REPO || "kushxwookiex420/Habitat",
+    token: process.env.HABITAT_GITHUB_READ_TOKEN || null,
+    allowedWorkflows: String(process.env.HABITAT_CI_WORKFLOWS || "").trim()
+      ? String(process.env.HABITAT_CI_WORKFLOWS).split(",").map(item => item.trim()).filter(Boolean)
+      : undefined
+  }),
   statusProvider: collectSystemStatus,
   // Shared Vision is a read-only projection: repository captures plus one public health check.
   // The lead registry and proposals live outside the repository on purpose and are only served when

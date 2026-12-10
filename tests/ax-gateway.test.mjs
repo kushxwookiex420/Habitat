@@ -36,7 +36,7 @@ const executors = {
   "verifier-adapter": async () => ({ ok: true, evidence: ["independent 1/1"], tests: { ran: 1, passed: 1, failed: 0 } })
 };
 
-async function harness({ gatewayEnabled = true, rateLimit = { windowMs: 60_000, max: 60 }, executors: executorOverride = null } = {}) {
+async function harness({ gatewayEnabled = true, rateLimit = { windowMs: 60_000, max: 60 }, executors: executorOverride = null, ciVerifier = null } = {}) {
   const db = new DatabaseSync(":memory:");
   db.exec(readFileSync(new URL("../migrations/0025_ax_task_deliveries.sql", import.meta.url), "utf8"));
   const query = queryFrom(db);
@@ -92,6 +92,7 @@ async function harness({ gatewayEnabled = true, rateLimit = { windowMs: 60_000, 
     missionRuntime,
     heartbeat,
     ownerVerifier,
+    ciVerifier,
     rateLimit,
     now,
     log: quiet,
@@ -548,6 +549,106 @@ test("gateway: an approval releases only the action it was signed for, and tampe
   }
 });
 
+
+async function completeAsWorker(h, token, taskId, body) {
+  return fetch(h.base + "/ax/v1/tasks/" + taskId + "/complete", {
+    method: "POST",
+    headers: { authorization: "Bearer " + token, "content-type": "application/json", ...nonce() },
+    body: JSON.stringify(body)
+  });
+}
+
+async function runningTask(h, missionKey = "mission020_verify_01") {
+  const issued = await client(h);
+  const submitted = await (await postChatgpt(h, issued.token, chatgptSubmission(missionKey))).json();
+  const worker = await client(h, ["tasks:write"]);
+  const claimed = await claimNextTask({ query: h.query, owner: worker.clientId, now });
+  assert.equal(claimed.ok, true, JSON.stringify(claimed));
+  const started = await startTask({ query: h.query, taskId: claimed.taskId, owner: worker.clientId, now });
+  assert.equal(started.ok, true, JSON.stringify(started));
+  return { taskId: submitted.taskId, worker };
+}
+
+const verifiedEvidence = (commit) => ({
+  repository: "kushxwookiex420/Habitat",
+  commitSha: commit,
+  runId: 4242,
+  workflow: ".github/workflows/ax-pr-checks.yml",
+  workflowName: "AX PR checks",
+  conclusion: "success",
+  verifiedAt: new Date(NOW).toISOString()
+});
+
+test("ci.status completion stores verifier evidence, not the worker's text", async () => {
+  const h = await harness({ ciVerifier: async ({ commit }) => ({ ok: true, evidence: verifiedEvidence(commit) }) });
+  try {
+    const { taskId, worker } = await runningTask(h);
+    const response = await completeAsWorker(h, worker.token, taskId, { outcome: "completed", evidence: "forged: all green" });
+    const payload = await response.clone().json();
+    assert.equal(response.status, 200, JSON.stringify(payload));
+    const stored = await readTask({ query: h.query, taskId });
+    assert.equal(stored.task.state, "completed");
+    const evidence = JSON.parse(stored.task.last_error);
+    assert.equal(evidence.runId, 4242);
+    assert.equal(evidence.commitSha, chatgptSubmission().delivery.commit);
+    assert.equal(stored.task.last_error.includes("forged"), false);
+
+    const replay = await completeAsWorker(h, worker.token, taskId, { outcome: "completed", evidence: "again" });
+    assert.equal(replay.status, 200);
+    const body = await replay.json();
+    assert.equal(body.replay, true);
+    assert.equal((await readTask({ query: h.query, taskId })).task.last_error.includes("again"), false,
+      "a replay does not rewrite evidence");
+  } finally {
+    h.server.close();
+    h.db.close();
+  }
+});
+
+test("a failed or mismatched run leaves the task running", async () => {
+  const h = await harness({ ciVerifier: async () => ({ ok: false, code: "ci_run_not_successful", runId: 9 }) });
+  try {
+    const { taskId, worker } = await runningTask(h, "mission020_verify_02");
+    const response = await completeAsWorker(h, worker.token, taskId, { outcome: "completed", evidence: "success" });
+    assert.equal(response.status, 409);
+    assert.equal((await response.json()).code, "ci_run_not_successful");
+    assert.equal((await readTask({ query: h.query, taskId })).task.state, "running");
+    const retry = await completeAsWorker(h, worker.token, taskId, { outcome: "completed", evidence: "success" });
+    assert.equal(retry.status, 409, "a retry is safe and still not completed");
+  } finally {
+    h.server.close();
+    h.db.close();
+  }
+});
+
+test("a verifier outage blocks completion and leaves work retryable", async () => {
+  const h = await harness({ ciVerifier: async () => ({ ok: false, code: "ci_verifier_unavailable" }) });
+  try {
+    const { taskId, worker } = await runningTask(h, "mission020_verify_03");
+    const response = await completeAsWorker(h, worker.token, taskId, { outcome: "completed", evidence: "success" });
+    assert.equal(response.status, 503);
+    const body = await response.json();
+    assert.equal(body.retryable, true);
+    assert.equal((await readTask({ query: h.query, taskId })).task.state, "running");
+  } finally {
+    h.server.close();
+    h.db.close();
+  }
+});
+
+test("without an attached verifier a ci.status task cannot complete", async () => {
+  const h = await harness();
+  try {
+    const { taskId, worker } = await runningTask(h, "mission020_verify_04");
+    const response = await completeAsWorker(h, worker.token, taskId, { outcome: "completed", evidence: "success" });
+    assert.equal(response.status, 503);
+    assert.equal((await response.json()).code, "ci_verification_unavailable");
+    assert.equal((await readTask({ query: h.query, taskId })).task.state, "running");
+  } finally {
+    h.server.close();
+    h.db.close();
+  }
+});
 
 function chatgptSubmission(key = "mission020_key_0001", objective = "Complete a verified Habitat milestone", commit = "a46f6dc27eaf0205e1b36a429613534350ed1432") {
   return {
