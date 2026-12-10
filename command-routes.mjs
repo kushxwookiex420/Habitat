@@ -1960,7 +1960,9 @@ export function registerUniversalCommandRoutes(app, {
     const supervisor = resolveService(supervisorProvider);
     if (!supervisor) return capabilityUnavailable(res, "supervisor_not_configured", "The autonomous supervisor is not mounted on this service.");
     res.set("cache-control", "no-store");
-    res.json(await supervisor.describe({ eventLimit: 25 }));
+    // An unreadable history is not an empty one: the body says so and the status code agrees.
+    const described = await supervisor.describe({ eventLimit: 25 });
+    res.status(described?.ok === false ? 503 : 200).json(described);
   }));
 
   route.post("/ax/command/supervisor/cycle", requireAx, serviceGuard(async (req, res) => {

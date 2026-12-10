@@ -287,6 +287,25 @@ test("describe() answers the control-plane questions from durable rows", async (
   assert.equal(cycles[0].outcome, "ok");
 });
 
+test("a decision read failure is not empty evidence and not a success", async () => {
+  const base = createMemorySupervisorRepository();
+  await base.setAutonomyLevel({ level: 1, by: "owner" });
+  const broken = {
+    ...base,
+    listDecisions: async () => { throw new Error("no such table: habitat_ax_supervisor_decisions"); }
+  };
+  const { service } = harness({ repository: broken });
+  const described = await service.describe();
+  assert.equal(described.ok, false, "a failed decision read must not answer ok");
+  assert.equal(described.code, "supervisor_history_unavailable");
+  assert.deepEqual(described.unavailable, ["decisions"]);
+  assert.equal(described.decisions, null, "unread decisions are null, never an empty list");
+  assert.equal(described.recoveryRequired, null, "nothing may claim that no owner action was needed");
+  assert.equal(described.recovered, null);
+  assert.equal(described.autonomy.level, 1, "the readable autonomy state is still reported");
+  assert.ok(Array.isArray(described.events), "the readable event list is still reported");
+});
+
 test("an unreadable store degrades to observe instead of inventing a state", async () => {
   const broken = {
     initialize: async () => ({ ok: true }),

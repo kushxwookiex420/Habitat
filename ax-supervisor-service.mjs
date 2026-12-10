@@ -584,15 +584,45 @@ export function createSupervisorService({
       return { ok: false, ...missing, generatedAt: new Date().toISOString() };
     }
     const state = await currentState();
-    const cycles = await repository.latestCycles({ limit: 5 }).catch(() => []);
-    const events = await repository.listEvents({ limit: eventLimit }).catch(() => []);
-    const decisions = await repository.listDecisions({ limit: 20 }).catch(() => []);
+    // A history read that fails is not an empty history. Each list is read explicitly: a missing or
+    // unreadable decisions table must never render as "nothing needs the owner" on a 200 response.
+    const unreadable = [];
+    const readList = async (name, read) => {
+      try {
+        return await read();
+      } catch (error) {
+        log.warn?.("SUPERVISOR_HISTORY_READ_FAILED " + name + " " + String(error?.message || error).slice(0, 160));
+        unreadable.push(name);
+        return null;
+      }
+    };
+    const cycles = await readList("cycles", () => repository.latestCycles({ limit: 5 }));
+    const events = await readList("events", () => repository.listEvents({ limit: eventLimit }));
+    const decisions = await readList("decisions", () => repository.listDecisions({ limit: 20 }));
+    const autonomy = { level: state.autonomyLevel, name: autonomyName(state.autonomyLevel), updatedAt: state.updatedAt, updatedBy: state.updatedBy, persisted: state.persisted };
+    if (unreadable.length > 0) {
+      return {
+        ok: false,
+        code: "supervisor_history_unavailable",
+        unavailable: unreadable,
+        generatedAt: new Date().toISOString(),
+        autonomy,
+        lastCycle: null,
+        cycles,
+        events,
+        decisions,
+        recoveryRequired: null,
+        recovered: null,
+        counters: null,
+        emergencyStop: null
+      };
+    }
     const last = cycles[0] || null;
     const lastAgeMs = last?.startedAt ? Math.max(0, now().getTime() - Date.parse(last.startedAt)) : null;
     return {
       ok: true,
       generatedAt: new Date().toISOString(),
-      autonomy: { level: state.autonomyLevel, name: autonomyName(state.autonomyLevel), updatedAt: state.updatedAt, updatedBy: state.updatedBy, persisted: state.persisted },
+      autonomy,
       lastCycle: last
         ? { ...last, ageMs: lastAgeMs, fresh: last.outcome !== "running" && lastAgeMs !== null && lastAgeMs <= bounds.cycleFreshMs }
         : null,
