@@ -43,8 +43,9 @@ already present in the sandbox environment, `HABITAT_STAGING_D1_DATABASE_ID=0fdf
 | `anonymous_request_rejected` (`/ax/v1/tasks`, no credential) | PASS (401) |
 | `invalid_token_rejected` (unknown token) | PASS (401) |
 | `d1_select_read` (one `SELECT COUNT(*)` on staging D1) | PASS |
-| `tasks_token_read`, `command_token_read`, `scheduler_status_read` | FAIL: credential not present in this environment |
+| `tasks_token_read`, `command_token_read`, `scheduler_status_read`, `scheduler_token_read` | FAIL: credential not present in this environment |
 | `config_HABITAT_STAGING_TASKS_TOKEN`, `config_HABITAT_AX_COMMAND_TOKEN` | FAIL: missing |
+| totals | 13 PASS, 5 FAIL (all missing credentials), 2 SKIP (runtime database id not set) |
 | script exit code | 1 (a missing credential is a failure, not a pass) |
 
 Authenticated task credential, from the merged manual workflow on `main`:
@@ -117,12 +118,12 @@ default was not changed.
 
 ### Tests
 
-`tests/ax-provider-free-model.test.mjs` — 18 tests, mocked transport: configuration refusal, free
+`tests/ax-provider-free-model.test.mjs` — 19 tests, mocked transport: configuration refusal, free
 default, paid-model refusal, exact request construction, timeout and a 429 with exactly one call,
 gateway submission, status and cancellation, restart adoption over the same durable store with zero
 new provider calls, an ambiguous `dispatching` row that is never resent, durable artifact + refusing
 verifier, independent verification only with a matching durable verdict, idempotency replay/conflict,
-and `executionEnabled:false` → `provider_execution_disabled` with zero fetches.
+and `executionEnabled:false` → `provider_execution_disabled` with zero fetches. A running request reports `running` and `cancel()` aborts it; the late answer never overwrites the cancellation.
 
 ### Honest limits
 
@@ -138,7 +139,7 @@ and `executionEnabled:false` → `provider_execution_disabled` with zero fetches
 | level | reached |
 | --- | --- |
 | IMPLEMENTED | yes |
-| UNIT TESTED | yes (18) |
+| UNIT TESTED | yes (19) |
 | INTEGRATION TESTED | yes, in-process: real gateway + durable store + verifier, mocked transport |
 | STAGING VERIFIED | no (not deployed; execution flag off) |
 | LIVE EXECUTION VERIFIED | no |
@@ -173,13 +174,15 @@ and `executionEnabled:false` → `provider_execution_disabled` with zero fetches
 
 ### Adversarial tests
 
-`tests/scheduler-lock-fencing.test.mjs` — 15 tests: two simultaneous ticks, competing acquire,
+`tests/scheduler-lock-fencing.test.mjs` — 16 tests: two simultaneous ticks, competing acquire,
 renewal during a long tick, refused renewal that aborts and is not `ok`, owner and fence mismatch on
 release, expired-lease takeover, stale close after takeover (`fence_mismatch`, ledger unchanged),
 executor ignoring `AbortSignal` (lock retained, next tick refused), settlement past the grace,
 process death + reap + no duplicate mission pass, restart over a live unsettled tick (not reaped),
 both `fencing_unavailable` refusals, an empty database that creates the fenced table, and a
-repeatable timing run.
+repeatable timing run, and the production SQL path: the real query store plus the real
+  `createQueryTickRuns` over SQLite, where a lease takeover mid-tick makes the superseded close return
+  `fence_mismatch` and the ledger row stays open.
 
 ### Measured timings
 
@@ -197,7 +200,7 @@ honest statement about staging duration remains the Gate 2 measurement above.
 | level | reached |
 | --- | --- |
 | IMPLEMENTED | yes |
-| UNIT TESTED | yes (15 new + 30 existing bounded-scheduler tests) |
+| UNIT TESTED | yes (16 new + 30 existing bounded-scheduler tests) |
 | INTEGRATION TESTED | partly: two schedulers over one shared store, and the real D1 SQL path on SQLite; not two OS processes for this lock |
 | STAGING VERIFIED | no (not deployed; no tick) |
 | LIVE EXECUTION VERIFIED | no |
@@ -211,13 +214,27 @@ honest statement about staging duration remains the Gate 2 measurement above.
 | --- | --- |
 | `npm run check` | exit 0 |
 | `npm test` (full suite) | 2799 tests, 2799 pass, 0 fail |
-| `node --test tests/ax-provider-free-model.test.mjs` | 18 pass |
-| `node --test tests/scheduler-lock-fencing.test.mjs` | 15 pass |
+| `node --test tests/ax-provider-free-model.test.mjs` | 19 pass |
+| `node --test tests/scheduler-lock-fencing.test.mjs` | 16 pass |
 | `node --test tests/staging-credential-inventory.test.mjs` | 15 pass |
 | `node --test tests/command-routes.test.mjs` | 21 pass |
 | `node --test tests/staging-migrate.test.mjs` | 14 pass |
 | `node scripts/migration-check.mjs` | 98 checks, 98 pass |
 | `node scripts/staging-credential-inventory.mjs` (live, partial credentials) | exit 1, 10 PASS / 3 FAIL (missing credentials) |
+
+## Independent review
+
+An independent review of this branch found four issues that were fixed before the final commit:
+
+1. the verifier could PASS with `AX_SCHEDULER_TOKEN` absent (it was a SKIP); it is now a FAIL;
+2. a 200 with an unreadable body could PASS the command read; it now needs a parsed object;
+3. the free-model adapter had no in-flight status or cancellation (it only wrote an entry on
+   success); a running entry now exists and `cancel()` aborts the request;
+4. the ledger-level fencing proof used a fake ledger only; a real SQLite regression test now proves
+   the superseded close is refused while the row stays open.
+
+Also corrected: `settle` and `total` timings were written before they were measured, so the ledger
+detail always said `settle:0ms`. They are now measured before the detail is rendered.
 
 ## Remaining blockers
 

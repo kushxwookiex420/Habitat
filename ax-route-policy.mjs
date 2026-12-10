@@ -307,7 +307,7 @@ export const AUTH_CONFIGURATION = Object.freeze([
   { name: "HABITAT_OWNER_DEVICE_IDS", surface: "owner-approval", required: true },
   { name: "HABITAT_OPERATOR_TOKEN", surface: "operator-console", required: false },
   { name: "AX_NEXUS_TOKEN", surface: "nexus-channel", required: false },
-  { name: "AX_SCHEDULER_TOKEN", surface: "scheduler-tick", required: false }
+  { name: "AX_SCHEDULER_TOKEN", surface: "scheduler-tick, scheduler-status (read-only)", required: false }
 ]);
 
 export function validateAuthConfiguration(env = process.env) {

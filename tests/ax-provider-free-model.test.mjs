@@ -477,3 +477,35 @@ test("L: disabled execution refuses before the adapter and leaves the fetch coun
   assert.equal(gateway.snapshot().counters.providerSubmitCalls, 0);
   assert.equal(gateway.snapshot().counters.dispatchRefused, 1);
 });
+
+test("a running execution is visible and can be cancelled before it answers", async () => {
+  let seenSignal = null;
+  const hanging = async (_url, init) => {
+    seenSignal = init.signal;
+    return new Promise((resolve, reject) => {
+      init.signal?.addEventListener("abort", () => {
+        const error = new Error("aborted");
+        error.name = "AbortError";
+        reject(error);
+      }, { once: true });
+    });
+  };
+  const free = createFreeModelProvider({ apiKey: API_KEY, fetchImpl: hanging, timeoutMs: 60_000 });
+  const running = free.submit({ task: { id: "t-cancel", prompt: "summarise the queue" }, executionId: "exec-cancel" });
+
+  // The call is in flight: status must say so, and cancel must abort it.
+  await new Promise(resolve => setTimeout(resolve, 20));
+  const during = await free.status("exec-cancel");
+  assert.equal(during.ok, true);
+  assert.equal(during.state, "running");
+  const cancelled = await free.cancel("exec-cancel");
+  assert.equal(cancelled.ok, true);
+  assert.equal(cancelled.state, "cancelled");
+
+  const outcome = await running;
+  assert.equal(outcome.ok, false);
+  assert.equal(outcome.code, "cancelled");
+  assert.equal(seenSignal?.aborted, true, "the outbound request was aborted");
+  const after = await free.status("exec-cancel");
+  assert.equal(after.state, "cancelled", "the late answer never overwrites the cancellation");
+});

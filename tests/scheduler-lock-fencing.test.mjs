@@ -517,3 +517,39 @@ test("an empty database creates the fenced state table instead of refusing forev
     db.close();
   }
 });
+
+test("the production ledger refuses a superseded worker's close", async () => {
+  const { DatabaseSync } = await import("node:sqlite");
+  const { readFileSync } = await import("node:fs");
+  const { createQuerySchedulerStore } = await import("../ax-bounded-scheduler.mjs");
+  const { createQueryTickRuns } = await import("../ax-tick-run-repository.mjs");
+  const db = new DatabaseSync(":memory:");
+  db.exec(readFileSync(new URL("../migrations/0028_ax_tick_runs.sql", import.meta.url), "utf8"));
+  const query = async (sql, params = []) => db.prepare(sql).all(...params);
+  const store = createQuerySchedulerStore({ query });
+  const tickRuns = createQueryTickRuns({ query });
+  let tookOver = false;
+  const scheduler = createBoundedScheduler({
+    controls: fakeControls({ limits: { maxTickDurationMs: 5_000 } }),
+    tickRuns,
+    store,
+    settleGraceMs: 500,
+    log: { warn() {}, error() {}, info() {} },
+    runOnce: async () => {
+      // A second worker takes the expired lease while this one is still working.
+      const lock = db.prepare("SELECT fence FROM habitat_ax_scheduler_locks WHERE id = 'global'").get();
+      db.prepare("UPDATE habitat_ax_scheduler_locks SET owner = 'worker-b', fence = ?, expires_at = ? WHERE id = 'global'")
+        .run(Number(lock.fence) + 1, new Date(Date.now() + 600_000).toISOString());
+      tookOver = true;
+      return { ok: true };
+    }
+  });
+  await scheduler.configure({ enabled: true, maxTickDurationMs: 5_000 });
+  const result = await scheduler.tick({ trigger: "takeover" });
+  assert.equal(tookOver, true);
+  assert.equal(result.ok, false, "a tick that lost its lock is never ok");
+  assert.equal(result.code, "lock_lost");
+  const row = db.prepare("SELECT outcome, code FROM habitat_ax_tick_runs ORDER BY started_at DESC LIMIT 1").get();
+  assert.equal(row.outcome, "running", "the superseded close was refused, the row was not closed as ok");
+  db.close();
+});

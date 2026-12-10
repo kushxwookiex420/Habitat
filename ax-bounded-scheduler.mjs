@@ -908,7 +908,6 @@ export function createBoundedScheduler({
       } finally {
         if (timer) clearTimeout(timer);
       }
-      phaseMs.run = Math.max(0, Math.round((monotonic() - tickStartedMono) / 1e6));
       counters = {
         tasksClaimed: Number(result?.counters?.tasksClaimed || result?.tasksClaimed || 0),
         tasksCompleted: Number(result?.counters?.tasksCompleted || result?.tasksCompleted || 0),
@@ -957,8 +956,13 @@ export function createBoundedScheduler({
         failureCode = "lock_lost";
       }
       phaseMs.run = Math.max(0, Math.round((monotonic() - tickStartedMono) / 1e6));
+      // Settlement is this final section, so it is measured before it is written. `total` is the
+      // monotonic whole-tick figure that the overrun was previously unable to report honestly.
+      phaseMs.settle = 0;
+      phaseMs.total = Math.max(0, Math.round((monotonic() - entryMono) / 1e6));
       const timingDetail = "timings=pre:" + phaseMs.preflight + "ms,maint:" + phaseMs.maintenance +
-        "ms,run:" + phaseMs.run + "ms,mission:" + phaseMs.mission + "ms,settle:" + phaseMs.settle + "ms";
+        "ms,run:" + phaseMs.run + "ms,mission:" + phaseMs.mission + "ms,settle:" + phaseMs.settle +
+        "ms,total:" + phaseMs.total + "ms";
 
       // A pristine ok tick keeps the exact ledger contract it always had (no detail). Phase timings
       // become durable as soon as the tick records anything at all, which is when they matter for
@@ -985,8 +989,6 @@ export function createBoundedScheduler({
           failureCode = "lock_lost";
         }
       }
-      phaseMs.settle = Math.max(0, Math.round((monotonic() - tickStartedMono) / 1e6) - phaseMs.run);
-      phaseMs.total = Math.max(0, Math.round((Number(process.hrtime.bigint()) - entryMono) / 1e6));
     } catch (error) {
       failureCode = failureCode || "scheduler_error";
       outcome = "failed";

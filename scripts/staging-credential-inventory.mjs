@@ -435,7 +435,8 @@ export async function runVerification({ env = process.env, fetchImpl = globalThi
   } else {
     try {
       const read = await request(fetchImpl, base + "/ax/command/tasks", { headers: { authorization: "Bearer " + commandToken } });
-      const ok = read.status === 200 && read.payload?.ok !== false;
+      // A 200 with an unreadable or non-object body is not proof that the credential works.
+      const ok = read.status === 200 && Boolean(read.payload) && typeof read.payload === "object" && read.payload.ok !== false;
       report.http.commandRead = read.status;
       checks.push(ok ? check("command_token_read", true, "PASS") : failure("command_token_read", true, "command_read_refused", { httpStatus: read.status }));
     } catch (error) {
@@ -464,7 +465,13 @@ export async function runVerification({ env = process.env, fetchImpl = globalThi
   // credential is proved by a read that performs no work. A deployment older than that route
   // answers 401; that is reported as a refusal, never as a pass.
   if (!schedulerToken) {
-    checks.push(skipped("scheduler_token_read", false, "scheduler_token_absent_uses_command_token"));
+    // Requirement: the scheduler credential must be verified read-only. Its absence is a missing
+    // credential, not a pass and not a skip that the verdict can ignore.
+    checks.push(failure("scheduler_token_read", true, "credential_missing"));
+    findings.push({
+      code: "scheduler_token_missing",
+      detail: "AX_SCHEDULER_TOKEN is not set for this run, so the scheduler credential could not be verified read-only. The command-token read is a different credential and does not replace it."
+    });
   } else if (!hostOk) {
     checks.push(failure("scheduler_token_read", true, "not_staging_host"));
   } else {

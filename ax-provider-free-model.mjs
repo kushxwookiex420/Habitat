@@ -162,6 +162,14 @@ export function createFreeModelProvider({
     if (controller) {
       timer = setTimeout(() => controller.abort(), limits.timeoutMs);
     }
+    // The execution is visible while it runs, so status() and cancel() mean something during the
+    // call instead of only after it. Cancelling aborts the request; a cancelled entry is never
+    // overwritten by the late response.
+    const running = {
+      id, state: "running", summary: null, artifacts: [], model: requestedModel, usage: null,
+      controller, cancelled: false
+    };
+    executions.set(id, running);
     try {
       const response = await fetchImpl(endpoint + "/chat/completions", {
         method: "POST",
@@ -201,6 +209,7 @@ export function createFreeModelProvider({
         return failure("provider_response_invalid", { status, detail: "usage exceeded the request bound", limit: "maxTokens" });
       }
       const summary = redact(clean(content, 4_000), secret);
+      if (running.cancelled) return failure("cancelled", { detail: "the request was cancelled while in flight" });
       executions.set(id, {
         id,
         state: "succeeded",
@@ -218,6 +227,10 @@ export function createFreeModelProvider({
       return { ok: true, providerExecutionId: id, state: "succeeded" };
     } catch (error) {
       const aborted = error?.name === "AbortError" || /abort/i.test(String(error?.message || ""));
+      if (running.cancelled) {
+        return { ok: false, code: "cancelled", provider: FREE_MODEL_PROVIDER_ID, detail: "the request was cancelled" };
+      }
+      executions.set(id, { id, state: "failed", failureCode: aborted ? "timeout" : "provider_unreachable", summary: null, artifacts: [], model: requestedModel, usage: null });
       return failure("provider_unreachable", {
         recoverable: true,
         detail: aborted ? "request timed out after " + limits.timeoutMs + "ms" : redact(clean(error?.message, 160), secret) || "request failed"
@@ -248,6 +261,9 @@ export function createFreeModelProvider({
     const execution = executions.get(String(providerExecutionId || ""));
     if (!execution) return failure("execution_not_found", { executionId: String(providerExecutionId || "") });
     if (TERMINAL.includes(execution.state)) return { ok: true, replay: true, state: execution.state };
+    // A running request is aborted; its late answer is ignored by the submit path.
+    execution.cancelled = true;
+    try { execution.controller?.abort(); } catch { /* already aborted */ }
     execution.state = "cancelled";
     return { ok: true, state: "cancelled" };
   }

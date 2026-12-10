@@ -67,8 +67,9 @@ function makeFetch(overrides = {}) {
       return authorization ? respond(200, { ok: true, tasks: [] }) : respond(401, { ok: false });
     }
     if (parsed.pathname === "/ax/command/scheduler/status") {
-      // Only the command credential is accepted on this read route; the scheduler credential is not.
+      // The route accepts the Ax bearer credential or the scheduler token; nothing is executed.
       if (authorization) return respond(200, { ok: true, state: "disabled" });
+      if (schedulerHeader === "scheduler-secret") return respond(200, { ok: true, state: "disabled" });
       if (schedulerHeader) return respond(401, { ok: false, code: "invalid_token" });
       return respond(401, { ok: false });
     }
@@ -199,14 +200,14 @@ test("a scheduler token refused by an older deployed build is reported, not pass
 
 test("the full inventory passes when every credential is accepted and the commit matches", async () => {
   const { fetchImpl } = makeFetch();
-  const report = await runVerification({ env: baseEnv({ AX_SCHEDULER_TOKEN: "" }), fetchImpl });
+  const report = await runVerification({ env: baseEnv({ AX_SCHEDULER_TOKEN: "scheduler-secret" }), fetchImpl });
   assert.equal(report.ok, true, JSON.stringify(report.checks.filter(entry => entry.result === "FAIL")));
   assert.equal(report.commit, COMMIT);
   assert.equal(checkById(report, "staging_commit_matches_expected").result, "PASS");
   assert.equal(checkById(report, "tasks_token_read").result, "PASS");
   assert.equal(checkById(report, "command_token_read").result, "PASS");
   assert.equal(checkById(report, "d1_select_read").result, "PASS");
-  assert.equal(checkById(report, "scheduler_token_read").result, "SKIP");
+  assert.equal(checkById(report, "scheduler_token_read").result, "PASS", "the scheduler credential has a read-only path");
 });
 
 test("a commit mismatch is a failure", async () => {
