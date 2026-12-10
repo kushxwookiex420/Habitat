@@ -193,7 +193,7 @@ Safety checks from the request:
 | Check | Result |
 | --- | --- |
 | No duplicate mission execution | The collector counts assignment events, verification events and assignment rows per task and fails on anything but one with `attempts=1` (tests 1, 6). |
-| No overlapping tick ownership | Unchanged conditional lease; lock TTL is bound + grace (deadline suite tests 7–9). |
+| No overlapping tick ownership | Not proven beyond the live lock TTL. The manual Gate 2R run is single-shot and recurring scheduling remains off; a universal no-overlap guarantee requires a separate executor-lifetime/lock fix. |
 | No lock expiry during settlement | TTL 190 s at a 180 s bound (deadline suite test 7). |
 | No detached work after tick closure | Settlement wait, `unsettled` detail and lock retention (deadline suite tests 2–3). |
 | No false successful tick verdict | Tick step requires HTTP 200 and `ok:true`; collector rejects `ok:false`, `interrupted`, `unsettled` and a held lock (tests 2, 3, 5). |
