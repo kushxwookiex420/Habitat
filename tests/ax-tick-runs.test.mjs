@@ -296,7 +296,7 @@ test("a failed tick is recorded as failed", async () => {
   assert.ok(latest.detail.length > 0);
 });
 
-test("an unmigrated database reports the ledger missing and still executes work", async () => {
+test("an unmigrated database refuses execution instead of ticking without a ledger", async () => {
   const d1 = sqlite({ withTickRuns: false });
   const repository = createD1CommandTaskRepository({
     accountId: CREDS.CLOUDFLARE_ACCOUNT_ID, databaseId: CREDS.HABITAT_D1_DATABASE_ID,
@@ -308,11 +308,13 @@ test("an unmigrated database reports the ledger missing and still executes work"
   await enableTestExecutionControls({ query: d1.rowQuery });
   const { exitCode, report } = await runTick({ env: { ...CREDS }, fetchImpl: d1.fetchImpl, log: quiet, adapters: ADAPTERS });
 
-  assert.equal(exitCode, 0, JSON.stringify(report));
+  assert.equal(exitCode, 1, JSON.stringify(report));
+  assert.equal(report.ok, false);
+  assert.equal(report.state, "tick_ledger_unavailable");
+  assert.equal(report.reason, "tick_run_schema_missing");
+  assert.equal(report.tick, undefined, "no worker tick runs");
   assert.equal(report.tickRun.available, false);
-  assert.equal(report.tickRun.code, "tick_run_schema_missing");
-  assert.equal(report.tickRun.recorded, false);
-  assert.equal(report.tick.completed, 1, "an older schema never blocks execution");
+  assert.equal((await repository.get("cmd_no_ledger")).status, "queued", "the task is never claimed");
 });
 
 test("a ledger write failure is reported without changing the tick's outcome", async () => {

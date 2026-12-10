@@ -1,6 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
+import { readFileSync } from "node:fs";
 import { DatabaseSync } from "node:sqlite";
 import { runTick } from "../scripts/nexus-tick.mjs";
 import { createD1CommandTaskRepository } from "../d1-command-task-repository.mjs";
@@ -24,8 +25,12 @@ const CREDS = {
 
 const quiet = { log() {}, warn() {}, error() {} };
 
-function sqliteD1() {
+const TICK_LEDGER_MIGRATION = readFileSync(new URL("../migrations/0028_ax_tick_runs.sql", import.meta.url), "utf8");
+
+function sqliteD1({ ledger = true } = {}) {
   const db = new DatabaseSync(":memory:");
+  // The durable tick ledger is required for execution. Tests that remove it exercise the refusal.
+  if (ledger) db.exec(TICK_LEDGER_MIGRATION);
   const urls = [];
   const fetchImpl = async (url, init = {}) => {
     urls.push(String(url));
@@ -209,4 +214,129 @@ test("the CLI prints one JSON line and uses the same exit code", async () => {
   const payload = JSON.parse(lines[0]);
   assert.equal(payload.schemaVersion, 1);
   assert.equal(payload.state, "disabled");
+});
+
+/* ───────── the one-shot worker is an execution path: no ledger, no execution ───────── */
+
+function tickLedgerFault(fetchImpl, mode) {
+  return async (url, init = {}) => {
+    const { sql = "" } = JSON.parse(init.body || "{}");
+    if (/habitat_ax_tick_runs/i.test(sql)) {
+      if (mode === "malformed") {
+        return { ok: true, status: 200, async json() { return { success: true, result: {} }; } };
+      }
+      if (mode === "network") throw new Error("network down");
+    }
+    return fetchImpl(url, init);
+  };
+}
+
+function countingAdapter() {
+  const calls = { run: 0 };
+  return {
+    calls,
+    adapters: {
+      "runtime.health": async () => { calls.run += 1; return { ok: true, evidence: ["runtime:tick-test"] }; }
+    }
+  };
+}
+
+test("a missing tick-run table refuses before any claim, adapter or worker work", async () => {
+  const d1 = sqliteD1({ ledger: false });
+  await d1.repository.initialize();
+  await enableTestExecutionControls({ query: d1.query });
+  await d1.repository.create(queuedTask("cmd_no_ledger"));
+  const adapter = countingAdapter();
+
+  const { exitCode, report } = await runTick({
+    env: { ...CREDS }, fetchImpl: d1.fetchImpl, adapters: adapter.adapters, log: quiet
+  });
+
+  assert.equal(exitCode, 1, JSON.stringify(report));
+  assert.equal(report.ok, false);
+  assert.equal(report.state, "tick_ledger_unavailable");
+  assert.equal(report.reason, "tick_run_schema_missing");
+  assert.equal(report.tick, undefined, "no worker tick is reported");
+  assert.equal(adapter.calls.run, 0, "no adapter runs");
+  assert.equal((await d1.repository.get("cmd_no_ledger")).status, "queued", "no claim or execution");
+});
+
+test("a malformed D1 envelope for the ledger refuses execution", async () => {
+  const d1 = sqliteD1();
+  await d1.repository.initialize();
+  await enableTestExecutionControls({ query: d1.query });
+  await d1.repository.create(queuedTask("cmd_bad_envelope"));
+  const adapter = countingAdapter();
+
+  const { exitCode, report } = await runTick({
+    env: { ...CREDS }, fetchImpl: tickLedgerFault(d1.fetchImpl, "malformed"), adapters: adapter.adapters, log: quiet
+  });
+
+  assert.equal(exitCode, 1, JSON.stringify(report));
+  assert.equal(report.state, "tick_ledger_unavailable");
+  assert.equal(report.reason, "tick_run_store_unavailable");
+  assert.equal(report.tick, undefined);
+  assert.equal(adapter.calls.run, 0);
+  assert.equal((await d1.repository.get("cmd_bad_envelope")).status, "queued");
+});
+
+test("a ledger network or query failure refuses execution", async () => {
+  const d1 = sqliteD1();
+  await d1.repository.initialize();
+  await enableTestExecutionControls({ query: d1.query });
+  await d1.repository.create(queuedTask("cmd_net_fail"));
+  const adapter = countingAdapter();
+
+  const { exitCode, report } = await runTick({
+    env: { ...CREDS }, fetchImpl: tickLedgerFault(d1.fetchImpl, "network"), adapters: adapter.adapters, log: quiet
+  });
+
+  assert.equal(exitCode, 1, JSON.stringify(report));
+  assert.equal(report.state, "tick_ledger_unavailable");
+  assert.equal(report.reason, "tick_run_store_unavailable");
+  assert.equal(report.tick, undefined);
+  assert.equal(adapter.calls.run, 0);
+  assert.equal((await d1.repository.get("cmd_net_fail")).status, "queued");
+});
+
+test("a failed run-row write refuses execution even when the read succeeds", async () => {
+  const d1 = sqliteD1();
+  await d1.repository.initialize();
+  await enableTestExecutionControls({ query: d1.query });
+  await d1.repository.create(queuedTask("cmd_begin_fail"));
+  const adapter = countingAdapter();
+  const tickRuns = {
+    verify: async () => ({ ok: true }),
+    begin: async () => { throw new Error("write failed"); },
+    reapStale: async () => ({ reaped: 0 }),
+    finish: async () => ({ ok: true })
+  };
+
+  const { exitCode, report } = await runTick({
+    env: { ...CREDS }, fetchImpl: d1.fetchImpl, adapters: adapter.adapters, tickRuns, log: quiet
+  });
+
+  assert.equal(exitCode, 1, JSON.stringify(report));
+  assert.equal(report.state, "tick_ledger_unavailable");
+  assert.equal(report.reason, "tick_run_begin_failed");
+  assert.equal(report.tick, undefined);
+  assert.equal(adapter.calls.run, 0);
+  assert.equal((await d1.repository.get("cmd_begin_fail")).status, "queued");
+});
+
+test("a valid empty ledger still executes and writes its run row", async () => {
+  const d1 = sqliteD1();
+  await d1.repository.initialize();
+  await enableTestExecutionControls({ query: d1.query });
+  await d1.repository.create(queuedTask("cmd_empty_ledger"));
+
+  const { exitCode, report } = await runTick({ env: { ...CREDS }, fetchImpl: d1.fetchImpl, log: quiet });
+
+  assert.equal(exitCode, 0, JSON.stringify(report));
+  assert.equal(report.tick.claimed, 1);
+  assert.equal(report.tick.completed, 1);
+  assert.equal(report.tickRun.available, true);
+  const rows = d1.db.prepare("SELECT outcome FROM habitat_ax_tick_runs").all();
+  assert.equal(rows.length, 1, "the tick recorded its durable run");
+  assert.equal(rows[0].outcome, "ok");
 });

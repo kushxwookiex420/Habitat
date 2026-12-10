@@ -98,6 +98,29 @@ test("recovery mounts without NEXUS_RUNTIME_ENABLED and reaps a stale tick run",
   assert.equal(row.outcome, "interrupted");
 });
 
+test("a malformed ledger read is reported, never treated as empty, and applies nothing", async () => {
+  const db = openDb();
+  insertStaleTickRun(db);
+  insertDelivery(db);
+  const base = queryFrom(db);
+  const malformed = async (sql, params = []) => {
+    if (/habitat_ax_tick_runs/i.test(sql) && /^\s*select/i.test(sql)) return { notRows: true };
+    return base(sql, params);
+  };
+
+  const report = await runRecovery({
+    env: ENV, query: malformed, now: () => new Date(NOW), log: { log() {}, warn() {}, error() {} }
+  });
+
+  assert.equal(report.tickRuns.available, false);
+  assert.equal(report.tickRuns.reaped, 0);
+  assert.equal(report.tickRuns.code, "tick_run_store_unavailable");
+  assert.equal(report.repaired, 0, "nothing is applied from an unreadable ledger");
+  assert.equal(report.tasksClaimed, 0);
+  assert.equal(db.prepare("SELECT outcome FROM habitat_ax_tick_runs WHERE run_id = 'tick_stale'").get().outcome, "running");
+  assert.equal(db.prepare("SELECT state FROM habitat_ax_task_deliveries WHERE delivery_id = 'del_1'").get().state, "queued");
+});
+
 test("no task is claimed or started", async () => {
   const db = openDb();
   insertDelivery(db, { state: "queued" });
