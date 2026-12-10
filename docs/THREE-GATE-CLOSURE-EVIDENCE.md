@@ -1,15 +1,19 @@
 # Three-gate closure: evidence and scorecard
 
-Branch: `final/three-gate-closure`
-Base: `3b6ef4015b9e160315fa692ea0aae04a2ded4659` (`staging/integration`, PR #277 merge)
-Head: the commit that contains this file; see the PR body for the exact SHA.
+This document now covers five different evidence layers. They must not be read as one:
 
-No merge, deployment, Render environment change, D1 migration, live scheduler limit change,
-provider activation, mission, tick, recurring schedule or production access was performed. Nothing
-here spent money.
+| layer | what it is |
+| --- | --- |
+| **pre-merge branch evidence** | branch `final/three-gate-closure`, head `5ff318f9738f63e7642dfc6620fb7e4b0ce779a3`, based on `3b6ef4015b9e160315fa692ea0aae04a2ded4659`. The tests and reviews below were run on that branch. |
+| **post-merge repository state** | merge commit `c9c786ece8a4545645442dffe6a9912507d225ba` on `staging/integration` (PR #278, merged). The code and the 0033 workflow are in that branch. |
+| **actual staging deployment evidence** | a read-only `GET /system/status` on `https://habitat-staging-e3ie.onrender.com` at `2026-12-10T03:46:08Z` reported commit `3b6ef4015b9e160315fa692ea0aae04a2ded4659`. **The merged commit is not deployed.** |
+| **migration 0033 application evidence** | none. A read-only `sqlite_master` query against the staging D1 database returned **0 rows** for `habitat_ax_scheduler_locks`: the table does not exist there. The owner-dispatch workflow has never been dispatched. |
+| **live scheduler tick evidence** | none. No tick has run on the merged code, and none was requested. |
 
 Each gate is reported at the strongest level that was actually demonstrated. A passing unit test is
-never reported as staging or live evidence.
+never reported as staging or live evidence. No production access, D1 write or migration, deployment,
+provider activation, recurring schedule, live tick or environment change was performed while
+preparing this document.
 
 ---
 
@@ -68,15 +72,19 @@ Authenticated task credential, from the merged manual workflow on `main`:
 4. `.github/workflows/staging-tasks-read-verify.yml` exists on `main` only, not on
    `staging/integration`.
 
-### Why the full inventory has no workflow run yet
+### Credential workflow: present, not dispatched
 
-GitHub dispatches a workflow by name only when the file exists on the default branch. This workflow
-is new, so `workflow_dispatch` returns 404 until it is merged. That is an owner approval, not a
-technical gap in the script. After merge:
+The workflow is now in `staging/integration` (merge `c9c786ec`). It has **never been dispatched**.
+GitHub dispatches a workflow by name only when the file exists on the default branch, so a
+`workflow_dispatch` call still needs the file on `main`. That is an owner step, not a script gap:
 
 ```
 gh workflow run staging-credential-inventory.yml --repo kushxwookiex420/Habitat --ref main
 ```
+
+No run exists, so the command and scheduler credentials remain unverified. The 13 PASS / 5 FAIL / 2
+SKIP result above is the only live credential run on record, and it stays as measured: a missing
+credential is a failure, never a pass.
 
 ### Gate 1 level
 
@@ -84,7 +92,7 @@ gh workflow run staging-credential-inventory.yml --repo kushxwookiex420/Habitat 
 | --- | --- |
 | IMPLEMENTED | yes |
 | UNIT TESTED | yes (15 tests, mocked transport) |
-| INTEGRATION TESTED | partly (real HTTP + real D1 SELECT against staging, 10 checks pass) |
+| INTEGRATION TESTED | partly (real HTTP + real D1 SELECT against staging; 13 PASS / 5 FAIL / 2 SKIP, exit 1) |
 | STAGING VERIFIED | **partly** — task credential yes (run 48457742657); command and scheduler credentials not yet, they need a deployed build and a workflow run |
 | LIVE EXECUTION VERIFIED | not applicable |
 | INDEPENDENTLY VERIFIED | no |
@@ -156,7 +164,7 @@ The adapter declares `kind: "research.completion"`, `restartResilient: false` an
 | IMPLEMENTED | yes |
 | UNIT TESTED | yes (22) |
 | INTEGRATION TESTED | yes, in-process: real gateway + durable store + verifier, mocked transport |
-| STAGING VERIFIED | no (not deployed; execution flag off) |
+| STAGING VERIFIED | no — the merged code is not deployed (staging still reports `3b6ef401…`) and execution is off |
 | LIVE EXECUTION VERIFIED | no |
 | INDEPENDENTLY VERIFIED | no |
 
@@ -218,9 +226,35 @@ Also covered: two simultaneous ticks, competing acquire, renewal during a long t
 that aborts and is not `ok`, owner/fence mismatch on release, expired-lease takeover, stale close
 after takeover, an executor that ignores `AbortSignal` (lock retained, next tick refused), settlement
 past the grace, process death + reap + no duplicate mission pass, restart over a live unsettled tick,
-both `fencing_unavailable` refusals, the migration replaying twice on a fresh database, the migration
-text matching the exported constant (no drift), and the production path where a takeover mid-tick makes
-the superseded close return `fence_mismatch` while the row stays open.
+both `fencing_unavailable` refusals, the migration replaying twice on a fresh database, a test that the
+migration is the only definition of the ownership table, and the production path where a takeover
+mid-tick makes the superseded close return `fence_mismatch` while the row stays open.
+
+### 0033 provisioning: workflow guards, verified in the merged tree
+
+`.github/workflows/staging-d1-0033-scheduler-fencing.yml` is present in `c9c786ec` and is
+owner-dispatch only. Checked in the source, not assumed:
+
+| guard | how it is enforced |
+| --- | --- |
+| owner only | `scripts/staging-d1-0033-gate.mjs` compares `github.actor` with `github.repository_owner`; a non-owner gets `owner_dispatch_required`, `execute=false`, exit 1 |
+| exact phrase | `String(env.CONFIRM)` must equal `apply-0033-staging` byte for byte: no trim, no case folding, no prefix match |
+| staging ≠ production | `TARGET` and `PRODUCTION` must both be D1 UUIDs and must differ; a malformed id, a missing token or an equal target fails closed before any network call |
+| exact-file scope | `STAGING_MIGRATE_FROM: "0033"`, `STAGING_MIGRATE_EXPECT: "0033_ax_scheduler_fencing.sql"`, and the evidence assertion requires `applied == ["0033_ax_scheduler_fencing.sql"]` |
+| no writes beyond the migration | after the schema check the workflow runs one `SELECT COUNT(*)`; it never inserts, updates or deletes |
+| no other trigger | only `workflow_dispatch`; `permissions: contents: read`; the job only runs on `refs/heads/staging/integration`; `concurrency` prevents two runs |
+
+Weaknesses that remain, stated rather than hidden:
+
+1. **It cannot be dispatched yet.** The file is on `staging/integration`, not on the default branch,
+   so GitHub still returns 404 for `workflow_dispatch`. This is an owner step, not a code defect.
+2. **No environment-level approval.** The phrase and the owner check are the only gates; there is no
+   GitHub Environment protection rule requiring a second approval.
+3. **The staging variable can still point at production.** The gate refuses it, but the refusal is
+   the only thing standing between a mistyped variable and production. `HABITAT_D1_DATABASE_ID`
+   currently holds the production id, which makes the guard do real work rather than pass trivially.
+4. **Token validity is not checked by the gate**, only its presence; an invalid token fails closed in
+   the migration runner instead.
 
 ### Task-level fencing: exact limitation
 
@@ -252,13 +286,16 @@ honest statement about staging duration remains the Gate 2 measurement above.
 | IMPLEMENTED | yes |
 | UNIT TESTED | yes (21 new + 30 existing bounded-scheduler tests) |
 | INTEGRATION TESTED | partly: two schedulers over one shared store, and the real D1 SQL path on SQLite; not two OS processes for this lock |
-| STAGING VERIFIED | no (not deployed; no tick) |
+| STAGING VERIFIED | no — the merged code is not deployed, no tick has run, and the ownership table is absent from staging D1 |
 | LIVE EXECUTION VERIFIED | no |
 | INDEPENDENTLY VERIFIED | no |
 
 ---
 
-## Checks run on this branch
+## Checks run on the pre-merge branch
+
+These were run at head `5ff318f9…`, before the merge. They are branch evidence, not staging evidence.
+The same suite is re-run by this follow-up branch; its result is reported in the follow-up PR body.
 
 | command | result |
 | --- | --- |
@@ -289,17 +326,19 @@ An independent review of this branch found four issues that were fixed before th
 Also corrected: `settle` and `total` timings were written before they were measured, so the ledger
 detail always said `settle:0ms`. They are now measured before the detail is rendered.
 
-## Remaining blockers
+## Remaining blockers, after the merge
 
 1. Owner must decide on the stale/invalid repository variables: `HABITAT_D1_DATABASE_ID` points at
    production, `HABITAT_EXPECTED_STAGING_COMMIT` is stale.
-2. The credential workflow can only run after it is on the default branch.
+2. The credential workflow is in `staging/integration` but never dispatched; it still needs the file
+   on the default branch before `workflow_dispatch` accepts it. No run exists.
 3. Command and scheduler credentials stay unverified until that run exists.
-4. Scheduler fencing is only observable in staging after this branch is deployed and a tick is
-   separately authorized. **Order matters:** after a deploy, ticks fail closed with
-   `fencing_unavailable` until an owner dispatches the 0033 migration. That is safe, but it is the
-   next operational step and it must not be mistaken for a broken scheduler.
-5. No provider activation, no recurring schedule, no limit change was requested or performed.
+4. The merge is not deployed. Staging still reports `3b6ef401…`, the pre-merge commit.
+5. The 0033 workflow exists and is owner-dispatch only, but it has never run, and a read-only query
+   confirms `habitat_ax_scheduler_locks` is absent from staging D1. **Order matters:** apply 0033
+   before or with the deploy, because ticks fail closed with `fencing_unavailable` until it exists.
+   That is safe, but it must not be mistaken for a broken scheduler.
+6. No provider activation, no recurring schedule, no limit change was requested or performed.
 
 ## Rollback
 
