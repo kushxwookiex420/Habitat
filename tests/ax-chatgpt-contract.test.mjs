@@ -20,7 +20,8 @@ function db() {
 
 const BODY = {
   idempotencyKey: "chatgpt-test-0001-abcd",
-  spec: { objective: "Summarise the repository layout without changing anything", acceptanceCriteria: ["A read-only summary exists"] }
+  spec: { objective: "Summarise the repository layout without changing anything", acceptanceCriteria: ["A read-only summary exists"] },
+  delivery: { kind: "ci.status", commit: "a46f6dc27eaf0205e1b36a429613534350ed1432" }
 };
 
 test("submission shape is validated before anything is written", () => {
@@ -30,6 +31,19 @@ test("submission shape is validated before anything is written", () => {
   const ok = validateSubmission(BODY);
   assert.equal(ok.ok, true);
   assert.equal(ok.payloadHash.length, 64);
+});
+
+test("a submission must name work the worker can run", () => {
+  assert.equal(validateSubmission({ idempotencyKey: BODY.idempotencyKey, spec: BODY.spec }).code, "delivery_required");
+  assert.equal(validateSubmission({ ...BODY, delivery: { kind: "deploy", commit: "a".repeat(40) } }).code, "delivery_kind_unsupported");
+  assert.equal(validateSubmission({ ...BODY, delivery: { kind: "ci.status", commit: "not-a-sha" } }).code, "delivery_commit_invalid");
+  assert.equal(validateSubmission({ ...BODY, delivery: { kind: "ci.status", commit: "a".repeat(40) } }).ok, true);
+});
+
+test("a changed delivery is a payload change, not a replay", () => {
+  const first = validateSubmission(BODY);
+  const second = validateSubmission({ ...BODY, delivery: { kind: "ci.status", commit: "b".repeat(40) } });
+  assert.notEqual(first.payloadHash, second.payloadHash);
 });
 
 test("a first submission claims the key; the same payload replays the same mission", async () => {

@@ -2,6 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { runningControls } from "./helpers/running-controls.mjs";
 import { DatabaseSync } from "node:sqlite";
+import { readFileSync } from "node:fs";
 import express from "express";
 import { createWorkforceRepository } from "../d1-workforce-repository.mjs";
 import { createMissionRepository } from "../d1-mission-repository.mjs";
@@ -15,6 +16,7 @@ import { issueClientToken, registerAxGateway } from "../ax-gateway.mjs";
 import { createHeartbeatRepository } from "../d1-heartbeat-repository.mjs";
 import { createHeartbeatMonitor } from "../ax-heartbeat.mjs";
 import { validateSubmission, reserveSubmission } from "../ax-chatgpt-contract.mjs";
+import { claimNextTask, completeTask, readTask, recordProgress, startTask } from "../ax-task-deliveries.mjs";
 
 const quiet = { log() {}, warn() {}, error() {} };
 const NOW = Date.parse("2026-11-24T18:00:00.000Z");
@@ -36,6 +38,7 @@ const executors = {
 
 async function harness({ gatewayEnabled = true, rateLimit = { windowMs: 60_000, max: 60 }, executors: executorOverride = null } = {}) {
   const db = new DatabaseSync(":memory:");
+  db.exec(readFileSync(new URL("../migrations/0025_ax_task_deliveries.sql", import.meta.url), "utf8"));
   const query = queryFrom(db);
   const missionStore = createMissionRepository({ query, now });
   await missionStore.initialize();
@@ -546,10 +549,11 @@ test("gateway: an approval releases only the action it was signed for, and tampe
 });
 
 
-function chatgptSubmission(key = "mission020_key_0001", objective = "Complete a verified Habitat milestone") {
+function chatgptSubmission(key = "mission020_key_0001", objective = "Complete a verified Habitat milestone", commit = "a46f6dc27eaf0205e1b36a429613534350ed1432") {
   return {
     idempotencyKey: key,
-    spec: { objective, acceptanceCriteria: ["The mission is persisted and can be read back."] }
+    spec: { objective, acceptanceCriteria: ["The mission is persisted and can be read back."] },
+    delivery: { kind: "ci.status", commit }
   };
 }
 
@@ -601,6 +605,128 @@ test("ChatGPT route still requires authentication and missions:write", async () 
     const refused = await postChatgpt(h, readOnly.token, chatgptSubmission("mission020_readonly_01"));
     assert.equal(refused.status, 403);
     assert.equal((await refused.json()).code, "gateway_scope_required");
+  } finally {
+    h.server.close();
+    h.db.close();
+  }
+});
+
+test("a ChatGPT submission creates exactly one linked task and the worker can complete it", async () => {
+  const h = await harness();
+  try {
+    const issued = await client(h);
+    const body = chatgptSubmission("mission020_bridge_0001");
+    const first = await (await postChatgpt(h, issued.token, body)).json();
+    assert.equal(first.taskId?.startsWith("tsk_"), true, JSON.stringify(first));
+
+    const rows = async () => h.query("SELECT delivery_id, mission_id, directive, state FROM habitat_ax_task_deliveries");
+    let tasks = await rows();
+    assert.equal(tasks.length, 1);
+    assert.equal(tasks[0].delivery_id, first.taskId);
+    assert.equal(tasks[0].mission_id, first.missionId);
+    assert.equal(tasks[0].state, "queued");
+    assert.match(tasks[0].directive, /^\/habitat-task ci\.status a46f6dc2/);
+
+    const replay = await (await postChatgpt(h, issued.token, body)).json();
+    assert.equal(replay.taskId, first.taskId);
+    assert.equal(replay.duplicate, true);
+    tasks = await rows();
+    assert.equal(tasks.length, 1, "a replay must not create a second task");
+
+    const claimed = await claimNextTask({ query: h.query, owner: "worker-1", now: () => NOW });
+    assert.equal(claimed.taskId, first.taskId);
+    assert.equal(claimed.state, "acknowledged");
+    assert.equal((await startTask({ query: h.query, taskId: first.taskId, owner: "worker-1", now: () => NOW })).state, "running");
+    assert.equal((await recordProgress({ query: h.query, taskId: first.taskId, owner: "worker-1", note: "ci.status started", now: () => new Date(NOW).toISOString() })).ok, true);
+    // A different owner cannot close the task.
+    assert.equal((await completeTask({ query: h.query, taskId: first.taskId, owner: "worker-2", state: "completed", evidence: "forged", now: () => new Date(NOW).toISOString() })).code, "task_not_completable");
+    assert.equal((await completeTask({ query: h.query, taskId: first.taskId, owner: "worker-1", state: "completed", evidence: "ci.status a46f6dc2: Habitat CI=success", now: () => new Date(NOW).toISOString() })).ok, true);
+    const read = await readTask({ query: h.query, taskId: first.taskId });
+    assert.equal(read.task.state, "completed");
+    assert.match(read.task.last_error, /Habitat CI=success/);
+  } finally {
+    h.server.close();
+    h.db.close();
+  }
+});
+
+test("concurrent ChatGPT submissions create one mission and one task", async () => {
+  const h = await harness();
+  try {
+    const issued = await client(h);
+    const body = chatgptSubmission("mission020_bridge_concurrent_01");
+    const responses = await Promise.all(Array.from({ length: 8 }, () => postChatgpt(h, issued.token, body)));
+    assert.ok(responses.every(response => response.status === 202));
+    const results = await Promise.all(responses.map(response => response.json()));
+    assert.equal(new Set(results.map(result => result.missionId)).size, 1);
+    assert.equal(new Set(results.map(result => result.taskId)).size, 1);
+    const rows = await h.query("SELECT COUNT(*) AS n FROM habitat_ax_task_deliveries");
+    assert.equal(Number(rows[0].n), 1);
+  } finally {
+    h.server.close();
+    h.db.close();
+  }
+});
+
+test("an unsupported delivery is refused before a mission or task exists", async () => {
+  const h = await harness();
+  try {
+    const issued = await client(h);
+    const body = chatgptSubmission("mission020_bridge_unsupported_01");
+    body.delivery = { kind: "deploy", commit: "a46f6dc2" };
+    const response = await postChatgpt(h, issued.token, body);
+    assert.equal(response.status, 400);
+    assert.equal((await response.json()).code, "delivery_kind_unsupported");
+    assert.equal((await h.missionRuntime.missions({ limit: 10 })).missions.length, 0);
+    const rows = await h.query("SELECT COUNT(*) AS n FROM habitat_ax_task_deliveries");
+    assert.equal(Number(rows[0].n), 0);
+  } finally {
+    h.server.close();
+    h.db.close();
+  }
+});
+
+test("a mission with a pending approval does not queue its task", async () => {
+  const h = await harness();
+  try {
+    const issued = await client(h);
+    const body = chatgptSubmission("mission020_bridge_approval_01");
+    body.spec.objective = "Deploy release 4.2.0 to production after analysis";
+    body.spec.acceptanceCriteria = ["Release prepared"];
+    const response = await postChatgpt(h, issued.token, body);
+    assert.equal(response.status, 202);
+    const accepted = await response.json();
+    assert.equal(accepted.taskId, null);
+    assert.equal(accepted.delivery.state, "approval_required");
+    assert.ok(accepted.approvals.some(item => item.status === "pending"));
+    const rows = await h.query("SELECT COUNT(*) AS n FROM habitat_ax_task_deliveries");
+    assert.equal(Number(rows[0].n), 0, "no task may bypass an open approval");
+  } finally {
+    h.server.close();
+    h.db.close();
+  }
+});
+
+test("a task insert failure leaves a replayable mission and the retry creates one task", async () => {
+  const h = await harness();
+  try {
+    const issued = await client(h);
+    const body = chatgptSubmission("mission020_bridge_recovery_01");
+    await h.query("DROP TABLE habitat_ax_task_deliveries");
+    const failed = await postChatgpt(h, issued.token, body);
+    assert.equal(failed.status, 503);
+    const failure = await failed.json();
+    assert.equal(failure.code, "chatgpt_task_storage_unavailable");
+    assert.ok(failure.missionId, "the mission id survives the task failure");
+
+    h.db.exec(readFileSync(new URL("../migrations/0025_ax_task_deliveries.sql", import.meta.url), "utf8"));
+    const retried = await (await postChatgpt(h, issued.token, body)).json();
+    assert.equal(retried.missionId, failure.missionId);
+    assert.equal(retried.duplicate, true);
+    assert.ok(retried.taskId);
+    const rows = await h.query("SELECT COUNT(*) AS n, MIN(mission_id) AS mission_id FROM habitat_ax_task_deliveries");
+    assert.equal(Number(rows[0].n), 1);
+    assert.equal(rows[0].mission_id, failure.missionId);
   } finally {
     h.server.close();
     h.db.close();

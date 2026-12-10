@@ -52,11 +52,24 @@ export function validateSubmission(body) {
   if (!Array.isArray(acceptanceCriteria) || acceptanceCriteria.length === 0) {
     return { ok: false, code: "acceptance_criteria_required" };
   }
+  // A submission is only accepted when it names work the unattended worker can actually run.
+  // `ci.status` is the one deterministic handler; unsupported work is refused before anything is
+  // written, so no mission is left without a task it could never execute.
+  const delivery = value.delivery;
+  if (!delivery || typeof delivery !== "object" || Array.isArray(delivery)) {
+    return { ok: false, code: "delivery_required" };
+  }
+  const kind = String(delivery.kind || "").trim();
+  if (kind !== "ci.status") return { ok: false, code: "delivery_kind_unsupported" };
+  const commit = String(delivery.commit || "").trim().toLowerCase();
+  if (!/^[0-9a-f]{7,40}$/.test(commit)) return { ok: false, code: "delivery_commit_invalid" };
+  const normalizedDelivery = { kind, commit };
   return {
     ok: true,
     idempotencyKey: key,
-    payloadHash: hashPayload({ objective, acceptanceCriteria, project: spec.project || null, tasks: spec.tasks || null, constraints: spec.constraints || null }),
-    spec: { objective, acceptanceCriteria, project: spec.project, tasks: spec.tasks, constraints: spec.constraints }
+    payloadHash: hashPayload({ objective, acceptanceCriteria, project: spec.project || null, tasks: spec.tasks || null, constraints: spec.constraints || null, delivery: normalizedDelivery }),
+    spec: { objective, acceptanceCriteria, project: spec.project, tasks: spec.tasks, constraints: spec.constraints },
+    delivery: normalizedDelivery
   };
 }
 
@@ -129,7 +142,7 @@ export function chatgptOpenApi(source) {
           "application/json": {
             schema: {
               type: "object",
-              required: ["idempotencyKey", "spec"],
+              required: ["idempotencyKey", "spec", "delivery"],
               properties: {
                 idempotencyKey: { type: "string", pattern: "^[A-Za-z0-9_-]{16,128}$" },
                 spec: {
@@ -142,6 +155,15 @@ export function chatgptOpenApi(source) {
                     tasks: { type: "array", items: { type: "object" } },
                     constraints: { type: "array", items: { type: "string" } }
                   }
+                },
+                delivery: {
+                  type: "object",
+                  required: ["kind", "commit"],
+                  properties: {
+                    kind: { type: "string", enum: ["ci.status"] },
+                    commit: { type: "string", pattern: "^[0-9a-fA-F]{7,40}$" }
+                  },
+                  description: "The durable task the unattended worker must run. Only the deterministic ci.status handler is accepted."
                 }
               }
             }
@@ -149,7 +171,7 @@ export function chatgptOpenApi(source) {
         }
       },
       responses: {
-        202: { description: "Accepted or replayed; body carries the mission id" },
+        202: { description: "Accepted or replayed; body carries the mission id, the linked task id and its delivery state" },
         401: { description: "Missing or invalid bearer credential" },
         403: { description: "Bearer credential lacks missions:write" },
         400: { description: "Invalid idempotency key or mission specification" },

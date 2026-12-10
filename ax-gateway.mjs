@@ -3,7 +3,7 @@ import { AUTH_LEVELS, markAuth } from "./ax-route-policy.mjs";
 import { capabilitiesFingerprint, workforceOwnerStatement } from "./ax-worker-auth.mjs";
 import { validateSubmission, reserveSubmission, attachMission, chatgptOpenApi, CHATGPT_SUBMIT_PATH, CHATGPT_SPEC_PATH } from "./ax-chatgpt-contract.mjs";
 import { admitOnce, admissionKeyFor } from "./ax-admission.mjs";
-import { claimNextTask, claimTask, completeTask, githubIntakeConfig, intakeGithubEvent, listTasks, readTask, recordProgress, renewLease, startTask, verifyGithubSignature } from "./ax-task-deliveries.mjs";
+import { claimNextTask, claimTask, completeTask, enqueueMissionTask, githubIntakeConfig, intakeGithubEvent, listTasks, readTask, recordProgress, renewLease, startTask, verifyGithubSignature } from "./ax-task-deliveries.mjs";
 import { bridgeDeliveryToCommand } from "./ax-command-intake.mjs";
 import { isProviderAgentDirective } from "./ax-agent-task-worker.mjs";
 
@@ -642,7 +642,7 @@ export function registerAxGateway(app, {
     if (!validated.ok) return fail(res, req, 400, validated.code);
 
     const clientId = String(authenticatedClient.id);
-    const { idempotencyKey, payloadHash, spec } = validated;
+    const { idempotencyKey, payloadHash, spec, delivery } = validated;
     let reservation;
     try {
       reservation = await reserveSubmission({
@@ -702,12 +702,46 @@ export function registerAxGateway(app, {
     const canonical = await missionRuntime.mission(submitted.missionId);
     const mission = canonical.ok ? canonical.mission : submitted.mission;
     const duplicate = reservation.replay === true || submitted.replay === true;
+    // A task is never queued for a mission whose own approval gate is still open. The mission is
+    // accepted and reported as approval_required; a replay after the owner decision enqueues it.
+    const pendingApprovals = (mission?.approvals || submitted.approvals || []).filter(item => item.status === "pending");
+    if (pendingApprovals.length) {
+      return ok(res, req, {
+        missionId: submitted.missionId,
+        taskId: null,
+        status: mission?.status || "planned",
+        duplicate,
+        approvals: mission?.approvals || submitted.approvals || [],
+        delivery: { taskId: null, state: "approval_required", replay: false, received: true, executed: false, verified: false }
+      }, 202, "approval_required");
+    }
+
+    // Mission first, task second. A D1 HTTP call has no shared transaction, so a failure here is
+    // recoverable by the same key: the deterministic mission id and the delivery external id make
+    // this insert idempotent, and a replay repairs the missing link instead of duplicating work.
+    let task;
+    try {
+      task = await enqueueMissionTask({
+        query: repository.query,
+        missionId: submitted.missionId,
+        clientId,
+        idempotencyKey,
+        commit: delivery.commit,
+        now: () => new Date(now()).toISOString()
+      });
+    } catch {
+      return fail(res, req, 503, "chatgpt_task_storage_unavailable", { missionId: submitted.missionId });
+    }
+    if (!task.ok) {
+      return fail(res, req, task.code === "delivery_mission_mismatch" ? 409 : 503, task.code || "chatgpt_task_not_created", { missionId: submitted.missionId });
+    }
     return ok(res, req, {
       missionId: submitted.missionId,
+      taskId: task.taskId,
       status: mission?.status || "planned",
       duplicate,
       approvals: mission?.approvals || submitted.approvals || [],
-      delivery: { received: true, executed: false, verified: false }
+      delivery: { taskId: task.taskId, state: task.state, replay: task.replay === true, received: true, executed: false, verified: false }
     }, 202, duplicate ? "duplicate" : "accepted");
   }, { nonceRequired: false });
 

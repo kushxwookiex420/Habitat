@@ -115,6 +115,55 @@ export async function intakeGithubEvent({
   return { ok: true, replay: false, taskId, state: "queued" };
 }
 
+/**
+ * Link one authenticated mission submission to exactly one durable delivery. The external id is
+ * (client, idempotency key), so a retry returns the original task instead of a second one. The
+ * task is inserted before the mission attachment is reported, but a failure is recoverable: the
+ * same key recomputes the same mission and this function returns the stored row.
+ */
+export async function enqueueMissionTask({
+  query, missionId, clientId, idempotencyKey, commit, now = () => new Date().toISOString(), id = () => randomUUID()
+} = {}) {
+  const owner = String(clientId || "").trim();
+  const key = String(idempotencyKey || "").trim();
+  const mission = String(missionId || "").trim();
+  const sha = String(commit || "").trim().toLowerCase();
+  if (!mission || !owner || !key || !sha) return { ok: false, code: "mission_task_arguments_required" };
+  if (!/^[0-9a-f]{7,40}$/.test(sha)) return { ok: false, code: "delivery_commit_invalid" };
+
+  const source = "chatgpt";
+  const externalId = source + ":" + owner + ":" + key;
+  const taskId = "tsk_" + id();
+  const directive = DIRECTIVE_MARKER + " ci.status " + sha;
+  const at = now();
+  const inserted = await query(
+    "INSERT INTO habitat_ax_task_deliveries " +
+    "(delivery_id, source, github_delivery_id, actor_id, issue_number, kind, directive, state, mission_id, created_at, updated_at) " +
+    "VALUES (?, ?, ?, ?, NULL, 'ci.status', ?, 'queued', ?, ?, ?) " +
+    "ON CONFLICT (source, github_delivery_id) DO NOTHING RETURNING delivery_id",
+    [taskId, source, externalId, owner, directive, mission, at, at]
+  );
+  if (Array.isArray(inserted) && inserted.length === 1) {
+    return { ok: true, taskId, state: "queued", replay: false, missionId: mission };
+  }
+  const rows = await query(
+    "SELECT delivery_id, state, mission_id FROM habitat_ax_task_deliveries WHERE source = ? AND github_delivery_id = ? LIMIT 1",
+    [source, externalId]
+  );
+  const row = rows?.[0];
+  if (!row) return { ok: false, code: "delivery_unavailable" };
+  // The key is derived from the same authenticated identity, so a different mission is a conflict,
+  // never a silent second link.
+  if (row.mission_id && String(row.mission_id) !== mission) return { ok: false, code: "delivery_mission_mismatch" };
+  if (!row.mission_id) {
+    await query(
+      "UPDATE habitat_ax_task_deliveries SET mission_id = ?, updated_at = ? WHERE source = ? AND github_delivery_id = ? AND mission_id IS NULL",
+      [mission, at, source, externalId]
+    );
+  }
+  return { ok: true, taskId: row.delivery_id, state: row.state, replay: true, missionId: mission };
+}
+
 export async function readTask({ query, taskId } = {}) {
   if (!taskId) return { ok: false, code: "task_id_required" };
   const rows = await query(
