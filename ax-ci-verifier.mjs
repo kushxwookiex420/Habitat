@@ -44,7 +44,11 @@ export function createGithubCiVerifier({
 
     let response;
     try {
-      response = await fetchImpl(`${apiBase}/repos/${repo}/actions/runs?head_sha=${sha}&per_page=100`, { headers });
+      response = await fetchImpl(`${apiBase}/repos/${repo}/actions/runs?head_sha=${sha}&per_page=100`, {
+        headers,
+        // A stalled GitHub connection must not hold the completion request and its lease open.
+        signal: AbortSignal.timeout(8_000)
+      });
     } catch {
       return { ok: false, code: "ci_verifier_unavailable" };
     }
@@ -62,15 +66,23 @@ export function createGithubCiVerifier({
     const matching = runs.filter((run) => allowed.has(String(run?.path || "")));
     if (!matching.length) return { ok: false, code: "ci_workflow_not_allowed" };
 
-    const active = matching.find((run) => String(run?.status || "") !== "completed");
+    // Only the newest run of each workflow counts. A failed run that was rerun and passed must not
+    // block completion, and a newer unfinished run must not be ignored in favour of an old pass.
+    const latestByPath = new Map();
+    for (const candidate of matching.sort((a, b) => Date.parse(b?.updated_at || 0) - Date.parse(a?.updated_at || 0))) {
+      const path = String(candidate?.path || "");
+      if (!latestByPath.has(path)) latestByPath.set(path, candidate);
+    }
+    const latest = Array.from(latestByPath.values());
+    const active = latest.find((item) => String(item?.status || "") !== "completed");
     if (active) return { ok: false, code: "ci_run_not_terminal", runId: active.id ?? null };
 
-    const failed = matching.find((run) => String(run?.conclusion || "") !== "success");
+    const failed = latest.find((item) => String(item?.conclusion || "") !== "success");
     if (failed) {
       return { ok: false, code: "ci_run_not_successful", runId: failed.id ?? null, conclusion: failed.conclusion ?? null };
     }
 
-    const run = matching.sort((a, b) => Date.parse(b?.updated_at || 0) - Date.parse(a?.updated_at || 0))[0];
+    const run = latest.sort((a, b) => Date.parse(b?.updated_at || 0) - Date.parse(a?.updated_at || 0))[0];
     return {
       ok: true,
       evidence: {

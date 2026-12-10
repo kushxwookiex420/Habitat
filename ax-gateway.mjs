@@ -607,6 +607,11 @@ export function registerAxGateway(app, {
     // A deterministic CI task completes only on independently verified CI evidence. The worker's
     // text is ignored for this kind; only the verifier's record is stored.
     const ciCommit = ciTaskCommit(existing.task?.directive);
+    // A completed task answers a replay from its stored proof without a network call, so an outage
+    // can never turn a real success into an error.
+    if (ciCommit && outcome === "completed" && existing.task?.state === "completed" && existing.task?.lease_owner === taskOwner(req)) {
+      return ok(res, req, { taskId: req.params.id, state: "completed", replay: true }, 200, "task_completed");
+    }
     if (ciCommit && outcome === "completed") {
       if (typeof ciVerifier !== "function") return fail(res, req, 503, "ci_verification_unavailable");
       let verified;

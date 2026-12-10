@@ -92,6 +92,32 @@ test("failed, cancelled, and skipped runs are refused", async () => {
   }
 });
 
+test("a failed run that was rerun and passed does not block completion", async () => {
+  const fetchImpl = fakeFetch({ runs: [
+    run({ id: 1, conclusion: "failure", updated_at: "2026-12-10T18:00:00Z" }),
+    run({ id: 2, conclusion: "success", updated_at: "2026-12-10T19:00:00Z" })
+  ] });
+  const verify = createGithubCiVerifier({ fetchImpl });
+  const result = await verify({ commit: SHA });
+  assert.equal(result.ok, true);
+  assert.equal(result.evidence.runId, 2);
+});
+
+test("a newer unfinished rerun outranks an older success", async () => {
+  const fetchImpl = fakeFetch({ runs: [
+    run({ id: 1, conclusion: "success", updated_at: "2026-12-10T18:00:00Z" }),
+    run({ id: 2, status: "in_progress", conclusion: null, updated_at: "2026-12-10T19:00:00Z" })
+  ] });
+  const result = await createGithubCiVerifier({ fetchImpl })({ commit: SHA });
+  assert.equal(result.code, "ci_run_not_terminal");
+});
+
+test("the GitHub request carries a bounded timeout signal", async () => {
+  const fetchImpl = fakeFetch({ runs: [run()] });
+  await createGithubCiVerifier({ fetchImpl })({ commit: SHA });
+  assert.ok(fetchImpl.calls[0].options.signal instanceof AbortSignal);
+});
+
 test("a verifier outage is retryable, not a completion", async () => {
   const verify = createGithubCiVerifier({ fetchImpl: fakeFetch({ throwError: true }) });
   assert.equal((await verify({ commit: SHA })).code, "ci_verifier_unavailable");

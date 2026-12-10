@@ -605,6 +605,27 @@ test("ci.status completion stores verifier evidence, not the worker's text", asy
   }
 });
 
+test("a completed task replays during a verifier outage without losing its proof", async () => {
+  let calls = 0;
+  const h = await harness({ ciVerifier: async ({ commit }) => {
+    calls += 1;
+    if (calls > 1) throw new Error("github down");
+    return { ok: true, evidence: verifiedEvidence(commit) };
+  } });
+  try {
+    const { taskId, worker } = await runningTask(h, "mission020_verify_05");
+    assert.equal((await completeAsWorker(h, worker.token, taskId, { outcome: "completed", evidence: "forged" })).status, 200);
+    const replay = await completeAsWorker(h, worker.token, taskId, { outcome: "completed", evidence: "again" });
+    assert.equal(replay.status, 200);
+    assert.equal((await replay.json()).replay, true);
+    assert.equal(calls, 1, "the replay did not call the network");
+    assert.equal((await readTask({ query: h.query, taskId })).task.last_error.includes("forged"), false);
+  } finally {
+    h.server.close();
+    h.db.close();
+  }
+});
+
 test("a failed or mismatched run leaves the task running", async () => {
   const h = await harness({ ciVerifier: async () => ({ ok: false, code: "ci_run_not_successful", runId: 9 }) });
   try {
