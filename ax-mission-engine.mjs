@@ -56,6 +56,12 @@ export function missionIdFor({ project = "habitat", objective = "", idempotencyK
   return "msn_" + createHash("sha256").update(material).digest("hex").slice(0, 24);
 }
 
+/** The exact id `intake` will use, so a durable task can name the mission before it exists. */
+export function missionIdForSpec(spec = {}, idempotencyKey = null) {
+  const project = clean(spec.project, 64).toLowerCase() || "habitat";
+  return missionIdFor({ project, objective: clean(spec.objective, 2000), idempotencyKey });
+}
+
 // A constraint that forbids an action ("no deploy", "never publish", "without spending") is a boundary,
 // not a request. The first staging mission parked at approval_required because its own "no deploy" and
 // "no spend" constraints were read as approvals to grant. Ignore an occurrence that directly follows a

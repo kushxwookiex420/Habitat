@@ -121,7 +121,7 @@ export async function intakeGithubEvent({
  * retry returns the same row. `prepared` is never claimable by the worker.
  */
 export async function prepareMissionTask({
-  query, clientId, idempotencyKey, commit, now = () => new Date().toISOString(), id = () => randomUUID()
+  query, clientId, idempotencyKey, commit, missionId = null, now = () => new Date().toISOString(), id = () => randomUUID()
 } = {}) {
   const owner = String(clientId || "").trim();
   const key = String(idempotencyKey || "").trim();
@@ -136,9 +136,9 @@ export async function prepareMissionTask({
   const inserted = await query(
     "INSERT INTO habitat_ax_task_deliveries " +
     "(delivery_id, source, github_delivery_id, actor_id, issue_number, kind, directive, state, mission_id, created_at, updated_at) " +
-    "VALUES (?, ?, ?, ?, NULL, 'ci.status', ?, 'prepared', NULL, ?, ?) " +
+    "VALUES (?, ?, ?, ?, NULL, 'ci.status', ?, 'prepared', ?, ?, ?) " +
     "ON CONFLICT (source, github_delivery_id) DO NOTHING RETURNING delivery_id",
-    [taskId, source, externalId, owner, DIRECTIVE_MARKER + " ci.status " + sha, at, at]
+    [taskId, source, externalId, owner, DIRECTIVE_MARKER + " ci.status " + sha, missionId ? String(missionId) : null, at, at]
   );
   if (Array.isArray(inserted) && inserted.length === 1) return { ok: true, taskId, state: "prepared", replay: false };
   const rows = await query(
@@ -154,8 +154,8 @@ export async function prepareMissionTask({
 export async function promoteMissionTask({ query, taskId, missionId, now = () => new Date().toISOString() } = {}) {
   if (!taskId || !missionId) return { ok: false, code: "mission_task_arguments_required" };
   const updated = await query(
-    "UPDATE habitat_ax_task_deliveries SET state = 'queued', mission_id = ?, updated_at = ? " +
-    "WHERE delivery_id = ? AND state = 'prepared' RETURNING delivery_id",
+    "UPDATE habitat_ax_task_deliveries SET state = 'queued', mission_id = ?, updated_at = ?, last_error = NULL " +
+    "WHERE delivery_id = ? AND state IN ('prepared', 'blocked') RETURNING delivery_id",
     [String(missionId), now(), String(taskId)]
   );
   if (Array.isArray(updated) && updated.length === 1) return { ok: true, taskId, missionId, state: "queued" };
@@ -187,12 +187,37 @@ export async function blockMissionTask({ query, taskId, missionId, reason, now =
 export async function reconcilePreparedTasks({ query, now = () => new Date().toISOString(), maxAgeMs = 15 * 60_000 } = {}) {
   const at = Date.parse(now());
   const cutoff = new Date(at - Math.max(60_000, Number(maxAgeMs) || 900_000)).toISOString();
+  const nowIso = now();
+  // Repair: a mission that exists and has no open or rejected approval can be promoted, whether the
+  // row is still prepared or was parked as blocked while its approval was open.
+  const candidates = await query(
+    "SELECT delivery_id, mission_id FROM habitat_ax_task_deliveries " +
+    "WHERE state IN ('prepared', 'blocked') AND mission_id IS NOT NULL ORDER BY created_at LIMIT 50"
+  );
+  const promoted = [];
+  for (const row of candidates || []) {
+    const missions = await query("SELECT status, record_json FROM habitat_ax_missions WHERE id = ? LIMIT 1", [String(row.mission_id)]);
+    const record = missions?.[0];
+    if (!record) continue;
+    let approvals = [];
+    try { approvals = JSON.parse(record.record_json || "{}").approvals || []; } catch { approvals = null; }
+    const ready = approvals !== null &&
+      ["planned", "approved", "running"].includes(String(record.status)) &&
+      approvals.every((item) => item.status === "approved");
+    if (!ready) continue;
+    const updated = await query(
+      "UPDATE habitat_ax_task_deliveries SET state = 'queued', last_error = NULL, updated_at = ? " +
+      "WHERE delivery_id = ? AND state IN ('prepared', 'blocked') AND mission_id = ? RETURNING delivery_id",
+      [nowIso, String(row.delivery_id), String(row.mission_id)]
+    );
+    if ((updated || []).length) promoted.push(row.delivery_id);
+  }
   const expired = await query(
     "UPDATE habitat_ax_task_deliveries SET state = 'timed_out', last_error = 'mission_not_promoted', updated_at = ? " +
     "WHERE state = 'prepared' AND created_at <= ? RETURNING delivery_id",
-    [now(), cutoff]
+    [nowIso, cutoff]
   );
-  return { ok: true, expired: (expired || []).map((row) => row.delivery_id) };
+  return { ok: true, promoted, expired: (expired || []).map((row) => row.delivery_id) };
 }
 
 export async function readTask({ query, taskId } = {}) {

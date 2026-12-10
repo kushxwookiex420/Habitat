@@ -1,4 +1,4 @@
-import { createMissionEngine, MISSION_FLAG, MISSION_MIGRATION } from "./ax-mission-engine.mjs";
+import { createMissionEngine, missionIdForSpec, MISSION_FLAG, MISSION_MIGRATION } from "./ax-mission-engine.mjs";
 import { createMissionRepository, createD1MissionRepository, MISSION_TABLE_NAMES } from "./d1-mission-repository.mjs";
 import { createD1RowQuery } from "./nexus-runtime.mjs";
 import { createAdvanceLoop, ADVANCE_STATUS } from "./ax-advance-loop.mjs";
@@ -154,6 +154,10 @@ export function createMissionRuntime({
     if (!configuration.configured) return { ok: false, code: "missions_unconfigured" };
     if (!state.initialized) return { ok: false, code: state.status === "schema_missing" ? "missions_schema_missing" : state.status === "worker_unavailable" ? "missions_worker_unavailable" : "missions_not_initialized" };
     return { ok: true };
+  }
+
+  function predictedMissionId(spec, idempotencyKey) {
+    return missionIdForSpec(spec, idempotencyKey);
   }
 
   async function intake(spec, options = {}) {
@@ -343,7 +347,7 @@ export function createMissionRuntime({
   }
 
   return Object.freeze({
-    status, shutdown, initialize, intake, advance, tick, approve, missions, mission,
+    status, shutdown, initialize, intake, advance, tick, approve, missions, mission, predictedMissionId,
     operationsStatus, intakeOperations, applyWorkOrderVerification, scanWorkOrders, recoverWorkOrder,
     configuration: () => ({ ...configuration })
   });

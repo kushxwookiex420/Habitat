@@ -660,6 +660,11 @@ export function registerAxGateway(app, {
       return fail(res, req, status, reservation.code || "chatgpt_submission_unavailable");
     }
 
+    const missionKey = "chatgpt:" + clientId + ":" + idempotencyKey;
+    // The mission id is deterministic, so the task can name its mission before the mission exists.
+    const predictedMissionId = typeof missionRuntime.predictedMissionId === "function"
+      ? missionRuntime.predictedMissionId(spec, missionKey)
+      : null;
     // Durable intent before the mission exists. A prepared row is not claimable, so a crash cannot
     // leave accepted work with no task record, and no worker can run it before promotion.
     let prepared;
@@ -669,6 +674,7 @@ export function registerAxGateway(app, {
         clientId,
         idempotencyKey,
         commit: delivery.commit,
+        missionId: predictedMissionId,
         now: () => new Date(now()).toISOString()
       });
     } catch {
@@ -676,7 +682,6 @@ export function registerAxGateway(app, {
     }
     if (!prepared.ok) return fail(res, req, 503, prepared.code || "chatgpt_task_not_prepared");
 
-    const missionKey = "chatgpt:" + clientId + ":" + idempotencyKey;
     let submitted = null;
     if (reservation.replay && reservation.missionId) {
       const existing = await missionRuntime.mission(reservation.missionId);
@@ -700,6 +705,9 @@ export function registerAxGateway(app, {
     }
     if (!submitted?.ok || !submitted.missionId) {
       return fail(res, req, 503, submitted?.code || "mission_not_accepted");
+    }
+    if (predictedMissionId && String(submitted.missionId) !== String(predictedMissionId)) {
+      return fail(res, req, 409, "mission_id_mismatch", { missionId: submitted.missionId });
     }
 
     let attached;

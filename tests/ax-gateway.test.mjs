@@ -760,6 +760,55 @@ test("a rejected mission never queues work on replay", async () => {
   }
 });
 
+test("an approved mission queues its blocked task on replay", async () => {
+  const h = await harness();
+  try {
+    const issued = await client(h);
+    const body = chatgptSubmission("mission020_bridge_approved_01");
+    body.spec.objective = "Deploy release 4.2.0 to production after analysis";
+    body.spec.acceptanceCriteria = ["Release prepared"];
+    const first = await (await postChatgpt(h, issued.token, body)).json();
+    assert.equal(first.delivery.state, "blocked");
+
+    const loaded = await h.missionStore.get(first.missionId);
+    const record = loaded.record;
+    record.status = "running";
+    for (const approval of record.approvals) approval.status = "approved";
+    assert.equal((await h.missionStore.save(record, loaded.version)).ok, true);
+
+    const replay = await (await postChatgpt(h, issued.token, body)).json();
+    assert.equal(replay.taskId, first.taskId);
+    assert.equal(replay.delivery.state, "queued");
+    const rows = await h.query("SELECT state FROM habitat_ax_task_deliveries");
+    assert.deepEqual(rows.map(row => row.state), ["queued"], "approval recovery makes the task claimable");
+  } finally {
+    h.server.close();
+    h.db.close();
+  }
+});
+
+test("the reconciler promotes a prepared task once its mission is executable", async () => {
+  const h = await harness();
+  try {
+    const at = new Date(NOW).toISOString();
+    await h.query(
+      "INSERT INTO habitat_ax_missions (id, project, status, version, record_json, created_at, updated_at) VALUES ('msn_ready', 'habitat', 'planned', 1, ?, ?, ?)",
+      [JSON.stringify({ id: "msn_ready", status: "planned", approvals: [{ status: "approved" }] }), at, at]
+    );
+    await h.query(
+      "INSERT INTO habitat_ax_task_deliveries (delivery_id, source, github_delivery_id, actor_id, issue_number, kind, directive, state, mission_id, created_at, updated_at) " +
+      "VALUES ('tsk_ready', 'chatgpt', 'chatgpt:c:ready', 'c', NULL, 'ci.status', '/habitat-task ci.status a46f6dc2', 'prepared', 'msn_ready', ?, ?)",
+      [at, at]
+    );
+    const reconciled = await reconcilePreparedTasks({ query: h.query, now: () => at });
+    assert.deepEqual(reconciled.promoted, ["tsk_ready"]);
+    assert.equal((await h.query("SELECT state FROM habitat_ax_task_deliveries WHERE delivery_id = 'tsk_ready'"))[0].state, "queued");
+  } finally {
+    h.server.close();
+    h.db.close();
+  }
+});
+
 test("a prepared task whose mission was never promoted becomes terminal, not stranded", async () => {
   const h = await harness();
   try {
