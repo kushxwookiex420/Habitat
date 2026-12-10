@@ -383,3 +383,25 @@ test("every invalid begin() answer refuses before the worker runs", async () => 
     assert.equal((await d1.repository.get("cmd_begin_shape")).status, "queued");
   }
 });
+
+test("an overrun is recorded as interrupted, not as a successful tick", async () => {
+  const d1 = sqliteD1();
+  await d1.repository.initialize();
+  await enableTestExecutionControls({ query: d1.query });
+  await d1.repository.create(queuedTask("cmd_overrun"));
+  // Synthetic clock: the work is fast, but the tick is measured as 61 s against the 60 s bound.
+  let reads = 0;
+  const nowMs = () => 1_000_000 + (reads++) * 61_000;
+
+  const { exitCode, report } = await runTick({
+    env: { ...CREDS }, fetchImpl: d1.fetchImpl, nowMs, log: quiet
+  });
+
+  assert.equal(report.durationExceeded, true, JSON.stringify(report));
+  assert.equal(report.ok, false, "an overrun is not success");
+  assert.equal(report.state, "duration_exceeded");
+  assert.equal(exitCode, 1);
+  const row = d1.db.prepare("SELECT outcome, code FROM habitat_ax_tick_runs").get();
+  assert.equal(row.outcome, "interrupted");
+  assert.equal(row.code, "duration_exceeded");
+});

@@ -125,7 +125,7 @@ function configSummary(config) {
  * Run exactly one tick. Exported for tests: they drive it with a SQLite-backed fetch shim, which is
  * the same code path a deployment takes apart from the network transport.
  */
-export async function runTick({ env = process.env, fetchImpl = fetch, rootDir = process.cwd(), log = console, checkpoints: checkpointsOverride = null, adapters: adaptersOverride = null, tickRuns: tickRunsOverride = null } = {}) {
+export async function runTick({ env = process.env, fetchImpl = fetch, rootDir = process.cwd(), log = console, checkpoints: checkpointsOverride = null, adapters: adaptersOverride = null, tickRuns: tickRunsOverride = null, nowMs = Date.now } = {}) {
   const startedAt = new Date().toISOString();
   // Declared outside the main try so both the success path and the catch-all can close the run.
   let tickRuns = null;
@@ -310,9 +310,9 @@ export async function runTick({ env = process.env, fetchImpl = fetch, rootDir = 
     });
     const worker = createNexusWorker({ repository, engine, query, adapters, ...config, checkpoints, controls, log });
 
-    const tickStartedMs = Date.now();
+    const tickStartedMs = nowMs();
     const tick = await worker.tick();
-    const tickElapsedMs = Date.now() - tickStartedMs;
+    const tickElapsedMs = nowMs() - tickStartedMs;
     const tickFailed = tick?.ok === false;
     const counters = worker.counters();
     let controlSnapshot = null;
@@ -341,6 +341,9 @@ export async function runTick({ env = process.env, fetchImpl = fetch, rootDir = 
       log.warn?.("NEXUS_TICK: queue read failed: " + String(error?.message || error));
     }
     const staleQueue = queue.ok === true && queue.stale === true;
+    // An overrun is not success. The audit row already said duration_exceeded; the run row must
+    // agree, or the ledger reports a healthy tick that the next bounded start will refuse.
+    const overrun = durationExceeded === true;
     const tickRun = {
       ...runState,
       runId: runRecord?.id ?? null,
@@ -349,10 +352,12 @@ export async function runTick({ env = process.env, fetchImpl = fetch, rootDir = 
       ...(await closeTickRun({
         tickRuns,
         runRecord,
-        outcome: tickFailed ? "failed" : "ok",
-        stage: tickFailed ? (tick?.stage || "tick") : "complete",
-        code: tickFailed ? "tick_failed" : null,
-        detail: tickFailed ? String(tick?.error || "tick reported failure").slice(0, 200) : null,
+        outcome: overrun ? "interrupted" : tickFailed ? "failed" : "ok",
+        stage: overrun ? "run" : tickFailed ? (tick?.stage || "tick") : "complete",
+        code: overrun ? "duration_exceeded" : tickFailed ? "tick_failed" : null,
+        detail: overrun
+          ? "elapsed " + tickElapsedMs + "ms exceeded " + tickLimitMs + "ms"
+          : tickFailed ? String(tick?.error || "tick reported failure").slice(0, 200) : null,
         counters: tickRunCounters({ tick, worker, handoffs, admissions }),
         checkpointStore: checkpointState.store
       }))
@@ -360,10 +365,10 @@ export async function runTick({ env = process.env, fetchImpl = fetch, rootDir = 
 
     const controlBlocked = tick?.skipped === true && ["paused", "stopped", "concurrency_limit", "queue_saturated", "control_unavailable"].includes(tick?.reason);
     return {
-      exitCode: controlBlocked ? 4 : tickFailed ? 1 : staleQueue ? 2 : 0,
+      exitCode: overrun ? 1 : controlBlocked ? 4 : tickFailed ? 1 : staleQueue ? 2 : 0,
       report: reportOf({
-        ok: !tickFailed,
-        state: controlBlocked ? "control_blocked" : tickFailed ? "tick_failed" : staleQueue ? "queue_stale" : "ticked",
+        ok: !tickFailed && !overrun,
+        state: overrun ? "duration_exceeded" : controlBlocked ? "control_blocked" : tickFailed ? "tick_failed" : staleQueue ? "queue_stale" : "ticked",
         control: controlSnapshot && controlSnapshot.ok !== false
           ? { state: controlSnapshot.state || null, limits: controlSnapshot.limits || null, scheduler: controlSnapshot.scheduler || null }
           : { state: "unavailable", limits: null, scheduler: null },
