@@ -6,6 +6,9 @@ import {
   retryAfterMs
 } from "../d1-transient-retry.mjs";
 import { createD1TaskRepository } from "../d1-task-repository.mjs";
+import { createD1DispatchLeaseRepository } from "../d1-dispatch-lease-repository.mjs";
+import { createD1ContentJobRepository } from "../d1-content-job-repository.mjs";
+import { createD1SecretVault } from "../d1-secret-vault.mjs";
 
 function response(status, headers = {}) {
   return new Response(JSON.stringify({ success: status < 400, result: [] }), {
@@ -75,6 +78,59 @@ test("parses an HTTP-date Retry-After", async () => {
   assert.equal(retryAfterMs(new Headers(), Date.now()), null);
 });
 
+for (const seconds of [3, 4]) {
+  test(`Retry-After ${seconds}s is used unchanged, even above the local backoff cap`, async () => {
+    let calls = 0;
+    const fetchImpl = async () => {
+      calls += 1;
+      if (calls === 1) return new Response("{}", { status: 429, headers: { "retry-after": String(seconds) } });
+      return new Response("{}", { status: 200 });
+    };
+    const r = recorder();
+    let event = null;
+    const wrapped = createRetryingD1Fetch({
+      fetchImpl,
+      sleep: r.sleep,
+      random: r.random,
+      now: r.now,
+      onRetry: value => { event = value; }
+    });
+    const res = await wrapped("https://d1.example/query");
+    assert.equal(res.status, 200);
+    assert.deepEqual(r.waits, [seconds * 1000]);
+    assert.equal(event.requestedDelayMs, seconds * 1000);
+  });
+}
+
+test("an HTTP-date beyond the local backoff cap is used unchanged", async () => {
+  let calls = 0;
+  const fetchImpl = async () => {
+    calls += 1;
+    if (calls === 1) return new Response("{}", { status: 429, headers: { "retry-after": "Thu, 10 Dec 2026 06:00:03 GMT" } });
+    return new Response("{}", { status: 200 });
+  };
+  const r = recorder();
+  const wrapped = createRetryingD1Fetch({ fetchImpl, sleep: r.sleep, random: r.random, now: r.now });
+  const res = await wrapped("https://d1.example/query");
+  assert.equal(res.status, 200);
+  // 3 s: above maxDelayMs (2 s), below maxTotalWaitMs (5 s). It must not be shortened.
+  assert.deepEqual(r.waits, [3000]);
+});
+
+test("a Retry-After exactly at the total wait cap is honoured", async () => {
+  let calls = 0;
+  const fetchImpl = async () => {
+    calls += 1;
+    if (calls === 1) return new Response("{}", { status: 429, headers: { "retry-after": "5" } });
+    return new Response("{}", { status: 200 });
+  };
+  const r = recorder();
+  const wrapped = createRetryingD1Fetch({ fetchImpl, sleep: r.sleep, random: r.random, now: r.now });
+  const res = await wrapped("https://d1.example/query");
+  assert.equal(res.status, 200);
+  assert.deepEqual(r.waits, [5000]);
+});
+
 test("gives up after the configured attempts and returns the 429 for the caller to fail closed", async () => {
   const { impl, calls } = scriptedFetch([429, 429, 429]);
   const r = recorder();
@@ -98,7 +154,7 @@ test("does not retry credential or validation failures", async () => {
   }
 });
 
-test("a Retry-After above the wait cap stops instead of stalling startup", async () => {
+test("a Retry-After above the total wait cap stops instead of stalling startup", async () => {
   let calls = 0;
   const r = recorder();
   const wrapped = createRetryingD1Fetch({
@@ -130,6 +186,33 @@ test("concurrent requests keep separate retry budgets and each completes once", 
   assert.equal(r.waits.length, 2);
 });
 
+test("startup initializers share one retrying fetch: a 429 on the first probe does not abort the chain", async () => {
+  let calls = 0;
+  const fetchImpl = async () => {
+    calls += 1;
+    if (calls === 1) return response(429);
+    return new Response(JSON.stringify({ success: true, result: [{ results: [] }] }), { status: 200 });
+  };
+  const r = recorder();
+  const startupFetch = createRetryingD1Fetch({ fetchImpl, sleep: r.sleep, random: r.random, now: r.now });
+  const credentials = { accountId: "account", databaseId: "database", apiToken: "token", fetchImpl: startupFetch };
+
+  const tasks = createD1TaskRepository(credentials);
+  const leases = createD1DispatchLeaseRepository(credentials);
+  const content = createD1ContentJobRepository(credentials);
+  const vault = createD1SecretVault({ ...credentials, encryptionKey: "a".repeat(64) });
+
+  await tasks.initialize();
+  await leases.initialize();
+  await tasks.list({ limit: 10 });
+  await content.initialize();
+  await vault.initialize();
+
+  // 8 statements + exactly one retry for the first 429.
+  assert.equal(calls, 9);
+  assert.deepEqual(r.waits, [300]);
+});
+
 test("retry exhaustion from a repository still throws, never an empty success", async () => {
   let calls = 0;
   const always429 = async () => { calls += 1; return response(429); };
@@ -137,7 +220,7 @@ test("retry exhaustion from a repository still throws, never an empty success", 
     accountId: "account",
     databaseId: "database",
     apiToken: "token",
-    fetchImpl: createRetryingD1Fetch({ fetchImpl: always429, sleep: async () => {}, random: () => 0 })
+    fetchImpl: createRetryingD1Fetch({ fetchImpl: always429, sleep: async () => {}, random: () => 0, now: () => 0 })
   });
   await assert.rejects(() => repo.initialize(), /HTTP 429/);
   assert.equal(calls, 3);

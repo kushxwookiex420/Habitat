@@ -160,7 +160,8 @@ if (gatewayEnabled()) {
       const candidate = createD1GatewayRepository({
         accountId: process.env.CLOUDFLARE_ACCOUNT_ID,
         databaseId: process.env.HABITAT_D1_DATABASE_ID,
-        apiToken: process.env.HABITAT_D1_API_TOKEN
+        apiToken: process.env.HABITAT_D1_API_TOKEN,
+        fetchImpl: d1StartupFetch
       });
       const schema = await candidate.verifySchema();
       if (schema.ok) {
@@ -191,7 +192,8 @@ if (heartbeatEnabled()) {
       const candidate = createD1HeartbeatRepository({
         accountId: process.env.CLOUDFLARE_ACCOUNT_ID,
         databaseId: process.env.HABITAT_D1_DATABASE_ID,
-        apiToken: process.env.HABITAT_D1_API_TOKEN
+        apiToken: process.env.HABITAT_D1_API_TOKEN,
+        fetchImpl: d1StartupFetch
       });
       const schema = await candidate.verifySchema();
       if (schema.ok) {
@@ -244,7 +246,8 @@ if (mcpEnabled()) {
         accountId: process.env.CLOUDFLARE_ACCOUNT_ID,
         databaseId: process.env.HABITAT_D1_DATABASE_ID,
         apiToken: process.env.HABITAT_D1_API_TOKEN,
-        secretBox: mcpEncryption.box
+        secretBox: mcpEncryption.box,
+        fetchImpl: d1StartupFetch
       });
       const schema = await candidate.verifySchema();
       if (schema.ok) mcpEvents = createMcpEventsServer({ repository: candidate, owner: process.env.AX_MCP_DELIVERY_OWNER || "habitat-" + process.pid, log: console });
@@ -311,7 +314,8 @@ if (browserEnabled()) {
       const candidate = createD1AxBrowserRepository({
         accountId: process.env.CLOUDFLARE_ACCOUNT_ID,
         databaseId: process.env.HABITAT_D1_DATABASE_ID,
-        apiToken: process.env.HABITAT_D1_API_TOKEN
+        apiToken: process.env.HABITAT_D1_API_TOKEN,
+        fetchImpl: d1StartupFetch
       });
       const schema = await candidate.verifySchema();
       if (schema.ok) browserRepository = candidate;
@@ -341,7 +345,8 @@ if (String(process.env.CLOUDFLARE_ACCOUNT_ID || "").trim() && String(process.env
     const candidate = createD1CockpitRepository({
       accountId: process.env.CLOUDFLARE_ACCOUNT_ID,
       databaseId: process.env.HABITAT_D1_DATABASE_ID,
-      apiToken: process.env.HABITAT_D1_API_TOKEN
+      apiToken: process.env.HABITAT_D1_API_TOKEN,
+      fetchImpl: d1StartupFetch
     });
     const schema = await candidate.verifySchema();
     if (schema.ok) cockpitRepository = candidate;
@@ -410,7 +415,8 @@ if (String(process.env.CLOUDFLARE_ACCOUNT_ID || "").trim() && String(process.env
     const candidate = createD1OpportunityRepository({
       accountId: process.env.CLOUDFLARE_ACCOUNT_ID,
       databaseId: process.env.HABITAT_D1_DATABASE_ID,
-      apiToken: process.env.HABITAT_D1_API_TOKEN
+      apiToken: process.env.HABITAT_D1_API_TOKEN,
+      fetchImpl: d1StartupFetch
     });
     const schema = await candidate.verifySchema();
     if (schema.ok) pipelineRepository = candidate;
@@ -457,7 +463,7 @@ registerAxGateway(app, {
 // The durable provider gateway is attached here, before the bridge mounts its authenticated routes.
 // Initialization is deliberately asynchronous: a missing schema or credential must not stop the web
 // process from answering /health, it must make the gateway report itself unavailable.
-const providerRuntime = createDurableProviderRuntime({ env: process.env, log: console });
+const providerRuntime = createDurableProviderRuntime({ env: process.env, log: console, fetchImpl: d1StartupFetch });
 providerRuntime.initialize().catch(error => console.error("PROVIDER_RUNTIME_INIT_FAILED", String(error?.message || error)));
 const deviceCommandBridge = registerDeviceCommandBridge(app, {
   ownerVerifier,

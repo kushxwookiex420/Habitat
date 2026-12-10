@@ -779,7 +779,7 @@ export function registerDeviceCommandBridge(app, {
   // planner owns its own cost governor, so every mission shares the same daily ceiling.
   // D1-backed when credentials exist, so the daily ceiling survives a restart and is shared by
   // every instance; the in-memory ledger remains the honest fallback for local runs.
-  const costLedger = createD1CostLedgerStoreFromEnv(env);
+  const costLedger = createD1CostLedgerStoreFromEnv(env, { fetchImpl });
   const missionPlanner = resolveMissionPlanner(env, { costStore: costLedger });
   const circuitBreaker = createProviderCircuitBreaker({
     failureThreshold: Number(env.AX_CIRCUIT_FAILURES) || 3,

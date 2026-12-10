@@ -90,10 +90,13 @@ export function createRetryingD1Fetch({
       const requested = retryAfterMs(response.headers, now());
       const backoff = Math.min(maxDelayMs, baseDelayMs * 2 ** (attempt - 1));
       const jittered = backoff + Math.floor(backoff * jitterRatio * Math.max(0, Math.min(1, random())));
-      // A server-supplied delay wins. A Retry-After larger than the total wait cap is not shortened
-      // (retrying earlier would ignore the server); startup fails closed instead of sleeping.
-      if (requested != null && requested > maxTotalWaitMs) return response;
-      const delay = requested == null ? jittered : Math.min(maxDelayMs, requested);
+      // A valid server-supplied delay is used unchanged. A Retry-After larger than the total wait
+      // cap, or one that would push the cumulative wait over the cap, is not shortened: the request
+      // is returned immediately so startup fails closed instead of ignoring the server.
+      if (requested != null && (requested > maxTotalWaitMs || waitedMs + requested > maxTotalWaitMs)) {
+        return response;
+      }
+      const delay = requested == null ? jittered : requested;
       if (waitedMs + delay > maxTotalWaitMs) return response;
 
       waitedMs += delay;
