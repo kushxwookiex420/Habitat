@@ -230,7 +230,17 @@ export async function readTask({ query, taskId } = {}) {
   );
   const row = rows?.[0];
   if (!row) return { ok: false, code: "task_not_found" };
-  return { ok: true, task: row };
+  const task = { ...row };
+  // Verified completion writes a JSON proof into the only free text column the task table has. A
+  // completed task must not look like one carrying an error: surface the proof as `evidence` and
+  // keep `last_error` for actual failures. Failed and timed-out rows are unchanged.
+  if (task.state === "completed" && typeof task.last_error === "string" && task.last_error.startsWith("{")) {
+    try {
+      task.evidence = JSON.parse(task.last_error);
+      task.last_error = null;
+    } catch { /* not a proof document; leave it as text */ }
+  }
+  return { ok: true, task };
 }
 
 /**

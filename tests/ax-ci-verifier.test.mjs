@@ -54,6 +54,41 @@ test("a terminal successful run for the exact commit is accepted with its identi
   assert.equal(fetchImpl.calls[0].url.includes("kushxwookiex420/Habitat"), true);
 });
 
+test("multiple successful runs resolve to the newest one", async () => {
+  const fetchImpl = fakeFetch({ runs: [
+    run({ id: 1, updated_at: "2026-12-10T18:00:00Z" }),
+    run({ id: 9, updated_at: "2026-12-10T19:00:00Z" })
+  ] });
+  const result = await createGithubCiVerifier({ fetchImpl })({ commit: SHA });
+  assert.equal(result.ok, true);
+  assert.equal(result.evidence.runId, 9);
+});
+
+test("an older success cannot override a newer cancelled or failed run for the same workflow", async () => {
+  for (const conclusion of ["failure", "cancelled"]) {
+    const fetchImpl = fakeFetch({ runs: [
+      run({ id: 1, updated_at: "2026-12-10T18:00:00Z" }),
+      run({ id: 2, conclusion, updated_at: "2026-12-10T20:00:00Z" })
+    ] });
+    const result = await createGithubCiVerifier({ fetchImpl })({ commit: SHA });
+    assert.equal(result.code, "ci_run_not_successful");
+    assert.equal(result.runId, 2);
+  }
+});
+
+test("an incomplete run list fails closed instead of using an older pass", async () => {
+  const fetchImpl = fakeFetch({ body: { total_count: 150, workflow_runs: [run()] } });
+  assert.equal((await createGithubCiVerifier({ fetchImpl })({ commit: SHA })).code, "ci_run_list_incomplete");
+});
+
+test("two runs with the same timestamp are ambiguous", async () => {
+  const fetchImpl = fakeFetch({ runs: [
+    run({ id: 1, updated_at: "2026-12-10T19:00:00Z" }),
+    run({ id: 2, updated_at: "2026-12-10T19:00:00Z" })
+  ] });
+  assert.equal((await createGithubCiVerifier({ fetchImpl })({ commit: SHA })).code, "ci_run_ambiguous");
+});
+
 test("a short commit is refused before any request", async () => {
   const fetchImpl = fakeFetch({ runs: [run()] });
   const verify = createGithubCiVerifier({ fetchImpl });
@@ -129,7 +164,7 @@ test("a missing repository or malformed body is refused", async () => {
   const missing = createGithubCiVerifier({ fetchImpl: fakeFetch({ status: 404 }) });
   assert.equal((await missing({ commit: SHA })).code, "ci_repository_not_found");
   const malformed = createGithubCiVerifier({ fetchImpl: fakeFetch({ body: { workflow_runs: "nope" } }) });
-  assert.equal((await malformed({ commit: SHA })).code, "ci_run_missing");
+  assert.equal((await malformed({ commit: SHA })).code, "ci_verifier_invalid_response");
 });
 
 test("a configured token goes only into the authorization header", async () => {

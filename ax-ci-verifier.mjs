@@ -58,10 +58,27 @@ export function createGithubCiVerifier({
     }
     let body;
     try { body = await response.json(); } catch { return { ok: false, code: "ci_verifier_invalid_response" }; }
+    if (!Array.isArray(body?.workflow_runs)) return { ok: false, code: "ci_verifier_invalid_response" };
+    // The first page is ordered newest-first. If the query returned more runs than this single
+    // snapshot holds, an older success could hide a newer failure: fail closed instead of guessing.
+    const total = Number(body?.total_count);
+    if (Number.isFinite(total) && total > body.workflow_runs.length) {
+      return { ok: false, code: "ci_run_list_incomplete" };
+    }
 
-    const runs = (Array.isArray(body?.workflow_runs) ? body.workflow_runs : [])
+    const runs = body.workflow_runs
       .filter((run) => String(run?.head_sha || "").toLowerCase() === sha);
     if (!runs.length) return { ok: false, code: "ci_run_missing" };
+
+    // Two runs of one workflow with the same timestamp cannot be ordered. Refuse instead of
+    // letting response order decide which one is authoritative.
+    const byPathAndTime = new Map();
+    for (const candidate of runs) {
+      const key = String(candidate?.path || "") + "\u0000" + String(candidate?.updated_at || "");
+      const seen = byPathAndTime.get(key);
+      if (seen && String(seen.id) !== String(candidate.id)) return { ok: false, code: "ci_run_ambiguous" };
+      byPathAndTime.set(key, candidate);
+    }
 
     const matching = runs.filter((run) => allowed.has(String(run?.path || "")));
     if (!matching.length) return { ok: false, code: "ci_workflow_not_allowed" };
@@ -82,7 +99,9 @@ export function createGithubCiVerifier({
       return { ok: false, code: "ci_run_not_successful", runId: failed.id ?? null, conclusion: failed.conclusion ?? null };
     }
 
-    const run = latest.sort((a, b) => Date.parse(b?.updated_at || 0) - Date.parse(a?.updated_at || 0))[0];
+    const run = latest.sort((a, b) =>
+      (Date.parse(b?.updated_at || 0) - Date.parse(a?.updated_at || 0)) ||
+      (Number(b?.id || 0) - Number(a?.id || 0)))[0];
     return {
       ok: true,
       evidence: {

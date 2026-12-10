@@ -16,7 +16,7 @@ import { issueClientToken, registerAxGateway } from "../ax-gateway.mjs";
 import { createHeartbeatRepository } from "../d1-heartbeat-repository.mjs";
 import { createHeartbeatMonitor } from "../ax-heartbeat.mjs";
 import { validateSubmission, reserveSubmission } from "../ax-chatgpt-contract.mjs";
-import { claimNextTask, completeTask, readTask, recordProgress, reconcilePreparedTasks, startTask } from "../ax-task-deliveries.mjs";
+import { claimNextTask, completeTask, readTask, recordProgress, reconcilePreparedTasks, startTask, sweepExpiredLeases } from "../ax-task-deliveries.mjs";
 
 const quiet = { log() {}, warn() {}, error() {} };
 const NOW = Date.parse("2026-11-24T18:00:00.000Z");
@@ -588,16 +588,17 @@ test("ci.status completion stores verifier evidence, not the worker's text", asy
     assert.equal(response.status, 200, JSON.stringify(payload));
     const stored = await readTask({ query: h.query, taskId });
     assert.equal(stored.task.state, "completed");
-    const evidence = JSON.parse(stored.task.last_error);
+    assert.equal(stored.task.last_error, null, "a completed task is not labelled as an error");
+    const evidence = stored.task.evidence;
     assert.equal(evidence.runId, 4242);
     assert.equal(evidence.commitSha, chatgptSubmission().delivery.commit);
-    assert.equal(stored.task.last_error.includes("forged"), false);
+    assert.equal(JSON.stringify(evidence).includes("forged"), false);
 
     const replay = await completeAsWorker(h, worker.token, taskId, { outcome: "completed", evidence: "again" });
     assert.equal(replay.status, 200);
     const body = await replay.json();
     assert.equal(body.replay, true);
-    assert.equal((await readTask({ query: h.query, taskId })).task.last_error.includes("again"), false,
+    assert.equal(JSON.stringify((await readTask({ query: h.query, taskId })).task.evidence).includes("again"), false,
       "a replay does not rewrite evidence");
   } finally {
     h.server.close();
@@ -619,7 +620,7 @@ test("a completed task replays during a verifier outage without losing its proof
     assert.equal(replay.status, 200);
     assert.equal((await replay.json()).replay, true);
     assert.equal(calls, 1, "the replay did not call the network");
-    assert.equal((await readTask({ query: h.query, taskId })).task.last_error.includes("forged"), false);
+    assert.equal(JSON.stringify((await readTask({ query: h.query, taskId })).task.evidence).includes("forged"), false);
   } finally {
     h.server.close();
     h.db.close();
@@ -651,6 +652,32 @@ test("a verifier outage blocks completion and leaves work retryable", async () =
     const body = await response.json();
     assert.equal(body.retryable, true);
     assert.equal((await readTask({ query: h.query, taskId })).task.state, "running");
+  } finally {
+    h.server.close();
+    h.db.close();
+  }
+});
+
+test("a crash after verification leaves work retryable, not falsely completed", async () => {
+  let calls = 0;
+  const h = await harness({ ciVerifier: async ({ commit }) => { calls += 1; return { ok: true, evidence: verifiedEvidence(commit) }; } });
+  try {
+    const { taskId, worker } = await runningTask(h, "mission020_verify_06");
+    // The lease dies after the worker verified but before it persisted completion.
+    await h.query("UPDATE habitat_ax_task_deliveries SET lease_expires_at = ? WHERE delivery_id = ?", ["2026-11-24T17:59:00.000Z", taskId]);
+    const crashed = await completeAsWorker(h, worker.token, taskId, { outcome: "completed", evidence: "success" });
+    assert.equal(crashed.status, 409);
+    assert.equal((await readTask({ query: h.query, taskId })).task.state, "running", "no false completion");
+
+    const swept = await sweepExpiredLeases({ query: h.query, now: () => new Date(NOW).toISOString() });
+    assert.deepEqual(swept.requeued, [taskId]);
+    const reclaimed = await claimNextTask({ query: h.query, owner: worker.clientId, now });
+    assert.equal(reclaimed.ok, true);
+    assert.equal((await startTask({ query: h.query, taskId, owner: worker.clientId, now })).ok, true);
+    const retried = await completeAsWorker(h, worker.token, taskId, { outcome: "completed", evidence: "success" });
+    assert.equal(retried.status, 200);
+    assert.equal(calls, 2, "the retry verified the same commit again");
+    assert.equal((await readTask({ query: h.query, taskId })).task.state, "completed");
   } finally {
     h.server.close();
     h.db.close();
