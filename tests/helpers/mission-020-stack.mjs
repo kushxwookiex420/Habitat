@@ -90,15 +90,6 @@ export async function createMission020Stack({ ciVerifier = null } = {}) {
     log: quiet
   });
 
-  // The acceptance verifier reads the legacy mission route. This test shim is read-only and backed
-  // by the same SQLite mission row; every task claim and lifecycle write still goes through the
-  // real gateway above.
-  app.get("/ax/missions/:missionId", async (req, res) => {
-    const rows = await query("SELECT id, status FROM habitat_ax_missions WHERE id = ?", [req.params.missionId]);
-    if (!rows.length) return res.status(404).json({ ok: false, code: "mission_not_found" });
-    return res.json({ ok: true, mission: { missionId: rows[0].id, status: rows[0].status }, events: [] });
-  });
-
   const server = await new Promise((resolve) => {
     const instance = app.listen(0, "127.0.0.1", () => resolve(instance));
   });

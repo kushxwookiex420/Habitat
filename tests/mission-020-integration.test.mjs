@@ -35,10 +35,10 @@ function mappedFetch(base, calls) {
   };
 }
 
-function acceptanceEnv(tasks, command) {
+function acceptanceEnv(tasks, mission) {
   return {
     STAGING_BASE_URL: STAGING_BASE,
-    HABITAT_AX_COMMAND_TOKEN: command.token,
+    HABITAT_STAGING_MISSIONS_TOKEN: mission.token,
     HABITAT_STAGING_TASKS_TOKEN: tasks.token,
     HABITAT_EXPECTED_STAGING_COMMIT: SHA,
     HABITAT_STAGING_D1_DATABASE_ID: "staging-db-int",
@@ -53,14 +53,14 @@ test("the real worker and gateway complete one exact task, keep another queued, 
   const stack = await createMission020Stack();
   const reportDir = path.join(process.cwd(), REPORT_DIR);
   try {
-    const command = await stack.issue(["missions:write"]);
+    const mission = await stack.issue(["missions:write", "missions:read"]);
     const tasks = await stack.issue(["tasks:write"]);
     const calls = [];
     const fetchImpl = mappedFetch(stack.base, calls);
 
     const first = await fetch(stack.base + "/ax/v1/chatgpt/missions", {
       method: "POST",
-      headers: { authorization: "Bearer " + command.token, "content-type": "application/json" },
+      headers: { authorization: "Bearer " + mission.token, "content-type": "application/json" },
       body: JSON.stringify(submission())
     });
     assert.equal(first.status, 202);
@@ -125,7 +125,7 @@ test("the real worker and gateway complete one exact task, keep another queued, 
 
     const replay = await fetch(stack.base + "/ax/v1/chatgpt/missions", {
       method: "POST",
-      headers: { authorization: "Bearer " + command.token, "content-type": "application/json" },
+      headers: { authorization: "Bearer " + mission.token, "content-type": "application/json" },
       body: JSON.stringify(submission())
     });
     assert.equal(replay.status, 202);
@@ -175,7 +175,7 @@ test("the real worker and gateway complete one exact task, keep another queued, 
     await writeFile(path.join(process.cwd(), workerPath), JSON.stringify(worker));
     await writeFile(path.join(process.cwd(), conflictPath), JSON.stringify(secondWorker));
 
-    const env = acceptanceEnv(tasks, command);
+    const env = acceptanceEnv(tasks, mission);
     const conflictVerify = await verify({ ...env, WORKER_ID: "worker-int-020-second" }, conflictPath, { submissionPath, lifecyclePath, fetchImpl });
     assert.equal(conflictVerify.ok, false);
     assert.equal(conflictVerify.code, "worker_tick_not_completed", "a conflict worker result cannot pass final verification");

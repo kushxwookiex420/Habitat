@@ -10,6 +10,8 @@ import {
   taskDifference,
   submit,
   main,
+  checkCompetingWorker,
+  COMPETING_WORKER_WORKFLOW,
   validateConfig,
   verify,
   validateQueuedTask,
@@ -20,12 +22,12 @@ import {
 import { runRemoteWorker, workerExitCode } from "../scripts/habitat-worker.mjs";
 
 const SHA = "a".repeat(40);
-const TOKENS = { command: "axg_command_" + "c".repeat(32), tasks: "axg_tasks_" + "t".repeat(32) };
+const TOKENS = { mission: "axg_mission_" + "m".repeat(32), tasks: "axg_tasks_" + "t".repeat(32) };
 
 function env(overrides = {}) {
   return {
     STAGING_BASE_URL: STAGING_BASE,
-    HABITAT_AX_COMMAND_TOKEN: TOKENS.command,
+    HABITAT_STAGING_MISSIONS_TOKEN: TOKENS.mission,
     HABITAT_STAGING_TASKS_TOKEN: TOKENS.tasks,
     HABITAT_EXPECTED_STAGING_COMMIT: SHA,
     HABITAT_STAGING_D1_DATABASE_ID: "staging-db-id",
@@ -97,8 +99,9 @@ function terminalTask(overrides = {}) {
 test("configuration pins staging, separates credentials and databases, and requires a full commit", () => {
   assert.equal(validateConfig(env()).ok, true);
   assert.equal(validateConfig(env({ STAGING_BASE_URL: "https://example.com" })).code, "staging_target_not_pinned");
-  assert.equal(validateConfig(env({ HABITAT_AX_COMMAND_TOKEN: "", HABITAT_STAGING_TASKS_TOKEN: "" })).code, "command_token_missing");
-  assert.equal(validateConfig(env({ HABITAT_STAGING_TASKS_TOKEN: TOKENS.command })).code, "tokens_must_be_separate");
+  assert.equal(validateConfig(env({ HABITAT_STAGING_MISSIONS_TOKEN: "", HABITAT_STAGING_TASKS_TOKEN: "" })).code, "mission_token_missing");
+  assert.equal(validateConfig(env({ HABITAT_STAGING_MISSIONS_TOKEN: "not-a-gateway-token" })).code, "mission_token_invalid_format");
+  assert.equal(validateConfig(env({ HABITAT_STAGING_TASKS_TOKEN: TOKENS.mission })).code, "tokens_must_be_separate");
   assert.equal(validateConfig(env({ HABITAT_EXPECTED_STAGING_COMMIT: "a".repeat(7) })).code, "expected_commit_must_be_full_sha");
   assert.equal(validateConfig(env({ HABITAT_STAGING_D1_DATABASE_ID: "production-db-id" })).code, "staging_database_equals_production");
   assert.equal(validateConfig(env({ HABITAT_STAGING_D1_DATABASE_ID: "3a906029-bc64-4e2a-b648-163e34a2d502" })).code, "staging_database_is_production");
@@ -280,7 +283,7 @@ test("final verification accepts historical terminal tasks and requires exactly 
     if (parsed.pathname === "/ax/v1/tasks/tsk_020") {
       return { ok: true, status: 200, async text() { return JSON.stringify({ ok: true, task: terminalTask() }); } };
     }
-    if (parsed.pathname === "/ax/missions/mis_020") {
+    if (parsed.pathname === "/ax/v1/missions/mis_020") {
       return { ok: true, status: 200, async text() { return JSON.stringify({ ok: true, mission: { missionId: "mis_020", status: "planned" }, events: [] }); } };
     }
     if (parsed.pathname === "/ax/v1/tasks") {
@@ -368,8 +371,13 @@ test("the workflow is manual only, ordered, pinned and cannot enable, deploy or 
   assert.equal(workflow.includes("schedule:"), false);
   assert.equal(workflow.includes("if: github.actor == github.repository_owner"), true);
   assert.equal(workflow.includes("https://habitat-staging-e3ie.onrender.com"), true);
-  assert.equal(workflow.includes("HABITAT_AX_COMMAND_TOKEN"), true);
+  assert.equal(workflow.includes("HABITAT_STAGING_MISSIONS_TOKEN"), true);
+  assert.equal(workflow.includes("HABITAT_AX_COMMAND_TOKEN"), false);
   assert.equal(workflow.includes("HABITAT_STAGING_TASKS_TOKEN"), true);
+  assert.match(workflow, /ref: staging\/integration/);
+  assert.match(workflow, /actions: read/);
+  assert.match(workflow, /git rev-parse HEAD/);
+  assert.match(workflow, /GITHUB_TOKEN: \$\{\{ secrets\.GITHUB_TOKEN \}\}/);
   assert.equal(workflow.includes("HABITAT_STAGING_D1_DATABASE_ID"), true);
   assert.match(workflow, /^\s+HABITAT_D1_DATABASE_ID:/m);
   assert.equal((workflow.match(/node scripts\/habitat-worker\.mjs/g) || []).length, 1);
@@ -399,4 +407,30 @@ test("the acceptance script has one submission route and no retry, deployment or
   assert.equal((source.match(/redirect: "error"/g) || []).length >= 1, true, "staging requests must refuse redirects");
   assert.equal(source.includes("HABITAT_PROVIDER_EXECUTION_ENABLED"), false);
   assert.equal(source.includes("HABITAT_STAGING_SCHEDULER_ENABLED"), false);
+  assert.equal(source.includes("HABITAT_AX_COMMAND_TOKEN"), false);
+  assert.equal(source.includes("/ax/missions/"), false);
+  assert.equal(source.includes("/ax/v1/missions/"), true);
+});
+
+test("the competing worker check fails closed unless the scheduled worker is disabled with no active run", async () => {
+  const calls = [];
+  const fetchImpl = async (url, init = {}) => {
+    calls.push({ url, init });
+    if (url.includes("/actions/workflows/" + COMPETING_WORKER_WORKFLOW)) {
+      if (url.includes("/runs?status=queued")) return { ok: true, status: 200, json: async () => ({ total_count: 0 }) };
+      if (url.includes("/runs?status=in_progress")) return { ok: true, status: 200, json: async () => ({ total_count: 0 }) };
+      return { ok: true, status: 200, json: async () => ({ state: "disabled_manually" }) };
+    }
+    throw new Error("unexpected request " + url);
+  };
+  assert.equal((await checkCompetingWorker({ token: "github-test", fetchImpl })).ok, true);
+  assert.equal(calls.every((call) => call.init.redirect === "error"), true);
+
+  const active = async (url) => ({ ok: true, status: 200, json: async () => url.includes("/runs?") ? { total_count: 0 } : { state: "active" } });
+  assert.equal((await checkCompetingWorker({ token: "github-test", fetchImpl: active })).code, "competing_worker_not_disabled");
+
+  const busy = async (url) => ({ ok: true, status: 200, json: async () => url.includes("status=in_progress") ? { total_count: 1 } : url.includes("/runs?") ? { total_count: 0 } : { state: "disabled_manually" } });
+  assert.equal((await checkCompetingWorker({ token: "github-test", fetchImpl: busy })).code, "competing_worker_run_active");
+
+  assert.equal((await checkCompetingWorker({ token: "", fetchImpl })).code, "competing_worker_check_unavailable");
 });

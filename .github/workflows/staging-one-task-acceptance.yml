@@ -25,6 +25,7 @@ on:
 
 permissions:
   contents: read
+  actions: read
 
 concurrency:
   group: staging-one-task-acceptance
@@ -38,6 +39,10 @@ jobs:
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: staging/integration
+          fetch-depth: 0
+          persist-credentials: false
 
       - uses: actions/setup-node@v4
         with:
@@ -47,7 +52,7 @@ jobs:
         env:
           CONFIRM: ${{ inputs.confirm || '' }}
           EXPECTED_COMMIT: ${{ inputs.expected_commit || '' }}
-          HABITAT_AX_COMMAND_TOKEN: ${{ secrets.HABITAT_AX_COMMAND_TOKEN }}
+          HABITAT_STAGING_MISSIONS_TOKEN: ${{ secrets.HABITAT_STAGING_MISSIONS_TOKEN }}
           HABITAT_STAGING_TASKS_TOKEN: ${{ secrets.HABITAT_STAGING_TASKS_TOKEN }}
           STAGING_DB: ${{ vars.HABITAT_STAGING_D1_DATABASE_ID }}
           PROD_DB: ${{ vars.HABITAT_D1_DATABASE_ID }}
@@ -61,8 +66,13 @@ jobs:
             echo "::error::expected_commit must be a full 40-character lowercase SHA; nothing was sent"
             exit 1
           fi
+          actual="$(git rev-parse HEAD)"
+          if [ "${actual}" != "${EXPECTED_COMMIT}" ]; then
+            echo "::error::the checked-out staging commit does not equal expected_commit; nothing was sent"
+            exit 1
+          fi
           missing=""
-          [ -n "${HABITAT_AX_COMMAND_TOKEN:-}" ] || missing="${missing} HABITAT_AX_COMMAND_TOKEN"
+          [ -n "${HABITAT_STAGING_MISSIONS_TOKEN:-}" ] || missing="${missing} HABITAT_STAGING_MISSIONS_TOKEN"
           [ -n "${HABITAT_STAGING_TASKS_TOKEN:-}" ] || missing="${missing} HABITAT_STAGING_TASKS_TOKEN"
           [ -n "${STAGING_DB:-}" ] || missing="${missing} HABITAT_STAGING_D1_DATABASE_ID"
           [ -n "${PROD_DB:-}" ] || missing="${missing} HABITAT_D1_DATABASE_ID"
@@ -70,7 +80,7 @@ jobs:
             echo "::error::required configuration is missing:${missing}"
             exit 1
           fi
-          if [ "${HABITAT_AX_COMMAND_TOKEN}" = "${HABITAT_STAGING_TASKS_TOKEN}" ]; then
+          if [ "${HABITAT_STAGING_MISSIONS_TOKEN}" = "${HABITAT_STAGING_TASKS_TOKEN}" ]; then
             echo "::error::the mission and worker credentials must be separate"
             exit 1
           fi
@@ -83,7 +93,7 @@ jobs:
       - name: Preflight staging identity and an isolated queue
         env:
           STAGING_BASE_URL: https://habitat-staging-e3ie.onrender.com
-          HABITAT_AX_COMMAND_TOKEN: ${{ secrets.HABITAT_AX_COMMAND_TOKEN }}
+          HABITAT_STAGING_MISSIONS_TOKEN: ${{ secrets.HABITAT_STAGING_MISSIONS_TOKEN }}
           HABITAT_STAGING_TASKS_TOKEN: ${{ secrets.HABITAT_STAGING_TASKS_TOKEN }}
           HABITAT_EXPECTED_STAGING_COMMIT: ${{ inputs.expected_commit }}
           HABITAT_STAGING_D1_DATABASE_ID: ${{ vars.HABITAT_STAGING_D1_DATABASE_ID }}
@@ -91,12 +101,13 @@ jobs:
           HABITAT_ACCEPTANCE_IDEMPOTENCY_KEY: mission-020-live-${{ github.run_id }}
           WORKER_ID: worker-mission-020-${{ github.run_id }}-${{ github.run_attempt }}
           HABITAT_GITHUB_REPO: kushxwookiex420/Habitat
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: node scripts/mission-020-one-task-acceptance.mjs --preflight
 
       - name: Submit exactly one idempotent ci.status mission
         env:
           STAGING_BASE_URL: https://habitat-staging-e3ie.onrender.com
-          HABITAT_AX_COMMAND_TOKEN: ${{ secrets.HABITAT_AX_COMMAND_TOKEN }}
+          HABITAT_STAGING_MISSIONS_TOKEN: ${{ secrets.HABITAT_STAGING_MISSIONS_TOKEN }}
           HABITAT_STAGING_TASKS_TOKEN: ${{ secrets.HABITAT_STAGING_TASKS_TOKEN }}
           HABITAT_EXPECTED_STAGING_COMMIT: ${{ inputs.expected_commit }}
           HABITAT_STAGING_D1_DATABASE_ID: ${{ vars.HABITAT_STAGING_D1_DATABASE_ID }}
@@ -109,7 +120,7 @@ jobs:
       - name: Confirm this task is the only queued work before the tick
         env:
           STAGING_BASE_URL: https://habitat-staging-e3ie.onrender.com
-          HABITAT_AX_COMMAND_TOKEN: ${{ secrets.HABITAT_AX_COMMAND_TOKEN }}
+          HABITAT_STAGING_MISSIONS_TOKEN: ${{ secrets.HABITAT_STAGING_MISSIONS_TOKEN }}
           HABITAT_STAGING_TASKS_TOKEN: ${{ secrets.HABITAT_STAGING_TASKS_TOKEN }}
           HABITAT_EXPECTED_STAGING_COMMIT: ${{ inputs.expected_commit }}
           HABITAT_STAGING_D1_DATABASE_ID: ${{ vars.HABITAT_STAGING_D1_DATABASE_ID }}
@@ -146,7 +157,7 @@ jobs:
         if: always()
         env:
           STAGING_BASE_URL: https://habitat-staging-e3ie.onrender.com
-          HABITAT_AX_COMMAND_TOKEN: ${{ secrets.HABITAT_AX_COMMAND_TOKEN }}
+          HABITAT_STAGING_MISSIONS_TOKEN: ${{ secrets.HABITAT_STAGING_MISSIONS_TOKEN }}
           HABITAT_STAGING_TASKS_TOKEN: ${{ secrets.HABITAT_STAGING_TASKS_TOKEN }}
           HABITAT_EXPECTED_STAGING_COMMIT: ${{ inputs.expected_commit }}
           HABITAT_STAGING_D1_DATABASE_ID: ${{ vars.HABITAT_STAGING_D1_DATABASE_ID }}

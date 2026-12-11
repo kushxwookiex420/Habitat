@@ -22,6 +22,8 @@ export const PREFLIGHT_PATH = REPORT_DIR + "/preflight.json";
 export const SUBMISSION_PATH = REPORT_DIR + "/submission.json";
 export const LIFECYCLE_PATH = REPORT_DIR + "/lifecycle.json";
 export const TERMINAL_TASK_STATES = Object.freeze(["completed", "failed", "timed_out"]);
+export const COMPETING_WORKER_WORKFLOW = "habitat-task-worker.yml";
+export const MISSION_TOKEN_PATTERN = /^axg_[a-z0-9][a-z0-9-]{2,31}_[A-Za-z0-9_-]{32,120}$/;
 export const ALLOWED_WORKFLOWS = Object.freeze([
   ".github/workflows/ax-pr-checks.yml",
   ".github/workflows/build.yml",
@@ -51,11 +53,12 @@ export function acceptancePayload({ commit, idempotencyKey }) {
 export function validateConfig(env = {}) {
   const base = text(env.STAGING_BASE_URL).replace(/\/$/, "");
   if (base !== STAGING_BASE) return { ok: false, code: "staging_target_not_pinned" };
-  const commandToken = text(env.HABITAT_AX_COMMAND_TOKEN);
+  const missionToken = text(env.HABITAT_STAGING_MISSIONS_TOKEN);
   const tasksToken = text(env.HABITAT_STAGING_TASKS_TOKEN);
-  if (!commandToken) return { ok: false, code: "command_token_missing" };
+  if (!missionToken) return { ok: false, code: "mission_token_missing" };
+  if (!MISSION_TOKEN_PATTERN.test(missionToken)) return { ok: false, code: "mission_token_invalid_format" };
   if (!tasksToken) return { ok: false, code: "tasks_token_missing" };
-  if (commandToken === tasksToken) return { ok: false, code: "tokens_must_be_separate" };
+  if (missionToken === tasksToken) return { ok: false, code: "tokens_must_be_separate" };
   const commit = text(env.HABITAT_EXPECTED_STAGING_COMMIT).toLowerCase();
   if (!/^[0-9a-f]{40}$/.test(commit)) return { ok: false, code: "expected_commit_must_be_full_sha" };
   const stagingDb = text(env.HABITAT_STAGING_D1_DATABASE_ID).toLowerCase();
@@ -69,7 +72,7 @@ export function validateConfig(env = {}) {
   const workerId = text(env.WORKER_ID);
   if (!workerId) return { ok: false, code: "worker_id_missing" };
   if (text(env.HABITAT_GITHUB_REPO) !== REPOSITORY) return { ok: false, code: "repository_not_pinned" };
-  return { ok: true, base, commandToken, tasksToken, commit, stagingDb, productionDb, idempotencyKey, workerId };
+  return { ok: true, base, missionToken, tasksToken, commit, stagingDb, productionDb, idempotencyKey, workerId };
 }
 
 export function validateStagingIdentity(status, expectedCommit) {
@@ -200,11 +203,45 @@ function failed(code, extra = {}) {
   return { ok: false, code, ...extra };
 }
 
+export async function checkCompetingWorker({
+  token, workflow = COMPETING_WORKER_WORKFLOW, repo = REPOSITORY, fetchImpl = globalThis.fetch
+} = {}) {
+  if (!text(token)) return failed("competing_worker_check_unavailable", { reason: "github_token_missing" });
+  if (typeof fetchImpl !== "function") return failed("competing_worker_check_unavailable", { reason: "fetch_unavailable" });
+  const headers = { accept: "application/vnd.github+json", authorization: "Bearer " + token };
+  const api = async (pathname) => {
+    try {
+      const response = await fetchImpl("https://api.github.com/repos/" + repo + pathname, {
+        headers, redirect: "error", signal: AbortSignal.timeout(30_000)
+      });
+      let json = null;
+      try { json = await response.json(); } catch { json = null; }
+      return { ok: response.ok, status: response.status, json };
+    } catch (error) {
+      return { ok: false, status: 0, json: null, error: String(error?.message || error).slice(0, 120) };
+    }
+  };
+
+  const definition = await api("/actions/workflows/" + encodeURIComponent(workflow));
+  if (!definition.ok) return failed("competing_worker_check_failed", { workflow, status: definition.status || null });
+  const state = text(definition.json?.state);
+  if (!state.startsWith("disabled")) return failed("competing_worker_not_disabled", { workflow, state: state || null });
+
+  let activeRuns = 0;
+  for (const status of ["queued", "in_progress"]) {
+    const runs = await api("/actions/workflows/" + encodeURIComponent(workflow) + "/runs?status=" + status + "&per_page=1");
+    if (!runs.ok) return failed("competing_worker_check_failed", { workflow, status: runs.status || null });
+    activeRuns += Number(runs.json?.total_count || 0);
+  }
+  if (activeRuns > 0) return failed("competing_worker_run_active", { workflow, activeRuns });
+  return { ok: true, workflow, state, activeRuns: 0 };
+}
+
 export async function preflight(env = process.env) {
   const config = validateConfig(env);
   if (!config.ok) return config;
 
-  const status = await call(config.base, "/system/status", { token: config.commandToken });
+  const status = await call(config.base, "/system/status");
   if (!status.ok) return failed(status.json?.code || status.error || "system_status_http_" + status.status);
   const identity = validateStagingIdentity(status.json, config.commit);
   if (!identity.ok) return identity;
@@ -218,6 +255,13 @@ export async function preflight(env = process.env) {
     });
   }
 
+  // A registered task worker can start after this check. It is safe only when the competing workflow
+  // is disabled. This guard fails closed; it does not claim to remove races from re-enabled work.
+  const competing = await checkCompetingWorker({
+    token: text(env.GITHUB_TOKEN), workflow: COMPETING_WORKER_WORKFLOW, fetchImpl: env.HABITAT_FETCH_IMPL || globalThis.fetch
+  });
+  if (!competing.ok) return competing;
+
   const report = {
     schemaVersion: 1,
     at: new Date().toISOString(),
@@ -225,7 +269,8 @@ export async function preflight(env = process.env) {
     production: { touched: false, requestsToProductionHosts: 0 },
     staging: { commit: identity.commit, environment: identity.environment },
     database: { stagingConfigured: true, productionConfigured: true, distinct: true },
-    queue: { count: queue.tasks.length, taskIds: queue.tasks.map((task) => task.delivery_id), active: [] }
+    queue: { count: queue.tasks.length, taskIds: queue.tasks.map((task) => task.delivery_id), active: [] },
+    competingWorker: { workflow: COMPETING_WORKER_WORKFLOW, state: competing.state, activeRuns: competing.activeRuns }
   };
   await writeJson(PREFLIGHT_PATH, report);
   return { ok: true, report };
@@ -245,7 +290,7 @@ export async function submit(env = process.env) {
   // The preflight file is a snapshot, not permission. Re-read identity and queue immediately
   // before the one write, so a stale snapshot cannot authorize a mission after staging moved or
   // another task became active.
-  const status = await call(config.base, "/system/status", { token: config.commandToken });
+  const status = await call(config.base, "/system/status");
   if (!status.ok) return failed(status.json?.code || status.error || "system_status_http_" + status.status);
   const identity = validateStagingIdentity(status.json, config.commit);
   if (!identity.ok) return identity;
@@ -261,7 +306,7 @@ export async function submit(env = process.env) {
   const payload = acceptancePayload({ commit: config.commit, idempotencyKey: config.idempotencyKey });
 
   const posted = await call(config.base, "/ax/v1/chatgpt/missions", {
-    method: "POST", token: config.commandToken, body: payload
+    method: "POST", token: config.missionToken, body: payload
   });
   const raw = { status: posted.status, at: new Date().toISOString(), body: posted.json };
   await writeJson(SUBMISSION_PATH, raw);
@@ -368,7 +413,7 @@ export async function verify(env = process.env, workerResultPath = REPORT_DIR + 
   });
   if (!terminal.ok) return terminal;
 
-  const missionRead = await call(config.base, "/ax/missions/" + encodeURIComponent(submission.missionId), { token: config.commandToken, fetchImpl });
+  const missionRead = await call(config.base, "/ax/v1/missions/" + encodeURIComponent(submission.missionId), { token: config.missionToken, fetchImpl });
   if (!missionRead.ok || !missionRead.json?.mission) return failed(missionRead.json?.code || "mission_read_failed");
   const mission = missionRead.json.mission;
   if (text(mission.missionId || mission.id) !== submission.missionId) return failed("mission_identity_mismatch");
