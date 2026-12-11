@@ -23,6 +23,7 @@ concurrency:
 permissions:
   contents: read
   actions: read
+  issues: write
 
 jobs:
   worker:
@@ -56,3 +57,18 @@ jobs:
         run: |
           set -euo pipefail
           node scripts/habitat-worker.mjs 2>&1 | sed -E 's/(token|secret|authorization)[^ ]*/\1=[redacted]/Ig'
+
+      # One durable owner-facing alert per failed run id. The script lives on the checked-out
+      # staging branch and needs the `issues: write` permission above.
+      - name: Open one durable failure alert
+        if: failure()
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          HABITAT_REPO: kushxwookiex420/Habitat
+          RUN_ID: ${{ github.run_id }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          WORKFLOW_NAME: ${{ github.workflow }}
+          COMMIT_SHA: ${{ github.sha }}
+          FAILURE_CATEGORY: worker_run_failed
+        run: node scripts/worker-alert.mjs
+
