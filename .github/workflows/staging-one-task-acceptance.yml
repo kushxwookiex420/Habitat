@@ -10,8 +10,9 @@ name: Staging one-task acceptance (manual, one shot)
 #
 # The idempotency key is derived from expected_commit, so a retry of the same acceptance claims the
 # same mission and fails closed with `existing_acceptance_found` instead of creating a second one.
-# Preflight also reads the ci.status task rows and refuses when a task for this exact commit already
-# exists, so a rotated missions token cannot create a second mission either. The owner must inspect
+# Preflight and the submit fence both read the ci.status task rows and refuse when a task for this
+# exact commit already exists, so a rotated missions token cannot create a second mission either.
+# The owner must inspect
 # the previous mission and run `--reconcile` by hand; this workflow never reconciles, retries or
 # resubmits on its own. Reconciliation proves the single mission-linked delivery task from the
 # service read-back and never treats a retry snapshot as proof that the original task was new.

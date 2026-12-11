@@ -11,8 +11,8 @@
  *
  * The acceptance idempotency key is derived from the deployed commit, so a retry of the same
  * acceptance with the same credential claims the same mission. The gateway scopes its key to the
- * client, so preflight also scans the ci.status task rows for this exact commit and refuses when a
- * prior acceptance task exists, even under a rotated token. A replay fails closed with
+ * client, so preflight and the write-path fence both scan the ci.status task rows for this exact
+ * commit and refuse when a prior acceptance task exists, even under a rotated token. A replay fails closed with
  * `existing_acceptance_found` instead of creating a second mission; the owner must reconcile the
  * previous run.
  *
@@ -296,7 +296,12 @@ async function findExistingAcceptance(base, token, tasks, commit, fetchImpl) {
     if (!read.ok || !read.json?.task) {
       return failed(read.json?.code || "acceptance_history_read_failed", { taskId: row.delivery_id });
     }
-    if (text(read.json.task.directive) === directive) return { ok: true, task: read.json.task };
+    // Only a mission-linked row is an acceptance. A standalone GitHub ci.status task for the same
+    // commit is different work, and refusing on it would block the commit with no mission to
+    // reconcile.
+    if (text(read.json.task.directive) === directive && text(read.json.task.mission_id)) {
+      return { ok: true, task: read.json.task };
+    }
   }
   return { ok: true, task: null };
 }
@@ -359,13 +364,34 @@ async function writeJson(file, value) {
 async function seedReconcileRecord(task, config, queue) {
   let existing = null;
   try { existing = await readJson(SUBMISSION_PATH); } catch { existing = null; }
-  if (existing) return null;
+  const missionId = text(task?.mission_id) || null;
+  // Keep a record that already carries a complete identity. A failed attempt has no identity, so
+  // upgrade it in place: the prior run's original evidence is preserved and reconciliation can use
+  // the mission and task the service just proved.
+  if (existing && text(existing.missionId) && text(existing.taskId)) return null;
   const at = new Date().toISOString();
   const ids = (queue?.tasks || []).map((item) => item.delivery_id);
+  let original = existing?.original ?? null;
+  // A carried record must name this mission; an unnamed or foreign one is not trustworthy evidence.
+  if (original && text(original.missionId) !== text(missionId)) original = null;
+  if (existing) {
+    const upgraded = {
+      ...existing,
+      missionId,
+      taskId: text(task?.delivery_id) || null,
+      commit: config.commit,
+      idempotencyKey: config.idempotencyKey,
+      duplicate: true,
+      original,
+      retry: { at, status: "submit_fence_existing", preflightTaskIds: ids }
+    };
+    await writeJson(SUBMISSION_PATH, upgraded);
+    return upgraded;
+  }
   const record = {
     at,
     status: "preflight_existing",
-    missionId: text(task?.mission_id) || null,
+    missionId,
     taskId: text(task?.delivery_id) || null,
     commit: config.commit,
     idempotencyKey: config.idempotencyKey,
@@ -521,6 +547,21 @@ export async function submit(env = process.env, {
       activeTasks: fenceActive.map((task) => ({ id: task.delivery_id, state: task.state }))
     });
   }
+  // The one-acceptance fence belongs to the write path too, not only to preflight. A direct
+  // `--submit` with a stale preflight file and a rotated token must not create a second mission.
+  const existingAcceptance = await findExistingAcceptance(
+    config.base, config.tasksToken, fenceQueue.tasks, config.commit, fetchImpl
+  );
+  if (!existingAcceptance.ok) return existingAcceptance;
+  if (existingAcceptance.task) {
+    await seedReconcileRecord(existingAcceptance.task, config, fenceQueue);
+    return failed("existing_acceptance_found", {
+      missionId: text(existingAcceptance.task.mission_id) || null,
+      taskId: text(existingAcceptance.task.delivery_id) || null,
+      state: existingAcceptance.task.state ?? null,
+      source: "submit_fence"
+    });
+  }
   const competing = await checkWorker({
     token: text(env.GITHUB_TOKEN), workflow: COMPETING_WORKER_WORKFLOW, fetchImpl
   });
@@ -562,8 +603,9 @@ export async function submit(env = process.env, {
     const carriesOriginal = Boolean(previous) &&
       (previous.duplicate === true || previous.attempt?.failed === true || sameMission);
     let original = carriesOriginal ? carriedOriginal(previous) : null;
-    // A record carried through a failed attempt must not name another mission than the one replayed.
-    if (original && original.missionId && text(original.missionId) !== text(missionId)) original = null;
+    // A record carried through a failed attempt must name the mission that replayed. An unnamed or
+    // foreign record is not evidence for this acceptance and is dropped, never relabelled.
+    if (original && text(original.missionId) !== text(missionId)) original = null;
     const existing = {
       ...raw,
       schemaVersion: 2,
