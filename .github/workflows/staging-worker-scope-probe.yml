@@ -1,0 +1,34 @@
+name: Habitat staging worker scope probe
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: habitat-staging-worker-scope-probe
+  cancel-in-progress: false
+
+jobs:
+  probe:
+    name: Read-only staging token scope check
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    steps:
+      - name: Checkout the staging worker preflight
+        uses: actions/checkout@v4
+        with:
+          ref: staging/integration
+          persist-credentials: false
+
+      - name: Set up Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Prove tasks:write scope without consuming work
+        env:
+          HABITAT_BASE_URL: ${{ secrets.HABITAT_BASE_URL }}
+          HABITAT_STAGING_TASKS_TOKEN: ${{ secrets.HABITAT_STAGING_TASKS_TOKEN }}
+        run: node scripts/habitat-worker-preflight.mjs
