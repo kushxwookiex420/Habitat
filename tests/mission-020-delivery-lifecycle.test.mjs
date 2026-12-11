@@ -188,7 +188,7 @@ test("a duplicate completion event replays without a second mission advance", as
     assert.equal(first.status, 200, JSON.stringify(first.body));
     assert.equal(first.body.replay, undefined);
     const recordAfterFirst = await missionRow(stack, missionId);
-    const at = recordAfterFirst.updatedAt || recordAfterFirst.updated_at || null;
+    const proofAfterFirst = JSON.stringify(recordAfterFirst);
 
     const duplicate = await post(stack, tasks.token, "/ax/v1/tasks/" + taskId + "/complete", "complete2");
     assert.equal(duplicate.status, 200, JSON.stringify(duplicate.body));
@@ -198,7 +198,7 @@ test("a duplicate completion event replays without a second mission advance", as
     const record = await missionRow(stack, missionId);
     assert.equal(record.status, "completed");
     assert.equal(record.tasks[0].status, "completed");
-    assert.equal(at, record.updatedAt || record.updated_at || null, "a replay rewrites no mission state");
+    assert.equal(JSON.stringify(record), proofAfterFirst, "a replay rewrites no mission state");
     assert.equal(await completionEvents(stack, missionId), 1, "one durable completion event");
     assert.equal(await readMission(stack, missions.token, missionId).then((r) => r.body.delivery.verified), true);
   } finally {
@@ -222,7 +222,7 @@ test("concurrent completion attempts settle on one completed mission and one eve
 
     const record = await missionRow(stack, missionId);
     assert.equal(record.status, "completed");
-    assert.equal(record.version <= 6, true, "no unbounded version churn from concurrent writes");
+    assert.equal(record.tasks[0].evidence.length, 1, "the proof is appended exactly once");
     assert.equal(await completionEvents(stack, missionId), 1, "concurrent completion emits one event");
     const rows = await stack.query("SELECT state, attempts FROM habitat_ax_task_deliveries WHERE delivery_id = ?", [taskId]);
     assert.equal(rows[0].state, "completed");
@@ -302,6 +302,19 @@ test("an unrelated delivery cannot advance the target mission", async () => {
     const read = await readMission(stack, target.missions.token, target.missionId);
     assert.equal(read.body.mission.status, "planned");
     assert.equal(read.body.delivery.verified, false);
+
+    // Even a direct caller that names the target mission cannot close it with another delivery: the
+    // durable delivery row, not the argument, decides which mission an outcome may advance.
+    const crossed = await stack.missionRuntime.recordDeliveryOutcome({
+      missionId: target.missionId,
+      taskId: "delivery",
+      deliveryId: other.taskId,
+      evidence: [{ repository: REPO, commitSha: SHA }]
+    });
+    assert.equal(crossed.ok, false);
+    assert.equal(crossed.code, "delivery_mission_mismatch");
+    assert.equal((await missionRow(stack, target.missionId)).status, "planned");
+    assert.equal((await missionRow(stack, other.missionId)).status, "completed");
   } finally {
     await stack.close();
   }

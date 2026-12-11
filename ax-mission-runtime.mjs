@@ -172,13 +172,29 @@ export function createMissionRuntime({
     if (typeof engine.attachExternalOutcome !== "function") return { ok: false, code: "mission_lifecycle_unavailable" };
     if (!missionId) return { ok: false, code: "mission_id_required" };
     if (!deliveryId) return { ok: false, code: "delivery_id_required" };
+    // The delivery row names exactly one mission. Prove that link here, so a caller that supplies another
+    // mission id cannot close a mission with work it does not own, and an unlinked delivery closes none.
+    let linked = null;
+    try {
+      const rows = await resolveQuery()(
+        "SELECT mission_id FROM habitat_ax_task_deliveries WHERE delivery_id = ? LIMIT 1",
+        [String(deliveryId)]
+      );
+      linked = rows?.[0]?.mission_id ? String(rows[0].mission_id) : null;
+    } catch {
+      return { ok: false, code: "delivery_read_failed" };
+    }
+    if (!linked) return { ok: false, code: "delivery_not_linked" };
+    if (linked !== String(missionId)) return { ok: false, code: "delivery_mission_mismatch" };
     return engine.attachExternalOutcome({
       missionId,
       taskId,
       status: "completed",
       evidence,
       verifierEvidence: evidence,
-      tests: tests || { ran: 1, passed: 1, failed: 0 },
+      // The independent verifier's CI proof is not a test run. Leave the plan's test counters alone
+      // unless the caller supplies a real measurement; acceptance still requires failed === 0.
+      tests,
       by: (String(by || "delivery")).slice(0, 60) + ":" + String(deliveryId)
     });
   }
