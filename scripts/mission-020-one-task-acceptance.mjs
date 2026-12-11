@@ -23,6 +23,14 @@ export const PREFLIGHT_PATH = REPORT_DIR + "/preflight.json";
 export const SUBMISSION_PATH = REPORT_DIR + "/submission.json";
 export const LIFECYCLE_PATH = REPORT_DIR + "/lifecycle.json";
 export const TERMINAL_TASK_STATES = Object.freeze(["completed", "failed", "timed_out"]);
+// The full mission lifecycle, copied from ax-mission-engine.mjs MISSION_STATUSES. A status outside
+// this list is a contract change, not a state to guess about: it must fail the run.
+export const MISSION_STATUSES = Object.freeze([
+  "planned", "running", "blocked", "verification_failed", "approval_required", "completed", "rejected", "failed"
+]);
+// The gateway reports delivery.verified only for `completed`, so that is the only accepted state.
+export const MISSION_VERIFIED_STATUSES = Object.freeze(["completed"]);
+export const MISSION_FAILED_STATUSES = Object.freeze(["failed", "verification_failed", "rejected"]);
 export const COMPETING_WORKER_WORKFLOW = "habitat-task-worker.yml";
 export const MISSION_TOKEN_PATTERN = /^axg_[a-z0-9][a-z0-9-]{2,31}_[A-Za-z0-9_-]{32,120}$/;
 export const ALLOWED_WORKFLOWS = Object.freeze([
@@ -148,6 +156,32 @@ export function validateTerminalTask(task, expected) {
   if (!ALLOWED_WORKFLOWS.includes(String(evidence.workflow || ""))) return { ok: false, code: "verifier_workflow_not_allowed" };
   if (!Number.isInteger(Number(evidence.runId)) || Number(evidence.runId) <= 0) return { ok: false, code: "verifier_run_id_missing" };
   return { ok: true, evidence };
+}
+
+export function validateMissionStatus(body) {
+  const mission = body?.mission;
+  if (!mission || typeof mission !== "object") return { ok: false, code: "mission_read_body_missing" };
+  const status = text(mission.status).toLowerCase();
+  if (!status) return { ok: false, code: "mission_status_missing" };
+  if (!MISSION_STATUSES.includes(status)) {
+    return { ok: false, code: "mission_status_unknown", evidence: { status } };
+  }
+  if (MISSION_FAILED_STATUSES.includes(status)) {
+    return { ok: false, code: "mission_status_failed", evidence: { status } };
+  }
+  if (!MISSION_VERIFIED_STATUSES.includes(status)) {
+    return { ok: false, code: "mission_status_not_terminal", evidence: { status } };
+  }
+  // The route derives delivery.verified from this same status. Requiring both means a future
+  // response that reports one without the other fails closed instead of being trusted by accident.
+  if (body?.delivery?.verified !== true) {
+    return {
+      ok: false,
+      code: "mission_delivery_not_verified",
+      evidence: { status, verified: body?.delivery?.verified ?? null }
+    };
+  }
+  return { ok: true, status };
 }
 
 export function taskDifference(before, after) {
@@ -385,6 +419,16 @@ export async function verifyQueued(env = process.env, {
   } catch {
     return failed("submission_required");
   }
+  if (!submission.missionId || !submission.taskId) return failed("submission_identity_missing");
+  if (text(submission.commit).toLowerCase() !== config.commit) return failed("submission_commit_mismatch");
+
+  // The tick can start on a different deploy than the submission. Re-prove identity and the exact
+  // deployed commit before any queue or task request, so a redeploy stops the run before execution.
+  const status = await call(config.base, "/system/status", { fetchImpl });
+  if (!status.ok) return failed(status.json?.code || status.error || "system_status_http_" + status.status);
+  const identity = validateStagingIdentity(status.json, config.commit);
+  if (!identity.ok) return identity;
+
   const queue = await listAllTasks(config.base, config.tasksToken, fetchImpl);
   if (!queue.ok) return queue;
   const active = activeTasks(queue.tasks);
@@ -402,8 +446,17 @@ export async function verifyQueued(env = process.env, {
     token: text(env.GITHUB_TOKEN), workflow: COMPETING_WORKER_WORKFLOW, fetchImpl
   });
   if (!competing.ok) return competing;
-  await writeJson(SUBMISSION_PATH, { ...submission, preTickQueue: { count: queue.tasks.length, active: active.length, checkedAt: new Date().toISOString() } });
-  return { ok: true, taskId: submission.taskId };
+  await writeJson(SUBMISSION_PATH, {
+    ...submission,
+    preTickQueue: {
+      count: queue.tasks.length,
+      active: active.length,
+      commit: identity.commit,
+      environment: identity.environment,
+      checkedAt: new Date().toISOString()
+    }
+  });
+  return { ok: true, taskId: submission.taskId, commit: identity.commit };
 }
 
 export async function verify(env = process.env, workerResultPath = REPORT_DIR + "/worker-result.json", {
@@ -451,6 +504,8 @@ export async function verify(env = process.env, workerResultPath = REPORT_DIR + 
   if (!missionRead.ok || !missionRead.json?.mission) return failed(missionRead.json?.code || "mission_read_failed");
   const mission = missionRead.json.mission;
   if (text(mission.missionId || mission.id) !== submission.missionId) return failed("mission_identity_mismatch");
+  const missionStatus = validateMissionStatus(missionRead.json);
+  if (!missionStatus.ok) return missionStatus;
 
   const baseline = Array.isArray(submission.preflightTaskIds) ? submission.preflightTaskIds : null;
   if (!baseline) return failed("preflight_baseline_missing");
@@ -500,7 +555,8 @@ export async function verify(env = process.env, workerResultPath = REPORT_DIR + 
     readback: {
       taskState: taskRead.json.task.state,
       missionId: mission.missionId || mission.id,
-      missionStatus: mission.status || null
+      missionStatus: missionStatus.status,
+      missionVerified: missionRead.json.delivery.verified
     },
     queueAfter: {
       count: queue.tasks.length,
