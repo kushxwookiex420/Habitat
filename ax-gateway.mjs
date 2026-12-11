@@ -7,6 +7,21 @@ import { blockMissionTask, claimExpectedTask, claimNextTask, claimTask, complete
 import { bridgeDeliveryToCommand } from "./ax-command-intake.mjs";
 import { isProviderAgentDirective } from "./ax-agent-task-worker.mjs";
 
+/**
+ * A failed delivery is only permanent when the work itself is bad. A GitHub outage, a rate limit or CI
+ * that has not produced a run yet is transient: it must not burn the mission into a failed state that
+ * no recovery can rewrite. The worker sends these reasons as plain text.
+ */
+function deliveryFailureClass(evidence) {
+  const text = typeof evidence === "string"
+    ? evidence
+    : typeof evidence?.error === "string"
+      ? evidence.error
+      : String(evidence?.text || "");
+  if (/no workflow runs matched|github api returned http (?:429|5\d\d)|rate limit|timed? ?out|network|econn/i.test(text)) return "retryable";
+  return "permanent";
+}
+
 /** A stored delivery proof is JSON text; keep an unreadable value as inert text, never as a crash. */
 function parseStoredEvidence(value) {
   if (!value) return {};
@@ -580,6 +595,9 @@ export function registerAxGateway(app, {
     if (!mission) return { ok: false, code: "mission_not_found", missionId };
     const external = (mission.tasks || []).find((item) => item.id === DELIVERY_MISSION_TASK_ID && item.external === true);
     if (!external) return { ok: true, skipped: true, reason: "mission_has_no_external_delivery_task", missionId };
+    if (outcome === "failed" && deliveryFailureClass(evidence) === "retryable") {
+      return { ok: true, skipped: true, reason: "delivery_failure_retryable", missionId };
+    }
     let applied = null;
     try {
       applied = outcome === "failed"

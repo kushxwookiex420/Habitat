@@ -163,7 +163,7 @@ test("a failed delivery marks its mission failed and never completes it", async 
     await post(stack, tasks.token, "/ax/v1/tasks/" + taskId + "/start", "start");
     const failed = await post(stack, tasks.token, "/ax/v1/tasks/" + taskId + "/complete", "complete", {
       outcome: "failed",
-      evidence: { error: "ci_not_successful" }
+      evidence: "ci.status rejected: commit SHA must be 7-40 hexadecimal characters"
     });
     assert.equal(failed.status, 200, JSON.stringify(failed.body));
     assert.equal(failed.body.missionStatus, "failed", "the failure is visible at mission level");
@@ -171,7 +171,7 @@ test("a failed delivery marks its mission failed and never completes it", async 
     const record = await missionRow(stack, missionId);
     assert.equal(record.status, "failed");
     assert.equal(record.tasks[0].status, "failed");
-    assert.equal(record.tasks[0].error, "ci_not_successful");
+    assert.equal(record.tasks[0].error, "delivery_failed");
     const read = await readMission(stack, missions.token, missionId);
     assert.equal(read.body.mission.status, "failed");
     assert.equal(read.body.delivery.verified, false);
@@ -292,6 +292,30 @@ test("a failed advancement is visible, leaves the delivery durable, and retries 
     assert.equal(retried.body.missionStatus, "completed");
     assert.equal((await missionRow(stack, missionId)).status, "completed");
     assert.equal(await completionEvents(stack, missionId), 1);
+  } finally {
+    await stack.close();
+  }
+});
+
+test("a retryable delivery failure does not fail the mission permanently", async () => {
+  const stack = await createMission020Stack();
+  try {
+    const { missions, tasks, missionId, taskId } = await preparedMission(stack, "mission020_life_0013", "retryable");
+    await post(stack, tasks.token, "/ax/v1/tasks/" + taskId + "/start", "start");
+    const failed = await post(stack, tasks.token, "/ax/v1/tasks/" + taskId + "/complete", "complete", {
+      outcome: "failed",
+      evidence: "ci.status: no workflow runs matched the requested commit"
+    });
+    assert.equal(failed.status, 200, JSON.stringify(failed.body));
+    assert.equal(failed.body.missionStatus ?? null, null);
+    assert.equal(failed.body.missionSkipped, true, "a transient GitHub failure is not a mission failure");
+
+    const record = await missionRow(stack, missionId);
+    assert.notEqual(record.status, "failed");
+    assert.notEqual(record.status, "completed");
+    assert.equal(await completionEvents(stack, missionId), 0);
+    const read = await readMission(stack, missions.token, missionId);
+    assert.equal(read.body.delivery.verified, false);
   } finally {
     await stack.close();
   }
