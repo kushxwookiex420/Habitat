@@ -20,7 +20,7 @@ function jsonResponse(response) {
 }
 
 export async function runRemoteWorker({
-  baseUrl, token, workerId = "worker-unidentified", repo, fetchImpl = globalThis.fetch,
+  baseUrl, token, workerId = "worker-unidentified", repo, expectedTaskId = "", fetchImpl = globalThis.fetch,
   now = () => new Date().toISOString(), nonce = randomUUID
 } = {}) {
   const base = String(baseUrl || "").replace(/\/$/, "");
@@ -43,7 +43,7 @@ export async function runRemoteWorker({
       "x-ax-nonce": nonce(),
       "x-ax-timestamp": now()
     };
-    const init = { method, headers };
+    const init = { method, headers, redirect: "error" };
     if (body !== undefined) {
       headers["content-type"] = "application/json";
       init.body = JSON.stringify(body);
@@ -59,15 +59,22 @@ export async function runRemoteWorker({
     return parsed;
   };
 
+  const expected = String(expectedTaskId || "").trim();
   let claim;
   try {
-    claim = await request("POST", "/ax/v1/tasks/claim-next", { workerId });
+    claim = expected
+      ? await request("POST", "/ax/v1/tasks/" + encodeURIComponent(expected) + "/claim-expected", {})
+      : await request("POST", "/ax/v1/tasks/claim-next", { workerId });
   } catch (error) {
+    if (expected) return { ok: false, status: "idle", taskId: expected, code: error.code || "expected_task_not_claimable" };
     if (error.status === 404) return { ok: true, status: "idle", code: error.code };
     return { ok: false, code: error.code || "claim_failed" };
   }
   const taskId = String(claim.taskId || "");
   if (!taskId) return { ok: true, status: "idle", code: claim.code || "no_claimable_task" };
+  if (expected && taskId !== expected) {
+    return { ok: false, status: "unexpected_task", taskId, expectedTaskId: expected, code: "unexpected_task_claimed" };
+  }
 
   const taskPath = "/ax/v1/tasks/" + encodeURIComponent(taskId);
   const progress = (note, blocked = false) => request("POST", taskPath + "/progress", { note, blocked });
@@ -174,6 +181,7 @@ async function main() {
     baseUrl: process.env.HABITAT_BASE_URL,
     token: process.env.HABITAT_WORKER_TOKEN,
     workerId: process.env.WORKER_ID || "worker-unidentified",
+    expectedTaskId: process.env.EXPECTED_TASK_ID || "",
     repo: process.env.HABITAT_GITHUB_REPO,
     fetchImpl: globalThis.fetch
   });
