@@ -980,7 +980,11 @@ test("advancement errors are retryable only when a retry can succeed", () => {
   // A persist conflict carries its own code: it is the concurrency case, so it stays retryable.
   const conflict = advanceFailureResponse("mission_state_persist_failed", "mission_version_conflict");
   assert.equal(conflict.retryable, true);
-  assert.equal(advanceFailureResponse("mission_lifecycle_unavailable").status, 503);
+  // A switched-off capability is a service condition: 503 and retryable, not a permanent refusal.
+  const unavailable = advanceFailureResponse("mission_lifecycle_unavailable");
+  assert.equal(unavailable.status, 503);
+  assert.equal(unavailable.retryable, true);
+  assert.equal(advanceFailureResponse("missions_disabled").retryable, true);
 });
 
 test("a long retryable failure stays retryable across a restart", async () => {

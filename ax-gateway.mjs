@@ -68,10 +68,13 @@ export function advanceFailureResponse(code, persistenceCode = null) {
   const primary = String(code || "mission_advance_failed");
   const retryable = RETRYABLE_ADVANCE_CODES.has(primary) ||
     (persistenceCode ? RETRYABLE_ADVANCE_CODES.has(String(persistenceCode)) : false);
-  const status = retryable
-    ? 502
-    : ["mission_lifecycle_unavailable", "missions_disabled"].includes(primary) ? 503 : 409;
-  return { code: primary, retryable, status };
+  if (retryable) return { code: primary, retryable: true, status: 502 };
+  // The capability is absent or switched off: not retryable as written, but a 503 tells the client the
+  // service, not the request, is the reason, and the same `retryable` flag stays consistent with it.
+  if (["mission_lifecycle_unavailable", "missions_disabled"].includes(primary)) {
+    return { code: primary, retryable: true, status: 503 };
+  }
+  return { code: primary, retryable: false, status: 409 };
 }
 
 /**
@@ -620,6 +623,12 @@ export function registerAxGateway(app, {
   // A completed delivery owns exactly one mission: the one named on the durable delivery row. The
   // mission is only advanced through the canonical engine, and only when it carries the external
   // delivery task. A mission created before this contract has no such task and is left alone.
+  // One response shape for every refused advancement, so the three completion paths cannot drift.
+  const refuseAdvance = (req, res, advanced, taskId) => {
+    const failure = advanceFailureResponse(advanced.code, advanced.persistenceCode);
+    return fail(res, req, failure.status, failure.code, { taskId, retryable: failure.retryable });
+  };
+
   const advanceParentMission = async ({ task, evidence, outcome = "completed", failureClass = null }) => {
     const missionId = String(task?.mission_id || "").trim();
     // A standalone delivery owns no mission. This is the signed GitHub intake path: the task is the whole
@@ -753,10 +762,7 @@ export function registerAxGateway(app, {
     // delivery write leaves it behind, and a replay is the repair path.
     if (ciCommit && outcome === "completed" && existing.task?.state === "completed" && existing.task?.lease_owner === taskOwner(req)) {
       const advanced = await advanceParentMission({ task: existing.task, evidence: parseStoredEvidence(existing.task?.evidence), outcome: "completed" });
-      if (!advanced.ok) {
-        const failure = advanceFailureResponse(advanced.code, advanced.persistenceCode);
-        return fail(res, req, failure.status, failure.code, { taskId: req.params.id, retryable: failure.retryable });
-      }
+      if (!advanced.ok) return refuseAdvance(req, res, advanced, req.params.id);
       return ok(res, req, {
         taskId: req.params.id,
         state: "completed",
@@ -841,10 +847,7 @@ export function registerAxGateway(app, {
               failureClass: outcome === "failed" && current.task?.last_error ? deliveryFailure(current.task.last_error).class : null
             })
           : { ok: true, skipped: true };
-        if (!advanced.ok) {
-          const failure = advanceFailureResponse(advanced.code, advanced.persistenceCode);
-          return fail(res, req, failure.status, failure.code, { taskId: req.params.id, retryable: failure.retryable });
-        }
+        if (!advanced.ok) return refuseAdvance(req, res, advanced, req.params.id);
         return ok(res, req, {
           taskId: req.params.id,
           state: outcome,
@@ -872,10 +875,7 @@ export function registerAxGateway(app, {
           failureClass: outcome === "failed" ? deliveryFailure(evidence).class : null
         })
       : { ok: true, skipped: true };
-    if (!advanced.ok) {
-      const failure = advanceFailureResponse(advanced.code, advanced.persistenceCode);
-      return fail(res, req, failure.status, failure.code, { taskId: req.params.id, retryable: failure.retryable });
-    }
+    if (!advanced.ok) return refuseAdvance(req, res, advanced, req.params.id);
     return ok(res, req, {
       ...completed,
       missionId: advanced.missionId || null,

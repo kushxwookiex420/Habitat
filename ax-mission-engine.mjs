@@ -1732,12 +1732,13 @@ export function createMissionEngine({
         }
       }
     }
-    // Known limit, not covered by the pending-event repair: a crash between the `persist` above and the
-    // `mission.completed` emit leaves a durable completed mission with no marker. The next `advance`
-    // returns at its terminal check before that repair, and a replay returns at the status check above,
-    // so the event is not re-emitted. Mission status, task evidence and the accepted read-back are
-    // correct; the audit event is missing. Only a crash is affected: a failed emit in this process is
-    // marked `completionEventPending` and repaired by the next advance.
+    // Known limit: this path can leave a durable completed mission with no `mission.completed` event,
+    // and the pending-event repair does not cover it. A crash between the `persist` above and the emit
+    // leaves no marker at all. A failed emit writes `completionEventPending`, but the mission is already
+    // `completed`, and the advancement sweep only loads `running|planned|blocked|failed`, so no later
+    // pass reaches the repair block. Mission status, task evidence and the accepted read-back stay
+    // correct; the audit event is missing. The task path avoids this by moving its mission to `blocked`
+    // when the event is not durable, which keeps that mission inside the sweep.
     return {
       ok: true,
       replay: false,
