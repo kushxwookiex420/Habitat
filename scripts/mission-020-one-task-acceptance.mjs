@@ -115,7 +115,9 @@ export function validateTerminalTask(task, expected) {
   if (text(task.delivery_id) !== expected.taskId) return { ok: false, code: "task_identity_mismatch" };
   if (task.state !== "completed") return { ok: false, code: "task_not_completed", evidence: task.state ?? null };
   if (Number(task.attempts) !== 1) return { ok: false, code: "task_attempts_not_one", evidence: task.attempts ?? null };
-  if (text(task.lease_owner) !== expected.workerId) return { ok: false, code: "task_owner_mismatch" };
+  const leaseOwner = text(expected.leaseOwner);
+  if (!leaseOwner) return { ok: false, code: "expected_lease_owner_missing" };
+  if (text(task.lease_owner) !== leaseOwner) return { ok: false, code: "task_owner_mismatch" };
   if (text(task.directive) !== "/habitat-task ci.status " + expected.commit) return { ok: false, code: "task_commit_mismatch" };
   if (text(task.mission_id) !== expected.missionId) return { ok: false, code: "task_mission_mismatch" };
   const evidence = task.evidence;
@@ -134,12 +136,12 @@ export function taskDifference(before, after) {
   return (Array.isArray(after) ? after : []).filter((task) => !seen.has(taskId(task)));
 }
 
-async function call(base, pathname, { method = "GET", token, body = null } = {}) {
+async function call(base, pathname, { method = "GET", token, body = null, fetchImpl = globalThis.fetch } = {}) {
   const headers = { accept: "application/json", "cache-control": "no-store" };
   if (token) headers.authorization = "Bearer " + token;
   if (body !== null) headers["content-type"] = "application/json";
   try {
-    const response = await fetch(base + pathname, {
+    const response = await fetchImpl(base + pathname, {
       method,
       headers,
       body: body === null ? undefined : JSON.stringify(body),
@@ -155,10 +157,10 @@ async function call(base, pathname, { method = "GET", token, body = null } = {})
   }
 }
 
-async function listAllTasks(base, token) {
+async function listAllTasks(base, token, fetchImpl = globalThis.fetch) {
   const tasks = [];
   for (let page = 0; page < 20; page += 1) {
-    const response = await call(base, "/ax/v1/tasks?limit=100&offset=" + (page * 100), { token });
+    const response = await call(base, "/ax/v1/tasks?limit=100&offset=" + (page * 100), { token, fetchImpl });
     if (!response.ok || !Array.isArray(response.json?.tasks)) {
       return { ok: false, code: response.json?.code || response.error || "http_" + response.status };
     }
@@ -321,12 +323,14 @@ export async function verifyQueued(env = process.env) {
   return { ok: true, taskId: submission.taskId };
 }
 
-export async function verify(env = process.env, workerResultPath = REPORT_DIR + "/worker-result.json") {
+export async function verify(env = process.env, workerResultPath = REPORT_DIR + "/worker-result.json", {
+  submissionPath = SUBMISSION_PATH, lifecyclePath = LIFECYCLE_PATH, fetchImpl = globalThis.fetch
+} = {}) {
   const config = validateConfig(env);
   if (!config.ok) return config;
   let submission;
   try {
-    submission = await readJson(SUBMISSION_PATH);
+    submission = await readJson(submissionPath);
   } catch {
     return failed("submission_required");
   }
@@ -339,9 +343,12 @@ export async function verify(env = process.env, workerResultPath = REPORT_DIR + 
     worker = null;
   }
   if (!worker || worker.taskId !== submission.taskId) return failed("worker_result_missing_or_mismatched", { worker });
+  if (text(worker.workerId) !== config.workerId) return failed("worker_identity_mismatch", { expected: config.workerId, actual: worker.workerId ?? null });
   if (worker.ok !== true || worker.status !== "completed" || worker.readBack !== true) {
     return failed("worker_tick_not_completed", { worker });
   }
+  const leaseOwner = text(worker.leaseOwner);
+  if (!leaseOwner) return failed("worker_lease_owner_missing", { worker });
   if (!Array.isArray(worker.lifecycle) || !worker.lifecycle.some((item) => item.step === "acknowledged") ||
       !worker.lifecycle.some((item) => item.step === "started") ||
       !worker.lifecycle.some((item) => item.step === "progress") ||
@@ -350,21 +357,21 @@ export async function verify(env = process.env, workerResultPath = REPORT_DIR + 
     return failed("worker_lifecycle_incomplete", { worker });
   }
 
-  const taskRead = await call(config.base, "/ax/v1/tasks/" + encodeURIComponent(submission.taskId), { token: config.tasksToken });
+  const taskRead = await call(config.base, "/ax/v1/tasks/" + encodeURIComponent(submission.taskId), { token: config.tasksToken, fetchImpl });
   if (!taskRead.ok || !taskRead.json?.task) return failed(taskRead.json?.code || "terminal_task_read_failed");
   const terminal = validateTerminalTask(taskRead.json.task, {
-    taskId: submission.taskId, commit: config.commit, missionId: submission.missionId, workerId: config.workerId
+    taskId: submission.taskId, commit: config.commit, missionId: submission.missionId, leaseOwner
   });
   if (!terminal.ok) return terminal;
 
-  const missionRead = await call(config.base, "/ax/missions/" + encodeURIComponent(submission.missionId), { token: config.commandToken });
+  const missionRead = await call(config.base, "/ax/missions/" + encodeURIComponent(submission.missionId), { token: config.commandToken, fetchImpl });
   if (!missionRead.ok || !missionRead.json?.mission) return failed(missionRead.json?.code || "mission_read_failed");
   const mission = missionRead.json.mission;
   if (text(mission.missionId || mission.id) !== submission.missionId) return failed("mission_identity_mismatch");
 
   const baseline = Array.isArray(submission.preflightTaskIds) ? submission.preflightTaskIds : null;
   if (!baseline) return failed("preflight_baseline_missing");
-  const queue = await listAllTasks(config.base, config.tasksToken);
+  const queue = await listAllTasks(config.base, config.tasksToken, fetchImpl);
   if (!queue.ok) return queue;
   const added = taskDifference(baseline, queue.tasks);
   if (added.length !== 1 || String(added[0].delivery_id) !== submission.taskId || added[0].state !== "completed") {
@@ -399,6 +406,8 @@ export async function verify(env = process.env, workerResultPath = REPORT_DIR + 
       evidence: terminal.evidence
     },
     worker: {
+      id: worker.workerId,
+      owner: leaseOwner,
       ok: worker.ok,
       status: worker.status,
       readBack: worker.readBack,
@@ -418,7 +427,7 @@ export async function verify(env = process.env, workerResultPath = REPORT_DIR + 
     },
     outcome: { state: "PASS", code: null }
   };
-  await writeJson(LIFECYCLE_PATH, lifecycle);
+  await writeJson(lifecyclePath, lifecycle);
   return { ok: true, lifecycle };
 }
 

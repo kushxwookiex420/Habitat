@@ -79,7 +79,7 @@ function terminalTask(overrides = {}) {
     ...queuedTask(),
     state: "completed",
     attempts: 1,
-    lease_owner: "worker-mission-020-123-1",
+    lease_owner: "gw_mission_020_owner",
     evidence: {
       repository: "kushxwookiex420/Habitat",
       commitSha: SHA,
@@ -141,8 +141,9 @@ test("the new task must be exactly the returned task, queued for the deployed co
 });
 
 test("terminal evidence must match the verifier shape and one worker attempt", () => {
-  const expected = { taskId: "tsk_020", commit: SHA, missionId: "mis_020", workerId: "worker-mission-020-123-1" };
+  const expected = { taskId: "tsk_020", commit: SHA, missionId: "mis_020", leaseOwner: "gw_mission_020_owner" };
   assert.equal(validateTerminalTask(terminalTask(), expected).ok, true);
+  assert.equal(validateTerminalTask(terminalTask(), { ...expected, leaseOwner: "" }).code, "expected_lease_owner_missing");
   assert.equal(validateTerminalTask(terminalTask({ state: "failed" }), expected).code, "task_not_completed");
   assert.equal(validateTerminalTask(terminalTask({ attempts: 2 }), expected).code, "task_attempts_not_one");
   assert.equal(validateTerminalTask(terminalTask({ lease_owner: "other" }), expected).code, "task_owner_mismatch");
@@ -208,7 +209,7 @@ test("the worker records acknowledged, started, progress, completion and complet
       return { ok: true, status: 200, json: async () => ({ ok: true, taskId: "tsk_020", state }) };
     }
     if (parsed.pathname === "/ax/v1/tasks/tsk_020" && init.method === "GET") {
-      return { ok: true, status: 200, json: async () => ({ ok: true, task: { delivery_id: "tsk_020", directive: "/habitat-task ci.status " + SHA, state } }) };
+      return { ok: true, status: 200, json: async () => ({ ok: true, task: { delivery_id: "tsk_020", directive: "/habitat-task ci.status " + SHA, state, lease_owner: "gw_mission_020_owner" } }) };
     }
     if (parsed.pathname.endsWith("/start")) {
       state = "running";
@@ -238,6 +239,8 @@ test("the worker records acknowledged, started, progress, completion and complet
   });
   assert.equal(result.ok, true);
   assert.equal(result.readBack, true);
+  assert.equal(result.workerId, "worker-mission-020-123-1");
+  assert.equal(result.leaseOwner, "gw_mission_020_owner");
   const steps = result.lifecycle.map((item) => item.step);
   for (const step of ["acknowledged", "started", "progress", "completion", "readback"]) {
     assert.ok(steps.includes(step), step);
@@ -263,6 +266,7 @@ test("final verification accepts historical terminal tasks and requires exactly 
   }));
   await writeFile(path.join(process.cwd(), workerFile), JSON.stringify({
     ok: true, status: "completed", taskId: "tsk_020", readBack: true,
+    workerId: "worker-mission-020-123-1", leaseOwner: "gw_mission_020_owner",
     lifecycle: [
       { step: "acknowledged" }, { step: "started" }, { step: "progress" },
       { step: "completion" }, { step: "readback", state: "completed" }

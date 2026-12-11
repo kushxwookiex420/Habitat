@@ -72,7 +72,7 @@ export async function runRemoteWorker({
       ? await request("POST", "/ax/v1/tasks/" + encodeURIComponent(expected) + "/claim-expected", {})
       : await request("POST", "/ax/v1/tasks/claim-next", { workerId });
   } catch (error) {
-    if (expected) return { ok: false, status: "conflict", taskId: expected, code: error.code || "expected_task_not_claimable" };
+    if (expected) return { ok: false, status: "conflict", taskId: expected, workerId, code: error.code || "expected_task_not_claimable" };
     if (error.status === 404) return { ok: true, status: "idle", code: error.code };
     return { ok: false, code: error.code || "claim_failed" };
   }
@@ -179,7 +179,12 @@ export async function runRemoteWorker({
     await complete(outcome, evidence);
     const verified = await readBack(outcome);
     if (!verified.ok) return tracked({ ok: false, status: "running", taskId, code: verified.code });
-    return tracked({ ok: outcome === "completed", status: outcome, taskId, evidence, readBack: true });
+    // The authenticated gateway client owns the lease. Report that durable owner, plus the execution
+    // identity, so the acceptance verifier can check both without assuming the client id.
+    return tracked({
+      ok: outcome === "completed", status: outcome, taskId, evidence, readBack: true,
+      workerId, leaseOwner: verified.task.lease_owner || null
+    });
   } catch (error) {
     return tracked({ ok: false, status: "running", taskId, code: error.code || "worker_execution_failed" });
   }
