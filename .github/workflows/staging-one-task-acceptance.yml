@@ -3,10 +3,15 @@ name: Staging one-task acceptance (manual, one shot)
 # ONE owner-approved, bounded acceptance run against the deployed staging service.
 #
 # It reads the task queue first and refuses if any other work is active. It submits exactly one
-# idempotent ci.status mission for the exact deployed commit, verifies exactly one new queued task,
-# runs the deterministic worker once, then reads the same task back and verifies its terminal
-# evidence. It never deploys, migrates, enables a scheduler or provider, changes a variable,
-# acknowledges a scheduler overrun, creates extra tasks, or calls production.
+# idempotent ci.status mission for the exact deployed commit, verifies the mission's persisted plan
+# has one delivery task, runs the deterministic worker once, then reads the same task back and
+# verifies its terminal evidence. It never deploys, migrates, enables a scheduler or provider,
+# changes a variable, acknowledges a scheduler overrun, creates extra tasks, or calls production.
+#
+# The idempotency key is derived from expected_commit, so a retry of the same acceptance claims the
+# same mission and fails closed with `existing_acceptance_found` instead of creating a second one.
+# The owner must inspect the previous mission and run `--reconcile` by hand; this workflow never
+# reconciles, retries or resubmits on its own.
 #
 # Manual dispatch only. The target and repository are pinned in the step environment. The staging
 # database id must be present and must differ from production before any write.
@@ -98,7 +103,7 @@ jobs:
           HABITAT_EXPECTED_STAGING_COMMIT: ${{ inputs.expected_commit }}
           HABITAT_STAGING_D1_DATABASE_ID: ${{ vars.HABITAT_STAGING_D1_DATABASE_ID }}
           HABITAT_D1_DATABASE_ID: ${{ vars.HABITAT_D1_DATABASE_ID }}
-          HABITAT_ACCEPTANCE_IDEMPOTENCY_KEY: mission-020-live-${{ github.run_id }}
+          HABITAT_ACCEPTANCE_IDEMPOTENCY_KEY: mission-020-acceptance-${{ inputs.expected_commit }}
           WORKER_ID: worker-mission-020-${{ github.run_id }}-${{ github.run_attempt }}
           HABITAT_GITHUB_REPO: kushxwookiex420/Habitat
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -112,7 +117,7 @@ jobs:
           HABITAT_EXPECTED_STAGING_COMMIT: ${{ inputs.expected_commit }}
           HABITAT_STAGING_D1_DATABASE_ID: ${{ vars.HABITAT_STAGING_D1_DATABASE_ID }}
           HABITAT_D1_DATABASE_ID: ${{ vars.HABITAT_D1_DATABASE_ID }}
-          HABITAT_ACCEPTANCE_IDEMPOTENCY_KEY: mission-020-live-${{ github.run_id }}
+          HABITAT_ACCEPTANCE_IDEMPOTENCY_KEY: mission-020-acceptance-${{ inputs.expected_commit }}
           WORKER_ID: worker-mission-020-${{ github.run_id }}-${{ github.run_attempt }}
           HABITAT_GITHUB_REPO: kushxwookiex420/Habitat
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -126,7 +131,7 @@ jobs:
           HABITAT_EXPECTED_STAGING_COMMIT: ${{ inputs.expected_commit }}
           HABITAT_STAGING_D1_DATABASE_ID: ${{ vars.HABITAT_STAGING_D1_DATABASE_ID }}
           HABITAT_D1_DATABASE_ID: ${{ vars.HABITAT_D1_DATABASE_ID }}
-          HABITAT_ACCEPTANCE_IDEMPOTENCY_KEY: mission-020-live-${{ github.run_id }}
+          HABITAT_ACCEPTANCE_IDEMPOTENCY_KEY: mission-020-acceptance-${{ inputs.expected_commit }}
           WORKER_ID: worker-mission-020-${{ github.run_id }}-${{ github.run_attempt }}
           HABITAT_GITHUB_REPO: kushxwookiex420/Habitat
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -165,7 +170,7 @@ jobs:
           HABITAT_EXPECTED_STAGING_COMMIT: ${{ inputs.expected_commit }}
           HABITAT_STAGING_D1_DATABASE_ID: ${{ vars.HABITAT_STAGING_D1_DATABASE_ID }}
           HABITAT_D1_DATABASE_ID: ${{ vars.HABITAT_D1_DATABASE_ID }}
-          HABITAT_ACCEPTANCE_IDEMPOTENCY_KEY: mission-020-live-${{ github.run_id }}
+          HABITAT_ACCEPTANCE_IDEMPOTENCY_KEY: mission-020-acceptance-${{ inputs.expected_commit }}
           WORKER_ID: worker-mission-020-${{ github.run_id }}-${{ github.run_attempt }}
           HABITAT_GITHUB_REPO: kushxwookiex420/Habitat
         run: node scripts/mission-020-one-task-acceptance.mjs --verify --worker-result .scratch/mission-020/worker-result.json

@@ -20,6 +20,9 @@ import {
   validateSubmission,
   validateTerminalTask,
   validateMissionStatus,
+  validateMissionPlan,
+  acceptanceKeyFor,
+  reconcile,
   verifyQueued
 } from "../scripts/mission-020-one-task-acceptance.mjs";
 import { runRemoteWorker, workerExitCode } from "../scripts/habitat-worker.mjs";
@@ -35,7 +38,7 @@ function env(overrides = {}) {
     HABITAT_EXPECTED_STAGING_COMMIT: SHA,
     HABITAT_STAGING_D1_DATABASE_ID: "staging-db-id",
     HABITAT_D1_DATABASE_ID: "production-db-id",
-    HABITAT_ACCEPTANCE_IDEMPOTENCY_KEY: "mission-020-live-123-1",
+    HABITAT_ACCEPTANCE_IDEMPOTENCY_KEY: acceptanceKeyFor(SHA),
     WORKER_ID: "worker-mission-020-123-1",
     HABITAT_GITHUB_REPO: "kushxwookiex420/Habitat",
     ...overrides
@@ -81,6 +84,13 @@ function queuedTask(overrides = {}) {
   };
 }
 
+function missionBody({ missionId = "mis_020", status = "completed", tasks = [{ id: "delivery", external: true }] } = {}) {
+  return {
+    mission: { missionId, status, tasks },
+    delivery: { received: true, executed: status !== "planned", verified: status === "completed" }
+  };
+}
+
 function terminalTask(overrides = {}) {
   return {
     ...queuedTask(),
@@ -108,7 +118,8 @@ test("configuration pins staging, separates credentials and databases, and requi
   assert.equal(validateConfig(env({ HABITAT_EXPECTED_STAGING_COMMIT: "a".repeat(7) })).code, "expected_commit_must_be_full_sha");
   assert.equal(validateConfig(env({ HABITAT_STAGING_D1_DATABASE_ID: "production-db-id" })).code, "staging_database_equals_production");
   assert.equal(validateConfig(env({ HABITAT_STAGING_D1_DATABASE_ID: "3a906029-bc64-4e2a-b648-163e34a2d502" })).code, "staging_database_is_production");
-  assert.equal(validateConfig(env({ HABITAT_ACCEPTANCE_IDEMPOTENCY_KEY: "short" })).code, "idempotency_key_invalid");
+  assert.equal(validateConfig(env({ HABITAT_ACCEPTANCE_IDEMPOTENCY_KEY: "mission-020-live-123-1" })).code, "idempotency_key_not_durable");
+  assert.equal(validateConfig(env({ HABITAT_ACCEPTANCE_IDEMPOTENCY_KEY: acceptanceKeyFor(SHA) })).ok, true);
   assert.equal(validateConfig(env({ HABITAT_GITHUB_REPO: "other/repo" })).code, "repository_not_pinned");
 });
 
@@ -267,7 +278,7 @@ test("final verification accepts historical terminal tasks and requires exactly 
   const workerFile = ".scratch/mission-020/worker-result.json";
   await writeFile(path.join(dir, "submission.json"), JSON.stringify({
     at: "2026-12-11T12:00:00.000Z", status: 202, missionId: "mis_020", taskId: "tsk_020",
-    idempotencyKey: "mission-020-live-123", commit: SHA,
+    idempotencyKey: acceptanceKeyFor(SHA), commit: SHA,
     staging: { name: "staging", marked: true, databaseGuardActive: true },
     preflightTaskIds: ["tsk_old_done", "tsk_old_failed"],
     queuedTask: queuedTask()
@@ -283,11 +294,14 @@ test("final verification accepts historical terminal tasks and requires exactly 
   const original = globalThis.fetch;
   globalThis.fetch = async (url) => {
     const parsed = new URL(url);
+    if (parsed.pathname === "/system/status") {
+      return { ok: true, status: 200, async text() { return JSON.stringify(status()); } };
+    }
     if (parsed.pathname === "/ax/v1/tasks/tsk_020") {
       return { ok: true, status: 200, async text() { return JSON.stringify({ ok: true, task: terminalTask() }); } };
     }
     if (parsed.pathname === "/ax/v1/missions/mis_020") {
-      return { ok: true, status: 200, async text() { return JSON.stringify({ ok: true, mission: { missionId: "mis_020", status: "completed" }, delivery: { received: true, executed: true, verified: true }, events: [] }); } };
+      return { ok: true, status: 200, async text() { return JSON.stringify({ ok: true, ...missionBody(), events: [] }); } };
     }
     if (parsed.pathname === "/ax/v1/tasks") {
       return { ok: true, status: 200, async text() { return JSON.stringify({ ok: true, tasks: [
@@ -316,7 +330,7 @@ test("a failed final verification writes the worker lifecycle and the actual fai
   await mkdir(dir, { recursive: true });
   await writeFile(path.join(dir, "submission.json"), JSON.stringify({
     at: "2026-12-11T12:00:00.000Z", status: 202, missionId: "mis_020", taskId: "tsk_020",
-    idempotencyKey: "mission-020-live-123", commit: SHA, preflightTaskIds: [], queuedTask: queuedTask()
+    idempotencyKey: acceptanceKeyFor(SHA), commit: SHA, preflightTaskIds: [], queuedTask: queuedTask()
   }));
   await writeFile(path.join(dir, "worker-result.json"), JSON.stringify({
     ok: false, status: "failed", taskId: "tsk_020", workerId: "worker-mission-020-123-1", readBack: true,
@@ -443,6 +457,9 @@ test("the workflow is manual only, ordered, pinned and cannot enable, deploy or 
   assert.equal(workflow.includes("if: github.actor == github.repository_owner"), true);
   assert.equal(workflow.includes("https://habitat-staging-e3ie.onrender.com"), true);
   assert.equal(workflow.includes("HABITAT_STAGING_MISSIONS_TOKEN"), true);
+  assert.equal(workflow.includes("mission-020-live-${{ github.run_id }}"), false, "a per-run key could create a second mission");
+  assert.equal(workflow.includes("mission-020-acceptance-${{ inputs.expected_commit }}"), true, "the key must be derived from the deployed commit");
+  assert.equal(workflow.includes("mission-020-one-task-acceptance.mjs --reconcile"), false, "reconciliation must stay an explicit owner action");
   assert.equal(workflow.includes("HABITAT_AX_COMMAND_TOKEN"), false);
   assert.equal(workflow.includes("HABITAT_STAGING_TASKS_TOKEN"), true);
   assert.match(workflow, /ref: staging\/integration/);
@@ -540,7 +557,7 @@ async function writeAcceptanceFixture({ commit = SHA } = {}) {
   await mkdir(dir, { recursive: true });
   await writeFile(path.join(dir, "submission.json"), JSON.stringify({
     at: "2026-12-11T12:00:00.000Z", status: 202, missionId: "mis_020", taskId: "tsk_020",
-    idempotencyKey: "mission-020-live-123", commit,
+    idempotencyKey: acceptanceKeyFor(SHA), commit,
     staging: { name: "staging", marked: true, databaseGuardActive: true },
     preflightTaskIds: [], queuedTask: queuedTask()
   }));
@@ -559,6 +576,9 @@ async function writeAcceptanceFixture({ commit = SHA } = {}) {
 function verifyRoutes(missionBody) {
   return async (url) => {
     const parsed = new URL(url);
+    if (parsed.pathname === "/system/status") {
+      return { ok: true, status: 200, async text() { return JSON.stringify(status()); } };
+    }
     if (parsed.pathname === "/ax/v1/tasks/tsk_020") {
       return { ok: true, status: 200, async text() { return JSON.stringify({ ok: true, task: terminalTask() }); } };
     }
@@ -574,9 +594,9 @@ function verifyRoutes(missionBody) {
 
 test("final verification fails closed when the mission is not completed and verified", async () => {
   const cases = [
-    [{ mission: { missionId: "mis_020", status: "running" }, delivery: { verified: false } }, "mission_status_not_terminal"],
-    [{ mission: { missionId: "mis_020", status: "failed" }, delivery: { verified: false } }, "mission_status_failed"],
-    [{ mission: { missionId: "mis_020", status: "completed" }, delivery: { verified: false } }, "mission_delivery_not_verified"]
+    [missionBody({ status: "running" }), "mission_status_not_terminal"],
+    [missionBody({ status: "failed" }), "mission_status_failed"],
+    [{ ...missionBody(), delivery: { received: true, executed: true, verified: false } }, "mission_delivery_not_verified"]
   ];
   for (const [missionBody, code] of cases) {
     const workerFile = await writeAcceptanceFixture();
@@ -591,7 +611,7 @@ test("queued verification rechecks staging identity and the deployed commit befo
   await mkdir(dir, { recursive: true });
   await writeFile(path.join(dir, "submission.json"), JSON.stringify({
     at: "2026-12-11T12:00:00.000Z", status: 202, missionId: "mis_020", taskId: "tsk_020",
-    idempotencyKey: "mission-020-live-123", commit: SHA, preflightTaskIds: [], queuedTask: queuedTask()
+    idempotencyKey: acceptanceKeyFor(SHA), commit: SHA, preflightTaskIds: [], queuedTask: queuedTask()
   }));
   const workerGate = async () => { throw new Error("the worker gate must not run before identity is proven"); };
 
@@ -680,4 +700,199 @@ test("queued verification proceeds when identity, commit and the only queued tas
   assert.equal(result.commit, SHA);
   assert.equal(new URL(urls[0]).pathname, "/system/status", "identity is revalidated first");
   assert.equal(urls.some((url) => url.includes("/ax/v1/tasks")), true);
+});
+
+test("the acceptance key is durable and derived only from the deployed commit", () => {
+  assert.equal(acceptanceKeyFor(SHA), "mission-020-acceptance-" + SHA);
+  assert.equal(acceptanceKeyFor(SHA.toUpperCase()), acceptanceKeyFor(SHA));
+  assert.notEqual(acceptanceKeyFor(SHA), acceptanceKeyFor("b".repeat(40)));
+  assert.match(acceptanceKeyFor(SHA), /^[A-Za-z0-9_-]{16,128}$/);
+  assert.equal(acceptanceKeyFor("short"), null);
+});
+
+test("the persisted mission plan must be exactly one external delivery task", () => {
+  const expected = { missionId: "mis_020", taskId: "tsk_020" };
+  const ok = validateMissionPlan(missionBody(), expected);
+  assert.equal(ok.ok, true);
+  assert.equal(ok.taskCount, 1);
+  assert.equal(ok.planTaskId, "delivery");
+
+  assert.equal(validateMissionPlan({ mission: null }, expected).code, "mission_read_body_missing");
+  assert.equal(validateMissionPlan(missionBody({ missionId: "mis_other" }), expected).code, "mission_identity_mismatch");
+  assert.equal(validateMissionPlan({ mission: { missionId: "mis_020", status: "completed" } }, expected).code, "mission_task_plan_missing");
+  assert.equal(validateMissionPlan(missionBody({ tasks: [] }), expected).code, "mission_task_count_invalid");
+  assert.equal(validateMissionPlan(missionBody({ tasks: [{ id: "delivery", external: true }, { id: "t2", external: true }] }), expected).code, "mission_task_count_invalid");
+  assert.equal(validateMissionPlan(missionBody({ tasks: [{ id: "t1", external: true }] }), expected).code, "mission_task_not_the_delivery_task");
+  assert.equal(validateMissionPlan(missionBody({ tasks: [{ id: "delivery", external: false }] }), expected).code, "mission_task_not_external");
+});
+
+test("submission reads the mission plan back and refuses a wrong task count before success", async () => {
+  const dir = path.join(process.cwd(), ".scratch/mission-020");
+  await mkdir(dir, { recursive: true });
+  await writeFile(path.join(dir, "preflight.json"), JSON.stringify({ staging: { commit: SHA }, queue: { count: 0, taskIds: [] } }));
+  let posted = false;
+  const fetchImpl = async (url) => {
+    const parsed = new URL(url);
+    if (parsed.pathname === "/system/status") return { ok: true, status: 200, async text() { return JSON.stringify(status()); } };
+    if (parsed.pathname === "/ax/v1/tasks") {
+      return { ok: true, status: 200, async text() { return JSON.stringify({ ok: true, tasks: posted ? [queuedTask()] : [] }); } };
+    }
+    if (parsed.pathname === "/ax/v1/chatgpt/missions") {
+      posted = true;
+      return { ok: true, status: 202, async text() { return JSON.stringify(submission()); } };
+    }
+    if (parsed.pathname === "/ax/v1/tasks/tsk_020") return { ok: true, status: 200, async text() { return JSON.stringify({ ok: true, task: queuedTask() }); } };
+    if (parsed.pathname === "/ax/v1/missions/mis_020") {
+      return { ok: true, status: 200, async text() { return JSON.stringify(missionBody({ tasks: [{ id: "delivery", external: true }, { id: "t2", external: true }] })); } };
+    }
+    throw new Error("unexpected request " + url);
+  };
+  const result = await submit(env({ GITHUB_TOKEN: "github-test" }), {
+    fetchImpl, checkWorker: async () => ({ ok: true, workflow: COMPETING_WORKER_WORKFLOW, state: "disabled_manually", activeRuns: 0 })
+  });
+  assert.equal(result.ok, false);
+  assert.equal(result.code, "mission_task_count_invalid");
+  assert.equal(result.evidence.count, 2);
+});
+
+test("an interrupted submission cannot create a second mission on retry", async () => {
+  const dir = path.join(process.cwd(), ".scratch/mission-020");
+  await mkdir(dir, { recursive: true });
+  await writeFile(path.join(dir, "preflight.json"), JSON.stringify({ staging: { commit: SHA }, queue: { count: 0, taskIds: [] } }));
+  const state = { missionId: null, task: null, posts: 0 };
+  const fetchImpl = async (url) => {
+    const parsed = new URL(url);
+    if (parsed.pathname === "/system/status") return { ok: true, status: 200, async text() { return JSON.stringify(status()); } };
+    if (parsed.pathname === "/ax/v1/tasks") {
+      return { ok: true, status: 200, async text() { return JSON.stringify({ ok: true, tasks: state.task ? [state.task] : [] }); } };
+    }
+    if (parsed.pathname === "/ax/v1/chatgpt/missions") {
+      state.posts += 1;
+      if (state.missionId) {
+        return { ok: true, status: 202, async text() { return JSON.stringify({ ...submission(), duplicate: true, delivery: { ...submission().delivery, replay: true } }); } };
+      }
+      state.missionId = "mis_020";
+      state.task = queuedTask();
+      return { ok: true, status: 202, async text() { return JSON.stringify(submission()); } };
+    }
+    if (parsed.pathname === "/ax/v1/tasks/tsk_020") {
+      return { ok: true, status: 200, async text() { return JSON.stringify({ ok: true, task: state.task }); } };
+    }
+    if (parsed.pathname === "/ax/v1/missions/mis_020") {
+      return { ok: true, status: 200, async text() { return JSON.stringify(missionBody()); } };
+    }
+    throw new Error("unexpected request " + url);
+  };
+  const checkWorker = async () => ({ ok: true, workflow: COMPETING_WORKER_WORKFLOW, state: "disabled_manually", activeRuns: 0 });
+
+  // First attempt: one mission and one queued task, then the run is interrupted before the worker.
+  const first = await submit(env({ GITHUB_TOKEN: "github-test" }), { fetchImpl, checkWorker });
+  assert.equal(first.ok, true);
+  assert.equal(state.missionId, "mis_020");
+
+  // Retry while the first task is still queued: refused before any write.
+  const queuedRetry = await submit(env({ GITHUB_TOKEN: "github-test" }), { fetchImpl, checkWorker });
+  assert.equal(queuedRetry.ok, false);
+  assert.equal(queuedRetry.code, "queue_not_isolated_before_write");
+  assert.equal(state.posts, 1, "a queued retry must not reach the write at all");
+
+  // The worker finished, but the run died before verify. The queue is isolated again, so the retry
+  // reaches the idempotent route, which replays the same mission and task. This run must fail closed
+  // and must not promote or execute anything.
+  state.task = terminalTask();
+  const second = await submit(env({ GITHUB_TOKEN: "github-test" }), { fetchImpl, checkWorker });
+  assert.equal(second.ok, false);
+  assert.equal(second.code, "existing_acceptance_found");
+  assert.equal(second.missionId, "mis_020");
+  assert.equal(second.taskId, "tsk_020");
+  assert.equal(state.posts, 2, "the retry may only replay the idempotent route");
+  assert.equal(state.missionId, "mis_020", "the retry must not create a second mission");
+
+  const artifact = JSON.parse(await readFile(path.join(dir, "submission.json"), "utf8"));
+  assert.equal(artifact.duplicate, true);
+  assert.equal(artifact.missionId, "mis_020");
+  assert.equal(artifact.taskId, "tsk_020");
+  assert.equal(artifact.idempotencyKey, acceptanceKeyFor(SHA));
+
+  // A failed submit can never be turned into a PASS by the always() verify step.
+  const original = globalThis.fetch;
+  globalThis.fetch = fetchImpl;
+  try {
+    assert.equal(await main(["--verify"], env()), 1);
+    const lifecycle = JSON.parse(await readFile(path.join(process.cwd(), LIFECYCLE_PATH), "utf8"));
+    assert.equal(lifecycle.outcome.state, "FAIL");
+  } finally {
+    globalThis.fetch = original;
+  }
+});
+
+async function writeReplayFixture() {
+  const dir = path.join(process.cwd(), ".scratch/mission-020");
+  await mkdir(dir, { recursive: true });
+  await writeFile(path.join(dir, "submission.json"), JSON.stringify({
+    at: "2026-12-11T12:00:00.000Z", status: 202, missionId: "mis_020", taskId: "tsk_020",
+    idempotencyKey: acceptanceKeyFor(SHA), commit: SHA, duplicate: true, preflightTaskIds: [],
+    delivery: { taskId: "tsk_020", state: "queued", received: true, executed: false, verified: false }
+  }));
+}
+
+function reconcileRoutes({ mission = missionBody(), task = terminalTask(), tasks = [terminalTask()] } = {}) {
+  return async (url) => {
+    const parsed = new URL(url);
+    if (parsed.pathname === "/system/status") return { ok: true, status: 200, async text() { return JSON.stringify(status()); } };
+    if (parsed.pathname === "/ax/v1/missions/mis_020") return { ok: true, status: 200, async text() { return JSON.stringify(mission); } };
+    if (parsed.pathname === "/ax/v1/tasks/tsk_020") return { ok: true, status: 200, async text() { return JSON.stringify({ ok: true, task }); } };
+    if (parsed.pathname === "/ax/v1/tasks") return { ok: true, status: 200, async text() { return JSON.stringify({ ok: true, tasks }); } };
+    throw new Error("unexpected request " + url);
+  };
+}
+
+test("reconciliation reports PASS only for a completed previous acceptance and writes no mission", async () => {
+  await writeReplayFixture();
+  const urls = [];
+  const fetchImpl = async (url) => { urls.push(url); return reconcileRoutes()(url); };
+  // Reconciliation never runs a worker, so it must not demand a worker id.
+  const result = await reconcile(env({ WORKER_ID: "" }), { fetchImpl });
+  assert.equal(result.ok, true);
+  assert.equal(result.lifecycle.reconciled, true);
+  assert.equal(result.lifecycle.outcome.state, "PASS");
+  assert.equal(result.lifecycle.mission.taskCount, 1);
+  assert.equal(result.lifecycle.mission.planTaskId, "delivery");
+  assert.equal(result.lifecycle.task.evidence.commitSha, SHA);
+  assert.equal(urls.some((url) => url.includes("/ax/v1/chatgpt/missions")), false, "reconciliation must never submit");
+  assert.equal(urls.some((url) => url.includes("/claim") || url.includes("/complete")), false, "reconciliation must never execute");
+});
+
+test("reconciliation fails closed on an incomplete or wrongly linked previous run", async () => {
+  await writeReplayFixture();
+  const incomplete = await reconcile(env(), { fetchImpl: reconcileRoutes({ mission: missionBody({ status: "running" }) }) });
+  assert.equal(incomplete.ok, false);
+  assert.equal(incomplete.code, "mission_status_not_terminal");
+
+  const wrongMission = await reconcile(env(), { fetchImpl: reconcileRoutes({ mission: missionBody({ missionId: "mis_other" }) }) });
+  assert.equal(wrongMission.ok, false);
+  assert.equal(wrongMission.code, "mission_identity_mismatch");
+
+  const wrongLink = await reconcile(env(), { fetchImpl: reconcileRoutes({ task: terminalTask({ mission_id: "mis_other" }) }) });
+  assert.equal(wrongLink.ok, false);
+  assert.equal(wrongLink.code, "task_mission_mismatch");
+
+  const twoTasks = await reconcile(env(), {
+    fetchImpl: reconcileRoutes({ mission: missionBody({ tasks: [{ id: "delivery", external: true }, { id: "t2", external: true }] }) })
+  });
+  assert.equal(twoTasks.ok, false);
+  assert.equal(twoTasks.code, "mission_task_count_invalid");
+
+  const notCompletedTask = await reconcile(env(), { fetchImpl: reconcileRoutes({ task: terminalTask({ state: "running", attempts: 0 }) }) });
+  assert.equal(notCompletedTask.ok, false);
+  assert.equal(notCompletedTask.code, "task_not_completed");
+});
+
+test("final verification fails closed when the persisted mission plan has more than one task", async () => {
+  const workerFile = await writeAcceptanceFixture();
+  const result = await verify(env(), workerFile, {
+    fetchImpl: verifyRoutes(missionBody({ tasks: [{ id: "delivery", external: true }, { id: "t2", external: true }] }))
+  });
+  assert.equal(result.ok, false);
+  assert.equal(result.code, "mission_task_count_invalid");
 });

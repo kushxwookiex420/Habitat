@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { mkdir, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
 
-import { STAGING_BASE, acceptancePayload, verify } from "../scripts/mission-020-one-task-acceptance.mjs";
+import { STAGING_BASE, acceptanceKeyFor, acceptancePayload, verify } from "../scripts/mission-020-one-task-acceptance.mjs";
 import { runRemoteWorker, workerExitCode } from "../scripts/habitat-worker.mjs";
 import { createMission020Stack } from "./helpers/mission-020-stack.mjs";
 
@@ -12,7 +12,7 @@ const REPO = "kushxwookiex420/Habitat";
 const NOW = Date.parse("2026-12-11T12:00:00.000Z");
 const REPORT_DIR = ".scratch/mission-020-integration";
 
-function submission(key = "mission020_integration_0001") {
+function submission(key = acceptanceKeyFor(SHA)) {
   return acceptancePayload({ commit: SHA, idempotencyKey: key });
 }
 
@@ -43,7 +43,7 @@ function acceptanceEnv(tasks, mission) {
     HABITAT_EXPECTED_STAGING_COMMIT: SHA,
     HABITAT_STAGING_D1_DATABASE_ID: "staging-db-int",
     HABITAT_D1_DATABASE_ID: "production-db-int",
-    HABITAT_ACCEPTANCE_IDEMPOTENCY_KEY: "mission020_integration_0001",
+    HABITAT_ACCEPTANCE_IDEMPOTENCY_KEY: acceptanceKeyFor(SHA),
     WORKER_ID: "worker-int-020",
     HABITAT_GITHUB_REPO: REPO
   };
@@ -123,6 +123,7 @@ test("the real worker and gateway complete one exact task, keep another queued, 
     assert.equal(unrelated[0].state, "queued");
     assert.equal(unrelated[0].lease_owner, null);
 
+    const missionsBefore = await stack.query("SELECT COUNT(*) AS n FROM habitat_ax_missions");
     const replay = await fetch(stack.base + "/ax/v1/chatgpt/missions", {
       method: "POST",
       headers: { authorization: "Bearer " + mission.token, "content-type": "application/json" },
@@ -135,6 +136,8 @@ test("the real worker and gateway complete one exact task, keep another queued, 
     assert.equal(repeated.taskId, accepted.taskId);
     const afterReplay = await stack.query("SELECT COUNT(*) AS n FROM habitat_ax_task_deliveries WHERE mission_id = ?", [accepted.missionId]);
     assert.equal(Number(afterReplay[0].n), 1);
+    const missionsAfter = await stack.query("SELECT COUNT(*) AS n FROM habitat_ax_missions");
+    assert.equal(Number(missionsAfter[0].n), Number(missionsBefore[0].n), "a replay must not create a second mission");
 
     const githubBefore = calls.filter((call) => call.target === "github").length;
     const callsBeforeSecond = calls.length;
@@ -167,7 +170,7 @@ test("the real worker and gateway complete one exact task, keep another queued, 
     const lifecyclePath = REPORT_DIR + "/lifecycle.json";
     await writeFile(path.join(process.cwd(), submissionPath), JSON.stringify({
       at: new Date(NOW).toISOString(), status: 202, missionId: accepted.missionId, taskId: accepted.taskId,
-      idempotencyKey: "mission020_integration_0001", commit: SHA,
+      idempotencyKey: acceptanceKeyFor(SHA), commit: SHA,
       staging: { name: "staging", marked: true, databaseGuardActive: true },
       preflightTaskIds: ["tsk_unrelated_020"],
       queuedTask: { delivery_id: accepted.taskId, state: "queued" }

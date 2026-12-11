@@ -2,10 +2,16 @@
 /**
  * One-task staging acceptance for Mission 020.
  *
- * Three separate modes, so each boundary is visible in the workflow:
+ * Modes, so each boundary is visible in the workflow:
  *   --preflight  read staging identity and the task queue; write nothing to the service
- *   --submit     post ONE idempotent ci.status mission; prove exactly one new queued task
+ *   --submit     post ONE idempotent ci.status mission; prove the mission plan, the linked task
+ *                and exactly one new queued task
  *   --verify     read the same task back, verify terminal evidence and queue isolation
+ *   --reconcile  explicit owner action for a previous run; reads only, never submits or executes
+ *
+ * The acceptance idempotency key is derived from the deployed commit, so a retry of the same
+ * acceptance always claims the same mission. A replay fails closed with `existing_acceptance_found`
+ * instead of creating a second mission; the owner must reconcile the previous run.
  *
  * It never retries, deploys, migrates, changes a variable, enables a scheduler or provider, or
  * touches production. Tokens come from the environment and are never written or printed.
@@ -23,6 +29,15 @@ export const PREFLIGHT_PATH = REPORT_DIR + "/preflight.json";
 export const SUBMISSION_PATH = REPORT_DIR + "/submission.json";
 export const LIFECYCLE_PATH = REPORT_DIR + "/lifecycle.json";
 export const TERMINAL_TASK_STATES = Object.freeze(["completed", "failed", "timed_out"]);
+export const ACCEPTANCE_KEY_PREFIX = "mission-020-acceptance-";
+// The gateway's ChatGPT route replaces every plan with one external task and this exact id.
+export const DELIVERY_PLAN_TASK_ID = "delivery";
+
+/** One durable acceptance per deployed commit: every retry of this commit claims the same mission. */
+export function acceptanceKeyFor(commit) {
+  const sha = text(commit).toLowerCase();
+  return /^[0-9a-f]{40}$/.test(sha) ? ACCEPTANCE_KEY_PREFIX + sha : null;
+}
 // The full mission lifecycle, copied from ax-mission-engine.mjs MISSION_STATUSES. A status outside
 // this list is a contract change, not a state to guess about: it must fail the run.
 export const MISSION_STATUSES = Object.freeze([
@@ -59,7 +74,7 @@ export function acceptancePayload({ commit, idempotencyKey }) {
   };
 }
 
-export function validateConfig(env = {}) {
+export function validateConfig(env = {}, { requireWorker = true } = {}) {
   const base = text(env.STAGING_BASE_URL).replace(/\/$/, "");
   if (base !== STAGING_BASE) return { ok: false, code: "staging_target_not_pinned" };
   const missionToken = text(env.HABITAT_STAGING_MISSIONS_TOKEN);
@@ -76,10 +91,16 @@ export function validateConfig(env = {}) {
   if (!productionDb) return { ok: false, code: "production_database_id_missing" };
   if (stagingDb === productionDb) return { ok: false, code: "staging_database_equals_production" };
   if (stagingDb === PRODUCTION_D1_DATABASE_ID) return { ok: false, code: "staging_database_is_production" };
-  const idempotencyKey = text(env.HABITAT_ACCEPTANCE_IDEMPOTENCY_KEY);
-  if (!/^[A-Za-z0-9_-]{16,128}$/.test(idempotencyKey)) return { ok: false, code: "idempotency_key_invalid" };
+  // The key is derived from the deployed commit, so a retry cannot claim a second mission. A
+  // caller-supplied key is allowed only when it is the same derived key.
+  const idempotencyKey = acceptanceKeyFor(commit);
+  if (!idempotencyKey) return { ok: false, code: "idempotency_key_invalid" };
+  const suppliedKey = text(env.HABITAT_ACCEPTANCE_IDEMPOTENCY_KEY);
+  if (suppliedKey && suppliedKey !== idempotencyKey) {
+    return { ok: false, code: "idempotency_key_not_durable", evidence: { expected: idempotencyKey } };
+  }
   const workerId = text(env.WORKER_ID);
-  if (!workerId) return { ok: false, code: "worker_id_missing" };
+  if (requireWorker && !workerId) return { ok: false, code: "worker_id_missing" };
   if (text(env.HABITAT_GITHUB_REPO) !== REPOSITORY) return { ok: false, code: "repository_not_pinned" };
   return { ok: true, base, missionToken, tasksToken, commit, stagingDb, productionDb, idempotencyKey, workerId };
 }
@@ -182,6 +203,31 @@ export function validateMissionStatus(body) {
     };
   }
   return { ok: true, status };
+}
+
+/**
+ * Prove the persisted plan from the mission read-back: exactly one task, it is the external delivery
+ * task, and the mission is the submitted mission. The delivery row read back separately proves that
+ * this plan is bound to the submitted delivery task id.
+ */
+export function validateMissionPlan(body, { missionId, taskId }) {
+  const mission = body?.mission;
+  if (!mission || typeof mission !== "object") return { ok: false, code: "mission_read_body_missing" };
+  const found = text(mission.missionId || mission.id);
+  if (!found) return { ok: false, code: "mission_identity_missing" };
+  if (found !== text(missionId)) return { ok: false, code: "mission_identity_mismatch", evidence: { missionId: found } };
+  const plan = mission.tasks;
+  if (!Array.isArray(plan)) return { ok: false, code: "mission_task_plan_missing" };
+  if (plan.length !== 1) return { ok: false, code: "mission_task_count_invalid", evidence: { count: plan.length } };
+  const task = plan[0];
+  if (!task || typeof task !== "object") return { ok: false, code: "mission_task_invalid" };
+  if (text(task.id) !== DELIVERY_PLAN_TASK_ID) {
+    return { ok: false, code: "mission_task_not_the_delivery_task", evidence: { planTaskId: text(task.id) || null } };
+  }
+  if (task.external !== true) return { ok: false, code: "mission_task_not_external" };
+  // The plan task carries no delivery id. The link is proven by the authenticated delivery row read
+  // back under the same mission id, plus the verifier evidence on that row.
+  return { ok: true, missionId: found, planTaskId: DELIVERY_PLAN_TASK_ID, taskCount: 1, taskId: text(taskId) };
 }
 
 export function taskDifference(before, after) {
@@ -322,6 +368,7 @@ export async function preflight(env = process.env, {
     target: config.base,
     production: { touched: false, requestsToProductionHosts: 0 },
     staging: { commit: identity.commit, environment: identity.environment },
+    acceptance: { idempotencyKey: config.idempotencyKey, durable: true },
     database: { stagingConfigured: true, productionConfigured: true, distinct: true },
     queue: { count: queue.tasks.length, taskIds: queue.tasks.map((task) => task.delivery_id), active: [] },
     competingWorker: { workflow: COMPETING_WORKER_WORKFLOW, state: competing.state, activeRuns: competing.activeRuns },
@@ -374,6 +421,30 @@ export async function submit(env = process.env, {
   await writeJson(SUBMISSION_PATH, raw);
   if (!posted.ok) return failed(posted.json?.code || posted.error || "mission_submit_http_" + posted.status, { submit: raw });
 
+  // A replay is the durable key working. The gateway returned the mission and task of an earlier
+  // run, so this run must not execute or create anything. It fails closed and names the owner
+  // action instead of accepting the old work as this run's result.
+  if (posted.json?.duplicate === true || posted.json?.delivery?.replay === true) {
+    const existing = {
+      ...raw,
+      missionId: text(posted.json?.missionId) || null,
+      taskId: text(posted.json?.taskId) || null,
+      idempotencyKey: config.idempotencyKey,
+      commit: config.commit,
+      duplicate: true,
+      delivery: posted.json?.delivery || null,
+      preflightTaskIds: before.queue?.taskIds || []
+    };
+    await writeJson(SUBMISSION_PATH, existing);
+    return failed("existing_acceptance_found", {
+      missionId: existing.missionId,
+      taskId: existing.taskId,
+      state: existing.delivery?.state ?? null,
+      missionStatus: posted.json?.status ?? null,
+      idempotencyKey: config.idempotencyKey
+    });
+  }
+
   const submission = validateSubmission(posted.json, { commit: config.commit });
   if (!submission.ok) return { ...submission, submit: raw };
 
@@ -392,6 +463,15 @@ export async function submit(env = process.env, {
   const queued = validateQueuedTask(taskRead.json.task, { taskId: submission.taskId, commit: config.commit }, submission.missionId);
   if (!queued.ok) return queued;
 
+  // Prove the persisted plan now, before any worker runs: one task, it is the external delivery
+  // task, and the mission read-back is the mission the gateway just returned.
+  const missionRead = await call(config.base, "/ax/v1/missions/" + encodeURIComponent(submission.missionId), {
+    token: config.missionToken, fetchImpl
+  });
+  if (!missionRead.ok || !missionRead.json?.mission) return failed(missionRead.json?.code || "mission_read_failed");
+  const plan = validateMissionPlan(missionRead.json, { missionId: submission.missionId, taskId: submission.taskId });
+  if (!plan.ok) return plan;
+
   const report = {
     ...raw,
     missionId: submission.missionId,
@@ -402,6 +482,7 @@ export async function submit(env = process.env, {
     preflightTaskIds: before.queue?.taskIds || [],
     newTaskCount: added.length,
     queuedTask: taskRead.json.task,
+    missionPlan: plan,
     iteration: after.tasks.length - (before.queue?.count || 0)
   };
   await writeJson(SUBMISSION_PATH, report);
@@ -420,6 +501,8 @@ export async function verifyQueued(env = process.env, {
     return failed("submission_required");
   }
   if (!submission.missionId || !submission.taskId) return failed("submission_identity_missing");
+  // A replayed submission is an earlier run's work, never a queued acceptance for this run.
+  if (submission.duplicate === true) return failed("existing_acceptance_found", { missionId: submission.missionId, taskId: submission.taskId });
   if (text(submission.commit).toLowerCase() !== config.commit) return failed("submission_commit_mismatch");
 
   // The tick can start on a different deploy than the submission. Re-prove identity and the exact
@@ -459,6 +542,50 @@ export async function verifyQueued(env = process.env, {
   return { ok: true, taskId: submission.taskId, commit: identity.commit };
 }
 
+/**
+ * Read one terminal acceptance from the service. `verify` and `reconcile` share this so both prove
+ * the same facts: the deployed commit, the mission, its persisted plan, the linked delivery row and
+ * the surrounding queue. Only the local worker evidence differs between them.
+ */
+async function readTerminalAcceptance(config, submission, fetchImpl) {
+  const status = await call(config.base, "/system/status", { fetchImpl });
+  if (!status.ok) return failed(status.json?.code || status.error || "system_status_http_" + status.status);
+  const identity = validateStagingIdentity(status.json, config.commit);
+  if (!identity.ok) return identity;
+
+  const missionRead = await call(config.base, "/ax/v1/missions/" + encodeURIComponent(submission.missionId), {
+    token: config.missionToken, fetchImpl
+  });
+  if (!missionRead.ok || !missionRead.json?.mission) return failed(missionRead.json?.code || "mission_read_failed");
+  const mission = missionRead.json.mission;
+  if (text(mission.missionId || mission.id) !== submission.missionId) return failed("mission_identity_mismatch");
+  const plan = validateMissionPlan(missionRead.json, { missionId: submission.missionId, taskId: submission.taskId });
+  if (!plan.ok) return plan;
+  const missionStatus = validateMissionStatus(missionRead.json);
+  if (!missionStatus.ok) return missionStatus;
+
+  const taskRead = await call(config.base, "/ax/v1/tasks/" + encodeURIComponent(submission.taskId), {
+    token: config.tasksToken, fetchImpl
+  });
+  if (!taskRead.ok || !taskRead.json?.task) return failed(taskRead.json?.code || "terminal_task_read_failed");
+
+  const baseline = Array.isArray(submission.preflightTaskIds) ? submission.preflightTaskIds : null;
+  if (!baseline) return failed("preflight_baseline_missing");
+  const queue = await listAllTasks(config.base, config.tasksToken, fetchImpl);
+  if (!queue.ok) return queue;
+  const added = taskDifference(baseline, queue.tasks);
+  if (added.length !== 1 || String(added[0].delivery_id) !== submission.taskId || added[0].state !== "completed") {
+    return failed("new_task_count_invalid", { added: added.map((task) => ({ id: task.delivery_id, state: task.state })) });
+  }
+  const otherActive = activeTasks(queue.tasks).filter((task) => String(task.delivery_id) !== submission.taskId);
+  if (otherActive.length) {
+    return failed("other_active_work_present", {
+      active: otherActive.map((task) => ({ id: task.delivery_id, state: task.state }))
+    });
+  }
+  return { ok: true, identity, missionRead, mission, plan, missionStatus, taskRead, queue, added, otherActive };
+}
+
 export async function verify(env = process.env, workerResultPath = REPORT_DIR + "/worker-result.json", {
   submissionPath = SUBMISSION_PATH, lifecyclePath = LIFECYCLE_PATH, fetchImpl = globalThis.fetch
 } = {}) {
@@ -471,6 +598,10 @@ export async function verify(env = process.env, workerResultPath = REPORT_DIR + 
     return failed("submission_required");
   }
   if (!submission.missionId || !submission.taskId) return failed("submission_identity_missing");
+  // A replayed submission is an earlier run's work. The always() verify step must fail closed and
+  // leave the previous run to the owner's explicit `--reconcile` action.
+  if (submission.duplicate === true) return failed("existing_acceptance_found", { missionId: submission.missionId, taskId: submission.taskId });
+  if (text(submission.idempotencyKey) !== config.idempotencyKey) return failed("submission_key_mismatch");
 
   let worker = null;
   try {
@@ -493,34 +624,13 @@ export async function verify(env = process.env, workerResultPath = REPORT_DIR + 
     return failed("worker_lifecycle_incomplete", { worker });
   }
 
-  const taskRead = await call(config.base, "/ax/v1/tasks/" + encodeURIComponent(submission.taskId), { token: config.tasksToken, fetchImpl });
-  if (!taskRead.ok || !taskRead.json?.task) return failed(taskRead.json?.code || "terminal_task_read_failed");
+  const read = await readTerminalAcceptance(config, submission, fetchImpl);
+  if (!read.ok) return read;
+  const { missionRead, mission, plan, missionStatus, taskRead, queue, added, otherActive } = read;
   const terminal = validateTerminalTask(taskRead.json.task, {
     taskId: submission.taskId, commit: config.commit, missionId: submission.missionId, leaseOwner
   });
   if (!terminal.ok) return terminal;
-
-  const missionRead = await call(config.base, "/ax/v1/missions/" + encodeURIComponent(submission.missionId), { token: config.missionToken, fetchImpl });
-  if (!missionRead.ok || !missionRead.json?.mission) return failed(missionRead.json?.code || "mission_read_failed");
-  const mission = missionRead.json.mission;
-  if (text(mission.missionId || mission.id) !== submission.missionId) return failed("mission_identity_mismatch");
-  const missionStatus = validateMissionStatus(missionRead.json);
-  if (!missionStatus.ok) return missionStatus;
-
-  const baseline = Array.isArray(submission.preflightTaskIds) ? submission.preflightTaskIds : null;
-  if (!baseline) return failed("preflight_baseline_missing");
-  const queue = await listAllTasks(config.base, config.tasksToken, fetchImpl);
-  if (!queue.ok) return queue;
-  const added = taskDifference(baseline, queue.tasks);
-  if (added.length !== 1 || String(added[0].delivery_id) !== submission.taskId || added[0].state !== "completed") {
-    return failed("new_task_count_invalid", { added: added.map((task) => ({ id: task.delivery_id, state: task.state })) });
-  }
-  const otherActive = activeTasks(queue.tasks).filter((task) => String(task.delivery_id) !== submission.taskId);
-  if (otherActive.length) {
-    return failed("other_active_work_present", {
-      active: otherActive.map((task) => ({ id: task.delivery_id, state: task.state }))
-    });
-  }
 
   const lifecycle = {
     schemaVersion: 1,
@@ -552,6 +662,7 @@ export async function verify(env = process.env, workerResultPath = REPORT_DIR + 
       lifecycle: worker.lifecycle
     },
     verifier: terminal.evidence,
+    missionPlan: plan,
     readback: {
       taskState: taskRead.json.task.state,
       missionId: mission.missionId || mission.id,
@@ -570,11 +681,83 @@ export async function verify(env = process.env, workerResultPath = REPORT_DIR + 
   return { ok: true, lifecycle };
 }
 
+/**
+ * Explicit owner reconciliation of a previous acceptance run after `--submit` failed closed with
+ * `existing_acceptance_found`. It never submits, never runs a worker and never ticks a scheduler:
+ * it authenticates, reads the linked mission and task back, and reports PASS only when the persisted
+ * plan, the task evidence and the mission delivery already prove one completed acceptance.
+ */
+export async function reconcile(env = process.env, {
+  submissionPath = SUBMISSION_PATH, lifecyclePath = LIFECYCLE_PATH, fetchImpl = globalThis.fetch
+} = {}) {
+  const config = validateConfig(env, { requireWorker: false });
+  if (!config.ok) return config;
+  let submission;
+  try {
+    submission = await readJson(submissionPath);
+  } catch {
+    return failed("submission_required");
+  }
+  if (!submission.missionId || !submission.taskId) return failed("submission_identity_missing");
+  if (text(submission.commit).toLowerCase() !== config.commit) return failed("submission_commit_mismatch");
+  if (text(submission.idempotencyKey) !== config.idempotencyKey) return failed("submission_key_mismatch");
+
+  const read = await readTerminalAcceptance(config, submission, fetchImpl);
+  if (!read.ok) return read;
+  const { identity, missionRead, plan, missionStatus, taskRead, queue, added, otherActive } = read;
+  const terminal = validateTerminalTask(taskRead.json.task, {
+    taskId: submission.taskId,
+    commit: config.commit,
+    missionId: submission.missionId,
+    leaseOwner: text(taskRead.json.task.lease_owner)
+  });
+  if (!terminal.ok) return terminal;
+
+  const lifecycle = {
+    schemaVersion: 1,
+    at: new Date().toISOString(),
+    target: config.base,
+    production: { touched: false, requestsToProductionHosts: 0 },
+    staging: submission.staging || identity.environment,
+    submission: {
+      at: submission.at,
+      http: submission.status,
+      missionId: submission.missionId,
+      taskId: submission.taskId,
+      idempotencyKey: submission.idempotencyKey,
+      duplicate: submission.duplicate === true
+    },
+    mission: {
+      id: plan.missionId,
+      status: missionStatus.status,
+      verified: missionRead.json.delivery?.verified === true,
+      taskCount: plan.taskCount,
+      planTaskId: plan.planTaskId
+    },
+    task: { id: submission.taskId, terminal: taskRead.json.task, evidence: terminal.evidence },
+    reconciled: true,
+    readback: {
+      taskState: taskRead.json.task.state,
+      missionStatus: missionStatus.status,
+      missionVerified: missionRead.json.delivery?.verified === true
+    },
+    queueAfter: {
+      count: queue.tasks.length,
+      newTasks: added.length,
+      newTaskId: added[0].delivery_id,
+      activeOther: otherActive.length
+    },
+    outcome: { state: "PASS", code: null }
+  };
+  await writeJson(lifecyclePath, lifecycle);
+  return { ok: true, lifecycle };
+}
+
 function parseArgs(argv) {
   const args = { mode: null, workerResult: REPORT_DIR + "/worker-result.json" };
   for (let index = 0; index < argv.length; index += 1) {
     const item = argv[index];
-    if (["--preflight", "--submit", "--verify-queued", "--verify"].includes(item)) args.mode = item.slice(2);
+    if (["--preflight", "--submit", "--verify-queued", "--verify", "--reconcile"].includes(item)) args.mode = item.slice(2);
     else if (item === "--worker-result") args.workerResult = argv[++index] || args.workerResult;
   }
   return args;
@@ -583,17 +766,18 @@ function parseArgs(argv) {
 export async function main(argv = process.argv.slice(2), env = process.env) {
   const args = parseArgs(argv);
   if (!args.mode) {
-    console.error("usage: node scripts/mission-020-one-task-acceptance.mjs --preflight|--submit|--verify-queued|--verify [--worker-result file]");
+    console.error("usage: node scripts/mission-020-one-task-acceptance.mjs --preflight|--submit|--verify-queued|--verify|--reconcile [--worker-result file]");
     return 3;
   }
   let result;
   if (args.mode === "preflight") result = await preflight(env);
   else if (args.mode === "submit") result = await submit(env);
   else if (args.mode === "verify-queued") result = await verifyQueued(env);
+  else if (args.mode === "reconcile") result = await reconcile(env);
   else result = await verify(env, args.workerResult);
 
   if (!result.ok) {
-    if (args.mode === "verify") {
+    if (["verify", "reconcile"].includes(args.mode)) {
       const soft = async (file) => { try { return await readJson(file); } catch { return null; } };
       await writeJson(LIFECYCLE_PATH, {
         schemaVersion: 1,
@@ -614,6 +798,8 @@ export async function main(argv = process.argv.slice(2), env = process.env) {
     console.log(JSON.stringify({ ok: true, mode: "submit", missionId: result.report.missionId, taskId: result.report.taskId, newTaskCount: result.report.newTaskCount }));
   } else if (args.mode === "verify-queued") {
     console.log(JSON.stringify({ ok: true, mode: "verify-queued", taskId: result.taskId, queued: true }));
+  } else if (args.mode === "reconcile") {
+    console.log(JSON.stringify({ ok: true, mode: "reconcile", missionId: result.lifecycle.mission.id, taskId: result.lifecycle.task.id, outcome: result.lifecycle.outcome.state }));
   } else {
     console.log(JSON.stringify({ ok: true, mode: "verify", taskId: result.lifecycle.task.id, state: result.lifecycle.readback.taskState, outcome: result.lifecycle.outcome.state }));
   }

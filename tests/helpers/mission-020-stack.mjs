@@ -23,7 +23,7 @@ function queryFrom(db) {
   };
 }
 
-export async function createMission020Stack({ ciVerifier = null, advanceFailure = null, wrapRuntime = null } = {}) {
+export async function createMission020Stack({ ciVerifier = null, advanceFailure = null, wrapRuntime = null, commit = "a".repeat(40) } = {}) {
   const db = new DatabaseSync(":memory:");
   db.exec(readFileSync(new URL("../../migrations/0025_ax_task_deliveries.sql", import.meta.url), "utf8"));
   const query = queryFrom(db);
@@ -84,6 +84,17 @@ export async function createMission020Stack({ ciVerifier = null, advanceFailure 
 
   const app = express();
   app.use(express.json({ limit: "64kb", verify: (req, _res, buffer) => { req.rawBody = buffer.toString("utf8"); } }));
+  // The acceptance script proves the staging marker and the exact deployed commit before it reads
+  // or verifies work. This route mirrors that contract for the real gateway stack.
+  app.get("/system/status", (req, res) => {
+    res.json({
+      ok: true,
+      commit,
+      components: {
+        environment: { name: "staging", marked: true, databaseGuardActive: true, productionDatabaseRefused: false }
+      }
+    });
+  });
   registerAxGateway(app, {
     enabled: true,
     repository: gatewayRepo,
