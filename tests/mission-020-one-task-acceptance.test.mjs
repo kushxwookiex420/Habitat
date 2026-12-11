@@ -152,7 +152,7 @@ test("terminal evidence must match the verifier shape and one worker attempt", (
   assert.equal(validateTerminalTask(terminalTask({ evidence: { ...terminalTask().evidence, runId: null } }), expected).code, "verifier_run_id_missing");
 });
 
-test("the worker refuses to execute a different task than the one submitted", async () => {
+test("an atomic expected-task conflict is refused without starting or completing anything", async () => {
   const calls = [];
   const fetchImpl = async (url, init = {}) => {
     calls.push({ url, init });
@@ -163,18 +163,19 @@ test("the worker refuses to execute a different task than the one submitted", as
     if (parsed.pathname === "/ax/v1/tasks/tsk_expected" && init.method === "GET") {
       return { ok: true, status: 200, json: async () => ({ ok: true, task: { delivery_id: "tsk_expected", directive: "/habitat-task ci.status " + SHA, state: "queued" } }) };
     }
-    if (parsed.pathname.endsWith("/tasks/claim-next")) {
-      return { ok: true, status: 200, json: async () => ({ ok: true, taskId: "tsk_unrelated", state: "acknowledged" }) };
+    if (parsed.pathname === "/ax/v1/tasks/tsk_expected/claim-expected") {
+      return { ok: false, status: 409, json: async () => ({ ok: false, error: "task_already_claimed", state: "acknowledged" }) };
     }
-    throw new Error("must not read, start or complete another task: " + url);
+    throw new Error("must not use the claim-next path or execute: " + url);
   };
   const result = await runRemoteWorker({
     baseUrl: "https://staging.example.test", token: TOKENS.tasks, repo: "kushxwookiex420/Habitat",
     expectedTaskId: "tsk_expected", fetchImpl, workerId: "worker-mission-020-123-1"
   });
   assert.equal(result.ok, false);
-  assert.equal(result.code, "unexpected_task_claimed");
-  assert.equal(result.taskId, "tsk_unrelated");
+  assert.equal(result.code, "task_already_claimed");
+  assert.equal(result.taskId, "tsk_expected");
+  assert.equal(calls.some((call) => call.url.includes("/claim-next")), false);
   assert.equal(calls.some((call) => call.url.includes("/start") || call.url.includes("/progress") || call.url.includes("/complete")), false);
   assert.equal(calls.some((call) => call.url.includes("api.github.com")), false);
 });
@@ -213,7 +214,7 @@ test("the worker records acknowledged, started, progress, completion and complet
     if (parsed.pathname === "/ax/v1/tasks" && init.method === "GET") {
       return { ok: true, status: 200, json: async () => ({ ok: true, tasks: [{ delivery_id: "tsk_020", state: "queued" }] }) };
     }
-    if (parsed.pathname.endsWith("/tasks/claim-next")) {
+    if (parsed.pathname === "/ax/v1/tasks/tsk_020/claim-expected") {
       state = "acknowledged";
       return { ok: true, status: 200, json: async () => ({ ok: true, taskId: "tsk_020", state }) };
     }

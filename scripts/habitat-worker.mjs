@@ -76,13 +76,12 @@ export async function runRemoteWorker({
 
   let claim;
   try {
-    claim = await request("POST", "/ax/v1/tasks/claim-next", { workerId });
+    claim = expected
+      ? await request("POST", "/ax/v1/tasks/" + encodeURIComponent(expected) + "/claim-expected", {})
+      : await request("POST", "/ax/v1/tasks/claim-next", { workerId });
   } catch (error) {
-    if (error.status === 404) {
-      return expected
-        ? { ok: false, status: "idle", code: "expected_task_not_claimable", taskId: expected }
-        : { ok: true, status: "idle", code: error.code };
-    }
+    if (expected) return { ok: false, status: "idle", taskId: expected, code: error.code || "expected_task_not_claimable" };
+    if (error.status === 404) return { ok: true, status: "idle", code: error.code };
     return { ok: false, code: error.code || "claim_failed" };
   }
   const taskId = String(claim.taskId || "");
