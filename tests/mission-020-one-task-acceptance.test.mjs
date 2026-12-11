@@ -337,19 +337,45 @@ test("preflight records the competing-worker gate and refuses when the worker is
     const parsed = new URL(url);
     if (parsed.pathname === "/system/status") return { ok: true, status: 200, async text() { return JSON.stringify(status()); } };
     if (parsed.pathname === "/ax/v1/tasks") return { ok: true, status: 200, async text() { return JSON.stringify({ ok: true, tasks: [] }); } };
+    if (parsed.pathname === "/ax/v1/missions/msn_scope_probe_020") return { ok: false, status: 404, async text() { return JSON.stringify({ ok: false, code: "mission_not_found" }); } };
     throw new Error("unexpected request " + url);
   };
+  const checkCi = async () => ({ ok: true, evidence: { commitSha: SHA, runId: 1, workflow: ".github/workflows/ax-pr-checks.yml" } });
   const ok = await preflight(env({ GITHUB_TOKEN: "github-test" }), {
-    fetchImpl, checkWorker: async () => ({ ok: true, workflow: COMPETING_WORKER_WORKFLOW, state: "disabled_manually", activeRuns: 0 })
+    fetchImpl, checkCi, checkWorker: async () => ({ ok: true, workflow: COMPETING_WORKER_WORKFLOW, state: "disabled_manually", activeRuns: 0 })
   });
   assert.equal(ok.ok, true);
   assert.equal(ok.report.competingWorker.state, "disabled_manually");
   assert.equal(ok.report.competingWorker.activeRuns, 0);
+  assert.equal(ok.report.missionReadScope.proven, true);
+  assert.equal(ok.report.ci.runId, 1);
   const blocked = await preflight(env({ GITHUB_TOKEN: "github-test" }), {
-    fetchImpl, checkWorker: async () => ({ ok: false, code: "competing_worker_not_disabled" })
+    fetchImpl, checkCi, checkWorker: async () => ({ ok: false, code: "competing_worker_not_disabled" })
   });
   assert.equal(blocked.ok, false);
   assert.equal(blocked.code, "competing_worker_not_disabled");
+});
+
+test("preflight refuses a commit with no terminal successful CI and an unproven mission read scope", async () => {
+  const routes = (missionStatus) => async (url) => {
+    const parsed = new URL(url);
+    if (parsed.pathname === "/system/status") return { ok: true, status: 200, async text() { return JSON.stringify(status()); } };
+    if (parsed.pathname === "/ax/v1/tasks") return { ok: true, status: 200, async text() { return JSON.stringify({ ok: true, tasks: [] }); } };
+    if (parsed.pathname === "/ax/v1/missions/msn_scope_probe_020") return { ok: missionStatus === 200, status: missionStatus, async text() { return JSON.stringify({ ok: missionStatus === 200, code: "insufficient_scope" }); } };
+    throw new Error("unexpected request " + url);
+  };
+  const worker = async () => ({ ok: true, workflow: COMPETING_WORKER_WORKFLOW, state: "disabled_manually", activeRuns: 0 });
+  const noCi = await preflight(env({ GITHUB_TOKEN: "github-test" }), {
+    fetchImpl: routes(404), checkWorker: worker, checkCi: async () => ({ ok: false, code: "ci_run_missing" })
+  });
+  assert.equal(noCi.ok, false);
+  assert.equal(noCi.code, "ci_not_ready_for_commit");
+  assert.equal(noCi.ciCode, "ci_run_missing");
+  const noRead = await preflight(env({ GITHUB_TOKEN: "github-test" }), {
+    fetchImpl: routes(403), checkWorker: worker, checkCi: async () => ({ ok: true, evidence: {} })
+  });
+  assert.equal(noRead.ok, false);
+  assert.equal(noRead.code, "mission_read_scope_unproven");
 });
 
 test("submission refuses before the one write when the competing worker is not disabled", async () => {
@@ -452,6 +478,8 @@ test("the acceptance script has one submission route and no retry, deployment or
   assert.equal(source.includes("/ax/missions/"), false);
   assert.equal(source.includes("/ax/v1/missions/"), true);
   assert.equal(source.includes("HABITAT_FETCH_IMPL"), false);
+  const ci = await readFile(new URL("../.github/workflows/ax-pr-checks.yml", import.meta.url), "utf8");
+  assert.match(ci, /push:\s*\n\s*branches:\s*\n\s*- staging\/integration/);
 });
 
 test("the competing worker check fails closed unless the scheduled worker is disabled with no active run", async () => {

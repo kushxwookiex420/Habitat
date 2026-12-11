@@ -5,6 +5,11 @@ name: AX PR checks
 # authorization, status and command-router tests run on the branch a PR actually targets.
 
 on:
+  # The staging acceptance task verifies the exact deployed commit. A normal merge into the staging
+  # branch creates a merge commit, so run these checks on that push as well as on pull requests.
+  push:
+    branches:
+      - staging/integration
   pull_request:
     branches:
       - main

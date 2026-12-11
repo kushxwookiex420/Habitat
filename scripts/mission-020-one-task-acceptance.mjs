@@ -13,6 +13,7 @@
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
+import { createGithubCiVerifier } from "../ax-ci-verifier.mjs";
 
 export const STAGING_BASE = "https://habitat-staging-e3ie.onrender.com";
 export const PRODUCTION_D1_DATABASE_ID = "3a906029-bc64-4e2a-b648-163e34a2d502";
@@ -238,7 +239,7 @@ export async function checkCompetingWorker({
 }
 
 export async function preflight(env = process.env, {
-  fetchImpl = globalThis.fetch, checkWorker = checkCompetingWorker
+  fetchImpl = globalThis.fetch, checkWorker = checkCompetingWorker, checkCi = null
 } = {}) {
   const config = validateConfig(env);
   if (!config.ok) return config;
@@ -264,6 +265,23 @@ export async function preflight(env = process.env, {
   });
   if (!competing.ok) return competing;
 
+  // Prove the mission token can read a mission before any write. A read-scope failure here
+  // consumes no mission and no task.
+  const probe = await call(config.base, "/ax/v1/missions/msn_scope_probe_020", {
+    token: config.missionToken, fetchImpl
+  });
+  if (probe.status !== 404 && probe.status !== 200) {
+    return failed("mission_read_scope_unproven", { status: probe.status, missionCode: probe.json?.code || null });
+  }
+
+  // The deployed commit must already have terminal successful CI from an allowed workflow. Otherwise
+  // the one acceptance task would be submitted and fail at gateway verification, consuming the window.
+  const verifyCi = checkCi || createGithubCiVerifier({
+    repository: REPOSITORY, token: text(env.GITHUB_TOKEN), fetchImpl, allowedWorkflows: ALLOWED_WORKFLOWS
+  });
+  const ci = await verifyCi({ commit: config.commit });
+  if (!ci.ok) return failed("ci_not_ready_for_commit", { ciCode: ci.code, ciStatus: ci.status || null });
+
   const report = {
     schemaVersion: 1,
     at: new Date().toISOString(),
@@ -272,7 +290,9 @@ export async function preflight(env = process.env, {
     staging: { commit: identity.commit, environment: identity.environment },
     database: { stagingConfigured: true, productionConfigured: true, distinct: true },
     queue: { count: queue.tasks.length, taskIds: queue.tasks.map((task) => task.delivery_id), active: [] },
-    competingWorker: { workflow: COMPETING_WORKER_WORKFLOW, state: competing.state, activeRuns: competing.activeRuns }
+    competingWorker: { workflow: COMPETING_WORKER_WORKFLOW, state: competing.state, activeRuns: competing.activeRuns },
+    missionReadScope: { proven: true, status: probe.status },
+    ci: ci.evidence
   };
   await writeJson(PREFLIGHT_PATH, report);
   return { ok: true, report };
