@@ -18,6 +18,14 @@ function flagOn(value) {
   return String(value ?? "").trim().toLowerCase() === "true";
 }
 
+const CI_STATUS_DIRECTIVE = /ci\.status\s+([0-9a-f]{40})/i;
+
+/** The commit a `ci.status` delivery names, so a stored proof must prove that exact commit. */
+function ciCommitFromDirective(directive) {
+  const match = CI_STATUS_DIRECTIVE.exec(String(directive || ""));
+  return match ? match[1].toLowerCase() : null;
+}
+
 export function missionConfiguration({ env = process.env } = {}) {
   const enabled = flagOn(env?.[MISSION_FLAG]);
   const configured = Boolean(String(env?.CLOUDFLARE_ACCOUNT_ID || "").trim() && String(env?.HABITAT_D1_DATABASE_ID || "").trim() && String(env?.HABITAT_D1_API_TOKEN || "").trim());
@@ -166,14 +174,11 @@ export function createMissionRuntime({
    * this only maps them to the mission's external task. Failed, unverified or ambiguous deliveries
    * never reach here, and the engine owns the legal transition and its persisted event.
    */
-  async function recordDeliveryOutcome({ missionId, taskId = "delivery", deliveryId, evidence = [], tests = null, by = "delivery" } = {}) {
-    const allowed = guard();
-    if (!allowed.ok) return allowed;
-    if (typeof engine.attachExternalOutcome !== "function") return { ok: false, code: "mission_lifecycle_unavailable" };
+  // The durable delivery row names exactly one mission. Prove that link before any outcome is applied,
+  // so a caller that supplies another mission id cannot close a mission with work it does not own.
+  async function deliveryLink(missionId, deliveryId) {
     if (!missionId) return { ok: false, code: "mission_id_required" };
     if (!deliveryId) return { ok: false, code: "delivery_id_required" };
-    // The delivery row names exactly one mission. Prove that link here, so a caller that supplies another
-    // mission id cannot close a mission with work it does not own, and an unlinked delivery closes none.
     let linked = null;
     try {
       const rows = await resolveQuery()(
@@ -186,6 +191,15 @@ export function createMissionRuntime({
     }
     if (!linked) return { ok: false, code: "delivery_not_linked" };
     if (linked !== String(missionId)) return { ok: false, code: "delivery_mission_mismatch" };
+    return { ok: true, missionId: linked };
+  }
+
+  async function recordDeliveryOutcome({ missionId, taskId = "delivery", deliveryId, evidence = [], tests = null, by = "delivery" } = {}) {
+    const allowed = guard();
+    if (!allowed.ok) return allowed;
+    if (typeof engine.attachExternalOutcome !== "function") return { ok: false, code: "mission_lifecycle_unavailable" };
+    const linked = await deliveryLink(missionId, deliveryId);
+    if (!linked.ok) return linked;
     return engine.attachExternalOutcome({
       missionId,
       taskId,
@@ -197,6 +211,93 @@ export function createMissionRuntime({
       tests,
       by: (String(by || "delivery")).slice(0, 60) + ":" + String(deliveryId)
     });
+  }
+
+  /**
+   * A delivery that ended in a failed state is permanent for its mission. The engine records the
+   * failure on the external task, derives the mission's existing `failed` state, and refuses any later
+   * completed outcome for that task, so recovery can never turn a failure into a success.
+   */
+  async function recordDeliveryFailure({ missionId, taskId = "delivery", deliveryId, evidence = [], code = "delivery_failed", by = "delivery" } = {}) {
+    const allowed = guard();
+    if (!allowed.ok) return allowed;
+    if (typeof engine.attachExternalOutcome !== "function") return { ok: false, code: "mission_lifecycle_unavailable" };
+    const linked = await deliveryLink(missionId, deliveryId);
+    if (!linked.ok) return linked;
+    return engine.attachExternalOutcome({
+      missionId,
+      taskId,
+      status: "failed",
+      evidence,
+      verifierEvidence: evidence,
+      code,
+      by: (String(by || "delivery")).slice(0, 60) + ":" + String(deliveryId)
+    });
+  }
+
+  /**
+   * Bounded reconciliation of the one crash window the completion route cannot close by itself: the
+   * delivery proof is durable and the mission is not. It runs inside `advance`, so the owner's
+   * scheduler or recovery control drives it; there is no timer and no unbounded loop. Only a completed
+   * delivery whose stored proof is a successful CI verification of its own commit can advance a
+   * mission, and only a mission that still owns an external delivery task is touched. Joining the
+   * mission table keeps every terminal mission out of the scan, so a repair is never repeated.
+   */
+  async function reconcileDeliveryOutcomes({ limit = 20 } = {}) {
+    const allowed = guard();
+    if (!allowed.ok) return { ok: false, skipped: allowed.code === "missions_disabled", code: allowed.code, scanned: 0, advanced: 0, failed: 0, findings: [] };
+    const bounded = Math.max(1, Math.min(50, Number(limit) || 20));
+    let rows = [];
+    try {
+      rows = await resolveQuery()(
+        "SELECT d.delivery_id, d.mission_id, d.directive, d.last_error " +
+        "FROM habitat_ax_task_deliveries d JOIN habitat_ax_missions m ON m.id = d.mission_id " +
+        "WHERE d.state = 'completed' AND d.mission_id IS NOT NULL AND m.status IN ('planned', 'running') " +
+        "ORDER BY d.updated_at ASC LIMIT ?",
+        [bounded]
+      );
+    } catch {
+      return { ok: false, code: "delivery_recovery_unavailable", scanned: 0, advanced: 0, failed: 0, findings: [{ code: "delivery_recovery_unavailable" }] };
+    }
+    let advanced = 0;
+    let failed = 0;
+    const findings = [];
+    for (const row of rows || []) {
+      const commit = ciCommitFromDirective(row.directive);
+      let proof = null;
+      try {
+        proof = row.last_error ? JSON.parse(String(row.last_error)) : null;
+      } catch {
+        proof = null;
+      }
+      if (!commit || !proof || proof.conclusion !== "success" || String(proof.commitSha || "").toLowerCase() !== commit) {
+        findings.push({ deliveryId: row.delivery_id, missionId: row.mission_id, code: "delivery_proof_unverified" });
+        continue;
+      }
+      const found = await engine.get(String(row.mission_id));
+      const tasks = found?.record?.tasks || [];
+      if (!tasks.some((task) => task.id === "delivery" && task.external === true)) continue;
+      const outcome = await engine.attachExternalOutcome({
+        missionId: String(row.mission_id),
+        taskId: "delivery",
+        status: "completed",
+        evidence: [JSON.stringify(proof)],
+        verifierEvidence: [JSON.stringify(proof)],
+        by: "recovery:delivery:" + String(row.delivery_id)
+      });
+      if (!outcome?.ok) {
+        failed += 1;
+        findings.push({ deliveryId: row.delivery_id, missionId: row.mission_id, code: outcome?.code || "mission_advance_failed" });
+        continue;
+      }
+      if (outcome.missionStatus !== "completed") {
+        failed += 1;
+        findings.push({ deliveryId: row.delivery_id, missionId: row.mission_id, code: "mission_not_completed" });
+        continue;
+      }
+      advanced += 1;
+    }
+    return { ok: failed === 0, scanned: (rows || []).length, advanced, failed, findings };
   }
 
   async function intake(spec, options = {}) {
@@ -268,7 +369,13 @@ export function createMissionRuntime({
         state.lastError = report.degraded?.[0] || null;
         state.status = "running";
       }
-      return report;
+      let deliveryRecovery = null;
+      try {
+        deliveryRecovery = await reconcileDeliveryOutcomes({ limit });
+      } catch (error) {
+        deliveryRecovery = { ok: false, code: "delivery_recovery_failed", scanned: 0, advanced: 0, failed: 1, findings: [{ code: String(error?.message || error).slice(0, 80) }] };
+      }
+      return { ...report, deliveryRecovery };
     } finally {
       state.running = false;
     }
@@ -386,7 +493,7 @@ export function createMissionRuntime({
   }
 
   return Object.freeze({
-    status, shutdown, initialize, intake, advance, tick, approve, missions, mission, predictedMissionId, recordDeliveryOutcome,
+    status, shutdown, initialize, intake, advance, tick, approve, missions, mission, predictedMissionId, recordDeliveryOutcome, recordDeliveryFailure, reconcileDeliveryOutcomes,
     operationsStatus, intakeOperations, applyWorkOrderVerification, scanWorkOrders, recoverWorkOrder,
     configuration: () => ({ ...configuration })
   });

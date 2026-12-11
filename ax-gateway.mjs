@@ -564,7 +564,7 @@ export function registerAxGateway(app, {
   // A completed delivery owns exactly one mission: the one named on the durable delivery row. The
   // mission is only advanced through the canonical engine, and only when it carries the external
   // delivery task. A mission created before this contract has no such task and is left alone.
-  const advanceParentMission = async ({ task, evidence }) => {
+  const advanceParentMission = async ({ task, evidence, outcome = "completed" }) => {
     const missionId = String(task?.mission_id || "").trim();
     if (!missionId) return { ok: false, code: "delivery_mission_missing" };
     if (!missionRuntime || typeof missionRuntime.recordDeliveryOutcome !== "function") {
@@ -580,21 +580,34 @@ export function registerAxGateway(app, {
     if (!mission) return { ok: false, code: "mission_not_found", missionId };
     const external = (mission.tasks || []).find((item) => item.id === DELIVERY_MISSION_TASK_ID && item.external === true);
     if (!external) return { ok: true, skipped: true, reason: "mission_has_no_external_delivery_task", missionId };
-    let outcome = null;
+    let applied = null;
     try {
-      outcome = await missionRuntime.recordDeliveryOutcome({
-        missionId,
-        taskId: DELIVERY_MISSION_TASK_ID,
-        deliveryId: String(task?.delivery_id || ""),
-        evidence: [JSON.stringify(evidence || {})],
-        by: "delivery"
-      });
+      applied = outcome === "failed"
+        ? await missionRuntime.recordDeliveryFailure({
+            missionId,
+            taskId: DELIVERY_MISSION_TASK_ID,
+            deliveryId: String(task?.delivery_id || ""),
+            evidence: [JSON.stringify(evidence || {})],
+            code: String(evidence?.error || "delivery_failed").slice(0, 60),
+            by: "delivery"
+          })
+        : await missionRuntime.recordDeliveryOutcome({
+            missionId,
+            taskId: DELIVERY_MISSION_TASK_ID,
+            deliveryId: String(task?.delivery_id || ""),
+            evidence: [JSON.stringify(evidence || {})],
+            by: "delivery"
+          });
     } catch {
       return { ok: false, code: "mission_advance_failed", missionId };
     }
-    if (!outcome || outcome.ok !== true) return { ok: false, code: outcome?.code || "mission_advance_failed", missionId };
-    if (outcome.missionStatus !== "completed") return { ok: false, code: "mission_not_completed", missionId };
-    return { ok: true, missionId, missionStatus: outcome.missionStatus };
+    if (!applied || applied.ok !== true) return { ok: false, code: applied?.code || "mission_advance_failed", missionId };
+    if (outcome === "failed") {
+      if (applied.missionStatus === "completed") return { ok: false, code: "mission_failure_not_recorded", missionId };
+      return { ok: true, missionId, missionStatus: applied.missionStatus };
+    }
+    if (applied.missionStatus !== "completed") return { ok: false, code: "mission_not_completed", missionId };
+    return { ok: true, missionId, missionStatus: applied.missionStatus };
   };
 
   route("post", "/ax/v1/tasks/claim-next", "tasks:write", async (req, res) => {
@@ -672,7 +685,7 @@ export function registerAxGateway(app, {
     // can never turn a real success into an error. The mission step still runs: a crash after the
     // delivery write leaves it behind, and a replay is the repair path.
     if (ciCommit && outcome === "completed" && existing.task?.state === "completed" && existing.task?.lease_owner === taskOwner(req)) {
-      const advanced = await advanceParentMission({ task: existing.task, evidence: parseStoredEvidence(existing.task?.evidence) });
+      const advanced = await advanceParentMission({ task: existing.task, evidence: parseStoredEvidence(existing.task?.evidence), outcome: "completed" });
       if (!advanced.ok) return fail(res, req, 502, advanced.code || "mission_advance_failed", { taskId: req.params.id, retryable: true });
       return ok(res, req, {
         taskId: req.params.id,
@@ -730,8 +743,8 @@ export function registerAxGateway(app, {
       // error, and it never rewrites evidence or the completion time.
       const current = await readTask({ query: repository.query, taskId: req.params.id });
       if (current.ok && current.task?.state === outcome && current.task?.lease_owner === taskOwner(req)) {
-        const advanced = ciCommit && outcome === "completed"
-          ? await advanceParentMission({ task: current.task, evidence: parseStoredEvidence(current.task?.evidence) })
+        const advanced = ciCommit
+          ? await advanceParentMission({ task: current.task, evidence: parseStoredEvidence(current.task?.evidence), outcome })
           : { ok: true, skipped: true };
         if (!advanced.ok) return fail(res, req, 502, advanced.code || "mission_advance_failed", { taskId: req.params.id, retryable: true });
         return ok(res, req, {
@@ -748,8 +761,11 @@ export function registerAxGateway(app, {
     // A completed delivery is not finished until its own mission has advanced. The advanced state is
     // part of the response, and a failure is a retryable 502: the delivery stays durable and a repeat
     // repairs the mission instead of reporting a success the mission cannot prove.
-    const advanced = ciCommit && outcome === "completed"
-      ? await advanceParentMission({ task: existing.task, evidence: verified?.evidence || parseStoredEvidence(existing.task?.evidence) })
+    const missionEvidence = outcome === "failed"
+      ? parseStoredEvidence(evidence)
+      : verified?.evidence || parseStoredEvidence(existing.task?.evidence);
+    const advanced = ciCommit
+      ? await advanceParentMission({ task: existing.task, evidence: missionEvidence, outcome })
       : { ok: true, skipped: true };
     if (!advanced.ok) return fail(res, req, 502, advanced.code || "mission_advance_failed", { taskId: req.params.id, retryable: true });
     return ok(res, req, {

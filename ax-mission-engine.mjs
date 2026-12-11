@@ -1683,6 +1683,11 @@ export function createMissionEngine({
     if (!["completed", "failed"].includes(status)) return { ok: false, code: "status_invalid" };
     if (task.status === status) return { ok: true, replay: true, mission, missionStatus: mission.status };
     if (["completed", "rejected"].includes(mission.status)) return { ok: false, code: "mission_terminal", status: mission.status };
+    // A failed external outcome is permanent for its task. A later success claim must not rewrite it,
+    // or recovery would turn a durable failure into a completion.
+    if (status === "completed" && task.external === true && task.status === "failed") {
+      return { ok: false, code: "external_outcome_failed_terminal", missionId, missionStatus: mission.status };
+    }
 
     task.status = status;
     task.agentId = task.agentId || "nexus-engineering";
