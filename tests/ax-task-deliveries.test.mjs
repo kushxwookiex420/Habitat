@@ -6,6 +6,7 @@ import { createHmac } from "node:crypto";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
+import { spawn } from "node:child_process";
 import {
   authorizeGithubEvent, claimExpectedTask, claimTask, completeTask, intakeGithubEvent, recordProgress,
   sweepExpiredLeases, verifyGithubSignature, readTask, githubIntakeConfig, claimNextTask, startTask, listTasks, renewLease, TASK_MIGRATION, DIRECTIVE_MARKER
@@ -175,6 +176,60 @@ test("an acknowledged expected task survives a restart and keeps its owner until
     assert.equal((await claimExpectedTask({ query, taskId: task.taskId, owner: "worker-b", now: () => 2001 })).ok, true);
     database.close();
   } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("two independent processes racing on one file produce one winner and no side effect", async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), "habitat-claim-race-"));
+  const file = path.join(dir, "tasks.sqlite");
+  const makeQuery = (database) => async (sql, params = []) => {
+    const statement = database.prepare(sql);
+    if (/^\s*select/i.test(sql) || /\breturning\b/i.test(sql)) return statement.all(...params);
+    const info = statement.run(...params);
+    return [{ changes: Number(info.changes || 0) }];
+  };
+  let database = new DatabaseSync(file);
+  try {
+    database.exec(readFileSync(new URL("../migrations/" + TASK_MIGRATION + ".sql", import.meta.url), "utf8"));
+    const query = makeQuery(database);
+    const first = await intakeGithubEvent({ query, event: "issue_comment", deliveryId: nextDelivery(), payload: payload(), ...ALLOW });
+    const second = await intakeGithubEvent({ query, event: "issue_comment", deliveryId: nextDelivery(), payload: payload(), ...ALLOW });
+    database.close();
+    database = null;
+
+    const startAt = Date.now() + 750;
+    const fixture = new URL("./fixtures/expected-claim-child.mjs", import.meta.url).pathname;
+    const run = (owner) => new Promise((resolve, reject) => {
+      const child = spawn(process.execPath, [fixture, file, first.taskId, owner, String(startAt)], {
+        stdio: ["ignore", "pipe", "pipe"]
+      });
+      let stdout = "";
+      let stderr = "";
+      child.stdout.on("data", (chunk) => { stdout += chunk; });
+      child.stderr.on("data", (chunk) => { stderr += chunk; });
+      child.on("error", reject);
+      child.on("close", (code) => {
+        if (code !== 0) return reject(new Error("child failed: " + stderr));
+        try { resolve(JSON.parse(stdout.trim())); } catch { reject(new Error("bad child output: " + stdout)); }
+      });
+    });
+    const results = await Promise.all([run("worker-a"), run("worker-b")]);
+    assert.equal(results.filter((result) => result.ok).length, 1, "exactly one process wins");
+    const loser = results.find((result) => !result.ok);
+    assert.ok(["task_already_claimed", "task_not_claimable"].includes(loser.code), loser.code);
+
+    database = new DatabaseSync(file);
+    database.exec("PRAGMA busy_timeout = 10000");
+    const reopened = makeQuery(database);
+    const winner = results.find((result) => result.ok);
+    const claimed = await readTask({ query: reopened, taskId: first.taskId });
+    assert.equal(claimed.task.state, "acknowledged");
+    assert.equal(claimed.task.lease_owner, winner.owner);
+    const other = await readTask({ query: reopened, taskId: second.taskId });
+    assert.equal(other.task.state, "queued");
+  } finally {
+    if (database) database.close();
     await rm(dir, { recursive: true, force: true });
   }
 });
