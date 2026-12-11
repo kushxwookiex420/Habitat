@@ -20,7 +20,7 @@ function clean(value, max = 300) {
 
 function bodyFor({ runUrl, workflow, commit, category, runId }) {
   return [
-    "A scheduled task worker run failed.",
+    "A task worker run failed.",
     "",
     "- Workflow: " + (clean(workflow) || "unknown"),
     "- Run: " + runId,
@@ -63,16 +63,20 @@ export async function alertWorkerFailure({
     "content-type": "application/json"
   };
 
-  const query = encodeURIComponent('repo:' + repository + ' in:title "' + title + '"');
+  // The list endpoint is not subject to the search index delay, so a retry seconds after the first
+  // alert still sees the issue. Workflow concurrency serializes runs of this worker, so two alerts
+  // for one run id cannot race in normal operation.
   let search;
   try {
-    search = await fetchImpl(API + "/search/issues?q=" + query + "&per_page=10", { headers });
+    search = await fetchImpl(API + "/repos/" + repository + "/issues?state=all&per_page=100", { headers });
   } catch {
     return { ok: false, code: "alert_search_failed" };
   }
   if (!search?.ok) return { ok: false, code: "alert_search_failed", status: search?.status ?? null };
-  const found = await search.json().catch(() => ({}));
-  const existing = Array.isArray(found?.items) ? found.items.find(item => item?.title === title) : null;
+  const found = await search.json().catch(() => []);
+  const existing = Array.isArray(found)
+    ? found.find(item => item?.title === title && !item?.pull_request)
+    : null;
   if (existing?.number) return { ok: true, created: false, issue: existing.number };
 
   let created;
