@@ -137,6 +137,7 @@ jobs:
           HABITAT_BASE_URL: https://habitat-staging-e3ie.onrender.com
           HABITAT_WORKER_TOKEN: ${{ secrets.HABITAT_STAGING_TASKS_TOKEN }}
           HABITAT_GITHUB_REPO: kushxwookiex420/Habitat
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           WORKER_ID: worker-mission-020-${{ github.run_id }}-${{ github.run_attempt }}
         run: |
           set -uo pipefail
