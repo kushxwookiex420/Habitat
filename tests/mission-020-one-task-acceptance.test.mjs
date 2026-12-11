@@ -980,29 +980,28 @@ test("a two-run retry reconciles the original acceptance without creating or exe
   assert.equal(state.missionCount, 1);
   assert.equal(state.taskCount, 1);
 
-  // Run 2: a fresh preflight only sees the already completed task, then the submission replays.
+  // Run 2: a fresh preflight sees the completed task for this commit and refuses before any write,
+  // so a second mission cannot be created even if the missions token rotated.
   const secondPreflight = await preflight(env({ GITHUB_TOKEN: "github-test" }), { fetchImpl, checkWorker, checkCi });
-  assert.equal(secondPreflight.ok, true);
-  assert.deepEqual(secondPreflight.report.queue.taskIds, ["tsk_020"]);
-  assert.equal(secondPreflight.report.queue.active.length, 0);
-  const retrySubmit = await submit(env({ GITHUB_TOKEN: "github-test" }), { fetchImpl, checkWorker });
-  assert.equal(retrySubmit.ok, false);
-  assert.equal(retrySubmit.code, "existing_acceptance_found");
-  assert.equal(state.posts, 2, "the retry only replays the idempotent route");
+  assert.equal(secondPreflight.ok, false);
+  assert.equal(secondPreflight.code, "existing_acceptance_found");
+  assert.equal(secondPreflight.taskId, "tsk_020");
+  assert.equal(secondPreflight.state, "completed");
+  assert.equal(state.posts, 1, "the retry must not reach the write");
   assert.equal(state.missionCount, 1, "no second mission");
   assert.equal(state.taskCount, 1, "no second task");
 
-  const replayRecord = JSON.parse(await readFile(path.join(dir, "submission.json"), "utf8"));
-  assert.equal(replayRecord.duplicate, true);
-  assert.deepEqual(replayRecord.original.preflightTaskIds, [], "the first run's empty baseline is kept");
-  assert.deepEqual(replayRecord.retry.preflightTaskIds, ["tsk_020"]);
+  // Run 1's evidence stays intact; a refused preflight never overwrites it.
+  const keptRecord = JSON.parse(await readFile(path.join(dir, "submission.json"), "utf8"));
+  assert.equal(keptRecord.duplicate, undefined);
+  assert.equal(keptRecord.newTaskCount, 1, "run 1's evidence survives the refused retry");
+  assert.deepEqual(keptRecord.preflightTaskIds, []);
 
-  // A third retry must not replace the first run's preserved evidence with the second run's record.
-  const thirdSubmit = await submit(env({ GITHUB_TOKEN: "github-test" }), { fetchImpl, checkWorker });
-  assert.equal(thirdSubmit.code, "existing_acceptance_found");
+  // A third retry is refused the same way.
+  const thirdPreflight = await preflight(env({ GITHUB_TOKEN: "github-test" }), { fetchImpl, checkWorker, checkCi });
+  assert.equal(thirdPreflight.code, "existing_acceptance_found");
   const thirdRecord = JSON.parse(await readFile(path.join(dir, "submission.json"), "utf8"));
-  assert.equal(thirdRecord.original.newTaskCount, 1, "run 1's evidence survives two replays");
-  assert.deepEqual(thirdRecord.original.preflightTaskIds, []);
+  assert.equal(thirdRecord.newTaskCount, 1);
   assert.equal(state.missionCount, 1);
   assert.equal(state.taskCount, 1);
 
@@ -1022,8 +1021,8 @@ test("a two-run retry reconciles the original acceptance without creating or exe
   assert.equal(result.lifecycle.proof.missionPlanTasks, 1);
   assert.equal(result.lifecycle.proof.deliveryRowMissionId, "mis_020");
   assert.equal(result.lifecycle.proof.missionTaskStatus, "completed");
-  assert.deepEqual(result.lifecycle.retryEvidence.preflightTaskIds, ["tsk_020"], "the retry snapshot is reported, not used as proof");
-  assert.equal(result.lifecycle.retryEvidence.original.newTaskCount, 1);
+  assert.equal(result.lifecycle.retryEvidence, null, "no replay record was needed");
+  assert.equal(result.lifecycle.submission.duplicate, false);
   assert.equal(result.lifecycle.queueAfter.acceptanceTaskInQueue, true);
   assert.equal(result.lifecycle.task.evidence.commitSha, SHA);
   assert.equal(result.lifecycle.mission.status, "completed");
@@ -1031,7 +1030,110 @@ test("a two-run retry reconciles the original acceptance without creating or exe
   assert.deepEqual(sideEffects, [], "reconciliation must not write, claim or execute");
   assert.equal(state.missionCount, 1);
   assert.equal(state.taskCount, 1);
-  assert.equal(state.posts, 3);
+  assert.equal(state.posts, 1, "only the first run ever wrote");
+});
+
+test("a retry with a rotated missions token is refused before a second mission exists", async () => {
+  const dir = path.join(process.cwd(), ".scratch/mission-020");
+  await mkdir(dir, { recursive: true });
+  const { state, fetchImpl } = twoRunHarness();
+  const checkWorker = async () => ({ ok: true, workflow: COMPETING_WORKER_WORKFLOW, state: "disabled_manually", activeRuns: 0 });
+  const checkCi = async () => ({ ok: true, evidence: { commitSha: SHA, runId: 1, workflow: ".github/workflows/build.yml" } });
+
+  const firstPreflight = await preflight(env({ GITHUB_TOKEN: "github-test" }), { fetchImpl, checkWorker, checkCi });
+  assert.equal(firstPreflight.ok, true);
+  const first = await submit(env({ GITHUB_TOKEN: "github-test" }), { fetchImpl, checkWorker });
+  assert.equal(first.ok, true);
+  state.task = terminalTask();
+
+  // A fresh runner has no local file, and the rotated token would make the gateway derive a different
+  // mission key. Only the ci.status task scan can stop a second mission here.
+  await rm(path.join(dir, "submission.json"), { force: true });
+  const rotated = env({
+    GITHUB_TOKEN: "github-test",
+    HABITAT_STAGING_MISSIONS_TOKEN: "axg_rotated_" + "r".repeat(32)
+  });
+  const retry = await preflight(rotated, { fetchImpl, checkWorker, checkCi });
+  assert.equal(retry.ok, false);
+  assert.equal(retry.code, "existing_acceptance_found");
+  assert.equal(retry.missionId, "mis_020");
+  assert.equal(retry.taskId, "tsk_020");
+  assert.equal(retry.state, "completed");
+  assert.equal(retry.source, "preflight");
+  assert.equal(state.posts, 1, "the rotated token must never reach the write");
+  assert.equal(state.missionCount, 1, "no second mission");
+  assert.equal(state.taskCount, 1, "no second task");
+
+  // The seed names the prior mission and task, so an owner can reconcile from a fresh runner.
+  const seed = JSON.parse(await readFile(path.join(dir, "submission.json"), "utf8"));
+  assert.equal(seed.duplicate, true);
+  assert.equal(seed.missionId, "mis_020");
+  assert.equal(seed.taskId, "tsk_020");
+  assert.equal(seed.original, null, "a fresh runner has no original to invent");
+  assert.ok(seed.retry.preflightTaskIds.includes("tsk_020"), "the retry snapshot is recorded");
+
+  const result = await reconcile(rotated, { fetchImpl });
+  assert.equal(result.ok, true, JSON.stringify(result));
+  assert.equal(result.lifecycle.outcome.state, "PASS");
+  assert.equal(result.lifecycle.proof.retryPreflightUsedAsProof, false);
+  assert.equal(result.lifecycle.retryEvidence.original, null);
+  assert.equal(state.missionCount, 1);
+});
+
+test("a failed submission preserves the first run's evidence and a later replay keeps it", async () => {
+  const dir = path.join(process.cwd(), ".scratch/mission-020");
+  await mkdir(dir, { recursive: true });
+  const { state, fetchImpl } = twoRunHarness();
+  const checkWorker = async () => ({ ok: true, workflow: COMPETING_WORKER_WORKFLOW, state: "disabled_manually", activeRuns: 0 });
+  const checkCi = async () => ({ ok: true, evidence: { commitSha: SHA, runId: 1, workflow: ".github/workflows/build.yml" } });
+  const submissionFile = path.join(dir, "submission.json");
+
+  // Run 1 submits and writes its local evidence.
+  const firstPreflight = await preflight(env({ GITHUB_TOKEN: "github-test" }), { fetchImpl, checkWorker, checkCi });
+  assert.equal(firstPreflight.ok, true);
+  const first = await submit(env({ GITHUB_TOKEN: "github-test" }), { fetchImpl, checkWorker });
+  assert.equal(first.ok, true);
+  state.task = terminalTask();
+
+  // Staging is briefly unreachable when the second run submits, so the POST fails after run 1's
+  // evidence is already on disk.
+  const failPost = async (url, init = {}) => {
+    if (new URL(url).pathname === "/ax/v1/chatgpt/missions") throw new Error("connection reset");
+    return fetchImpl(url, init);
+  };
+  const failed = await submit(env({ GITHUB_TOKEN: "github-test" }), { fetchImpl: failPost, checkWorker });
+  assert.equal(failed.ok, false);
+  const afterFailure = JSON.parse(await readFile(submissionFile, "utf8"));
+  assert.equal(afterFailure.attempt.failed, true);
+  assert.equal(afterFailure.original.newTaskCount, 1, "the failed submit keeps run 1's evidence");
+
+  // A second failure must not replace the preserved record with an empty one.
+  const failedAgain = await submit(env({ GITHUB_TOKEN: "github-test" }), { fetchImpl: failPost, checkWorker });
+  assert.equal(failedAgain.ok, false);
+  const afterSecondFailure = JSON.parse(await readFile(submissionFile, "utf8"));
+  assert.equal(afterSecondFailure.original.newTaskCount, 1, "a second failure keeps run 1's evidence");
+  assert.deepEqual(afterSecondFailure.original.preflightTaskIds, []);
+
+  // A real retry stops at preflight as soon as it sees the completed task for this commit. This test
+  // calls submit directly to exercise the replay path itself and prove it keeps run 1's evidence.
+  // The replay now reads the failed record, not run 1's record. It must still carry run 1 forward.
+  const replay = await submit(env({ GITHUB_TOKEN: "github-test" }), { fetchImpl, checkWorker });
+  assert.equal(replay.code, "existing_acceptance_found");
+  const record = JSON.parse(await readFile(submissionFile, "utf8"));
+  assert.equal(record.duplicate, true);
+  assert.equal(record.original.newTaskCount, 1, "the replay after a failed submit keeps run 1's evidence");
+  assert.deepEqual(record.original.preflightTaskIds, []);
+  assert.ok(Array.isArray(record.retry.preflightTaskIds), "the retry snapshot is kept separate");
+  assert.equal(state.missionCount, 1);
+  assert.equal(state.taskCount, 1);
+
+  // The preserved evidence must not weaken reconciliation: it still proves the acceptance from the
+  // mission and the delivery row, and never uses the retry snapshot as proof.
+  const result = await reconcile(env({ WORKER_ID: "" }), { fetchImpl });
+  assert.equal(result.ok, true, JSON.stringify(result));
+  assert.equal(result.lifecycle.outcome.state, "PASS");
+  assert.equal(result.lifecycle.retryEvidence.original.newTaskCount, 1);
+  assert.equal(result.lifecycle.proof.retryPreflightUsedAsProof, false);
 });
 
 test("reconciliation fails closed on an incomplete, wrongly linked or unreadable previous run", async () => {

@@ -10,8 +10,11 @@
  *   --reconcile  explicit owner action for a previous run; reads only, never submits or executes
  *
  * The acceptance idempotency key is derived from the deployed commit, so a retry of the same
- * acceptance always claims the same mission. A replay fails closed with `existing_acceptance_found`
- * instead of creating a second mission; the owner must reconcile the previous run.
+ * acceptance with the same credential claims the same mission. The gateway scopes its key to the
+ * client, so preflight also scans the ci.status task rows for this exact commit and refuses when a
+ * prior acceptance task exists, even under a rotated token. A replay fails closed with
+ * `existing_acceptance_found` instead of creating a second mission; the owner must reconcile the
+ * previous run.
  *
  * It never retries, deploys, migrates, changes a variable, enables a scheduler or provider, or
  * touches production. Tokens come from the environment and are never written or printed.
@@ -258,6 +261,46 @@ function originalEvidence(record) {
   };
 }
 
+/**
+ * The original record a later attempt must carry forward. A replay and a failed submission keep it
+ * under `original`; only a plain first-run record still has the fields at the top level. A failed
+ * attempt that never had an original returns null, so no evidence is invented.
+ */
+function carriedOriginal(record) {
+  if (!record || typeof record !== "object") return null;
+  if (record.duplicate === true || record.attempt?.failed === true) {
+    return record.original && typeof record.original === "object" ? record.original : null;
+  }
+  return originalEvidence(record);
+}
+
+// A bounded history scan: enough for many acceptance retries, small enough to stay one short read
+// loop. More ci.status rows than this fail closed instead of silently missing the matching one.
+export const MAX_ACCEPTANCE_HISTORY = 100;
+
+/**
+ * Find an earlier acceptance task for this exact commit, under any client token. The list route does
+ * not carry the directive or the mission id, so each ci.status row is read back. This is read-only
+ * and runs before any write; it is what stops a rotated missions token from creating a second
+ * mission for the same commit.
+ */
+async function findExistingAcceptance(base, token, tasks, commit, fetchImpl) {
+  const directive = "/habitat-task ci.status " + commit;
+  const candidates = (Array.isArray(tasks) ? tasks : [])
+    .filter((task) => String(task?.kind || "") === "ci.status");
+  if (candidates.length > MAX_ACCEPTANCE_HISTORY) {
+    return failed("acceptance_history_too_large", { count: candidates.length, max: MAX_ACCEPTANCE_HISTORY });
+  }
+  for (const row of candidates) {
+    const read = await call(base, "/ax/v1/tasks/" + encodeURIComponent(row.delivery_id), { token, fetchImpl });
+    if (!read.ok || !read.json?.task) {
+      return failed(read.json?.code || "acceptance_history_read_failed", { taskId: row.delivery_id });
+    }
+    if (text(read.json.task.directive) === directive) return { ok: true, task: read.json.task };
+  }
+  return { ok: true, task: null };
+}
+
 export function taskDifference(before, after) {
   const taskId = (task) => typeof task === "string" ? task : String(task?.delivery_id || "");
   const seen = new Set((Array.isArray(before) ? before : []).map(taskId));
@@ -306,6 +349,33 @@ async function writeJson(file, value) {
   const target = path.join(process.cwd(), file);
   await mkdir(path.dirname(target), { recursive: true });
   await writeFile(target, JSON.stringify(value, null, 2) + "\n", "utf8");
+}
+
+/**
+ * Give a fresh runner a record that `--reconcile` can consume after it finds a prior acceptance.
+ * It never overwrites evidence already on disk and never invents a mission id: a row without one
+ * stays visible, but reconciliation will fail closed on the missing identity.
+ */
+async function seedReconcileRecord(task, config, queue) {
+  let existing = null;
+  try { existing = await readJson(SUBMISSION_PATH); } catch { existing = null; }
+  if (existing) return null;
+  const at = new Date().toISOString();
+  const ids = (queue?.tasks || []).map((item) => item.delivery_id);
+  const record = {
+    at,
+    status: "preflight_existing",
+    missionId: text(task?.mission_id) || null,
+    taskId: text(task?.delivery_id) || null,
+    commit: config.commit,
+    idempotencyKey: config.idempotencyKey,
+    duplicate: true,
+    preflightTaskIds: ids,
+    original: null,
+    retry: { at, status: "preflight_existing", preflightTaskIds: ids }
+  };
+  await writeJson(SUBMISSION_PATH, record);
+  return record;
 }
 
 function failed(code, extra = {}) {
@@ -363,6 +433,22 @@ export async function preflight(env = process.env, {
   if (active.length) {
     return failed("queue_not_isolated", {
       activeTasks: active.map((task) => ({ id: task.delivery_id, state: task.state }))
+    });
+  }
+
+  // One deployed commit gets one acceptance, even if the missions token rotated between runs. The
+  // gateway's idempotency key is client-scoped, so the commit-derived key alone cannot prove this.
+  const existingAcceptance = await findExistingAcceptance(
+    config.base, config.tasksToken, queue.tasks, config.commit, fetchImpl
+  );
+  if (!existingAcceptance.ok) return existingAcceptance;
+  if (existingAcceptance.task) {
+    await seedReconcileRecord(existingAcceptance.task, config, queue);
+    return failed("existing_acceptance_found", {
+      missionId: text(existingAcceptance.task.mission_id) || null,
+      taskId: text(existingAcceptance.task.delivery_id) || null,
+      state: existingAcceptance.task.state ?? null,
+      source: "preflight"
     });
   }
 
@@ -451,10 +537,9 @@ export async function submit(env = process.env, {
   });
   const raw = { status: posted.status, at: new Date().toISOString(), body: posted.json };
   if (!posted.ok) {
-    // A failed attempt never replaces earlier evidence with a partial record.
-    const preserved = previous
-      ? (previous.duplicate === true ? previous.original ?? null : originalEvidence(previous))
-      : null;
+    // A failed attempt never replaces earlier evidence with a partial record. The preserved record
+    // may itself sit under `original` from an earlier failure, so carry that form too.
+    const preserved = carriedOriginal(previous);
     await writeJson(SUBMISSION_PATH, { ...raw, original: preserved, attempt: { failed: true } });
     return failed(posted.json?.code || posted.error || "mission_submit_http_" + posted.status, { submit: raw });
   }
@@ -470,8 +555,15 @@ export async function submit(env = process.env, {
     const missionId = text(posted.json?.missionId) || null;
     const taskId = text(posted.json?.taskId) || null;
     // A second retry has no original of its own, so it carries run 1's record forward unchanged.
-    const keepsOriginal = previous && (previous.duplicate === true ||
-      (text(previous.missionId) === text(missionId) && text(previous.taskId) === text(taskId)));
+    // A failed attempt between run 1 and this replay keeps that record under `original`, so it must
+    // be carried too; otherwise one failed submit would silently drop the only local copy.
+    const sameMission = previous &&
+      text(previous.missionId) === text(missionId) && text(previous.taskId) === text(taskId);
+    const carriesOriginal = Boolean(previous) &&
+      (previous.duplicate === true || previous.attempt?.failed === true || sameMission);
+    let original = carriesOriginal ? carriedOriginal(previous) : null;
+    // A record carried through a failed attempt must not name another mission than the one replayed.
+    if (original && original.missionId && text(original.missionId) !== text(missionId)) original = null;
     const existing = {
       ...raw,
       schemaVersion: 2,
@@ -481,7 +573,7 @@ export async function submit(env = process.env, {
       commit: config.commit,
       duplicate: true,
       delivery: posted.json?.delivery || null,
-      original: keepsOriginal ? (previous.duplicate === true ? previous.original ?? null : originalEvidence(previous)) : null,
+      original,
       retry: { at: raw.at, status: raw.status, preflightTaskIds: before.queue?.taskIds || [] }
     };
     await writeJson(SUBMISSION_PATH, existing);
