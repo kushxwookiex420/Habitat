@@ -84,7 +84,7 @@ test("an expected task is claimed through the atomic by-id operation, never clai
   const calls = [];
   const fetchImpl = async (url, init = {}) => {
     const parsed = new URL(url);
-    calls.push({ path: parsed.pathname, method: init.method, body: init.body ? JSON.parse(init.body) : null });
+    calls.push({ host: parsed.hostname, path: parsed.pathname, method: init.method, headers: init.headers || {}, body: init.body ? JSON.parse(init.body) : null });
     if (parsed.pathname === "/ax/v1/tasks/task-1/claim-expected") {
       state = "acknowledged";
       return response(200, { ok: true, taskId: "task-1", state });
@@ -106,11 +106,18 @@ test("an expected task is claimed through the atomic by-id operation, never clai
     }
     throw new Error("unexpected request " + url);
   };
-  const result = await runRemoteWorker({ baseUrl: BASE, token: TOKEN, repo: REPO, expectedTaskId: "task-1", fetchImpl });
+  const result = await runRemoteWorker({
+    baseUrl: BASE, token: TOKEN, githubToken: "github-ci-token", repo: REPO, expectedTaskId: "task-1", fetchImpl
+  });
   assert.equal(result.ok, true);
   assert.equal(result.taskId, "task-1");
   assert.equal(calls.some((call) => call.path.endsWith("/claim-next")), false);
   assert.equal(calls.filter((call) => call.path.endsWith("/claim-expected")).length, 1);
+  const github = calls.find((call) => call.host === "api.github.com");
+  assert.equal(github.headers.authorization, "Bearer github-ci-token");
+  for (const call of calls.filter((item) => item.host !== "api.github.com")) {
+    assert.notEqual(call.headers.authorization, "Bearer github-ci-token", "the GitHub token must not reach the gateway");
+  }
 });
 
 test("an unavailable expected task is refused without trying another claim path", async () => {

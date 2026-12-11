@@ -22,7 +22,7 @@ function jsonResponse(response) {
 }
 
 export async function runRemoteWorker({
-  baseUrl, token, workerId = "worker-unidentified", repo, expectedTaskId = "", fetchImpl = globalThis.fetch,
+  baseUrl, token, githubToken = "", workerId = "worker-unidentified", repo, expectedTaskId = "", fetchImpl = globalThis.fetch,
   now = () => new Date().toISOString(), nonce = randomUUID
 } = {}) {
   const base = String(baseUrl || "").replace(/\/$/, "");
@@ -145,10 +145,9 @@ export async function runRemoteWorker({
   try {
     await progress("handler ci.status started for " + args);
     const url = "https://api.github.com/repos/" + repository + "/actions/runs?head_sha=" + encodeURIComponent(args) + "&per_page=10";
-    const response = await fetchImpl(url, {
-      headers: { accept: "application/vnd.github+json", "user-agent": "habitat-worker" },
-      redirect: "error"
-    });
+    const headers = { accept: "application/vnd.github+json", "user-agent": "habitat-worker" };
+    if (String(githubToken || "")) headers.authorization = "Bearer " + String(githubToken);
+    const response = await fetchImpl(url, { headers, redirect: "error" });
     if (!response.ok) {
       await complete("failed", "ci.status GitHub API returned HTTP " + response.status);
       const verified = await readBack("failed");
@@ -207,6 +206,7 @@ async function main() {
   const result = await runRemoteWorker({
     baseUrl: process.env.HABITAT_BASE_URL,
     token: process.env.HABITAT_WORKER_TOKEN,
+    githubToken: process.env.GITHUB_TOKEN,
     workerId: process.env.WORKER_ID || "worker-unidentified",
     expectedTaskId: process.env.EXPECTED_TASK_ID || "",
     repo: process.env.HABITAT_GITHUB_REPO,
