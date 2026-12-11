@@ -26,10 +26,13 @@ import { executionRefusal } from "../ax-execution-controls.mjs";
 const child = new URL("./fixtures/ax-hard-restart-child.mjs", import.meta.url).pathname;
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
-function run(phase, dbPath, key) {
+function run(phase, dbPath, key, env = null) {
   const stdout = execFileSync(process.execPath, [child, phase, dbPath, key], {
     encoding: "utf8",
     cwd: new URL("..", import.meta.url).pathname,
+    // The lease length is explicit per probe, so "inside the lease" and "after expiry" are decided by
+    // the test, not by how fast this machine starts a process.
+    env: { ...process.env, ...(env || {}) },
     stdio: ["ignore", "pipe", "pipe"]
   });
   const lines = stdout.trim().split("\n").map((line) => JSON.parse(line));
@@ -44,22 +47,25 @@ function workspace() {
 test("a hard restart never repeats an interrupted execution and settles it as uncertain", async () => {
   const { dir, dbPath } = workspace();
   const key = "hard-restart-" + process.pid;
+  // A 20 s lease makes phase B deterministic: the next process starts well inside it on any machine.
+  const lease = { M075R_LEASE_TTL_MS: "20000" };
   try {
     // Phase A: the process dies inside the executor, after the durable attempt began.
-    const died = run("die", dbPath, key);
+    const died = run("die", dbPath, key, lease);
     assert.equal(died.diedInExecutor, true, JSON.stringify(died));
     assert.equal(died.providerCalls, 1, "the executor ran exactly once before the process died");
 
     // Phase B, immediately: the lease it left is still live, so the refusal is correct and costs no call.
-    const early = run("recover", dbPath, key);
+    const early = run("recover", dbPath, key, lease);
     assert.equal(early.mission.status, "blocked");
     assert.equal(early.mission.tasks[0].error, "execution_in_flight");
     assert.equal(early.providerCallsAfter, early.providerCallsBefore, "a live lease is never re-executed");
     assert.equal(early.executions[0].state, "inflight");
 
-    // Phase C, after the dead process's lease expires: the attempt is settled, never replayed.
-    await sleep(5_800);
-    const late = run("recover", dbPath, key);
+    // Phase C, after the dead process's lease expires: the attempt is settled, never replayed. The wait
+    // is longer than that lease, so a loaded machine cannot reach phase C early.
+    await sleep(21_000);
+    const late = run("recover", dbPath, key, lease);
     assert.equal(late.mission.tasks[0].status, "failed");
     assert.equal(late.mission.tasks[0].error, "outcome_uncertain");
     assert.equal(late.mission.status, "failed");

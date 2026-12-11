@@ -251,6 +251,26 @@ function summarizeMissions(input) {
     verified: input.verified === true,
     migration: { version: input.migration?.version || "0011_ax_missions", ready: input.migration?.ready ?? null, appliedByRuntime: false },
     counts: { total: Number(input.counts?.total || 0), byStatus: { ...(input.counts?.byStatus || {}) } },
+    // The last bounded delivery pass, copied from the runtime that ran it. `null` means no pass has
+    // run in this process; it is never presented as a clear result.
+    deliveryRecovery: input.deliveryRecovery && typeof input.deliveryRecovery === "object"
+      ? {
+        state: ["clear", "recovered", "deferred", "stranded", "unavailable"].includes(input.deliveryRecovery.state)
+          ? input.deliveryRecovery.state
+          : null,
+        at: Number.isFinite(Date.parse(String(input.deliveryRecovery.at || ""))) ? input.deliveryRecovery.at : null,
+        scanned: Number(input.deliveryRecovery.scanned || 0),
+        advanced: Number(input.deliveryRecovery.advanced || 0),
+        failedMissions: Number(input.deliveryRecovery.failedMissions || 0),
+        deferred: Number(input.deliveryRecovery.deferred || 0),
+        findings: Array.isArray(input.deliveryRecovery.findings)
+          ? input.deliveryRecovery.findings.slice(0, 10).map(item => ({
+            code: String(item?.code || "unknown").slice(0, 60),
+            missionId: item?.missionId ? String(item.missionId).slice(0, 80) : null
+          }))
+          : []
+      }
+      : null,
     ...(input.artifactStorage && typeof input.artifactStorage === "object" ? {
       artifactStorage: {
         ready: input.artifactStorage.ready === true,

@@ -40,6 +40,24 @@ export function summarizeTaskCounts(components = null) {
   return out;
 }
 
+/**
+ * Copy the mission runtime's last delivery reconciliation. It is a bounded summary, never re-derived,
+ * and `null` means "no pass observed" rather than "clear".
+ */
+export function summarizeDeliveryRecovery(value) {
+  const model = objectOrNull(value);
+  if (!model) return null;
+  return {
+    state: model.state ?? null,
+    at: model.at ?? null,
+    scanned: numberOrNull(model.scanned),
+    advanced: numberOrNull(model.advanced),
+    failedMissions: numberOrNull(model.failedMissions),
+    deferred: numberOrNull(model.deferred),
+    findings: copyList(model.findings, 10)
+  };
+}
+
 function summarizeAutonomy(value) {
   const model = objectOrNull(value);
   if (!model) return null;
@@ -133,6 +151,9 @@ export function buildCockpitPayload({
       ? { running: taskCounts.running, completed: taskCounts.completed, failed: taskCounts.failed, queued: taskCounts.queued, total: taskCounts.total }
       : null,
     recovery: objectOrNull(components.recovery),
+    // The explicit mission-delivery condition: a stranded advancement or a reconciled permanent
+    // failure is visible in the cockpit itself, not only in the scheduler ledger it came from.
+    delivery: summarizeDeliveryRecovery(objectOrNull(components.missions)?.deliveryRecovery),
     operational: objectOrNull(operational),
     approvals: objectOrNull(approvals) || (Array.isArray(approvals) ? { pending: approvals, count: approvals.length } : null),
     events: copyList(events, 25),

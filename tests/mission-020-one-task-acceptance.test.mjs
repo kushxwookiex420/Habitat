@@ -18,7 +18,9 @@ import {
   validateQueuedTask,
   validateStagingIdentity,
   validateSubmission,
-  validateTerminalTask
+  validateTerminalTask,
+  validateMissionStatus,
+  verifyQueued
 } from "../scripts/mission-020-one-task-acceptance.mjs";
 import { runRemoteWorker, workerExitCode } from "../scripts/habitat-worker.mjs";
 
@@ -285,7 +287,7 @@ test("final verification accepts historical terminal tasks and requires exactly 
       return { ok: true, status: 200, async text() { return JSON.stringify({ ok: true, task: terminalTask() }); } };
     }
     if (parsed.pathname === "/ax/v1/missions/mis_020") {
-      return { ok: true, status: 200, async text() { return JSON.stringify({ ok: true, mission: { missionId: "mis_020", status: "planned" }, events: [] }); } };
+      return { ok: true, status: 200, async text() { return JSON.stringify({ ok: true, mission: { missionId: "mis_020", status: "completed" }, delivery: { received: true, executed: true, verified: true }, events: [] }); } };
     }
     if (parsed.pathname === "/ax/v1/tasks") {
       return { ok: true, status: 200, async text() { return JSON.stringify({ ok: true, tasks: [
@@ -302,6 +304,8 @@ test("final verification accepts historical terminal tasks and requires exactly 
     assert.equal(result.lifecycle.queueAfter.newTasks, 1);
     assert.equal(result.lifecycle.queueAfter.newTaskId, "tsk_020");
     assert.equal(result.lifecycle.staging.name, "staging");
+    assert.equal(result.lifecycle.readback.missionStatus, "completed");
+    assert.equal(result.lifecycle.readback.missionVerified, true);
   } finally {
     globalThis.fetch = original;
   }
@@ -503,4 +507,177 @@ test("the competing worker check fails closed unless the scheduled worker is dis
   assert.equal((await checkCompetingWorker({ token: "github-test", fetchImpl: busy })).code, "competing_worker_run_active");
 
   assert.equal((await checkCompetingWorker({ token: "", fetchImpl })).code, "competing_worker_check_unavailable");
+});
+
+test("mission read-back requires an accepted terminal verified status", () => {
+  const accepted = { mission: { missionId: "mis_020", status: "completed" }, delivery: { verified: true } };
+  assert.equal(validateMissionStatus(accepted).ok, true);
+  assert.equal(validateMissionStatus(accepted).status, "completed");
+
+  // Missing and nonterminal states are separate failures, so the artifact names the real cause.
+  assert.equal(validateMissionStatus({ mission: { missionId: "mis_020" }, delivery: { verified: true } }).code, "mission_status_missing");
+  assert.equal(validateMissionStatus({ mission: null }).code, "mission_read_body_missing");
+  for (const status of ["planned", "running", "blocked", "approval_required"]) {
+    const body = { mission: { missionId: "mis_020", status }, delivery: { verified: false } };
+    assert.equal(validateMissionStatus(body).code, "mission_status_not_terminal", status);
+  }
+  // A status outside the engine's lifecycle is a contract change, never a pass.
+  for (const status of ["verified", "done", "completed_successfully"]) {
+    const body = { mission: { missionId: "mis_020", status }, delivery: { verified: true } };
+    assert.equal(validateMissionStatus(body).code, "mission_status_unknown", status);
+  }
+  for (const status of ["failed", "verification_failed", "rejected"]) {
+    const body = { mission: { missionId: "mis_020", status }, delivery: { verified: false } };
+    assert.equal(validateMissionStatus(body).code, "mission_status_failed", status);
+  }
+  // Completed without the gateway's own verified flag is refused too.
+  assert.equal(validateMissionStatus({ mission: { missionId: "mis_020", status: "completed" }, delivery: { verified: false } }).code, "mission_delivery_not_verified");
+  assert.equal(validateMissionStatus({ mission: { missionId: "mis_020", status: "completed" } }).code, "mission_delivery_not_verified");
+});
+
+async function writeAcceptanceFixture({ commit = SHA } = {}) {
+  const dir = path.join(process.cwd(), ".scratch/mission-020");
+  await mkdir(dir, { recursive: true });
+  await writeFile(path.join(dir, "submission.json"), JSON.stringify({
+    at: "2026-12-11T12:00:00.000Z", status: 202, missionId: "mis_020", taskId: "tsk_020",
+    idempotencyKey: "mission-020-live-123", commit,
+    staging: { name: "staging", marked: true, databaseGuardActive: true },
+    preflightTaskIds: [], queuedTask: queuedTask()
+  }));
+  const workerFile = ".scratch/mission-020/worker-result.json";
+  await writeFile(path.join(process.cwd(), workerFile), JSON.stringify({
+    ok: true, status: "completed", taskId: "tsk_020", readBack: true,
+    workerId: "worker-mission-020-123-1", leaseOwner: "gw_mission_020_owner",
+    lifecycle: [
+      { step: "acknowledged" }, { step: "started" }, { step: "progress" },
+      { step: "completion" }, { step: "readback", state: "completed" }
+    ]
+  }));
+  return workerFile;
+}
+
+function verifyRoutes(missionBody) {
+  return async (url) => {
+    const parsed = new URL(url);
+    if (parsed.pathname === "/ax/v1/tasks/tsk_020") {
+      return { ok: true, status: 200, async text() { return JSON.stringify({ ok: true, task: terminalTask() }); } };
+    }
+    if (parsed.pathname === "/ax/v1/missions/mis_020") {
+      return { ok: true, status: 200, async text() { return JSON.stringify(missionBody); } };
+    }
+    if (parsed.pathname === "/ax/v1/tasks") {
+      return { ok: true, status: 200, async text() { return JSON.stringify({ ok: true, tasks: [terminalTask()] }); } };
+    }
+    throw new Error("unexpected request " + url);
+  };
+}
+
+test("final verification fails closed when the mission is not completed and verified", async () => {
+  const cases = [
+    [{ mission: { missionId: "mis_020", status: "running" }, delivery: { verified: false } }, "mission_status_not_terminal"],
+    [{ mission: { missionId: "mis_020", status: "failed" }, delivery: { verified: false } }, "mission_status_failed"],
+    [{ mission: { missionId: "mis_020", status: "completed" }, delivery: { verified: false } }, "mission_delivery_not_verified"]
+  ];
+  for (const [missionBody, code] of cases) {
+    const workerFile = await writeAcceptanceFixture();
+    const result = await verify(env(), workerFile, { fetchImpl: verifyRoutes(missionBody) });
+    assert.equal(result.ok, false, code);
+    assert.equal(result.code, code);
+  }
+});
+
+test("queued verification rechecks staging identity and the deployed commit before any task request", async () => {
+  const dir = path.join(process.cwd(), ".scratch/mission-020");
+  await mkdir(dir, { recursive: true });
+  await writeFile(path.join(dir, "submission.json"), JSON.stringify({
+    at: "2026-12-11T12:00:00.000Z", status: 202, missionId: "mis_020", taskId: "tsk_020",
+    idempotencyKey: "mission-020-live-123", commit: SHA, preflightTaskIds: [], queuedTask: queuedTask()
+  }));
+  const workerGate = async () => { throw new Error("the worker gate must not run before identity is proven"); };
+
+  const productionCalls = [];
+  const production = async (url) => {
+    productionCalls.push(url);
+    if (new URL(url).pathname !== "/system/status") throw new Error("must not request " + url);
+    return {
+      ok: true, status: 200,
+      async text() {
+        return JSON.stringify(status({ components: { environment: { name: "production", marked: true, databaseGuardActive: false, productionDatabaseRefused: false } } }));
+      }
+    };
+  };
+  const wrongIdentity = await verifyQueued(env({ GITHUB_TOKEN: "github-test" }), { fetchImpl: production, checkWorker: workerGate });
+  assert.equal(wrongIdentity.ok, false);
+  assert.equal(wrongIdentity.code, "staging_identity_not_confirmed");
+  assert.equal(productionCalls.length, 1);
+
+  const staleCalls = [];
+  const stale = async (url) => {
+    staleCalls.push(url);
+    if (new URL(url).pathname !== "/system/status") throw new Error("must not request " + url);
+    return { ok: true, status: 200, async text() { return JSON.stringify(status({ commit: "b".repeat(40) })); } };
+  };
+  const wrongCommit = await verifyQueued(env({ GITHUB_TOKEN: "github-test" }), { fetchImpl: stale, checkWorker: workerGate });
+  assert.equal(wrongCommit.ok, false);
+  assert.equal(wrongCommit.code, "deployed_commit_mismatch");
+  assert.equal(staleCalls.length, 1);
+  assert.equal(staleCalls.some((url) => url.includes("/ax/v1/tasks")), false, "no task may be read or claimed after a commit mismatch");
+});
+
+test("queued verification stops on a /system/status outage before any queue or task request", async () => {
+  await writeAcceptanceFixture();
+  const urls = [];
+  const outage = async (url) => {
+    urls.push(url);
+    if (new URL(url).pathname !== "/system/status") throw new Error("must not request " + url);
+    return { ok: true, status: 503, async text() { return JSON.stringify({ ok: false, code: "status_unavailable" }); } };
+  };
+  const result = await verifyQueued(env({ GITHUB_TOKEN: "github-test" }), {
+    fetchImpl: outage,
+    checkWorker: async () => { throw new Error("the worker gate must not run when status is down"); }
+  });
+  assert.equal(result.ok, false);
+  assert.equal(result.code, "status_unavailable");
+  assert.equal(urls.length, 1);
+  assert.equal(urls.some((url) => url.includes("/ax/v1/tasks")), false, "an outage must not read or claim a task");
+});
+
+test("queued verification refuses a submission recorded for another commit without a request", async () => {
+  const workerFile = await writeAcceptanceFixture({ commit: "c".repeat(40) });
+  assert.ok(workerFile);
+  let calls = 0;
+  const result = await verifyQueued(env({ GITHUB_TOKEN: "github-test" }), {
+    fetchImpl: async () => { calls += 1; throw new Error("no request is allowed"); },
+    checkWorker: async () => { throw new Error("the worker gate must not run"); }
+  });
+  assert.equal(result.ok, false);
+  assert.equal(result.code, "submission_commit_mismatch");
+  assert.equal(calls, 0);
+});
+
+test("queued verification proceeds when identity, commit and the only queued task agree", async () => {
+  await writeAcceptanceFixture();
+  const urls = [];
+  const fetchImpl = async (url) => {
+    urls.push(url);
+    const parsed = new URL(url);
+    if (parsed.pathname === "/system/status") {
+      return { ok: true, status: 200, async text() { return JSON.stringify(status()); } };
+    }
+    if (parsed.pathname === "/ax/v1/tasks") {
+      return { ok: true, status: 200, async text() { return JSON.stringify({ ok: true, tasks: [queuedTask()] }); } };
+    }
+    if (parsed.pathname === "/ax/v1/tasks/tsk_020") {
+      return { ok: true, status: 200, async text() { return JSON.stringify({ ok: true, task: queuedTask() }); } };
+    }
+    throw new Error("unexpected request " + url);
+  };
+  const result = await verifyQueued(env({ GITHUB_TOKEN: "github-test" }), {
+    fetchImpl,
+    checkWorker: async () => ({ ok: true, workflow: COMPETING_WORKER_WORKFLOW, state: "disabled_manually", activeRuns: 0 })
+  });
+  assert.equal(result.ok, true);
+  assert.equal(result.commit, SHA);
+  assert.equal(new URL(urls[0]).pathname, "/system/status", "identity is revalidated first");
+  assert.equal(urls.some((url) => url.includes("/ax/v1/tasks")), true);
 });

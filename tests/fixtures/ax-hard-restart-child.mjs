@@ -19,13 +19,20 @@ if (!phase || !dbPath || !key) {
 
 const out = (value) => process.stdout.write(JSON.stringify(value) + "\n");
 const now = () => new Date().toISOString();
+const leaseTtlMs = () => {
+  const value = Number(process.env.M075R_LEASE_TTL_MS);
+  return Number.isFinite(value) && value >= 1_000 ? value : 2_000;
+};
 
 const env = await buildMissionEnvironment({
   rootDir: process.cwd(),
   artifactsDir: dbPath + ".artifacts",
   dbPath,
   maxTaskAttempts: 1,
-  leaseTtlMs: 2_000,
+  // The lease length is a caller choice because the two probes need different windows. A test that
+  // must arrive while the lease is live sets a long one; a test that waits for expiry keeps the short
+  // default. Without the override a 2 s lease is a race with process start-up on a loaded machine.
+  leaseTtlMs: leaseTtlMs(),
   leaseRenewIntervalMs: 500,
   leases: async ({ query }) => {
     const repository = createWorkforceV1Repository({ query, now: () => new Date().toISOString() });
