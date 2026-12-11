@@ -113,15 +113,54 @@ test("an unknown scheduler state asks for a fresh read and then escalates", () =
   assert.equal(plan.steps.some(step => step.id === "run_first_tick"), false);
 });
 
-test("a disabled state with enabled=true is reconciled, not enabled or ticked", () => {
+test("a disabled state with enabled=true is reconciled, reread, then escalated if it persists", () => {
   const plan = buildSchedulerRecoveryPlan(status({
     scheduler: { state: "disabled", enabled: true }
   }), RUNS(2));
   assert.equal(plan.ok, false);
-  assert.equal(plan.nextStep, "reconcile_disabled_control");
+  assert.deepEqual(plan.steps.map(step => step.id).slice(0, 3), [
+    "reconcile_disabled_control",
+    "reconfirm_control_state",
+    "escalate_disabled_conflict"
+  ]);
   assert.equal(plan.steps.some(step => step.id === "enable_recurring"), false);
   assert.equal(plan.steps.some(step => step.id === "acknowledge_overrun"), false);
   assert.equal(plan.steps.some(step => step.id === "run_first_tick"), false);
+});
+
+test("a persisting disabled contradiction stays blocked on a second snapshot", () => {
+  const again = buildSchedulerRecoveryPlan(status({
+    scheduler: { state: "disabled", enabled: true }
+  }), RUNS(2));
+  assert.equal(again.ok, false);
+  assert.equal(again.nextStep, "reconcile_disabled_control");
+  assert.equal(again.steps.some(step => step.id === "acknowledge_overrun"), false);
+});
+
+test("a resolved disabled contradiction follows the normal state rules", () => {
+  const healthy = buildSchedulerRecoveryPlan(status({
+    scheduler: {
+      state: "healthy",
+      enabled: true,
+      code: null,
+      missedTicks: 0,
+      executorEnabled: true,
+      lastRun: { runId: "tick_ok", outcome: "ok", code: null }
+    },
+    recovery: { state: "observed", lastRun: { code: null } }
+  }), RUNS(2));
+  assert.equal(healthy.ok, true);
+  assert.equal(healthy.steps.some(step => step.id.startsWith("reconcile") || step.id.startsWith("reconfirm")), false);
+
+  const disabledOff = buildSchedulerRecoveryPlan(status({
+    scheduler: { state: "disabled", enabled: false }
+  }), RUNS(2));
+  assert.equal(disabledOff.ok, false);
+  assert.deepEqual(disabledOff.steps.map(step => step.id).slice(0, 2), [
+    "inspect_disabled_scheduler",
+    "enable_recurring"
+  ]);
+  assert.equal(disabledOff.steps.some(step => step.id === "acknowledge_overrun"), false);
 });
 
 test("a disabled state with enabled=false inspects then enables", () => {

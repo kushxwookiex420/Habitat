@@ -211,8 +211,24 @@ export function buildSchedulerRecoveryPlan(input, { workflows = null, generatedA
   if (state === "disabled" && enabled) {
     push({
       id: "reconcile_disabled_control",
-      action: "Read the authoritative scheduler control state again; disabled state with enabled=true is contradictory. If it persists, escalate and stop.",
-      why: "The state and the policy flag disagree. Enabling, ticking or acknowledging before a fresh read could act on the wrong control state.",
+      action: "Reconcile the scheduler control state through an owner-approved control action. Do not change HABITAT_STAGING_SCHEDULER_ENABLED or any other environment variable.",
+      why: "The state and the policy flag disagree. Enabling, ticking or acknowledging before reconciliation could act on the wrong control state.",
+      evidence: { state, enabled },
+      ownerApproval: true,
+      writes: "control-plane change (separate approval)"
+    });
+    push({
+      id: "reconfirm_control_state",
+      action: "Read /system/status again from the authoritative control plane after reconciliation.",
+      why: "Only a fresh authoritative read can show whether the contradiction is resolved. The old snapshot cannot prove it.",
+      evidence: { state, enabled },
+      ownerApproval: false,
+      writes: "none"
+    });
+    push({
+      id: "escalate_disabled_conflict",
+      action: "If the fresh read still shows disabled with enabled=true, escalate to the owner and stop; do not tick or acknowledge.",
+      why: "A persisting contradiction needs an owner decision, not an automatic retry.",
       evidence: { state, enabled },
       ownerApproval: true,
       writes: "none"
