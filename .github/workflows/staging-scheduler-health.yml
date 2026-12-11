@@ -11,8 +11,10 @@ on:
   workflow_run:
     workflows: ["Staging scheduler recurring tick"]
     types: [completed]
+  # Off-minute for the same reason as the recurring tick. Only the start of the hour is a
+  # documented high-load time.
   schedule:
-    - cron: "*/30 * * * *"
+    - cron: "6,36 * * * *"
   workflow_dispatch: {}
 
 permissions:

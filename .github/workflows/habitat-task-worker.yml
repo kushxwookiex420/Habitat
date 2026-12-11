@@ -13,8 +13,13 @@ on:
         description: Worker identity suffix
         required: false
         default: manual
+  # Off-minute schedule. The previous */15 entry produced zero runs after it was added on
+  # 2026-12-10, while older schedules in this repository did run. GitHub documents high load at the
+  # start of every hour, not at :15/:30/:45. A change here asks GitHub to register the schedule again
+  # when it reaches main; it does not guarantee registration or delivery. Only an actual
+  # event=schedule run proves delivery.
   schedule:
-    - cron: "*/15 * * * *"
+    - cron: "7,22,37,52 * * * *"
 
 concurrency:
   group: habitat-task-worker
