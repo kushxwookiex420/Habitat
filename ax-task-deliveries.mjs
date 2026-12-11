@@ -270,6 +270,39 @@ export async function claimTask({
   return { ok: true, taskId: String(taskId), state: "running", attempts: Number(updated[0].attempts || 1), leaseExpiresAt: lease };
 }
 
+/**
+ * Claim one exact task atomically. The single UPDATE is the eligibility check and the claim, so two
+ * workers racing for the same id cannot both succeed and no other row can be acknowledged as a side
+ * effect. A queued task or an expired acknowledgement is claimable. A live lease owned by the same
+ * worker is an idempotent replay; any other live lease is a conflict.
+ */
+export async function claimExpectedTask({
+  query, taskId, owner, leaseMs = 120000, now = () => Date.now()
+} = {}) {
+  if (!taskId || !owner) return { ok: false, code: "claim_arguments_required" };
+  const at = Number(now());
+  const iso = new Date(at).toISOString();
+  const lease = new Date(at + leaseMs).toISOString();
+  const updated = await query(
+    "UPDATE habitat_ax_task_deliveries SET state = 'acknowledged', lease_owner = ?, lease_expires_at = ?, updated_at = ? " +
+    "WHERE delivery_id = ? AND (state = 'queued' OR (state = 'acknowledged' AND (lease_expires_at IS NULL OR lease_expires_at <= ?))) " +
+    "RETURNING delivery_id, state, attempts, lease_owner, lease_expires_at",
+    [String(owner), lease, iso, String(taskId), iso]
+  );
+  if (Array.isArray(updated) && updated.length === 1) {
+    return { ok: true, taskId: String(taskId), state: "acknowledged", attempts: Number(updated[0].attempts || 0), leaseExpiresAt: lease, replay: false };
+  }
+  const current = await readTask({ query, taskId });
+  if (!current.ok) return current;
+  const task = current.task;
+  if (task.state === "acknowledged" && String(task.lease_owner || "") === String(owner) &&
+      task.lease_expires_at && String(task.lease_expires_at) > iso) {
+    return { ok: true, taskId: String(taskId), state: "acknowledged", attempts: Number(task.attempts || 0), leaseExpiresAt: task.lease_expires_at, replay: true };
+  }
+  if (task.state === "acknowledged") return { ok: false, code: "task_already_claimed", state: task.state };
+  return { ok: false, code: "task_not_claimable", state: task.state };
+}
+
 /** Progress is a durable write while running; it can also park a task in `blocked`. */
 export async function recordProgress({ query, taskId, owner, state = "running", note, missionId, now = () => new Date().toISOString() } = {}) {
   if (!taskId || !owner) return { ok: false, code: "progress_arguments_required" };

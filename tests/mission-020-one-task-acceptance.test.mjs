@@ -1,0 +1,506 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import { mkdir, readFile, writeFile } from "node:fs/promises";
+import path from "node:path";
+
+import {
+  STAGING_BASE,
+  LIFECYCLE_PATH,
+  activeTasks,
+  taskDifference,
+  submit,
+  preflight,
+  main,
+  checkCompetingWorker,
+  COMPETING_WORKER_WORKFLOW,
+  validateConfig,
+  verify,
+  validateQueuedTask,
+  validateStagingIdentity,
+  validateSubmission,
+  validateTerminalTask
+} from "../scripts/mission-020-one-task-acceptance.mjs";
+import { runRemoteWorker, workerExitCode } from "../scripts/habitat-worker.mjs";
+
+const SHA = "a".repeat(40);
+const TOKENS = { mission: "axg_mission_" + "m".repeat(32), tasks: "axg_tasks_" + "t".repeat(32) };
+
+function env(overrides = {}) {
+  return {
+    STAGING_BASE_URL: STAGING_BASE,
+    HABITAT_STAGING_MISSIONS_TOKEN: TOKENS.mission,
+    HABITAT_STAGING_TASKS_TOKEN: TOKENS.tasks,
+    HABITAT_EXPECTED_STAGING_COMMIT: SHA,
+    HABITAT_STAGING_D1_DATABASE_ID: "staging-db-id",
+    HABITAT_D1_DATABASE_ID: "production-db-id",
+    HABITAT_ACCEPTANCE_IDEMPOTENCY_KEY: "mission-020-live-123-1",
+    WORKER_ID: "worker-mission-020-123-1",
+    HABITAT_GITHUB_REPO: "kushxwookiex420/Habitat",
+    ...overrides
+  };
+}
+
+function status(overrides = {}) {
+  return {
+    commit: SHA,
+    components: {
+      environment: {
+        name: "staging",
+        marked: true,
+        databaseGuardActive: true,
+        productionDatabaseRefused: false
+      }
+    },
+    ...overrides
+  };
+}
+
+function submission(overrides = {}) {
+  return {
+    missionId: "mis_020",
+    taskId: "tsk_020",
+    duplicate: false,
+    approvals: [],
+    delivery: { taskId: "tsk_020", state: "queued", received: true, executed: false, verified: false },
+    ...overrides
+  };
+}
+
+function queuedTask(overrides = {}) {
+  return {
+    delivery_id: "tsk_020",
+    state: "queued",
+    kind: "ci.status",
+    directive: "/habitat-task ci.status " + SHA,
+    mission_id: "mis_020",
+    attempts: 0,
+    lease_owner: null,
+    ...overrides
+  };
+}
+
+function terminalTask(overrides = {}) {
+  return {
+    ...queuedTask(),
+    state: "completed",
+    attempts: 1,
+    lease_owner: "gw_mission_020_owner",
+    evidence: {
+      repository: "kushxwookiex420/Habitat",
+      commitSha: SHA,
+      runId: 123456,
+      workflow: ".github/workflows/build.yml",
+      workflowName: "Build",
+      conclusion: "success"
+    },
+    ...overrides
+  };
+}
+
+test("configuration pins staging, separates credentials and databases, and requires a full commit", () => {
+  assert.equal(validateConfig(env()).ok, true);
+  assert.equal(validateConfig(env({ STAGING_BASE_URL: "https://example.com" })).code, "staging_target_not_pinned");
+  assert.equal(validateConfig(env({ HABITAT_STAGING_MISSIONS_TOKEN: "", HABITAT_STAGING_TASKS_TOKEN: "" })).code, "mission_token_missing");
+  assert.equal(validateConfig(env({ HABITAT_STAGING_MISSIONS_TOKEN: "not-a-gateway-token" })).code, "mission_token_invalid_format");
+  assert.equal(validateConfig(env({ HABITAT_STAGING_TASKS_TOKEN: TOKENS.mission })).code, "tokens_must_be_separate");
+  assert.equal(validateConfig(env({ HABITAT_EXPECTED_STAGING_COMMIT: "a".repeat(7) })).code, "expected_commit_must_be_full_sha");
+  assert.equal(validateConfig(env({ HABITAT_STAGING_D1_DATABASE_ID: "production-db-id" })).code, "staging_database_equals_production");
+  assert.equal(validateConfig(env({ HABITAT_STAGING_D1_DATABASE_ID: "3a906029-bc64-4e2a-b648-163e34a2d502" })).code, "staging_database_is_production");
+  assert.equal(validateConfig(env({ HABITAT_ACCEPTANCE_IDEMPOTENCY_KEY: "short" })).code, "idempotency_key_invalid");
+  assert.equal(validateConfig(env({ HABITAT_GITHUB_REPO: "other/repo" })).code, "repository_not_pinned");
+});
+
+test("staging identity requires the marker, database guard and exact deployed commit", () => {
+  assert.equal(validateStagingIdentity(status(), SHA).ok, true);
+  assert.equal(validateStagingIdentity(status({ commit: "b".repeat(40) }), SHA).code, "deployed_commit_mismatch");
+  assert.equal(validateStagingIdentity(status({ components: { environment: { name: "production", marked: true, databaseGuardActive: true } } }), SHA).code, "staging_identity_not_confirmed");
+  assert.equal(validateStagingIdentity(status({ components: { environment: { name: "staging", marked: true, databaseGuardActive: false, productionDatabaseRefused: false } } }), SHA).code, "staging_identity_not_confirmed");
+  assert.equal(validateStagingIdentity(status({ components: { environment: { name: "staging", marked: true, databaseGuardActive: true, productionDatabaseRefused: true } } }), SHA).code, "staging_identity_not_confirmed");
+});
+
+test("every non-terminal task blocks queue isolation, including prepared and blocked work", () => {
+  for (const state of ["prepared", "queued", "acknowledged", "dispatched", "running", "blocked"]) {
+    assert.equal(activeTasks([{ delivery_id: "t", state }]).length, 1, state);
+  }
+  for (const state of ["completed", "failed", "timed_out"]) {
+    assert.equal(activeTasks([{ delivery_id: "t", state }]).length, 0, state);
+  }
+});
+
+test("submission must be fresh, queued, unexecuted and unverified", () => {
+  assert.equal(validateSubmission(submission(), { commit: SHA }).ok, true);
+  assert.equal(validateSubmission(submission({ duplicate: true }), { commit: SHA }).code, "submission_replayed");
+  assert.equal(validateSubmission(submission({ missionId: "" }), { commit: SHA }).code, "mission_id_missing");
+  assert.equal(validateSubmission(submission({ taskId: "" }), { commit: SHA }).code, "task_id_missing");
+  assert.equal(validateSubmission(submission({ delivery: { ...submission().delivery, state: "blocked" } }), { commit: SHA }).code, "delivery_not_queued");
+  assert.equal(validateSubmission(submission({ delivery: { ...submission().delivery, executed: true } }), { commit: SHA }).code, "delivery_state_unexpected");
+  assert.equal(validateSubmission(submission({ approvals: [{ status: "pending" }] }), { commit: SHA }).code, "approval_required");
+});
+
+test("the new task must be exactly the returned task, queued for the deployed commit", () => {
+  assert.equal(validateQueuedTask(queuedTask(), { taskId: "tsk_020", commit: SHA }, "mis_020").ok, true);
+  assert.equal(validateQueuedTask(queuedTask({ state: "acknowledged" }), { taskId: "tsk_020", commit: SHA }, "mis_020").code, "task_not_queued");
+  assert.equal(validateQueuedTask(queuedTask({ directive: "/habitat-task ci.status " + "b".repeat(40) }), { taskId: "tsk_020", commit: SHA }, "mis_020").code, "task_commit_mismatch");
+  assert.equal(validateQueuedTask(queuedTask({ mission_id: "mis_other" }), { taskId: "tsk_020", commit: SHA }, "mis_020").code, "task_mission_mismatch");
+  assert.equal(validateQueuedTask(queuedTask({ attempts: 1 }), { taskId: "tsk_020", commit: SHA }, "mis_020").code, "task_already_attempted");
+  assert.equal(taskDifference(["a", "b"], [{ delivery_id: "a" }, { delivery_id: "b" }, { delivery_id: "c" }]).length, 1);
+});
+
+test("terminal evidence must match the verifier shape and one worker attempt", () => {
+  const expected = { taskId: "tsk_020", commit: SHA, missionId: "mis_020", leaseOwner: "gw_mission_020_owner" };
+  assert.equal(validateTerminalTask(terminalTask(), expected).ok, true);
+  assert.equal(validateTerminalTask(terminalTask(), { ...expected, leaseOwner: "" }).code, "expected_lease_owner_missing");
+  assert.equal(validateTerminalTask(terminalTask({ state: "failed" }), expected).code, "task_not_completed");
+  assert.equal(validateTerminalTask(terminalTask({ attempts: 2 }), expected).code, "task_attempts_not_one");
+  assert.equal(validateTerminalTask(terminalTask({ lease_owner: "other" }), expected).code, "task_owner_mismatch");
+  assert.equal(validateTerminalTask(terminalTask({ evidence: null }), expected).code, "task_evidence_missing");
+  assert.equal(validateTerminalTask(terminalTask({ evidence: { ...terminalTask().evidence, conclusion: "failure" } }), expected).code, "verifier_not_successful");
+  assert.equal(validateTerminalTask(terminalTask({ evidence: { ...terminalTask().evidence, workflow: "other.yml" } }), expected).code, "verifier_workflow_not_allowed");
+  assert.equal(validateTerminalTask(terminalTask({ evidence: { ...terminalTask().evidence, runId: null } }), expected).code, "verifier_run_id_missing");
+});
+
+test("the worker refuses any host except the pinned staging host before a request", async () => {
+  let called = false;
+  const result = await runRemoteWorker({
+    baseUrl: "https://habitat.example.com", token: TOKENS.tasks, repo: "kushxwookiex420/Habitat",
+    expectedTaskId: "tsk_expected", fetchImpl: async () => { called = true; throw new Error("must not call"); }
+  });
+  assert.equal(result.ok, false);
+  assert.equal(result.code, "worker_host_not_staging");
+  assert.equal(called, false);
+});
+
+test("an atomic expected-task conflict is refused without starting or completing anything", async () => {
+  const calls = [];
+  const fetchImpl = async (url, init = {}) => {
+    calls.push({ url, init });
+    const parsed = new URL(url);
+    if (parsed.pathname === "/ax/v1/tasks" && init.method === "GET") {
+      return { ok: true, status: 200, json: async () => ({ ok: true, tasks: [{ delivery_id: "tsk_expected", state: "queued" }] }) };
+    }
+    if (parsed.pathname === "/ax/v1/tasks/tsk_expected" && init.method === "GET") {
+      return { ok: true, status: 200, json: async () => ({ ok: true, task: { delivery_id: "tsk_expected", directive: "/habitat-task ci.status " + SHA, state: "queued" } }) };
+    }
+    if (parsed.pathname === "/ax/v1/tasks/tsk_expected/claim-expected") {
+      return { ok: false, status: 409, json: async () => ({ ok: false, error: "task_already_claimed", state: "acknowledged" }) };
+    }
+    throw new Error("must not use the claim-next path or execute: " + url);
+  };
+  const result = await runRemoteWorker({
+    baseUrl: "https://habitat-staging-e3ie.onrender.com", token: TOKENS.tasks, repo: "kushxwookiex420/Habitat",
+    expectedTaskId: "tsk_expected", fetchImpl, workerId: "worker-mission-020-123-1"
+  });
+  assert.equal(result.ok, false);
+  assert.equal(result.code, "task_already_claimed");
+  assert.equal(result.taskId, "tsk_expected");
+  assert.equal(calls.some((call) => call.url.includes("/claim-next")), false);
+  assert.equal(calls.some((call) => call.url.includes("/start") || call.url.includes("/progress") || call.url.includes("/complete")), false);
+  assert.equal(calls.some((call) => call.url.includes("api.github.com")), false);
+  assert.equal(workerExitCode(result), 1, "a refused expected claim must fail the worker step");
+  assert.equal(workerExitCode({ ok: true, status: "idle" }), 0, "a genuinely empty queue stays safe idle");
+});
+
+test("the worker records acknowledged, started, progress, completion and completed read-back", async () => {
+  let state = "queued";
+  const gatewayInits = [];
+  const fetchImpl = async (url, init = {}) => {
+    const parsed = new URL(url);
+    const body = init.body ? JSON.parse(init.body) : null;
+    if (parsed.origin === "https://habitat-staging-e3ie.onrender.com") gatewayInits.push(init);
+    if (parsed.pathname === "/ax/v1/tasks" && init.method === "GET") {
+      return { ok: true, status: 200, json: async () => ({ ok: true, tasks: [{ delivery_id: "tsk_020", state: "queued" }] }) };
+    }
+    if (parsed.pathname === "/ax/v1/tasks/tsk_020/claim-expected") {
+      state = "acknowledged";
+      return { ok: true, status: 200, json: async () => ({ ok: true, taskId: "tsk_020", state }) };
+    }
+    if (parsed.pathname === "/ax/v1/tasks/tsk_020" && init.method === "GET") {
+      return { ok: true, status: 200, json: async () => ({ ok: true, task: { delivery_id: "tsk_020", directive: "/habitat-task ci.status " + SHA, state, lease_owner: "gw_mission_020_owner" } }) };
+    }
+    if (parsed.pathname.endsWith("/start")) {
+      state = "running";
+      return { ok: true, status: 200, json: async () => ({ ok: true, state }) };
+    }
+    if (parsed.pathname.endsWith("/progress")) {
+      return { ok: true, status: 202, json: async () => ({ ok: true, state }) };
+    }
+    if (parsed.pathname.endsWith("/complete")) {
+      state = body.outcome;
+      return { ok: true, status: 200, json: async () => ({ ok: true, state }) };
+    }
+    if (parsed.hostname === "api.github.com") {
+      return { ok: true, status: 200, json: async () => ({ workflow_runs: [{ name: "Build", head_sha: SHA, status: "completed", conclusion: "success" }] }) };
+    }
+    throw new Error("unexpected request " + url);
+  };
+  const result = await runRemoteWorker({
+    baseUrl: "https://habitat-staging-e3ie.onrender.com",
+    token: TOKENS.tasks,
+    repo: "kushxwookiex420/Habitat",
+    fetchImpl,
+    expectedTaskId: "tsk_020",
+    workerId: "worker-mission-020-123-1",
+    now: () => "2026-12-11T12:00:00.000Z",
+    nonce: () => "nonce"
+  });
+  assert.equal(result.ok, true);
+  assert.equal(result.readBack, true);
+  assert.equal(result.workerId, "worker-mission-020-123-1");
+  assert.equal(result.leaseOwner, "gw_mission_020_owner");
+  const steps = result.lifecycle.map((item) => item.step);
+  for (const step of ["acknowledged", "started", "progress", "completion", "readback"]) {
+    assert.ok(steps.includes(step), step);
+  }
+  assert.ok(steps.indexOf("acknowledged") < steps.indexOf("started"));
+  assert.ok(steps.indexOf("started") < steps.indexOf("progress"));
+  assert.ok(steps.indexOf("progress") < steps.indexOf("completion"));
+  assert.ok(steps.indexOf("completion") < steps.lastIndexOf("readback"));
+  assert.ok(gatewayInits.length > 0);
+  assert.equal(gatewayInits.every((init) => init.redirect === "error"), true, "every gateway request must refuse redirects");
+});
+
+test("final verification accepts historical terminal tasks and requires exactly one new completed task", async () => {
+  const dir = path.join(process.cwd(), ".scratch/mission-020");
+  await mkdir(dir, { recursive: true });
+  const workerFile = ".scratch/mission-020/worker-result.json";
+  await writeFile(path.join(dir, "submission.json"), JSON.stringify({
+    at: "2026-12-11T12:00:00.000Z", status: 202, missionId: "mis_020", taskId: "tsk_020",
+    idempotencyKey: "mission-020-live-123", commit: SHA,
+    staging: { name: "staging", marked: true, databaseGuardActive: true },
+    preflightTaskIds: ["tsk_old_done", "tsk_old_failed"],
+    queuedTask: queuedTask()
+  }));
+  await writeFile(path.join(process.cwd(), workerFile), JSON.stringify({
+    ok: true, status: "completed", taskId: "tsk_020", readBack: true,
+    workerId: "worker-mission-020-123-1", leaseOwner: "gw_mission_020_owner",
+    lifecycle: [
+      { step: "acknowledged" }, { step: "started" }, { step: "progress" },
+      { step: "completion" }, { step: "readback", state: "completed" }
+    ]
+  }));
+  const original = globalThis.fetch;
+  globalThis.fetch = async (url) => {
+    const parsed = new URL(url);
+    if (parsed.pathname === "/ax/v1/tasks/tsk_020") {
+      return { ok: true, status: 200, async text() { return JSON.stringify({ ok: true, task: terminalTask() }); } };
+    }
+    if (parsed.pathname === "/ax/v1/missions/mis_020") {
+      return { ok: true, status: 200, async text() { return JSON.stringify({ ok: true, mission: { missionId: "mis_020", status: "planned" }, events: [] }); } };
+    }
+    if (parsed.pathname === "/ax/v1/tasks") {
+      return { ok: true, status: 200, async text() { return JSON.stringify({ ok: true, tasks: [
+        terminalTask(),
+        { delivery_id: "tsk_old_done", state: "completed" },
+        { delivery_id: "tsk_old_failed", state: "failed" }
+      ] }); } };
+    }
+    throw new Error("unexpected request " + url);
+  };
+  try {
+    const result = await verify(env(), workerFile);
+    assert.equal(result.ok, true);
+    assert.equal(result.lifecycle.queueAfter.newTasks, 1);
+    assert.equal(result.lifecycle.queueAfter.newTaskId, "tsk_020");
+    assert.equal(result.lifecycle.staging.name, "staging");
+  } finally {
+    globalThis.fetch = original;
+  }
+});
+
+test("a failed final verification writes the worker lifecycle and the actual failure reason", async () => {
+  const dir = path.join(process.cwd(), ".scratch/mission-020");
+  await mkdir(dir, { recursive: true });
+  await writeFile(path.join(dir, "submission.json"), JSON.stringify({
+    at: "2026-12-11T12:00:00.000Z", status: 202, missionId: "mis_020", taskId: "tsk_020",
+    idempotencyKey: "mission-020-live-123", commit: SHA, preflightTaskIds: [], queuedTask: queuedTask()
+  }));
+  await writeFile(path.join(dir, "worker-result.json"), JSON.stringify({
+    ok: false, status: "failed", taskId: "tsk_020", workerId: "worker-mission-020-123-1", readBack: true,
+    code: "no_workflow_runs", lifecycle: [
+      { step: "acknowledged" }, { step: "started" }, { step: "progress" },
+      { step: "completion", state: "failed" }, { step: "readback", state: "failed" }
+    ]
+  }));
+  const exitCode = await main(["--verify"], env());
+  assert.equal(exitCode, 1);
+  const artifact = JSON.parse(await readFile(path.join(process.cwd(), LIFECYCLE_PATH), "utf8"));
+  assert.equal(artifact.outcome.state, "FAIL");
+  assert.equal(artifact.outcome.code, "worker_tick_not_completed");
+  assert.equal(artifact.submission.taskId, "tsk_020");
+  assert.equal(artifact.worker.status, "failed");
+  assert.equal(artifact.worker.lifecycle.some((item) => item.step === "completion" && item.state === "failed"), true);
+  assert.equal(artifact.worker.lifecycle.some((item) => item.step === "readback" && item.state === "failed"), true);
+});
+
+test("preflight records the competing-worker gate and refuses when the worker is active", async () => {
+  const fetchImpl = async (url) => {
+    const parsed = new URL(url);
+    if (parsed.pathname === "/system/status") return { ok: true, status: 200, async text() { return JSON.stringify(status()); } };
+    if (parsed.pathname === "/ax/v1/tasks") return { ok: true, status: 200, async text() { return JSON.stringify({ ok: true, tasks: [] }); } };
+    if (parsed.pathname === "/ax/v1/missions/msn_scope_probe_020") return { ok: false, status: 404, async text() { return JSON.stringify({ ok: false, code: "mission_not_found" }); } };
+    throw new Error("unexpected request " + url);
+  };
+  const checkCi = async () => ({ ok: true, evidence: { commitSha: SHA, runId: 1, workflow: ".github/workflows/ax-pr-checks.yml" } });
+  const ok = await preflight(env({ GITHUB_TOKEN: "github-test" }), {
+    fetchImpl, checkCi, checkWorker: async () => ({ ok: true, workflow: COMPETING_WORKER_WORKFLOW, state: "disabled_manually", activeRuns: 0 })
+  });
+  assert.equal(ok.ok, true);
+  assert.equal(ok.report.competingWorker.state, "disabled_manually");
+  assert.equal(ok.report.competingWorker.activeRuns, 0);
+  assert.equal(ok.report.missionReadScope.proven, true);
+  assert.equal(ok.report.ci.runId, 1);
+  const blocked = await preflight(env({ GITHUB_TOKEN: "github-test" }), {
+    fetchImpl, checkCi, checkWorker: async () => ({ ok: false, code: "competing_worker_not_disabled" })
+  });
+  assert.equal(blocked.ok, false);
+  assert.equal(blocked.code, "competing_worker_not_disabled");
+});
+
+test("preflight refuses a commit with no terminal successful CI and an unproven mission read scope", async () => {
+  const routes = (missionStatus) => async (url) => {
+    const parsed = new URL(url);
+    if (parsed.pathname === "/system/status") return { ok: true, status: 200, async text() { return JSON.stringify(status()); } };
+    if (parsed.pathname === "/ax/v1/tasks") return { ok: true, status: 200, async text() { return JSON.stringify({ ok: true, tasks: [] }); } };
+    if (parsed.pathname === "/ax/v1/missions/msn_scope_probe_020") return { ok: missionStatus === 200, status: missionStatus, async text() { return JSON.stringify({ ok: missionStatus === 200, code: "insufficient_scope" }); } };
+    throw new Error("unexpected request " + url);
+  };
+  const worker = async () => ({ ok: true, workflow: COMPETING_WORKER_WORKFLOW, state: "disabled_manually", activeRuns: 0 });
+  const noCi = await preflight(env({ GITHUB_TOKEN: "github-test" }), {
+    fetchImpl: routes(404), checkWorker: worker, checkCi: async () => ({ ok: false, code: "ci_run_missing" })
+  });
+  assert.equal(noCi.ok, false);
+  assert.equal(noCi.code, "ci_not_ready_for_commit");
+  assert.equal(noCi.ciCode, "ci_run_missing");
+  const noRead = await preflight(env({ GITHUB_TOKEN: "github-test" }), {
+    fetchImpl: routes(403), checkWorker: worker, checkCi: async () => ({ ok: true, evidence: {} })
+  });
+  assert.equal(noRead.ok, false);
+  assert.equal(noRead.code, "mission_read_scope_unproven");
+});
+
+test("submission refuses before the one write when the competing worker is not disabled", async () => {
+  const dir = path.join(process.cwd(), ".scratch/mission-020");
+  await mkdir(dir, { recursive: true });
+  await writeFile(path.join(dir, "preflight.json"), JSON.stringify({ staging: { commit: SHA }, queue: { count: 0, taskIds: [] } }));
+  let posts = 0;
+  const fetchImpl = async (url) => {
+    const parsed = new URL(url);
+    if (parsed.pathname === "/system/status") return { ok: true, status: 200, async text() { return JSON.stringify(status()); } };
+    if (parsed.pathname === "/ax/v1/tasks") return { ok: true, status: 200, async text() { return JSON.stringify({ ok: true, tasks: [] }); } };
+    if (parsed.pathname === "/ax/v1/chatgpt/missions") { posts += 1; throw new Error("must not post"); }
+    throw new Error("unexpected request " + url);
+  };
+  const result = await submit(env({ GITHUB_TOKEN: "github-test" }), {
+    fetchImpl, checkWorker: async () => ({ ok: false, code: "competing_worker_not_disabled" })
+  });
+  assert.equal(result.ok, false);
+  assert.equal(result.code, "competing_worker_not_disabled");
+  assert.equal(posts, 0, "no mission may be written while the competing worker is enabled");
+});
+
+test("submission re-reads identity and an isolated queue immediately before the one write", async () => {
+  const dir = path.join(process.cwd(), ".scratch/mission-020");
+  await mkdir(dir, { recursive: true });
+  await writeFile(path.join(dir, "preflight.json"), JSON.stringify({
+    staging: { commit: SHA, environment: { name: "staging" } },
+    queue: { count: 0, taskIds: [] }
+  }));
+  let posts = 0;
+  const original = globalThis.fetch;
+  globalThis.fetch = async (url) => {
+    const parsed = new URL(url);
+    if (parsed.pathname === "/system/status") {
+      return { ok: true, status: 200, async text() { return JSON.stringify(status()); } };
+    }
+    if (parsed.pathname === "/ax/v1/tasks") {
+      return { ok: true, status: 200, async text() { return JSON.stringify({ ok: true, tasks: [{ delivery_id: "tsk_other", state: "queued" }] }); } };
+    }
+    if (parsed.pathname === "/ax/v1/chatgpt/missions") {
+      posts += 1;
+      return { ok: true, status: 202, async text() { return JSON.stringify(submission()); } };
+    }
+    throw new Error("unexpected request " + url);
+  };
+  try {
+    const result = await submit(env());
+    assert.equal(result.ok, false);
+    assert.equal(result.code, "queue_not_isolated_before_write");
+    assert.equal(posts, 0, "no mission may be written when active work appears after preflight");
+  } finally {
+    globalThis.fetch = original;
+  }
+});
+
+test("the workflow is manual only, ordered, pinned and cannot enable, deploy or dispatch", async () => {
+  const workflow = await readFile(new URL("../.github/workflows/staging-one-task-acceptance.yml", import.meta.url), "utf8");
+  assert.equal((workflow.match(/^on:/gm) || []).length, 1);
+  assert.equal(workflow.includes("workflow_dispatch:"), true);
+  assert.equal(workflow.includes("schedule:"), false);
+  assert.equal(workflow.includes("if: github.actor == github.repository_owner"), true);
+  assert.equal(workflow.includes("https://habitat-staging-e3ie.onrender.com"), true);
+  assert.equal(workflow.includes("HABITAT_STAGING_MISSIONS_TOKEN"), true);
+  assert.equal(workflow.includes("HABITAT_AX_COMMAND_TOKEN"), false);
+  assert.equal(workflow.includes("HABITAT_STAGING_TASKS_TOKEN"), true);
+  assert.match(workflow, /ref: staging\/integration/);
+  assert.match(workflow, /actions: read/);
+  assert.match(workflow, /git rev-parse HEAD/);
+  assert.equal((workflow.match(/GITHUB_TOKEN: \$\{\{ secrets\.GITHUB_TOKEN \}\}/g) || []).length >= 3, true);
+  assert.equal(workflow.includes("HABITAT_STAGING_D1_DATABASE_ID"), true);
+  assert.match(workflow, /^\s+HABITAT_D1_DATABASE_ID:/m);
+  assert.equal((workflow.match(/node scripts\/habitat-worker\.mjs/g) || []).length, 1);
+  assert.equal(workflow.includes("gh workflow run"), false);
+  assert.equal(workflow.includes("wrangler"), false);
+  assert.equal(workflow.includes("/ax/command/"), false);
+  assert.equal(workflow.includes("HABITAT_STAGING_SCHEDULER_ENABLED"), false);
+  assert.equal(workflow.includes("HABITAT_PROVIDER_EXECUTION_ENABLED"), false);
+  assert.equal(workflow.includes("acknowledgeOverrun"), false);
+  assert.equal(workflow.includes("/ax/command/scheduler/tick"), false);
+  const preflight = workflow.indexOf("--preflight");
+  const submit = workflow.indexOf("--submit");
+  const queued = workflow.indexOf("--verify-queued");
+  const worker = workflow.indexOf("node scripts/habitat-worker.mjs");
+  const verify = workflow.indexOf("--verify --worker-result");
+  assert.ok(preflight >= 0 && submit > preflight && queued > submit && worker > queued && verify > worker);
+});
+
+test("the acceptance script has one submission route and no retry, deployment or provider path", async () => {
+  const source = await readFile(new URL("../scripts/mission-020-one-task-acceptance.mjs", import.meta.url), "utf8");
+  assert.equal((source.match(/\/ax\/v1\/chatgpt\/missions/g) || []).length, 1);
+  assert.equal(source.includes("for (let attempt"), false);
+  assert.equal(source.includes("child_process"), false);
+  assert.equal(source.includes("wrangler"), false);
+  assert.equal(source.includes("/ax/command/"), false);
+  assert.equal(source.includes("/ax/v1/recover"), false);
+  assert.equal((source.match(/redirect: "error"/g) || []).length >= 1, true, "staging requests must refuse redirects");
+  assert.equal(source.includes("HABITAT_PROVIDER_EXECUTION_ENABLED"), false);
+  assert.equal(source.includes("HABITAT_STAGING_SCHEDULER_ENABLED"), false);
+  assert.equal(source.includes("HABITAT_AX_COMMAND_TOKEN"), false);
+  assert.equal(source.includes("/ax/missions/"), false);
+  assert.equal(source.includes("/ax/v1/missions/"), true);
+  assert.equal(source.includes("HABITAT_FETCH_IMPL"), false);
+  const ci = await readFile(new URL("../.github/workflows/ax-pr-checks.yml", import.meta.url), "utf8");
+  assert.match(ci, /push:\s*\n\s*branches:\s*\n\s*- staging\/integration/);
+});
+
+test("the competing worker check fails closed unless the scheduled worker is disabled with no active run", async () => {
+  const calls = [];
+  const fetchImpl = async (url, init = {}) => {
+    calls.push({ url, init });
+    if (url.includes("/actions/workflows/" + COMPETING_WORKER_WORKFLOW)) {
+      if (url.includes("/runs?status=queued")) return { ok: true, status: 200, json: async () => ({ total_count: 0 }) };
+      if (url.includes("/runs?status=in_progress")) return { ok: true, status: 200, json: async () => ({ total_count: 0 }) };
+      return { ok: true, status: 200, json: async () => ({ state: "disabled_manually" }) };
+    }
+    throw new Error("unexpected request " + url);
+  };
+  assert.equal((await checkCompetingWorker({ token: "github-test", fetchImpl })).ok, true);
+  assert.equal(calls.every((call) => call.init.redirect === "error"), true);
+
+  const active = async (url) => ({ ok: true, status: 200, json: async () => url.includes("/runs?") ? { total_count: 0 } : { state: "active" } });
+  assert.equal((await checkCompetingWorker({ token: "github-test", fetchImpl: active })).code, "competing_worker_not_disabled");
+
+  const busy = async (url) => ({ ok: true, status: 200, json: async () => url.includes("status=in_progress") ? { total_count: 1 } : url.includes("/runs?") ? { total_count: 0 } : { state: "disabled_manually" } });
+  assert.equal((await checkCompetingWorker({ token: "github-test", fetchImpl: busy })).code, "competing_worker_run_active");
+
+  assert.equal((await checkCompetingWorker({ token: "", fetchImpl })).code, "competing_worker_check_unavailable");
+});

@@ -3,8 +3,12 @@ import assert from "node:assert/strict";
 import { DatabaseSync } from "node:sqlite";
 import { readFileSync } from "node:fs";
 import { createHmac } from "node:crypto";
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import path from "node:path";
+import { spawn } from "node:child_process";
 import {
-  authorizeGithubEvent, claimTask, completeTask, intakeGithubEvent, recordProgress,
+  authorizeGithubEvent, claimExpectedTask, claimTask, completeTask, intakeGithubEvent, recordProgress,
   sweepExpiredLeases, verifyGithubSignature, readTask, githubIntakeConfig, claimNextTask, startTask, listTasks, renewLease, TASK_MIGRATION, DIRECTIVE_MARKER
 } from "../ax-task-deliveries.mjs";
 
@@ -92,6 +96,142 @@ test("a receipt is not an execution acknowledgment and a claim is exclusive", as
   const second = await claimTask({ query, taskId: task.taskId, owner: "worker-b" });
   assert.equal(second.ok, false);
   assert.equal(second.code, "task_not_claimable");
+});
+
+test("expected-task claim acknowledges only the exact id and leaves every other task queued", async () => {
+  const { query } = db();
+  const first = await intakeGithubEvent({ query, event: "issue_comment", deliveryId: nextDelivery(), payload: payload(), ...ALLOW });
+  const second = await intakeGithubEvent({ query, event: "issue_comment", deliveryId: nextDelivery(), payload: payload(), ...ALLOW });
+  const claimed = await claimExpectedTask({ query, taskId: first.taskId, owner: "worker-a", now: () => 1000 });
+  assert.equal(claimed.ok, true);
+  assert.equal(claimed.taskId, first.taskId);
+  assert.equal(claimed.state, "acknowledged");
+  assert.equal((await readTask({ query, taskId: first.taskId })).task.state, "acknowledged");
+  assert.equal((await readTask({ query, taskId: second.taskId })).task.state, "queued", "another task must not be acknowledged");
+});
+
+test("expected-task claim is exclusive, idempotent for the same owner, and clean for an unknown id", async () => {
+  const { query } = db();
+  const task = await intakeGithubEvent({ query, event: "issue_comment", deliveryId: nextDelivery(), payload: payload(), ...ALLOW });
+  const first = await claimExpectedTask({ query, taskId: task.taskId, owner: "worker-a", now: () => 1000 });
+  assert.equal(first.ok, true);
+  const replay = await claimExpectedTask({ query, taskId: task.taskId, owner: "worker-a", now: () => 1100 });
+  assert.equal(replay.ok, true);
+  assert.equal(replay.replay, true);
+  const other = await claimExpectedTask({ query, taskId: task.taskId, owner: "worker-b", now: () => 1200 });
+  assert.equal(other.ok, false);
+  assert.equal(other.code, "task_already_claimed");
+  const missing = await claimExpectedTask({ query, taskId: "tsk_absent", owner: "worker-a", now: () => 1200 });
+  assert.equal(missing.ok, false);
+  assert.equal(missing.code, "task_not_found");
+});
+
+test("an expired expected-task lease is reclaimable, and a live running task is not", async () => {
+  const { query } = db();
+  const task = await intakeGithubEvent({ query, event: "issue_comment", deliveryId: nextDelivery(), payload: payload(), ...ALLOW });
+  await claimExpectedTask({ query, taskId: task.taskId, owner: "worker-a", leaseMs: 1000, now: () => 1000 });
+  assert.equal((await claimExpectedTask({ query, taskId: task.taskId, owner: "worker-b", now: () => 1500 })).code, "task_already_claimed");
+  const expired = await claimExpectedTask({ query, taskId: task.taskId, owner: "worker-b", now: () => 2001 });
+  assert.equal(expired.ok, true);
+  await startTask({ query, taskId: task.taskId, owner: "worker-b", now: () => 2001 });
+  assert.equal((await claimExpectedTask({ query, taskId: task.taskId, owner: "worker-c", now: () => 2100 })).code, "task_not_claimable");
+});
+
+test("an expired run is swept back to queued and then claimed by id on retry", async () => {
+  const { query } = db();
+  const task = await intakeGithubEvent({ query, event: "issue_comment", deliveryId: nextDelivery(), payload: payload(), ...ALLOW });
+  await claimExpectedTask({ query, taskId: task.taskId, owner: "worker-a", leaseMs: 1000, now: () => 1000 });
+  await startTask({ query, taskId: task.taskId, owner: "worker-a", now: () => 1000 });
+  const swept = await sweepExpiredLeases({ query, now: () => new Date(6000).toISOString(), maxAttempts: 3 });
+  assert.deepEqual(swept.requeued, [task.taskId]);
+  const retried = await claimExpectedTask({ query, taskId: task.taskId, owner: "worker-b", now: () => 7000 });
+  assert.equal(retried.ok, true);
+  const read = await readTask({ query, taskId: task.taskId });
+  assert.equal(read.task.attempts, 1);
+});
+
+test("an acknowledged expected task survives a restart and keeps its owner until expiry", async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), "habitat-claim-"));
+  const file = path.join(dir, "tasks.sqlite");
+  const makeQuery = (database) => async (sql, params = []) => {
+    const statement = database.prepare(sql);
+    if (/^\s*select/i.test(sql) || /\breturning\b/i.test(sql)) return statement.all(...params);
+    const info = statement.run(...params);
+    return [{ changes: Number(info.changes || 0) }];
+  };
+  try {
+    let database = new DatabaseSync(file);
+    database.exec(readFileSync(new URL("../migrations/" + TASK_MIGRATION + ".sql", import.meta.url), "utf8"));
+    let query = makeQuery(database);
+    const task = await intakeGithubEvent({ query, event: "issue_comment", deliveryId: nextDelivery(), payload: payload(), ...ALLOW });
+    assert.equal((await claimExpectedTask({ query, taskId: task.taskId, owner: "worker-a", leaseMs: 1000, now: () => 1000 })).ok, true);
+    database.close();
+
+    database = new DatabaseSync(file);
+    query = makeQuery(database);
+    const after = await readTask({ query, taskId: task.taskId });
+    assert.equal(after.task.state, "acknowledged");
+    assert.equal(after.task.lease_owner, "worker-a");
+    assert.equal((await claimExpectedTask({ query, taskId: task.taskId, owner: "worker-b", now: () => 1500 })).code, "task_already_claimed");
+    assert.equal((await claimExpectedTask({ query, taskId: task.taskId, owner: "worker-b", now: () => 2001 })).ok, true);
+    database.close();
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("two independent processes racing on one file produce one winner and no side effect", async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), "habitat-claim-race-"));
+  const file = path.join(dir, "tasks.sqlite");
+  const makeQuery = (database) => async (sql, params = []) => {
+    const statement = database.prepare(sql);
+    if (/^\s*select/i.test(sql) || /\breturning\b/i.test(sql)) return statement.all(...params);
+    const info = statement.run(...params);
+    return [{ changes: Number(info.changes || 0) }];
+  };
+  let database = new DatabaseSync(file);
+  try {
+    database.exec(readFileSync(new URL("../migrations/" + TASK_MIGRATION + ".sql", import.meta.url), "utf8"));
+    const query = makeQuery(database);
+    const first = await intakeGithubEvent({ query, event: "issue_comment", deliveryId: nextDelivery(), payload: payload(), ...ALLOW });
+    const second = await intakeGithubEvent({ query, event: "issue_comment", deliveryId: nextDelivery(), payload: payload(), ...ALLOW });
+    database.close();
+    database = null;
+
+    const startAt = Date.now() + 750;
+    const fixture = new URL("./fixtures/expected-claim-child.mjs", import.meta.url).pathname;
+    const run = (owner) => new Promise((resolve, reject) => {
+      const child = spawn(process.execPath, [fixture, file, first.taskId, owner, String(startAt)], {
+        stdio: ["ignore", "pipe", "pipe"]
+      });
+      let stdout = "";
+      let stderr = "";
+      child.stdout.on("data", (chunk) => { stdout += chunk; });
+      child.stderr.on("data", (chunk) => { stderr += chunk; });
+      child.on("error", reject);
+      child.on("close", (code) => {
+        if (code !== 0) return reject(new Error("child failed: " + stderr));
+        try { resolve(JSON.parse(stdout.trim())); } catch { reject(new Error("bad child output: " + stdout)); }
+      });
+    });
+    const results = await Promise.all([run("worker-a"), run("worker-b")]);
+    assert.equal(results.filter((result) => result.ok).length, 1, "exactly one process wins");
+    const loser = results.find((result) => !result.ok);
+    assert.ok(["task_already_claimed", "task_not_claimable"].includes(loser.code), loser.code);
+
+    database = new DatabaseSync(file);
+    database.exec("PRAGMA busy_timeout = 10000");
+    const reopened = makeQuery(database);
+    const winner = results.find((result) => result.ok);
+    const claimed = await readTask({ query: reopened, taskId: first.taskId });
+    assert.equal(claimed.task.state, "acknowledged");
+    assert.equal(claimed.task.lease_owner, winner.owner);
+    const other = await readTask({ query: reopened, taskId: second.taskId });
+    assert.equal(other.task.state, "queued");
+  } finally {
+    if (database) database.close();
+    await rm(dir, { recursive: true, force: true });
+  }
 });
 
 test("progress is durable and only the lease owner can write it", async () => {
