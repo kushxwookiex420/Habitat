@@ -1165,6 +1165,7 @@ test("the OpenAPI contract documents every registered task route", async () => {
     "/ax/v1/tasks/{id}/start": ["post"],
     "/ax/v1/tasks/{id}": ["get"],
     "/ax/v1/tasks/{id}/claim": ["post"],
+    "/ax/v1/tasks/{id}/claim-expected": ["post"],
     "/ax/v1/tasks/{id}/progress": ["post"],
     "/ax/v1/tasks/{id}/renew": ["post"],
     "/ax/v1/tasks/{id}/complete": ["post"]
@@ -1216,6 +1217,50 @@ test("claim-next acknowledges, then only its authenticated lease owner can start
     assert.equal(task.task.state, "running");
     assert.equal(task.task.lease_owner, owner.clientId);
     assert.equal(task.task.attempts, 1);
+  } finally {
+    h.server.close();
+    h.db.close();
+  }
+});
+
+test("claim-expected is authenticated, atomic between two workers, and never acknowledges another task", async () => {
+  const { readFileSync } = await import("node:fs");
+  const h = await harness();
+  try {
+    h.db.exec(readFileSync(new URL("../migrations/0025_ax_task_deliveries.sql", import.meta.url), "utf8"));
+    const at = new Date(NOW).toISOString();
+    await h.query(
+      "INSERT INTO habitat_ax_task_deliveries (delivery_id, source, github_delivery_id, actor_id, issue_number, kind, directive, state, created_at, updated_at) VALUES (?, 'github', ?, ?, ?, ?, ?, 'queued', ?, ?)",
+      ["tsk_expected", "claim-expected-1", "332042516", 149, "directive", "test expected", at, at]
+    );
+    await h.query(
+      "INSERT INTO habitat_ax_task_deliveries (delivery_id, source, github_delivery_id, actor_id, issue_number, kind, directive, state, created_at, updated_at) VALUES (?, 'github', ?, ?, ?, ?, ?, 'queued', ?, ?)",
+      ["tsk_other", "claim-expected-2", "332042516", 149, "directive", "test other", at, at]
+    );
+    const workerA = await client(h, ["tasks:write"]);
+    const workerB = await client(h, ["tasks:write"]);
+    const readonly = await client(h, ["status:read"]);
+    const post = (token, taskId) => fetch(h.base + "/ax/v1/tasks/" + taskId + "/claim-expected", {
+      method: "POST",
+      headers: { authorization: "Bearer " + token, "content-type": "application/json", ...nonce() },
+      body: "{}"
+    });
+
+    assert.equal((await fetch(h.base + "/ax/v1/tasks/tsk_expected/claim-expected", { method: "POST", body: "{}" })).status, 401);
+    assert.equal((await post(readonly.token, "tsk_expected")).status, 403);
+
+    const [first, second] = await Promise.all([
+      post(workerA.token, "tsk_expected"),
+      post(workerB.token, "tsk_expected")
+    ]);
+    const statuses = [first.status, second.status].sort();
+    assert.deepEqual(statuses, [200, 409], "exactly one concurrent claimant wins");
+    const winner = first.status === 200 ? workerA.clientId : workerB.clientId;
+    const expected = await readTask({ query: h.query, taskId: "tsk_expected" });
+    assert.equal(expected.task.state, "acknowledged");
+    assert.equal(expected.task.lease_owner, winner);
+    const other = await readTask({ query: h.query, taskId: "tsk_other" });
+    assert.equal(other.task.state, "queued", "a different task must not be acknowledged as a side effect");
   } finally {
     h.server.close();
     h.db.close();

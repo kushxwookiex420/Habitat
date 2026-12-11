@@ -79,6 +79,53 @@ test("production, lookalike and non-staging hosts are refused before any request
   assert.equal(calls, 0, "no request may carry the token to another host");
 });
 
+test("an expected task is claimed through the atomic by-id operation, never claim-next", async () => {
+  let state = "queued";
+  const calls = [];
+  const fetchImpl = async (url, init = {}) => {
+    const parsed = new URL(url);
+    calls.push({ path: parsed.pathname, method: init.method, body: init.body ? JSON.parse(init.body) : null });
+    if (parsed.pathname === "/ax/v1/tasks/task-1/claim-expected") {
+      state = "acknowledged";
+      return response(200, { ok: true, taskId: "task-1", state });
+    }
+    if (parsed.pathname === "/ax/v1/tasks/task-1" && init.method === "GET") {
+      return response(200, { ok: true, task: { delivery_id: "task-1", directive: "/habitat-task ci.status " + SHA, state } });
+    }
+    if (parsed.pathname.endsWith("/start")) {
+      state = "running";
+      return response(200, { ok: true, state });
+    }
+    if (parsed.pathname.endsWith("/progress")) return response(202, { ok: true, state });
+    if (parsed.pathname.endsWith("/complete")) {
+      state = "completed";
+      return response(200, { ok: true, state });
+    }
+    if (parsed.hostname === "api.github.com") {
+      return response(200, { workflow_runs: [{ name: "Build", head_sha: SHA, status: "completed", conclusion: "success" }] });
+    }
+    throw new Error("unexpected request " + url);
+  };
+  const result = await runRemoteWorker({ baseUrl: BASE, token: TOKEN, repo: REPO, expectedTaskId: "task-1", fetchImpl });
+  assert.equal(result.ok, true);
+  assert.equal(result.taskId, "task-1");
+  assert.equal(calls.some((call) => call.path.endsWith("/claim-next")), false);
+  assert.equal(calls.filter((call) => call.path.endsWith("/claim-expected")).length, 1);
+});
+
+test("an unavailable expected task is refused without trying another claim path", async () => {
+  const calls = [];
+  const fetchImpl = async (url, init = {}) => {
+    calls.push(new URL(url).pathname);
+    return response(404, { error: "task_not_found" });
+  };
+  const result = await runRemoteWorker({ baseUrl: BASE, token: TOKEN, repo: REPO, expectedTaskId: "missing", fetchImpl });
+  assert.equal(result.ok, false);
+  assert.equal(result.code, "task_not_found");
+  assert.equal(calls.some((path) => path.endsWith("/claim-next")), false);
+  assert.equal(calls.some((path) => path.endsWith("/start") || path.endsWith("/complete")), false);
+});
+
 test("the pin is unconditional: no extra argument is needed to reject another host", async () => {
   let calls = 0;
   const fetchImpl = async () => { calls += 1; return response(200, {}); };
