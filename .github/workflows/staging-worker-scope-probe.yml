@@ -29,6 +29,6 @@ jobs:
 
       - name: Prove tasks:write scope without consuming work
         env:
-          HABITAT_BASE_URL: ${{ secrets.HABITAT_BASE_URL }}
+          HABITAT_BASE_URL: https://habitat-staging-e3ie.onrender.com
           HABITAT_STAGING_TASKS_TOKEN: ${{ secrets.HABITAT_STAGING_TASKS_TOKEN }}
         run: node scripts/habitat-worker-preflight.mjs
