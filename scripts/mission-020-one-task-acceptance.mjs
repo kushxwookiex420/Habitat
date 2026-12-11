@@ -1,0 +1,441 @@
+#!/usr/bin/env node
+/**
+ * One-task staging acceptance for Mission 020.
+ *
+ * Three separate modes, so each boundary is visible in the workflow:
+ *   --preflight  read staging identity and the task queue; write nothing to the service
+ *   --submit     post ONE idempotent ci.status mission; prove exactly one new queued task
+ *   --verify     read the same task back, verify terminal evidence and queue isolation
+ *
+ * It never retries, deploys, migrates, changes a variable, enables a scheduler or provider, or
+ * touches production. Tokens come from the environment and are never written or printed.
+ */
+import { mkdir, readFile, writeFile } from "node:fs/promises";
+import path from "node:path";
+import { pathToFileURL } from "node:url";
+
+export const STAGING_BASE = "https://habitat-staging-e3ie.onrender.com";
+export const PRODUCTION_D1_DATABASE_ID = "3a906029-bc64-4e2a-b648-163e34a2d502";
+export const REPOSITORY = "kushxwookiex420/Habitat";
+export const REPORT_DIR = ".scratch/mission-020";
+export const PREFLIGHT_PATH = REPORT_DIR + "/preflight.json";
+export const SUBMISSION_PATH = REPORT_DIR + "/submission.json";
+export const LIFECYCLE_PATH = REPORT_DIR + "/lifecycle.json";
+export const TERMINAL_TASK_STATES = Object.freeze(["completed", "failed", "timed_out"]);
+export const ALLOWED_WORKFLOWS = Object.freeze([
+  ".github/workflows/ax-pr-checks.yml",
+  ".github/workflows/build.yml",
+  ".github/workflows/test_runner.yml"
+]);
+
+function text(value) {
+  return String(value || "").trim();
+}
+
+export function validateConfig(env = {}) {
+  const base = text(env.STAGING_BASE_URL).replace(/\/$/, "");
+  if (base !== STAGING_BASE) return { ok: false, code: "staging_target_not_pinned" };
+  const commandToken = text(env.HABITAT_AX_COMMAND_TOKEN);
+  const tasksToken = text(env.HABITAT_STAGING_TASKS_TOKEN);
+  if (!commandToken) return { ok: false, code: "command_token_missing" };
+  if (!tasksToken) return { ok: false, code: "tasks_token_missing" };
+  if (commandToken === tasksToken) return { ok: false, code: "tokens_must_be_separate" };
+  const commit = text(env.HABITAT_EXPECTED_STAGING_COMMIT).toLowerCase();
+  if (!/^[0-9a-f]{40}$/.test(commit)) return { ok: false, code: "expected_commit_must_be_full_sha" };
+  const stagingDb = text(env.HABITAT_STAGING_D1_DATABASE_ID).toLowerCase();
+  const productionDb = text(env.HABITAT_D1_DATABASE_ID).toLowerCase();
+  if (!stagingDb) return { ok: false, code: "staging_database_id_missing" };
+  if (!productionDb) return { ok: false, code: "production_database_id_missing" };
+  if (stagingDb === productionDb) return { ok: false, code: "staging_database_equals_production" };
+  if (stagingDb === PRODUCTION_D1_DATABASE_ID) return { ok: false, code: "staging_database_is_production" };
+  const idempotencyKey = text(env.HABITAT_ACCEPTANCE_IDEMPOTENCY_KEY);
+  if (!/^[A-Za-z0-9_-]{16,128}$/.test(idempotencyKey)) return { ok: false, code: "idempotency_key_invalid" };
+  const workerId = text(env.WORKER_ID);
+  if (!workerId) return { ok: false, code: "worker_id_missing" };
+  if (text(env.HABITAT_GITHUB_REPO) !== REPOSITORY) return { ok: false, code: "repository_not_pinned" };
+  return { ok: true, base, commandToken, tasksToken, commit, stagingDb, productionDb, idempotencyKey, workerId };
+}
+
+export function validateStagingIdentity(status, expectedCommit) {
+  if (!status || typeof status !== "object") return { ok: false, code: "system_status_unavailable" };
+  const env = status.components?.environment || {};
+  if (env.name !== "staging" || env.marked !== true || env.databaseGuardActive !== true || env.productionDatabaseRefused !== false) {
+    return {
+      ok: false,
+      code: "staging_identity_not_confirmed",
+      evidence: {
+        name: env.name ?? null,
+        marked: env.marked ?? null,
+        databaseGuardActive: env.databaseGuardActive ?? null,
+        productionDatabaseRefused: env.productionDatabaseRefused ?? null
+      }
+    };
+  }
+  const commit = text(status.commit).toLowerCase();
+  if (!/^[0-9a-f]{40}$/.test(commit)) return { ok: false, code: "deployed_commit_missing" };
+  if (commit !== expectedCommit) return { ok: false, code: "deployed_commit_mismatch", evidence: { commit, expectedCommit } };
+  return { ok: true, commit, environment: { name: env.name, marked: env.marked, databaseGuardActive: env.databaseGuardActive } };
+}
+
+export function activeTasks(tasks) {
+  return (Array.isArray(tasks) ? tasks : []).filter((task) => !TERMINAL_TASK_STATES.includes(String(task?.state || "")));
+}
+
+export function validateSubmission(body, expected) {
+  if (!body || typeof body !== "object") return { ok: false, code: "submission_body_missing" };
+  if (body.duplicate === true) return { ok: false, code: "submission_replayed" };
+  const missionId = text(body.missionId);
+  const taskId = text(body.taskId);
+  if (!missionId) return { ok: false, code: "mission_id_missing" };
+  if (!taskId) return { ok: false, code: "task_id_missing" };
+  if (text(body.delivery?.taskId) !== taskId) return { ok: false, code: "delivery_task_mismatch" };
+  if (body.delivery?.state !== "queued") return { ok: false, code: "delivery_not_queued", evidence: body.delivery?.state ?? null };
+  if (body.delivery?.received !== true || body.delivery?.executed !== false || body.delivery?.verified !== false) {
+    return { ok: false, code: "delivery_state_unexpected" };
+  }
+  const approvals = Array.isArray(body.approvals) ? body.approvals : [];
+  if (approvals.some((item) => item?.status !== "approved")) return { ok: false, code: "approval_required" };
+  return { ok: true, missionId, taskId, commit: expected.commit };
+}
+
+export function validateQueuedTask(task, expected, missionId) {
+  if (!task || typeof task !== "object") return { ok: false, code: "task_missing" };
+  if (text(task.delivery_id) !== expected.taskId) return { ok: false, code: "task_identity_mismatch" };
+  if (task.state !== "queued") return { ok: false, code: "task_not_queued", evidence: task.state ?? null };
+  if (task.kind !== "ci.status") return { ok: false, code: "task_kind_mismatch" };
+  if (text(task.directive) !== "/habitat-task ci.status " + expected.commit) return { ok: false, code: "task_commit_mismatch" };
+  if (text(task.mission_id) !== missionId) return { ok: false, code: "task_mission_mismatch" };
+  if (Number(task.attempts) !== 0) return { ok: false, code: "task_already_attempted" };
+  if (task.lease_owner) return { ok: false, code: "task_already_leased" };
+  return { ok: true };
+}
+
+export function validateTerminalTask(task, expected) {
+  if (!task || typeof task !== "object") return { ok: false, code: "task_missing" };
+  if (text(task.delivery_id) !== expected.taskId) return { ok: false, code: "task_identity_mismatch" };
+  if (task.state !== "completed") return { ok: false, code: "task_not_completed", evidence: task.state ?? null };
+  if (Number(task.attempts) !== 1) return { ok: false, code: "task_attempts_not_one", evidence: task.attempts ?? null };
+  if (text(task.lease_owner) !== expected.workerId) return { ok: false, code: "task_owner_mismatch" };
+  if (text(task.directive) !== "/habitat-task ci.status " + expected.commit) return { ok: false, code: "task_commit_mismatch" };
+  if (text(task.mission_id) !== expected.missionId) return { ok: false, code: "task_mission_mismatch" };
+  const evidence = task.evidence;
+  if (!evidence || typeof evidence !== "object" || Array.isArray(evidence)) return { ok: false, code: "task_evidence_missing" };
+  if (evidence.repository !== REPOSITORY) return { ok: false, code: "verifier_repository_mismatch" };
+  if (text(evidence.commitSha).toLowerCase() !== expected.commit) return { ok: false, code: "verifier_commit_mismatch" };
+  if (evidence.conclusion !== "success") return { ok: false, code: "verifier_not_successful", evidence: evidence.conclusion ?? null };
+  if (!ALLOWED_WORKFLOWS.includes(String(evidence.workflow || ""))) return { ok: false, code: "verifier_workflow_not_allowed" };
+  if (!Number.isInteger(Number(evidence.runId)) || Number(evidence.runId) <= 0) return { ok: false, code: "verifier_run_id_missing" };
+  return { ok: true, evidence };
+}
+
+export function taskDifference(before, after) {
+  const taskId = (task) => typeof task === "string" ? task : String(task?.delivery_id || "");
+  const seen = new Set((Array.isArray(before) ? before : []).map(taskId));
+  return (Array.isArray(after) ? after : []).filter((task) => !seen.has(taskId(task)));
+}
+
+async function call(base, pathname, { method = "GET", token, body = null } = {}) {
+  const headers = { accept: "application/json", "cache-control": "no-store" };
+  if (token) headers.authorization = "Bearer " + token;
+  if (body !== null) headers["content-type"] = "application/json";
+  try {
+    const response = await fetch(base + pathname, {
+      method,
+      headers,
+      body: body === null ? undefined : JSON.stringify(body),
+      signal: AbortSignal.timeout(90_000)
+    });
+    const raw = await response.text();
+    let json = null;
+    try { json = raw ? JSON.parse(raw) : null; } catch { json = null; }
+    return { ok: response.status >= 200 && response.status < 300, status: response.status, json };
+  } catch (error) {
+    return { ok: false, status: 0, json: null, error: String(error?.message || error).slice(0, 160) };
+  }
+}
+
+async function listAllTasks(base, token) {
+  const tasks = [];
+  for (let page = 0; page < 20; page += 1) {
+    const response = await call(base, "/ax/v1/tasks?limit=100&offset=" + (page * 100), { token });
+    if (!response.ok || !Array.isArray(response.json?.tasks)) {
+      return { ok: false, code: response.json?.code || response.error || "http_" + response.status };
+    }
+    tasks.push(...response.json.tasks);
+    if (response.json.tasks.length < 100) return { ok: true, tasks };
+  }
+  return { ok: false, code: "task_queue_too_large" };
+}
+
+async function readJson(file) {
+  return JSON.parse(await readFile(path.join(process.cwd(), file), "utf8"));
+}
+
+async function writeJson(file, value) {
+  const target = path.join(process.cwd(), file);
+  await mkdir(path.dirname(target), { recursive: true });
+  await writeFile(target, JSON.stringify(value, null, 2) + "\n", "utf8");
+}
+
+function failed(code, extra = {}) {
+  return { ok: false, code, ...extra };
+}
+
+export async function preflight(env = process.env) {
+  const config = validateConfig(env);
+  if (!config.ok) return config;
+
+  const status = await call(config.base, "/system/status", { token: config.commandToken });
+  if (!status.ok) return failed(status.json?.code || status.error || "system_status_http_" + status.status);
+  const identity = validateStagingIdentity(status.json, config.commit);
+  if (!identity.ok) return identity;
+
+  const queue = await listAllTasks(config.base, config.tasksToken);
+  if (!queue.ok) return queue;
+  const active = activeTasks(queue.tasks);
+  if (active.length) {
+    return failed("queue_not_isolated", {
+      activeTasks: active.map((task) => ({ id: task.delivery_id, state: task.state }))
+    });
+  }
+
+  const report = {
+    schemaVersion: 1,
+    at: new Date().toISOString(),
+    target: config.base,
+    production: { touched: false, requestsToProductionHosts: 0 },
+    staging: { commit: identity.commit, environment: identity.environment },
+    database: { stagingConfigured: true, productionConfigured: true, distinct: true },
+    queue: { count: queue.tasks.length, taskIds: queue.tasks.map((task) => task.delivery_id), active: [] }
+  };
+  await writeJson(PREFLIGHT_PATH, report);
+  return { ok: true, report };
+}
+
+export async function submit(env = process.env) {
+  const config = validateConfig(env);
+  if (!config.ok) return config;
+  let before;
+  try {
+    before = await readJson(PREFLIGHT_PATH);
+  } catch {
+    return failed("preflight_required");
+  }
+  if (before.staging?.commit !== config.commit) return failed("preflight_commit_mismatch");
+
+  const payload = {
+    idempotencyKey: config.idempotencyKey,
+    spec: {
+      objective: "Verify the deployed staging commit's completed CI runs for one bounded acceptance task",
+      acceptanceCriteria: [
+        "The exact deployed staging commit has at least one completed successful workflow run",
+        "The linked task records independent CI verification evidence and a completed read-back"
+      ],
+      project: "staging-acceptance",
+      constraints: ["read-only", "no deploy", "no provider", "no spend"]
+    },
+    delivery: { kind: "ci.status", commit: config.commit }
+  };
+
+  const posted = await call(config.base, "/ax/v1/chatgpt/missions", {
+    method: "POST", token: config.commandToken, body: payload
+  });
+  const raw = { status: posted.status, at: new Date().toISOString(), body: posted.json };
+  await writeJson(SUBMISSION_PATH, raw);
+  if (!posted.ok) return failed(posted.json?.code || posted.error || "mission_submit_http_" + posted.status, { submit: raw });
+
+  const submission = validateSubmission(posted.json, { commit: config.commit });
+  if (!submission.ok) return { ...submission, submit: raw };
+
+  const after = await listAllTasks(config.base, config.tasksToken);
+  if (!after.ok) return after;
+  const added = taskDifference(before.queue?.taskIds || [], after.tasks);
+  if (added.length !== 1 || String(added[0].delivery_id) !== submission.taskId) {
+    return failed("new_task_count_invalid", {
+      added: added.map((task) => ({ id: task.delivery_id, state: task.state }))
+    });
+  }
+  if (added[0].state !== "queued") return failed("new_task_not_queued", { state: added[0].state });
+
+  const taskRead = await call(config.base, "/ax/v1/tasks/" + encodeURIComponent(submission.taskId), { token: config.tasksToken });
+  if (!taskRead.ok || !taskRead.json?.task) return failed(taskRead.json?.code || "queued_task_read_failed");
+  const queued = validateQueuedTask(taskRead.json.task, { taskId: submission.taskId, commit: config.commit }, submission.missionId);
+  if (!queued.ok) return queued;
+
+  const report = {
+    ...raw,
+    missionId: submission.missionId,
+    taskId: submission.taskId,
+    idempotencyKey: config.idempotencyKey,
+    commit: config.commit,
+    newTaskCount: added.length,
+    queuedTask: taskRead.json.task,
+    iteration: after.tasks.length - (before.queue?.count || 0)
+  };
+  await writeJson(SUBMISSION_PATH, report);
+  return { ok: true, report };
+}
+
+export async function verifyQueued(env = process.env) {
+  const config = validateConfig(env);
+  if (!config.ok) return config;
+  let submission;
+  try {
+    submission = await readJson(SUBMISSION_PATH);
+  } catch {
+    return failed("submission_required");
+  }
+  const queue = await listAllTasks(config.base, config.tasksToken);
+  if (!queue.ok) return queue;
+  const active = activeTasks(queue.tasks);
+  if (active.length !== 1 || String(active[0].delivery_id) !== submission.taskId) {
+    return failed("queue_changed_before_tick", {
+      active: active.map((task) => ({ id: task.delivery_id, state: task.state }))
+    });
+  }
+  if (active[0].state !== "queued") return failed("task_not_ready_before_tick", { state: active[0].state });
+  const read = await call(config.base, "/ax/v1/tasks/" + encodeURIComponent(submission.taskId), { token: config.tasksToken });
+  if (!read.ok || !read.json?.task) return failed(read.json?.code || "queued_task_read_failed");
+  const queued = validateQueuedTask(read.json.task, { taskId: submission.taskId, commit: config.commit }, submission.missionId);
+  if (!queued.ok) return queued;
+  await writeJson(SUBMISSION_PATH, { ...submission, preTickQueue: { count: queue.tasks.length, active: active.length, checkedAt: new Date().toISOString() } });
+  return { ok: true, taskId: submission.taskId };
+}
+
+export async function verify(env = process.env, workerResultPath = REPORT_DIR + "/worker-result.json") {
+  const config = validateConfig(env);
+  if (!config.ok) return config;
+  let submission;
+  try {
+    submission = await readJson(SUBMISSION_PATH);
+  } catch {
+    return failed("submission_required");
+  }
+  if (!submission.missionId || !submission.taskId) return failed("submission_identity_missing");
+
+  let worker = null;
+  try {
+    worker = await readJson(workerResultPath);
+  } catch {
+    worker = null;
+  }
+  if (!worker || worker.taskId !== submission.taskId) return failed("worker_result_missing_or_mismatched", { worker });
+  if (worker.ok !== true || worker.status !== "completed" || worker.readBack !== true) {
+    return failed("worker_tick_not_completed", { worker });
+  }
+  if (!Array.isArray(worker.lifecycle) || !worker.lifecycle.some((item) => item.step === "acknowledged") ||
+      !worker.lifecycle.some((item) => item.step === "started") ||
+      !worker.lifecycle.some((item) => item.step === "progress") ||
+      !worker.lifecycle.some((item) => item.step === "completion") ||
+      !worker.lifecycle.some((item) => item.step === "readback" && item.state === "completed")) {
+    return failed("worker_lifecycle_incomplete", { worker });
+  }
+
+  const taskRead = await call(config.base, "/ax/v1/tasks/" + encodeURIComponent(submission.taskId), { token: config.tasksToken });
+  if (!taskRead.ok || !taskRead.json?.task) return failed(taskRead.json?.code || "terminal_task_read_failed");
+  const terminal = validateTerminalTask(taskRead.json.task, {
+    taskId: submission.taskId, commit: config.commit, missionId: submission.missionId, workerId: config.workerId
+  });
+  if (!terminal.ok) return terminal;
+
+  const missionRead = await call(config.base, "/ax/missions/" + encodeURIComponent(submission.missionId), { token: config.commandToken });
+  if (!missionRead.ok || !missionRead.json?.mission) return failed(missionRead.json?.code || "mission_read_failed");
+  const mission = missionRead.json.mission;
+  if (text(mission.missionId || mission.id) !== submission.missionId) return failed("mission_identity_mismatch");
+
+  const queue = await listAllTasks(config.base, config.tasksToken);
+  if (!queue.ok) return queue;
+  const added = taskDifference(submission.queuedTask ? [submission.queuedTask] : [], queue.tasks);
+  if (added.length !== 0) return failed("extra_task_created", { added: added.map((task) => ({ id: task.delivery_id, state: task.state })) });
+  const otherActive = activeTasks(queue.tasks).filter((task) => String(task.delivery_id) !== submission.taskId);
+  if (otherActive.length) {
+    return failed("other_active_work_present", {
+      active: otherActive.map((task) => ({ id: task.delivery_id, state: task.state }))
+    });
+  }
+
+  const lifecycle = {
+    schemaVersion: 1,
+    at: new Date().toISOString(),
+    target: config.base,
+    production: { touched: false, requestsToProductionHosts: 0 },
+    staging: submission.staging || null,
+    submission: {
+      at: submission.at,
+      http: submission.status,
+      missionId: submission.missionId,
+      taskId: submission.taskId,
+      idempotencyKey: submission.idempotencyKey,
+      newTaskCount: submission.newTaskCount,
+      duplicate: false
+    },
+    task: {
+      id: submission.taskId,
+      queued: submission.queuedTask,
+      terminal: taskRead.json.task,
+      evidence: terminal.evidence
+    },
+    worker: {
+      ok: worker.ok,
+      status: worker.status,
+      readBack: worker.readBack,
+      lifecycle: worker.lifecycle
+    },
+    verifier: terminal.evidence,
+    readback: {
+      taskState: taskRead.json.task.state,
+      missionId: mission.missionId || mission.id,
+      missionStatus: mission.status || null
+    },
+    queueAfter: {
+      count: queue.tasks.length,
+      newTasks: added.length,
+      activeOther: otherActive.length
+    },
+    outcome: { state: "PASS", code: null }
+  };
+  await writeJson(LIFECYCLE_PATH, lifecycle);
+  return { ok: true, lifecycle };
+}
+
+function parseArgs(argv) {
+  const args = { mode: null, workerResult: REPORT_DIR + "/worker-result.json" };
+  for (let index = 0; index < argv.length; index += 1) {
+    const item = argv[index];
+    if (["--preflight", "--submit", "--verify-queued", "--verify"].includes(item)) args.mode = item.slice(2);
+    else if (item === "--worker-result") args.workerResult = argv[++index] || args.workerResult;
+  }
+  return args;
+}
+
+export async function main(argv = process.argv.slice(2), env = process.env) {
+  const args = parseArgs(argv);
+  if (!args.mode) {
+    console.error("usage: node scripts/mission-020-one-task-acceptance.mjs --preflight|--submit|--verify-queued|--verify [--worker-result file]");
+    return 3;
+  }
+  let result;
+  if (args.mode === "preflight") result = await preflight(env);
+  else if (args.mode === "submit") result = await submit(env);
+  else if (args.mode === "verify-queued") result = await verifyQueued(env);
+  else result = await verify(env, args.workerResult);
+
+  if (!result.ok) {
+    console.error(JSON.stringify({ ok: false, mode: args.mode, code: result.code, detail: result.evidence || result.active || result.added || null }));
+    return 1;
+  }
+  if (args.mode === "preflight") {
+    console.log(JSON.stringify({ ok: true, mode: "preflight", commit: result.report.staging.commit, queuedTasks: result.report.queue.count }));
+  } else if (args.mode === "submit") {
+    console.log(JSON.stringify({ ok: true, mode: "submit", missionId: result.report.missionId, taskId: result.report.taskId, newTaskCount: result.report.newTaskCount }));
+  } else if (args.mode === "verify-queued") {
+    console.log(JSON.stringify({ ok: true, mode: "verify-queued", taskId: result.taskId, queued: true }));
+  } else {
+    console.log(JSON.stringify({ ok: true, mode: "verify", taskId: result.lifecycle.task.id, state: result.lifecycle.readback.taskState, outcome: result.lifecycle.outcome.state }));
+  }
+  return 0;
+}
+
+if (import.meta.url === pathToFileURL(process.argv[1] || "").href) {
+  process.exitCode = await main();
+}

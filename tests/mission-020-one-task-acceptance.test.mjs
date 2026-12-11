@@ -1,0 +1,238 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import { readFile } from "node:fs/promises";
+
+import {
+  STAGING_BASE,
+  activeTasks,
+  taskDifference,
+  validateConfig,
+  validateQueuedTask,
+  validateStagingIdentity,
+  validateSubmission,
+  validateTerminalTask
+} from "../scripts/mission-020-one-task-acceptance.mjs";
+import { runRemoteWorker } from "../scripts/habitat-worker.mjs";
+
+const SHA = "a".repeat(40);
+const TOKENS = { command: "axg_command_" + "c".repeat(32), tasks: "axg_tasks_" + "t".repeat(32) };
+
+function env(overrides = {}) {
+  return {
+    STAGING_BASE_URL: STAGING_BASE,
+    HABITAT_AX_COMMAND_TOKEN: TOKENS.command,
+    HABITAT_STAGING_TASKS_TOKEN: TOKENS.tasks,
+    HABITAT_EXPECTED_STAGING_COMMIT: SHA,
+    HABITAT_STAGING_D1_DATABASE_ID: "staging-db-id",
+    HABITAT_D1_DATABASE_ID: "production-db-id",
+    HABITAT_ACCEPTANCE_IDEMPOTENCY_KEY: "mission-020-live-123-1",
+    WORKER_ID: "worker-mission-020-123-1",
+    HABITAT_GITHUB_REPO: "kushxwookiex420/Habitat",
+    ...overrides
+  };
+}
+
+function status(overrides = {}) {
+  return {
+    commit: SHA,
+    components: {
+      environment: {
+        name: "staging",
+        marked: true,
+        databaseGuardActive: true,
+        productionDatabaseRefused: false
+      }
+    },
+    ...overrides
+  };
+}
+
+function submission(overrides = {}) {
+  return {
+    missionId: "mis_020",
+    taskId: "tsk_020",
+    duplicate: false,
+    approvals: [],
+    delivery: { taskId: "tsk_020", state: "queued", received: true, executed: false, verified: false },
+    ...overrides
+  };
+}
+
+function queuedTask(overrides = {}) {
+  return {
+    delivery_id: "tsk_020",
+    state: "queued",
+    kind: "ci.status",
+    directive: "/habitat-task ci.status " + SHA,
+    mission_id: "mis_020",
+    attempts: 0,
+    lease_owner: null,
+    ...overrides
+  };
+}
+
+function terminalTask(overrides = {}) {
+  return {
+    ...queuedTask(),
+    state: "completed",
+    attempts: 1,
+    lease_owner: "worker-mission-020-123-1",
+    evidence: {
+      repository: "kushxwookiex420/Habitat",
+      commitSha: SHA,
+      runId: 123456,
+      workflow: ".github/workflows/build.yml",
+      workflowName: "Build",
+      conclusion: "success"
+    },
+    ...overrides
+  };
+}
+
+test("configuration pins staging, separates credentials and databases, and requires a full commit", () => {
+  assert.equal(validateConfig(env()).ok, true);
+  assert.equal(validateConfig(env({ STAGING_BASE_URL: "https://example.com" })).code, "staging_target_not_pinned");
+  assert.equal(validateConfig(env({ HABITAT_AX_COMMAND_TOKEN: "", HABITAT_STAGING_TASKS_TOKEN: "" })).code, "command_token_missing");
+  assert.equal(validateConfig(env({ HABITAT_STAGING_TASKS_TOKEN: TOKENS.command })).code, "tokens_must_be_separate");
+  assert.equal(validateConfig(env({ HABITAT_EXPECTED_STAGING_COMMIT: "a".repeat(7) })).code, "expected_commit_must_be_full_sha");
+  assert.equal(validateConfig(env({ HABITAT_STAGING_D1_DATABASE_ID: "production-db-id" })).code, "staging_database_equals_production");
+  assert.equal(validateConfig(env({ HABITAT_STAGING_D1_DATABASE_ID: "3a906029-bc64-4e2a-b648-163e34a2d502" })).code, "staging_database_is_production");
+  assert.equal(validateConfig(env({ HABITAT_ACCEPTANCE_IDEMPOTENCY_KEY: "short" })).code, "idempotency_key_invalid");
+  assert.equal(validateConfig(env({ HABITAT_GITHUB_REPO: "other/repo" })).code, "repository_not_pinned");
+});
+
+test("staging identity requires the marker, database guard and exact deployed commit", () => {
+  assert.equal(validateStagingIdentity(status(), SHA).ok, true);
+  assert.equal(validateStagingIdentity(status({ commit: "b".repeat(40) }), SHA).code, "deployed_commit_mismatch");
+  assert.equal(validateStagingIdentity(status({ components: { environment: { name: "production", marked: true, databaseGuardActive: true } } }), SHA).code, "staging_identity_not_confirmed");
+  assert.equal(validateStagingIdentity(status({ components: { environment: { name: "staging", marked: true, databaseGuardActive: false, productionDatabaseRefused: false } } }), SHA).code, "staging_identity_not_confirmed");
+  assert.equal(validateStagingIdentity(status({ components: { environment: { name: "staging", marked: true, databaseGuardActive: true, productionDatabaseRefused: true } } }), SHA).code, "staging_identity_not_confirmed");
+});
+
+test("every non-terminal task blocks queue isolation, including prepared and blocked work", () => {
+  for (const state of ["prepared", "queued", "acknowledged", "dispatched", "running", "blocked"]) {
+    assert.equal(activeTasks([{ delivery_id: "t", state }]).length, 1, state);
+  }
+  for (const state of ["completed", "failed", "timed_out"]) {
+    assert.equal(activeTasks([{ delivery_id: "t", state }]).length, 0, state);
+  }
+});
+
+test("submission must be fresh, queued, unexecuted and unverified", () => {
+  assert.equal(validateSubmission(submission(), { commit: SHA }).ok, true);
+  assert.equal(validateSubmission(submission({ duplicate: true }), { commit: SHA }).code, "submission_replayed");
+  assert.equal(validateSubmission(submission({ missionId: "" }), { commit: SHA }).code, "mission_id_missing");
+  assert.equal(validateSubmission(submission({ taskId: "" }), { commit: SHA }).code, "task_id_missing");
+  assert.equal(validateSubmission(submission({ delivery: { ...submission().delivery, state: "blocked" } }), { commit: SHA }).code, "delivery_not_queued");
+  assert.equal(validateSubmission(submission({ delivery: { ...submission().delivery, executed: true } }), { commit: SHA }).code, "delivery_state_unexpected");
+  assert.equal(validateSubmission(submission({ approvals: [{ status: "pending" }] }), { commit: SHA }).code, "approval_required");
+});
+
+test("the new task must be exactly the returned task, queued for the deployed commit", () => {
+  assert.equal(validateQueuedTask(queuedTask(), { taskId: "tsk_020", commit: SHA }, "mis_020").ok, true);
+  assert.equal(validateQueuedTask(queuedTask({ state: "acknowledged" }), { taskId: "tsk_020", commit: SHA }, "mis_020").code, "task_not_queued");
+  assert.equal(validateQueuedTask(queuedTask({ directive: "/habitat-task ci.status " + "b".repeat(40) }), { taskId: "tsk_020", commit: SHA }, "mis_020").code, "task_commit_mismatch");
+  assert.equal(validateQueuedTask(queuedTask({ mission_id: "mis_other" }), { taskId: "tsk_020", commit: SHA }, "mis_020").code, "task_mission_mismatch");
+  assert.equal(validateQueuedTask(queuedTask({ attempts: 1 }), { taskId: "tsk_020", commit: SHA }, "mis_020").code, "task_already_attempted");
+  assert.equal(taskDifference(["a", "b"], [{ delivery_id: "a" }, { delivery_id: "b" }, { delivery_id: "c" }]).length, 1);
+});
+
+test("terminal evidence must match the verifier shape and one worker attempt", () => {
+  const expected = { taskId: "tsk_020", commit: SHA, missionId: "mis_020", workerId: "worker-mission-020-123-1" };
+  assert.equal(validateTerminalTask(terminalTask(), expected).ok, true);
+  assert.equal(validateTerminalTask(terminalTask({ state: "failed" }), expected).code, "task_not_completed");
+  assert.equal(validateTerminalTask(terminalTask({ attempts: 2 }), expected).code, "task_attempts_not_one");
+  assert.equal(validateTerminalTask(terminalTask({ lease_owner: "other" }), expected).code, "task_owner_mismatch");
+  assert.equal(validateTerminalTask(terminalTask({ evidence: null }), expected).code, "task_evidence_missing");
+  assert.equal(validateTerminalTask(terminalTask({ evidence: { ...terminalTask().evidence, conclusion: "failure" } }), expected).code, "verifier_not_successful");
+  assert.equal(validateTerminalTask(terminalTask({ evidence: { ...terminalTask().evidence, workflow: "other.yml" } }), expected).code, "verifier_workflow_not_allowed");
+  assert.equal(validateTerminalTask(terminalTask({ evidence: { ...terminalTask().evidence, runId: null } }), expected).code, "verifier_run_id_missing");
+});
+
+test("the worker records acknowledged, started, progress, completion and completed read-back", async () => {
+  let state = "queued";
+  const fetchImpl = async (url, init = {}) => {
+    const parsed = new URL(url);
+    const body = init.body ? JSON.parse(init.body) : null;
+    if (parsed.pathname.endsWith("/tasks/claim-next")) {
+      state = "acknowledged";
+      return { ok: true, status: 200, json: async () => ({ ok: true, taskId: "tsk_020", state }) };
+    }
+    if (parsed.pathname === "/ax/v1/tasks/tsk_020" && init.method === "GET") {
+      return { ok: true, status: 200, json: async () => ({ ok: true, task: { delivery_id: "tsk_020", directive: "/habitat-task ci.status " + SHA, state } }) };
+    }
+    if (parsed.pathname.endsWith("/start")) {
+      state = "running";
+      return { ok: true, status: 200, json: async () => ({ ok: true, state }) };
+    }
+    if (parsed.pathname.endsWith("/progress")) {
+      return { ok: true, status: 202, json: async () => ({ ok: true, state }) };
+    }
+    if (parsed.pathname.endsWith("/complete")) {
+      state = body.outcome;
+      return { ok: true, status: 200, json: async () => ({ ok: true, state }) };
+    }
+    if (parsed.hostname === "api.github.com") {
+      return { ok: true, status: 200, json: async () => ({ workflow_runs: [{ name: "Build", head_sha: SHA, status: "completed", conclusion: "success" }] }) };
+    }
+    throw new Error("unexpected request " + url);
+  };
+  const result = await runRemoteWorker({
+    baseUrl: "https://staging.example.test",
+    token: TOKENS.tasks,
+    repo: "kushxwookiex420/Habitat",
+    fetchImpl,
+    workerId: "worker-mission-020-123-1",
+    now: () => "2026-12-11T12:00:00.000Z",
+    nonce: () => "nonce"
+  });
+  assert.equal(result.ok, true);
+  assert.equal(result.readBack, true);
+  const steps = result.lifecycle.map((item) => item.step);
+  for (const step of ["acknowledged", "started", "progress", "completion", "readback"]) {
+    assert.ok(steps.includes(step), step);
+  }
+  assert.ok(steps.indexOf("acknowledged") < steps.indexOf("started"));
+  assert.ok(steps.indexOf("started") < steps.indexOf("progress"));
+  assert.ok(steps.indexOf("progress") < steps.indexOf("completion"));
+  assert.ok(steps.indexOf("completion") < steps.lastIndexOf("readback"));
+});
+
+test("the workflow is manual only, ordered, pinned and cannot enable, deploy or dispatch", async () => {
+  const workflow = await readFile(new URL("../.github/workflows/staging-one-task-acceptance.yml", import.meta.url), "utf8");
+  assert.equal((workflow.match(/^on:/gm) || []).length, 1);
+  assert.equal(workflow.includes("workflow_dispatch:"), true);
+  assert.equal(workflow.includes("schedule:"), false);
+  assert.equal(workflow.includes("if: github.actor == github.repository_owner"), true);
+  assert.equal(workflow.includes("https://habitat-staging-e3ie.onrender.com"), true);
+  assert.equal(workflow.includes("HABITAT_AX_COMMAND_TOKEN"), true);
+  assert.equal(workflow.includes("HABITAT_STAGING_TASKS_TOKEN"), true);
+  assert.equal(workflow.includes("HABITAT_STAGING_D1_DATABASE_ID"), true);
+  assert.equal(workflow.includes("HABITAT_D1_DATABASE_ID"), true);
+  assert.equal((workflow.match(/node scripts\/habitat-worker\.mjs/g) || []).length, 1);
+  assert.equal(workflow.includes("gh workflow run"), false);
+  assert.equal(workflow.includes("wrangler"), false);
+  assert.equal(workflow.includes("/ax/command/"), false);
+  assert.equal(workflow.includes("HABITAT_STAGING_SCHEDULER_ENABLED"), false);
+  assert.equal(workflow.includes("HABITAT_PROVIDER_EXECUTION_ENABLED"), false);
+  assert.equal(workflow.includes("acknowledgeOverrun"), false);
+  assert.equal(workflow.includes("/ax/command/scheduler/tick"), false);
+  const preflight = workflow.indexOf("--preflight");
+  const submit = workflow.indexOf("--submit");
+  const queued = workflow.indexOf("--verify-queued");
+  const worker = workflow.indexOf("node scripts/habitat-worker.mjs");
+  const verify = workflow.indexOf("--verify --worker-result");
+  assert.ok(preflight >= 0 && submit > preflight && queued > submit && worker > queued && verify > worker);
+});
+
+test("the acceptance script has one submission route and no retry, deployment or provider path", async () => {
+  const source = await readFile(new URL("../scripts/mission-020-one-task-acceptance.mjs", import.meta.url), "utf8");
+  assert.equal((source.match(/\/ax\/v1\/chatgpt\/missions/g) || []).length, 1);
+  assert.equal(source.includes("for (let attempt"), false);
+  assert.equal(source.includes("child_process"), false);
+  assert.equal(source.includes("wrangler"), false);
+  assert.equal(source.includes("/ax/command/"), false);
+  assert.equal(source.includes("/ax/v1/recover"), false);
+  assert.equal(source.includes("HABITAT_PROVIDER_EXECUTION_ENABLED"), false);
+  assert.equal(source.includes("HABITAT_STAGING_SCHEDULER_ENABLED"), false);
+});

@@ -4,6 +4,8 @@
  *
  * The worker never executes arbitrary task text. It reads the persisted directive after claiming,
  * supports only the explicit ci.status handler, and blocks every other kind for a real agent runtime.
+ * It records the observed acknowledgement, start, progress, completion and read-back so one
+ * acceptance run can show the whole bounded lifecycle.
  */
 import { randomUUID } from "node:crypto";
 import { pathToFileURL } from "node:url";
@@ -63,12 +65,26 @@ export async function runRemoteWorker({
   const taskId = String(claim.taskId || "");
   if (!taskId) return { ok: true, status: "idle", code: claim.code || "no_claimable_task" };
 
+  const lifecycle = [];
+  const record = (step, extra = {}) => lifecycle.push({ step, at: now(), ...extra });
+  const tracked = (value) => ({ ...value, lifecycle });
+  record("acknowledged", { taskId, state: "acknowledged" });
+
   const taskPath = "/ax/v1/tasks/" + encodeURIComponent(taskId);
-  const progress = (note, blocked = false) => request("POST", taskPath + "/progress", { note, blocked });
-  const complete = (outcome, evidence) => request("POST", taskPath + "/complete", { outcome, evidence });
+  const progress = async (note, blocked = false) => {
+    const result = await request("POST", taskPath + "/progress", { note, blocked });
+    record(blocked ? "blocked" : "progress", { taskId, state: blocked ? "blocked" : "running" });
+    return result;
+  };
+  const complete = async (outcome, evidence) => {
+    const result = await request("POST", taskPath + "/complete", { outcome, evidence });
+    record("completion", { taskId, state: outcome });
+    return result;
+  };
   const readBack = async (expected) => {
     const response = await request("GET", taskPath);
     const state = response.task && response.task.state;
+    record("readback", { taskId, state: state || null });
     if (state !== expected) return { ok: false, code: "task_readback_mismatch", state: state || null };
     return { ok: true, state, task: response.task };
   };
@@ -78,10 +94,10 @@ export async function runRemoteWorker({
     const response = await request("GET", taskPath);
     task = response.task;
     if (!task || String(task.delivery_id || taskId) !== taskId || task.state !== "acknowledged") {
-      return { ok: false, status: task?.state || "unknown", taskId, code: "acknowledgment_readback_invalid" };
+      return tracked({ ok: false, status: task?.state || "unknown", taskId, code: "acknowledgment_readback_invalid" });
     }
   } catch (error) {
-    return { ok: false, status: "acknowledged", taskId, code: error.code || "task_read_failed" };
+    return tracked({ ok: false, status: "acknowledged", taskId, code: error.code || "task_read_failed" });
   }
 
   // Acknowledgment is durable receipt, not permission to execute. Start is a second authenticated
@@ -89,23 +105,24 @@ export async function runRemoteWorker({
   try {
     await request("POST", taskPath + "/start", {});
     const started = await readBack("running");
-    if (!started.ok) return { ok: false, status: "acknowledged", taskId, code: started.code };
+    if (!started.ok) return tracked({ ok: false, status: "acknowledged", taskId, code: started.code });
+    record("started", { taskId, state: "running" });
     task = started.task;
   } catch (error) {
-    return { ok: false, status: "acknowledged", taskId, code: error.code || "task_start_failed" };
+    return tracked({ ok: false, status: "acknowledged", taskId, code: error.code || "task_start_failed" });
   }
 
   const { kind, args } = parseWorkerDirective(task.directive);
   if (kind !== "ci.status") {
     await progress("unsupported task kind: " + (kind || "(none)"), true);
     const verified = await readBack("blocked");
-    return { ok: false, status: verified.ok ? "blocked" : "running", taskId, kind: kind || null, code: verified.ok ? "unsupported_task_kind" : verified.code };
+    return tracked({ ok: false, status: verified.ok ? "blocked" : "running", taskId, kind: kind || null, code: verified.ok ? "unsupported_task_kind" : verified.code });
   }
 
   if (!/^[0-9a-f]{7,40}$/i.test(args)) {
     await complete("failed", "ci.status rejected: commit SHA must be 7-40 hexadecimal characters");
     const verified = await readBack("failed");
-    return { ok: false, status: verified.ok ? "failed" : "running", taskId, code: verified.ok ? "commit_sha_invalid" : verified.code };
+    return tracked({ ok: false, status: verified.ok ? "failed" : "running", taskId, code: verified.ok ? "commit_sha_invalid" : verified.code });
   }
 
   try {
@@ -117,7 +134,7 @@ export async function runRemoteWorker({
     if (!response.ok) {
       await complete("failed", "ci.status GitHub API returned HTTP " + response.status);
       const verified = await readBack("failed");
-      return { ok: false, status: verified.ok ? "failed" : "running", taskId, code: verified.ok ? "github_api_failed" : verified.code };
+      return tracked({ ok: false, status: verified.ok ? "failed" : "running", taskId, code: verified.ok ? "github_api_failed" : verified.code });
     }
     const body = await jsonResponse(response);
     const runs = (body.workflow_runs || []).filter((run) =>
@@ -126,14 +143,14 @@ export async function runRemoteWorker({
     if (!runs.length) {
       await complete("failed", "ci.status: no workflow runs matched the requested commit");
       const verified = await readBack("failed");
-      return { ok: false, status: verified.ok ? "failed" : "running", taskId, code: verified.ok ? "no_workflow_runs" : verified.code };
+      return tracked({ ok: false, status: verified.ok ? "failed" : "running", taskId, code: verified.ok ? "no_workflow_runs" : verified.code });
     }
 
     const pending = runs.filter((run) => run.status !== "completed");
     if (pending.length) {
       await progress("ci.status waiting: " + pending.length + " workflow run(s) are not complete", true);
       const verified = await readBack("blocked");
-      return { ok: false, status: verified.ok ? "blocked" : "running", taskId, code: verified.ok ? "workflow_runs_pending" : verified.code };
+      return tracked({ ok: false, status: verified.ok ? "blocked" : "running", taskId, code: verified.ok ? "workflow_runs_pending" : verified.code });
     }
 
     const failed = runs.filter((run) => run.conclusion !== "success");
@@ -143,10 +160,10 @@ export async function runRemoteWorker({
     ).join(", ");
     await complete(outcome, evidence);
     const verified = await readBack(outcome);
-    if (!verified.ok) return { ok: false, status: "running", taskId, code: verified.code };
-    return { ok: outcome === "completed", status: outcome, taskId, evidence, readBack: true };
+    if (!verified.ok) return tracked({ ok: false, status: "running", taskId, code: verified.code });
+    return tracked({ ok: outcome === "completed", status: outcome, taskId, evidence, readBack: true });
   } catch (error) {
-    return { ok: false, status: "running", taskId, code: error.code || "worker_execution_failed" };
+    return tracked({ ok: false, status: "running", taskId, code: error.code || "worker_execution_failed" });
   }
 }
 
