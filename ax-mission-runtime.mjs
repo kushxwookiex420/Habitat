@@ -1,5 +1,5 @@
 import { createMissionEngine, missionIdForSpec, MISSION_FLAG, MISSION_MIGRATION } from "./ax-mission-engine.mjs";
-import { deliveryFailureClass } from "./ax-task-deliveries.mjs";
+import { deliveryFailure } from "./ax-task-deliveries.mjs";
 import { createMissionRepository, createD1MissionRepository, MISSION_TABLE_NAMES } from "./d1-mission-repository.mjs";
 import { createD1RowQuery } from "./nexus-runtime.mjs";
 import { createAdvanceLoop, ADVANCE_STATUS } from "./ax-advance-loop.mjs";
@@ -25,20 +25,6 @@ const CI_STATUS_DIRECTIVE = /ci\.status\s+([0-9a-f]{40})/i;
 function ciCommitFromDirective(directive) {
   const match = CI_STATUS_DIRECTIVE.exec(String(directive || ""));
   return match ? match[1].toLowerCase() : null;
-}
-
-/** The failure reason a durable failed delivery names; a plain worker message stays `delivery_failed`. */
-function deliveryFailureCode(evidence) {
-  const fromObject = (value) => (value && typeof value === "object" && typeof value.error === "string" && value.error.trim()
-    ? value.error.trim().slice(0, 60)
-    : null);
-  const direct = fromObject(evidence);
-  if (direct) return direct;
-  try {
-    return fromObject(JSON.parse(String(evidence || ""))) || "delivery_failed";
-  } catch {
-    return "delivery_failed";
-  }
 }
 
 export function missionConfiguration({ env = process.env } = {}) {
@@ -310,19 +296,20 @@ export function createMissionRuntime({
 
       if (row.state === "failed") {
         const reason = row.last_error ? String(row.last_error) : "";
-        let stored = null;
-        try { stored = JSON.parse(reason); } catch { stored = null; }
         // The gateway stores the class it decided from the full reason, so a bounded diagnostic keeps
         // its meaning across a crash. A legacy plain-text row is classified from its own text.
-        const failureClass = stored?.class === "retryable"
-          ? "retryable"
-          : stored?.class === "permanent"
-            ? "permanent"
-            : deliveryFailureClass(stored?.reason ?? reason);
-        if (failureClass === "retryable") {
+        const failure = deliveryFailure(reason);
+        if (failure.class === "retryable") {
           // Transient: the delivery is durable, the mission stays nonterminal, and a later sweep says
-          // the same thing. This path never writes the mission.
+          // the same thing. This path never writes the mission. The row is parked behind the rest of
+          // its lane, so a backlog of deferred rows cannot hide a permanent failure forever.
           deferred += 1;
+          try {
+            await resolveQuery()(
+              "UPDATE habitat_ax_task_deliveries SET updated_at = ? WHERE delivery_id = ? AND state = 'failed'",
+              [now(), deliveryId]
+            );
+          } catch { /* ordering only; the row is unchanged and the next sweep retries it */ }
           continue;
         }
         const outcome = await engine.attachExternalOutcome({
@@ -331,7 +318,7 @@ export function createMissionRuntime({
           status: "failed",
           evidence: reason ? [reason] : [],
           verifierEvidence: [],
-          code: deliveryFailureCode(reason),
+          code: failure.code,
           by: "recovery:delivery:" + deliveryId
         });
         const result = await settled(outcome, missionId, ["failed", "verification_failed"]);

@@ -607,6 +607,63 @@ test("replaying a retryable failure cannot turn it into a permanent mission fail
   }
 });
 
+test("a permanent failure behind deferred failures is reached within a bounded number of sweeps", async () => {
+  const stack = await createMission020Stack();
+  try {
+    const deferredRows = [];
+    for (let index = 0; index < 4; index += 1) {
+      const prepared = await preparedMission(stack, "mission020_life_0029_" + index, "backlog" + index);
+      await stack.query(
+        "UPDATE habitat_ax_task_deliveries SET state = 'failed', attempts = 1, last_error = ?, updated_at = ? WHERE delivery_id = ?",
+        ["ci.status: no workflow runs matched the requested commit", "2026-12-11T11:0" + index + ":00.000Z", prepared.taskId]
+      );
+      deferredRows.push(prepared);
+    }
+    const permanent = await preparedMission(stack, "mission020_life_0030", "backlogpermanent");
+    await stack.query(
+      "UPDATE habitat_ax_task_deliveries SET state = 'failed', attempts = 1, last_error = ?, updated_at = ? WHERE delivery_id = ?",
+      ["ci.status rejected: workflow is not allowed", "2026-12-11T11:04:00.000Z", permanent.taskId]
+    );
+
+    let sweeps = 0;
+    for (; sweeps < 6; sweeps += 1) {
+      const report = await stack.missionRuntime.advance();
+      assert.equal(report.deliveryRecovery.deferred <= 2, true, "each sweep is bounded");
+      if ((await missionRow(stack, permanent.missionId)).status === "failed") break;
+    }
+    assert.ok(sweeps < 6, "the permanent failure is not hidden by the deferred backlog");
+    assert.equal((await missionRow(stack, permanent.missionId)).status, "failed");
+    for (const prepared of deferredRows) {
+      const status = (await missionRow(stack, prepared.missionId)).status;
+      assert.ok(["planned", "running"].includes(status), "a retryable row never fails its mission: " + status);
+    }
+  } finally {
+    await stack.close();
+  }
+});
+
+test("the mission records the same failure code as the durable document", async () => {
+  const stack = await createMission020Stack();
+  try {
+    const { tasks, missionId, taskId } = await preparedMission(stack, "mission020_life_0031", "failurecode");
+    await post(stack, tasks.token, "/ax/v1/tasks/" + taskId + "/start", "start");
+    const failed = await post(stack, tasks.token, "/ax/v1/tasks/" + taskId + "/complete", "complete", {
+      outcome: "failed",
+      evidence: { error: "ci_not_successful" }
+    });
+    assert.equal(failed.status, 200, JSON.stringify(failed.body));
+    assert.equal(failed.body.missionStatus, "failed");
+
+    const record = await missionRow(stack, missionId);
+    assert.equal(record.tasks[0].error, "ci_not_successful", "the immediate path keeps the structured code");
+    const stored = JSON.parse((await deliveryRow(stack, taskId)).last_error);
+    assert.equal(stored.error, "ci_not_successful");
+    assert.equal(stored.class, "permanent");
+  } finally {
+    await stack.close();
+  }
+});
+
 test("a maximum-size proof is stored whole and survives a restart", async () => {
   const fullProof = proofAt(500);
   assert.equal(JSON.stringify(fullProof).length, 500);

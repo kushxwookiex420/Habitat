@@ -39,23 +39,60 @@ export function deliveryFailureClass(evidence) {
  * caller gets `ok:false` and the exact length when the value does not fit; this function never cuts.
  */
 export function boundedDeliveryEvidence(evidence) {
-  if (evidence === null || evidence === undefined || evidence === "") return { ok: true, text: null, length: 0 };
+  if (evidence === null || evidence === undefined || evidence === "") return { ok: true, text: null, length: 0, structured: false };
   let text;
+  let structured = false;
   if (typeof evidence === "string") {
-    const raw = evidence;
-    text = raw;
-    if (raw.trim().startsWith("{")) {
+    text = evidence;
+    if (evidence.trim().startsWith("{")) {
       try {
-        const parsed = JSON.parse(raw);
-        if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) text = JSON.stringify(parsed);
+        const parsed = JSON.parse(evidence);
+        if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+          text = JSON.stringify(parsed);
+          structured = true;
+        }
       } catch { /* a plain-text reason is stored as sent */ }
     }
   } else if (typeof evidence === "object") {
     text = JSON.stringify(evidence);
+    structured = !Array.isArray(evidence);
   } else {
     text = String(evidence);
   }
-  return { ok: text.length <= DELIVERY_EVIDENCE_MAX, text, length: text.length };
+  return { ok: text.length <= DELIVERY_EVIDENCE_MAX, text, length: text.length, structured };
+}
+
+/**
+ * Read a failure reason, whether it is the bounded document this platform writes or legacy plain text.
+ * One owner for the stored shape: the writer, the completion route and recovery all read it here, so a
+ * retryable decision cannot drift between the immediate and the crash-recovery paths.
+ */
+export function deliveryFailure(evidence) {
+  let doc = null;
+  if (evidence && typeof evidence === "object" && !Array.isArray(evidence)) {
+    doc = evidence;
+  } else if (typeof evidence === "string" && evidence.trim().startsWith("{")) {
+    try {
+      const parsed = JSON.parse(evidence);
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) doc = parsed;
+    } catch { doc = null; }
+  }
+  const reason = typeof doc?.reason === "string"
+    ? doc.reason
+    : typeof doc?.text === "string"
+      ? doc.text
+      : typeof evidence === "string" ? evidence : "";
+  const klass = doc?.class === "retryable" || doc?.class === "permanent"
+    ? doc.class
+    : deliveryFailureClass(reason || doc || evidence);
+  const code = typeof doc?.error === "string" && doc.error.trim() ? doc.error.trim().slice(0, 60) : "delivery_failed";
+  return {
+    class: klass,
+    code,
+    reason,
+    truncated: doc?.truncated === true,
+    originalLength: Number.isFinite(Number(doc?.originalLength)) ? Number(doc.originalLength) : reason.length
+  };
 }
 
 function safeEqual(left, right) {
@@ -375,7 +412,7 @@ export async function completeTask({
   // A completed outcome is a proof: refuse rather than truncate, because a cut proof is not a proof.
   // A failed outcome is a diagnostic reason; the delivery path already sends a bounded, marked document
   // for it, so a generic caller keeps the previous bounded behavior instead of changing contract.
-  if (!bounded.ok && state === "completed") {
+  if (!bounded.ok && state === "completed" && bounded.structured) {
     return { ok: false, code: "delivery_evidence_too_large", length: bounded.length, max: DELIVERY_EVIDENCE_MAX };
   }
   const storedEvidence = bounded.ok ? bounded.text : bounded.text.slice(0, DELIVERY_EVIDENCE_MAX);
