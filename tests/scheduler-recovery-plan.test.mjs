@@ -100,11 +100,39 @@ test("any failed state without a handled code still gets an inspection step", ()
   }
 });
 
-test("an unknown scheduler state is incomplete and asks for a fresh read", () => {
+test("an unknown scheduler state asks for a fresh read and then escalates", () => {
   const plan = buildSchedulerRecoveryPlan(status({ scheduler: { state: "unknown" } }), RUNS(2));
   assert.equal(plan.ok, false);
   assert.equal(plan.code, "scheduler_state_unproven");
   assert.equal(plan.nextStep, "collect_scheduler_state");
+  assert.deepEqual(plan.steps.map(step => step.id).slice(0, 2), [
+    "collect_scheduler_state",
+    "escalate_unknown_state"
+  ]);
+  assert.equal(plan.steps.some(step => step.id === "acknowledge_overrun"), false);
+  assert.equal(plan.steps.some(step => step.id === "run_first_tick"), false);
+});
+
+test("a disabled state with enabled=true is reconciled, not enabled or ticked", () => {
+  const plan = buildSchedulerRecoveryPlan(status({
+    scheduler: { state: "disabled", enabled: true }
+  }), RUNS(2));
+  assert.equal(plan.ok, false);
+  assert.equal(plan.nextStep, "reconcile_disabled_control");
+  assert.equal(plan.steps.some(step => step.id === "enable_recurring"), false);
+  assert.equal(plan.steps.some(step => step.id === "acknowledge_overrun"), false);
+  assert.equal(plan.steps.some(step => step.id === "run_first_tick"), false);
+});
+
+test("a disabled state with enabled=false inspects then enables", () => {
+  const plan = buildSchedulerRecoveryPlan(status({
+    scheduler: { state: "disabled", enabled: false }
+  }), RUNS(2));
+  assert.equal(plan.ok, false);
+  assert.deepEqual(plan.steps.map(step => step.id).slice(0, 2), [
+    "inspect_disabled_scheduler",
+    "enable_recurring"
+  ]);
   assert.equal(plan.steps.some(step => step.id === "acknowledge_overrun"), false);
 });
 
@@ -326,7 +354,7 @@ test("a disabled state does not recommend acknowledgement", () => {
   const plan = buildSchedulerRecoveryPlan(status({
     scheduler: { state: "disabled", enabled: true, code: "duration_exceeded" }
   }), RUNS(2));
-  assert.equal(plan.nextStep, "inspect_disabled_scheduler");
+  assert.equal(plan.nextStep, "reconcile_disabled_control");
   assert.equal(plan.steps.some(step => step.id === "acknowledge_overrun"), false);
 });
 

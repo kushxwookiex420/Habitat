@@ -107,10 +107,18 @@ export function buildSchedulerRecoveryPlan(input, { workflows = null, generatedA
   if (stateUnproven) {
     push({
       id: "collect_scheduler_state",
-      action: "Read /system/status again; the scheduler state is missing or not one this plan knows.",
+      action: "Read /system/status again from the authoritative control plane; the scheduler state is missing or not one this plan knows.",
       why: "An unknown state is not permission and not health. No recovery order can be trusted until it is read.",
       evidence: { state },
       ownerApproval: false,
+      writes: "none"
+    });
+    push({
+      id: "escalate_unknown_state",
+      action: "If the authoritative reread still returns an unknown state, escalate to the owner and stop; do not tick, acknowledge or guess.",
+      why: "A second unknown read means this plan cannot map the state safely. An explicit escalation ends the loop instead of repeating the read.",
+      evidence: { state },
+      ownerApproval: true,
       writes: "none"
     });
   }
@@ -200,7 +208,16 @@ export function buildSchedulerRecoveryPlan(input, { workflows = null, generatedA
 
   // 2b. A disabled scheduler refuses every tick. Inspect the cause, then enable it, before any step
   // that could run a tick.
-  if (state === "disabled") {
+  if (state === "disabled" && enabled) {
+    push({
+      id: "reconcile_disabled_control",
+      action: "Read the authoritative scheduler control state again; disabled state with enabled=true is contradictory. If it persists, escalate and stop.",
+      why: "The state and the policy flag disagree. Enabling, ticking or acknowledging before a fresh read could act on the wrong control state.",
+      evidence: { state, enabled },
+      ownerApproval: true,
+      writes: "none"
+    });
+  } else if (state === "disabled") {
     push({
       id: "inspect_disabled_scheduler",
       action: "Confirm whether the disable was deliberate and what failure caused it; do not re-enable it as a shortcut.",
