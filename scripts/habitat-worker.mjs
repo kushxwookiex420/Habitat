@@ -7,6 +7,7 @@
  */
 import { randomUUID } from "node:crypto";
 import { pathToFileURL } from "node:url";
+import { STAGING_BASE_URL } from "./habitat-worker-preflight.mjs";
 
 export function parseWorkerDirective(value) {
   const text = String(value || "").replace(/^\/habitat-task\s*/i, "").trim();
@@ -27,6 +28,11 @@ export async function runRemoteWorker({
   const repository = String(repo || "");
   if (!base || !bearer) return { ok: false, code: "worker_configuration_incomplete" };
   if (!/^https:\/\//i.test(base)) return { ok: false, code: "worker_base_url_invalid" };
+  // Unconditional pin. A wrong secret must not send the worker token to another host, so this
+  // refuses before any request is built. There is no argument that turns it off.
+  if (base !== STAGING_BASE_URL) {
+    return { ok: false, code: "worker_host_not_staging" };
+  }
   if (!/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(repository)) return { ok: false, code: "worker_repository_invalid" };
   if (typeof fetchImpl !== "function") return { ok: false, code: "worker_fetch_unavailable" };
 
