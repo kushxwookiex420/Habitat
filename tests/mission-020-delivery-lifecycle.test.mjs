@@ -7,6 +7,24 @@ import { createMission020Stack } from "./helpers/mission-020-stack.mjs";
 const SHA = "a".repeat(40);
 const REPO = "kushxwookiex420/Habitat";
 const NOW = Date.parse("2026-12-11T12:00:00.000Z");
+const ISO = new Date(NOW).toISOString();
+
+/** A valid verifier proof whose compact JSON is exactly `length` characters. */
+function proofAt(length) {
+  const base = {
+    repository: REPO,
+    commitSha: SHA,
+    runId: 987654,
+    workflow: ".github/workflows/build.yml",
+    workflowName: "Build",
+    conclusion: "success",
+    verifiedAt: ISO
+  };
+  const withoutNote = JSON.stringify({ ...base, note: "" });
+  const pad = length - withoutNote.length;
+  assert.ok(pad >= 0, "the requested proof length must fit the base record");
+  return { ...base, note: "x".repeat(pad) };
+}
 
 let nonceSeq = 0;
 const nonce = (label) => "mission020_lifecycle_" + label + "_" + (++nonceSeq);
@@ -62,6 +80,14 @@ async function readMission(stack, token, missionId) {
 async function missionRow(stack, missionId) {
   const rows = await stack.query("SELECT status, record_json FROM habitat_ax_missions WHERE id = ?", [missionId]);
   return rows[0] ? JSON.parse(rows[0].record_json) : null;
+}
+
+async function deliveryRow(stack, taskId) {
+  const rows = await stack.query(
+    "SELECT state, last_error, mission_id FROM habitat_ax_task_deliveries WHERE delivery_id = ?",
+    [taskId]
+  );
+  return rows[0] || null;
 }
 
 async function completionEvents(stack, missionId) {
@@ -470,6 +496,323 @@ test("the final authenticated read-back proves the mission, delivery and worker 
     assert.equal(task.evidence.commitSha, SHA);
     assert.equal(task.evidence.conclusion, "success");
     assert.equal(await completionEvents(stack, missionId), 1);
+  } finally {
+    await stack.close();
+  }
+});
+
+test("a restart after a durable permanent failure records the mission failure once", async () => {
+  const stack = await createMission020Stack();
+  try {
+    const { missions, missionId, taskId } = await preparedMission(stack, "mission020_life_0014", "durablefail");
+    // The delivery write committed and the process died before the mission failure was recorded.
+    await stack.query(
+      "UPDATE habitat_ax_task_deliveries SET state = 'failed', attempts = 1, last_error = ?, updated_at = ? WHERE delivery_id = ?",
+      ["ci.status rejected: commit SHA must be 7-40 hexadecimal characters", ISO, taskId]
+    );
+    assert.equal((await missionRow(stack, missionId)).status, "planned", "the mission is still behind");
+
+    const report = await stack.missionRuntime.advance();
+    assert.equal(report.deliveryRecovery.state, "recovered");
+    assert.equal(report.deliveryRecovery.scanned, 1);
+    assert.equal(report.deliveryRecovery.failedMissions, 1, "recovery records the durable permanent failure");
+    assert.equal(report.deliveryRecovery.deferred, 0);
+    assert.equal(report.deliveryRecovery.failed, 0);
+
+    const record = await missionRow(stack, missionId);
+    assert.equal(record.status, "failed");
+    assert.equal(record.tasks[0].status, "failed");
+    assert.equal(record.tasks[0].error, "delivery_failed");
+    assert.equal(await completionEvents(stack, missionId), 0, "a failure never emits a completion");
+    assert.equal(await readMission(stack, missions.token, missionId).then((r) => r.body.delivery.verified), false);
+
+    // The observation is durable in the runtime status, not just in this response.
+    const status = await stack.missionRuntime.status();
+    assert.equal(status.deliveryRecovery.state, "recovered");
+    assert.equal(status.deliveryRecovery.failedMissions, 1);
+    assert.equal(status.deliveryRecovery.at, ISO);
+
+    // A second sweep scans nothing: the mission is terminal and leaves the bounded query.
+    const again = await stack.missionRuntime.advance();
+    assert.equal(again.deliveryRecovery.scanned, 0);
+    assert.equal(again.deliveryRecovery.failedMissions, 0);
+    assert.equal((await missionRow(stack, missionId)).status, "failed");
+    assert.equal(await completionEvents(stack, missionId), 0);
+
+    // Recovery can never rewrite the durable failure as a success.
+    const upgrade = await stack.missionRuntime.recordDeliveryOutcome({
+      missionId,
+      taskId: "delivery",
+      deliveryId: taskId,
+      evidence: [{ commitSha: SHA, conclusion: "success" }]
+    });
+    assert.equal(upgrade.ok, false);
+    assert.equal(upgrade.code, "external_outcome_failed_terminal");
+    assert.equal((await missionRow(stack, missionId)).status, "failed");
+  } finally {
+    await stack.close();
+  }
+});
+
+test("a retryable durable failure is deferred on every sweep and never fails the mission", async () => {
+  const stack = await createMission020Stack();
+  try {
+    const { missionId, taskId } = await preparedMission(stack, "mission020_life_0015", "retryabledurable");
+    await stack.query(
+      "UPDATE habitat_ax_task_deliveries SET state = 'failed', attempts = 1, last_error = ?, updated_at = ? WHERE delivery_id = ?",
+      ["ci.status: no workflow runs matched the requested commit", ISO, taskId]
+    );
+
+    // Repeated advances must not turn a transient GitHub failure into a terminal mission failure.
+    for (let sweep = 0; sweep < 3; sweep += 1) {
+      const report = await stack.missionRuntime.advance();
+      assert.equal(report.deliveryRecovery.state, "deferred");
+      assert.equal(report.deliveryRecovery.deferred, 1);
+      assert.equal(report.deliveryRecovery.failedMissions, 0);
+      assert.equal(report.deliveryRecovery.failed, 0);
+      // The mission is not executed, but the advancement pass derives it as running; either way it
+      // must stay nonterminal.
+      const status = (await missionRow(stack, missionId)).status;
+      assert.ok(["planned", "running"].includes(status), status);
+    }
+    assert.equal(await completionEvents(stack, missionId), 0);
+    const status = await stack.missionRuntime.status();
+    assert.equal(status.deliveryRecovery.state, "deferred");
+    assert.equal(status.deliveryRecovery.failedMissions, 0);
+  } finally {
+    await stack.close();
+  }
+});
+
+test("replaying a retryable failure cannot turn it into a permanent mission failure", async () => {
+  const stack = await createMission020Stack();
+  try {
+    const { tasks, missionId, taskId } = await preparedMission(stack, "mission020_life_0028", "retryreplay");
+    await post(stack, tasks.token, "/ax/v1/tasks/" + taskId + "/start", "start");
+    const reason = "ci.status: no workflow runs matched the requested commit";
+    const first = await post(stack, tasks.token, "/ax/v1/tasks/" + taskId + "/complete", "complete", { outcome: "failed", evidence: reason });
+    assert.equal(first.status, 200, JSON.stringify(first.body));
+    assert.equal(first.body.missionSkipped, true);
+
+    // The same owner repeats the same terminal failure. The stored class must still read retryable.
+    const replay = await post(stack, tasks.token, "/ax/v1/tasks/" + taskId + "/complete", "completeReplay", { outcome: "failed", evidence: reason });
+    assert.equal(replay.status, 200, JSON.stringify(replay.body));
+    assert.equal(replay.body.replay, true);
+    assert.equal(replay.body.missionSkipped, true);
+    const status = (await missionRow(stack, missionId)).status;
+    assert.ok(["planned", "running"].includes(status), status);
+    assert.equal(await completionEvents(stack, missionId), 0);
+  } finally {
+    await stack.close();
+  }
+});
+
+test("a maximum-size proof is stored whole and survives a restart", async () => {
+  const fullProof = proofAt(500);
+  assert.equal(JSON.stringify(fullProof).length, 500);
+  const stack = await createMission020Stack({ ciVerifier: async () => ({ ok: true, evidence: fullProof }) });
+  try {
+    const first = await preparedMission(stack, "mission020_life_0016", "maxproof");
+    await post(stack, first.tasks.token, "/ax/v1/tasks/" + first.taskId + "/start", "start");
+    const completed = await post(stack, first.tasks.token, "/ax/v1/tasks/" + first.taskId + "/complete", "complete");
+    assert.equal(completed.status, 200, JSON.stringify(completed.body));
+    assert.equal(completed.body.missionStatus, "completed");
+
+    const stored = await deliveryRow(stack, first.taskId);
+    assert.equal(stored.state, "completed");
+    assert.equal(stored.last_error.length, 500, "the proof is stored at its full length, not cut");
+    assert.equal(JSON.parse(stored.last_error).note.length, 500 - JSON.stringify({ ...fullProof, note: "" }).length);
+
+    // The same full proof must survive the crash window: delivery durable, mission still behind.
+    const second = await preparedMission(stack, "mission020_life_0017", "maxproofrestart");
+    await stack.query(
+      "UPDATE habitat_ax_task_deliveries SET state = 'completed', attempts = 1, last_error = ?, updated_at = ? WHERE delivery_id = ?",
+      [JSON.stringify(fullProof), ISO, second.taskId]
+    );
+    const report = await stack.missionRuntime.advance();
+    assert.equal(report.deliveryRecovery.advanced, 1);
+    const record = await missionRow(stack, second.missionId);
+    assert.equal(record.status, "completed");
+    assert.equal(record.tasks[0].evidence[0].length, 500, "recovery stores the whole proof");
+  } finally {
+    await stack.close();
+  }
+});
+
+test("an oversized proof is refused with no truncated write", async () => {
+  const stack = await createMission020Stack({ ciVerifier: async () => ({ ok: true, evidence: proofAt(600) }) });
+  try {
+    const { tasks, missionId, taskId } = await preparedMission(stack, "mission020_life_0018", "oversized");
+    await post(stack, tasks.token, "/ax/v1/tasks/" + taskId + "/start", "start");
+    const refused = await post(stack, tasks.token, "/ax/v1/tasks/" + taskId + "/complete", "complete");
+    assert.equal(refused.status, 413, JSON.stringify(refused.body));
+    assert.equal(refused.body.code, "delivery_evidence_too_large");
+    assert.equal(refused.body.retryable, false);
+    assert.equal(refused.body.max, 500);
+    assert.equal(refused.body.length, 600);
+
+    const stored = await deliveryRow(stack, taskId);
+    assert.equal(stored.state, "running", "the task is not completed on a refused proof");
+    assert.equal(stored.last_error, null, "nothing truncated was written");
+    assert.equal((await missionRow(stack, missionId)).status, "planned");
+    assert.equal(await completionEvents(stack, missionId), 0);
+  } finally {
+    await stack.close();
+  }
+});
+
+test("a malformed stored proof is stranded, not completed", async () => {
+  const stack = await createMission020Stack();
+  try {
+    const { missions, missionId, taskId } = await preparedMission(stack, "mission020_life_0019", "malformed");
+    await stack.query(
+      "UPDATE habitat_ax_task_deliveries SET state = 'completed', attempts = 1, last_error = ?, updated_at = ? WHERE delivery_id = ?",
+      ['{"repository":"kushxwookiex420/Habitat","commitSha":"', ISO, taskId]
+    );
+    const report = await stack.missionRuntime.advance();
+    assert.equal(report.deliveryRecovery.state, "stranded");
+    assert.equal(report.deliveryRecovery.advanced, 0);
+    assert.equal(report.deliveryRecovery.findings[0].code, "delivery_proof_unverified");
+    const after = (await missionRow(stack, missionId)).status;
+    assert.ok(["planned", "running"].includes(after), after);
+    assert.equal(await completionEvents(stack, missionId), 0);
+    assert.equal(await readMission(stack, missions.token, missionId).then((r) => r.body.delivery.verified), false);
+
+    const status = await stack.missionRuntime.status();
+    assert.equal(status.deliveryRecovery.state, "stranded", "the stranded condition stays observable");
+    assert.equal(status.deliveryRecovery.findings[0].code, "delivery_proof_unverified");
+  } finally {
+    await stack.close();
+  }
+});
+
+test("concurrent reconciliation applies each durable outcome exactly once", async () => {
+  const stack = await createMission020Stack();
+  try {
+    const done = await preparedMission(stack, "mission020_life_0020", "concurrentdone");
+    const bad = await preparedMission(stack, "mission020_life_0021", "concurrentbad");
+    await stack.query(
+      "UPDATE habitat_ax_task_deliveries SET state = 'completed', attempts = 1, last_error = ?, updated_at = ? WHERE delivery_id = ?",
+      [JSON.stringify({ repository: REPO, commitSha: SHA, conclusion: "success" }), ISO, done.taskId]
+    );
+    await stack.query(
+      "UPDATE habitat_ax_task_deliveries SET state = 'failed', attempts = 1, last_error = ?, updated_at = ? WHERE delivery_id = ?",
+      ["ci.status rejected: workflow is not allowed", ISO, bad.taskId]
+    );
+
+    const [left, right] = await Promise.all([stack.missionRuntime.advance(), stack.missionRuntime.advance()]);
+    assert.equal(left.deliveryRecovery.ok, true, JSON.stringify(left.deliveryRecovery));
+    assert.equal(right.deliveryRecovery.ok, true, JSON.stringify(right.deliveryRecovery));
+    assert.equal((await missionRow(stack, done.missionId)).status, "completed");
+    assert.equal((await missionRow(stack, bad.missionId)).status, "failed");
+    assert.equal((await missionRow(stack, done.missionId)).tasks[0].evidence.length, 1, "the proof is appended once");
+    assert.equal(await completionEvents(stack, done.missionId), 1, "one durable completion event");
+    assert.equal(await completionEvents(stack, bad.missionId), 0);
+
+    const settled = await stack.missionRuntime.advance();
+    assert.equal(settled.deliveryRecovery.scanned, 0, "both missions left the bounded scan");
+  } finally {
+    await stack.close();
+  }
+});
+
+test("the owner recovery endpoint returns and applies delivery reconciliation", async () => {
+  const stack = await createMission020Stack();
+  try {
+    const { missions, missionId, taskId } = await preparedMission(stack, "mission020_life_0022", "ownerrecover");
+    await stack.query(
+      "UPDATE habitat_ax_task_deliveries SET state = 'completed', attempts = 1, last_error = ?, updated_at = ? WHERE delivery_id = ?",
+      [JSON.stringify({ repository: REPO, commitSha: SHA, conclusion: "success" }), ISO, taskId]
+    );
+    const recovered = await post(stack, missions.token, "/ax/v1/recover", "recover");
+    assert.equal(recovered.status, 200, JSON.stringify(recovered.body));
+    assert.equal(recovered.body.deliveryRecovery.state, "recovered");
+    assert.equal(recovered.body.deliveryRecovery.advanced, 1);
+    assert.equal((await missionRow(stack, missionId)).status, "completed");
+    assert.equal(await completionEvents(stack, missionId), 1);
+  } finally {
+    await stack.close();
+  }
+});
+
+test("a completed delivery is not starved by older deferred failures", async () => {
+  const stack = await createMission020Stack();
+  try {
+    const done = await preparedMission(stack, "mission020_life_0023", "prioritydone");
+    const older = await preparedMission(stack, "mission020_life_0024", "priorityfail1");
+    const older2 = await preparedMission(stack, "mission020_life_0025", "priorityfail2");
+    await stack.query(
+      "UPDATE habitat_ax_task_deliveries SET state = 'failed', attempts = 1, last_error = ?, updated_at = ? WHERE delivery_id = ?",
+      ["ci.status: no workflow runs matched the requested commit", "2026-12-11T11:00:00.000Z", older.taskId]
+    );
+    await stack.query(
+      "UPDATE habitat_ax_task_deliveries SET state = 'failed', attempts = 1, last_error = ?, updated_at = ? WHERE delivery_id = ?",
+      ["ci.status: no workflow runs matched the requested commit", "2026-12-11T11:01:00.000Z", older2.taskId]
+    );
+    await stack.query(
+      "UPDATE habitat_ax_task_deliveries SET state = 'completed', attempts = 1, last_error = ?, updated_at = ? WHERE delivery_id = ?",
+      [JSON.stringify({ repository: REPO, commitSha: SHA, conclusion: "success" }), ISO, done.taskId]
+    );
+
+    // The default bound is 2. The completion must take the first slot, not wait behind two parked rows.
+    const report = await stack.missionRuntime.advance();
+    assert.equal(report.deliveryRecovery.scanned, 2);
+    assert.equal(report.deliveryRecovery.advanced, 1, "the durable success is applied first");
+    assert.equal(report.deliveryRecovery.deferred, 1);
+    assert.equal((await missionRow(stack, done.missionId)).status, "completed");
+    assert.equal(await completionEvents(stack, done.missionId), 1);
+  } finally {
+    await stack.close();
+  }
+});
+
+test("a long permanent failure is recorded with an explicit truncation marker", async () => {
+  const stack = await createMission020Stack();
+  try {
+    const { tasks, missionId, taskId } = await preparedMission(stack, "mission020_life_0026", "longfail");
+    await post(stack, tasks.token, "/ax/v1/tasks/" + taskId + "/start", "start");
+    const reason = "ci.status rejected: " + "x".repeat(700);
+    const failed = await post(stack, tasks.token, "/ax/v1/tasks/" + taskId + "/complete", "complete", { outcome: "failed", evidence: reason });
+    assert.equal(failed.status, 200, JSON.stringify(failed.body));
+    assert.equal(failed.body.missionStatus, "failed", "a long permanent reason still fails the mission");
+
+    const stored = await deliveryRow(stack, taskId);
+    assert.ok(stored.last_error.length <= 500, "the diagnostic fits the column");
+    const document = JSON.parse(stored.last_error);
+    assert.equal(document.class, "permanent");
+    assert.equal(document.truncated, true);
+    assert.equal(document.originalLength, reason.length);
+    assert.equal(document.error, "delivery_failed");
+    assert.equal((await missionRow(stack, missionId)).status, "failed");
+    assert.equal(await completionEvents(stack, missionId), 0);
+  } finally {
+    await stack.close();
+  }
+});
+
+test("a long retryable failure stays retryable across a restart", async () => {
+  const stack = await createMission020Stack();
+  try {
+    const { missions, tasks, missionId, taskId } = await preparedMission(stack, "mission020_life_0027", "longretry");
+    await post(stack, tasks.token, "/ax/v1/tasks/" + taskId + "/start", "start");
+    // The retryable keyword is beyond the stored prefix; only the durable class keeps the meaning.
+    const reason = "x".repeat(690) + " request timeout";
+    const failed = await post(stack, tasks.token, "/ax/v1/tasks/" + taskId + "/complete", "complete", { outcome: "failed", evidence: reason });
+    assert.equal(failed.status, 200, JSON.stringify(failed.body));
+    assert.equal(failed.body.missionSkipped, true, "the immediate path classifies the full reason as retryable");
+
+    const stored = await deliveryRow(stack, taskId);
+    const document = JSON.parse(stored.last_error);
+    assert.equal(document.class, "retryable");
+    assert.equal(document.truncated, true);
+    assert.equal(document.originalLength, reason.length);
+
+    const report = await stack.missionRuntime.advance();
+    assert.equal(report.deliveryRecovery.state, "deferred");
+    assert.equal(report.deliveryRecovery.failedMissions, 0);
+    const status = (await missionRow(stack, missionId)).status;
+    assert.ok(["planned", "running"].includes(status), status);
+    assert.equal(await readMission(stack, missions.token, missionId).then((r) => r.body.delivery.verified), false);
   } finally {
     await stack.close();
   }

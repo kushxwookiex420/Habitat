@@ -3,23 +3,58 @@ import { AUTH_LEVELS, markAuth } from "./ax-route-policy.mjs";
 import { capabilitiesFingerprint, workforceOwnerStatement } from "./ax-worker-auth.mjs";
 import { validateSubmission, reserveSubmission, attachMission, chatgptOpenApi, CHATGPT_SUBMIT_PATH, CHATGPT_SPEC_PATH } from "./ax-chatgpt-contract.mjs";
 import { admitOnce, admissionKeyFor } from "./ax-admission.mjs";
-import { blockMissionTask, claimExpectedTask, claimNextTask, claimTask, completeTask, githubIntakeConfig, intakeGithubEvent, listTasks, prepareMissionTask, promoteMissionTask, readTask, recordProgress, renewLease, startTask, verifyGithubSignature } from "./ax-task-deliveries.mjs";
+import { DELIVERY_EVIDENCE_MAX, blockMissionTask, boundedDeliveryEvidence, claimExpectedTask, claimNextTask, claimTask, completeTask, deliveryFailureClass, githubIntakeConfig, intakeGithubEvent, listTasks, prepareMissionTask, promoteMissionTask, readTask, recordProgress, renewLease, startTask, verifyGithubSignature } from "./ax-task-deliveries.mjs";
 import { bridgeDeliveryToCommand } from "./ax-command-intake.mjs";
 import { isProviderAgentDirective } from "./ax-agent-task-worker.mjs";
 
+/** The failure code a delivery reason names; a plain worker message stays `delivery_failed`. */
+function deliveryErrorCode(evidence) {
+  const fromObject = (value) => (value && typeof value === "object" && typeof value.error === "string" && value.error.trim()
+    ? value.error.trim().slice(0, 60)
+    : null);
+  const direct = fromObject(evidence);
+  if (direct) return direct;
+  try {
+    return fromObject(JSON.parse(String(evidence || ""))) || "delivery_failed";
+  } catch {
+    return "delivery_failed";
+  }
+}
+
 /**
- * A failed delivery is only permanent when the work itself is bad. A GitHub outage, a rate limit or CI
- * that has not produced a run yet is transient: it must not burn the mission into a failed state that
- * no recovery can rewrite. The worker sends these reasons as plain text.
+ * Bound a failure reason for the one free-text column without losing its meaning. The document keeps the
+ * permanent/retryable class the gateway decided from the full text, so a crash-window reconciliation
+ * cannot mistake a long transient reason for a permanent failure. A cut reason is marked `truncated`
+ * with its `originalLength`; nothing is cut silently.
  */
-function deliveryFailureClass(evidence) {
-  const text = typeof evidence === "string"
-    ? evidence
-    : typeof evidence?.error === "string"
-      ? evidence.error
-      : String(evidence?.text || "");
-  if (/no workflow runs matched|github api returned http (?:429|5\d\d)|rate limit|timed? ?out|network|econn/i.test(text)) return "retryable";
-  return "permanent";
+function boundedFailureEvidence(evidence) {
+  const reason = typeof evidence === "string" ? evidence : JSON.stringify(evidence ?? {});
+  const doc = {
+    error: deliveryErrorCode(evidence),
+    class: deliveryFailureClass(evidence),
+    reason,
+    originalLength: reason.length,
+    truncated: false
+  };
+  const full = JSON.stringify(doc);
+  if (full.length <= DELIVERY_EVIDENCE_MAX) return full;
+  const base = JSON.stringify({ ...doc, reason: "", truncated: true });
+  const keep = Math.max(0, DELIVERY_EVIDENCE_MAX - base.length);
+  return JSON.stringify({ ...doc, reason: reason.slice(0, keep), truncated: true });
+}
+
+/**
+ * The permanent/retryable class already stored with a durable failure, or from its legacy plain text.
+ * A retry or crash replay must read this, or a bounded diagnostic would be re-classified by its cut
+ * prefix and a retryable GitHub failure could become a permanent mission failure.
+ */
+function storedFailureClass(value) {
+  if (!value) return null;
+  let parsed = null;
+  try { parsed = JSON.parse(String(value)); } catch { parsed = null; }
+  if (parsed?.class === "retryable") return "retryable";
+  if (parsed?.class === "permanent") return "permanent";
+  return deliveryFailureClass(parsed?.reason ?? value);
 }
 
 /** A stored delivery proof is JSON text; keep an unreadable value as inert text, never as a crash. */
@@ -579,7 +614,7 @@ export function registerAxGateway(app, {
   // A completed delivery owns exactly one mission: the one named on the durable delivery row. The
   // mission is only advanced through the canonical engine, and only when it carries the external
   // delivery task. A mission created before this contract has no such task and is left alone.
-  const advanceParentMission = async ({ task, evidence, outcome = "completed" }) => {
+  const advanceParentMission = async ({ task, evidence, outcome = "completed", failureClass = null }) => {
     const missionId = String(task?.mission_id || "").trim();
     if (!missionId) return { ok: false, code: "delivery_mission_missing" };
     if (!missionRuntime || typeof missionRuntime.recordDeliveryOutcome !== "function") {
@@ -595,8 +630,10 @@ export function registerAxGateway(app, {
     if (!mission) return { ok: false, code: "mission_not_found", missionId };
     const external = (mission.tasks || []).find((item) => item.id === DELIVERY_MISSION_TASK_ID && item.external === true);
     if (!external) return { ok: true, skipped: true, reason: "mission_has_no_external_delivery_task", missionId };
-    if (outcome === "failed" && deliveryFailureClass(evidence) === "retryable") {
-      return { ok: true, skipped: true, reason: "delivery_failure_retryable", missionId };
+    if (outcome === "failed") {
+      // A fresh outcome carries the class of its full reason; a replay carries it in the stored row.
+      const klass = failureClass || storedFailureClass(task?.last_error) || deliveryFailureClass(evidence);
+      if (klass === "retryable") return { ok: true, skipped: true, reason: "delivery_failure_retryable", missionId };
     }
     let applied = null;
     try {
@@ -729,6 +766,26 @@ export function registerAxGateway(app, {
       }
       body.evidence = verified.evidence;
     }
+    // A delivery proof shares one bounded column with the failure reason. Normalize it to compact JSON
+    // and refuse an oversized value with a clear 413, so no caller is told a proof is stored when it
+    // was cut. A completed generic task is refused for the same reason; a failed reason keeps the
+    // previous bounded behavior and the delivery path always sends a marked document.
+    if (ciCommit) {
+      const supplied = typeof body.evidence === "string" ? body.evidence : body.evidence ?? null;
+      if (outcome === "failed") {
+        // A failure reason is a diagnostic, not a proof. It is stored as a bounded, explicitly marked
+        // document that keeps the class the gateway decided from the full reason.
+        body.evidence = boundedFailureEvidence(supplied);
+      } else {
+        const boundedEvidence = boundedDeliveryEvidence(supplied);
+        if (!boundedEvidence.ok) {
+          return fail(res, req, 413, "delivery_evidence_too_large", {
+            taskId: req.params.id, max: DELIVERY_EVIDENCE_MAX, length: boundedEvidence.length, retryable: false
+          });
+        }
+        body.evidence = boundedEvidence.text;
+      }
+    }
     // Accept the kind with or without the `/habitat-task` prefix, because the worker parses both.
     if (isProviderAgentDirective(existing.task?.directive)) {
       if (typeof providerReconcile !== "function") {
@@ -762,7 +819,12 @@ export function registerAxGateway(app, {
       const current = await readTask({ query: repository.query, taskId: req.params.id });
       if (current.ok && current.task?.state === outcome && current.task?.lease_owner === taskOwner(req)) {
         const advanced = ciCommit
-          ? await advanceParentMission({ task: current.task, evidence: parseStoredEvidence(current.task?.evidence), outcome })
+          ? await advanceParentMission({
+              task: current.task,
+              evidence: outcome === "failed" ? (current.task?.last_error || "") : parseStoredEvidence(current.task?.evidence),
+              outcome,
+              failureClass: outcome === "failed" ? storedFailureClass(current.task?.last_error) : null
+            })
           : { ok: true, skipped: true };
         if (!advanced.ok) return fail(res, req, 502, advanced.code || "mission_advance_failed", { taskId: req.params.id, retryable: true });
         return ok(res, req, {
@@ -779,11 +841,18 @@ export function registerAxGateway(app, {
     // A completed delivery is not finished until its own mission has advanced. The advanced state is
     // part of the response, and a failure is a retryable 502: the delivery stays durable and a repeat
     // repairs the mission instead of reporting a success the mission cannot prove.
+    // The full failure reason is passed, not its bounded stored document: classification needs the whole
+    // text, and the mission record keeps the complete diagnostic even when the delivery column is bounded.
     const missionEvidence = outcome === "failed"
-      ? parseStoredEvidence(evidence)
+      ? evidence
       : verified?.evidence || parseStoredEvidence(existing.task?.evidence);
     const advanced = ciCommit
-      ? await advanceParentMission({ task: existing.task, evidence: missionEvidence, outcome })
+      ? await advanceParentMission({
+          task: existing.task,
+          evidence: missionEvidence,
+          outcome,
+          failureClass: outcome === "failed" ? deliveryFailureClass(evidence) : null
+        })
       : { ok: true, skipped: true };
     if (!advanced.ok) return fail(res, req, 502, advanced.code || "mission_advance_failed", { taskId: req.params.id, retryable: true });
     return ok(res, req, {
@@ -980,8 +1049,17 @@ export function registerAxGateway(app, {
   route("post", "/ax/v1/recover", "missions:write", async (req, res) => {
     if (!missionRuntime) return fail(res, req, 503, "missions_not_attached");
     const recovered = await missionRuntime.tick();
-    if (!recovered.ok) return fail(res, req, 503, recovered.code || "recovery_failed");
-    return ok(res, req, { recovered: recovered.recovered || 0, results: recovered.results || [], delivery: { received: true, executed: true, verified: false } });
+    // Even a refused pass reports what the bounded delivery reconciliation found, so the owner can
+    // tell a stranded delivery from an unrelated mission-pass failure.
+    if (!recovered.ok) return fail(res, req, 503, recovered.code || "recovery_failed", { deliveryRecovery: recovered.deliveryRecovery || null });
+    // The bounded delivery reconciliation rides in the same report: stranded advancements and
+    // reconciled permanent failures are returned here, so the owner sees what this call repaired.
+    return ok(res, req, {
+      recovered: recovered.recovered || 0,
+      results: recovered.results || [],
+      deliveryRecovery: recovered.deliveryRecovery || null,
+      delivery: { received: true, executed: true, verified: false }
+    });
   });
 
   /* ── workforce v1 ───────────────────────────────────────────────────────────────────────────── */

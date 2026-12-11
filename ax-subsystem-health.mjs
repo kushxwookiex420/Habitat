@@ -253,7 +253,19 @@ function evaluateMissions(signals) {
   if (block.enabled === false) return entry("missions", "DEGRADED", "disabled", { enabled: false, active: block.active ?? null });
   if (block.enabled !== true) return unknown("missions", "no_enablement_observation", { enabled: block.enabled ?? null });
   const failed = Number(block.failed);
-  const evidence = { enabled: true, active: block.active ?? null, failed: Number.isFinite(failed) ? failed : null };
+  const delivery = block.deliveryRecovery;
+  const evidence = {
+    enabled: true,
+    active: block.active ?? null,
+    failed: Number.isFinite(failed) ? failed : null,
+    deliveryState: delivery?.state ?? null,
+    deliveryFindings: Array.isArray(delivery?.findings) ? delivery.findings.length : null
+  };
+  // A durable delivery that cannot be advanced is work the owner must act on even though no mission
+  // has failed yet. It is its own reason, not folded into `failed_missions`.
+  if (delivery && delivery.state === "stranded") {
+    return entry("missions", "DEGRADED", "delivery_advancement_stranded", evidence, { failedMax: 0 });
+  }
   if (Number.isFinite(failed) && failed > 0) {
     return entry("missions", "DEGRADED", "failed_missions", evidence, { failedMax: 0 });
   }

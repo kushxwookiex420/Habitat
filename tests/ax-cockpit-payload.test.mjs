@@ -147,3 +147,27 @@ test("the payload can never carry a credential", () => {
   assert.equal(text.includes("Bearer"), false);
   assert.equal(text.includes("should-not-be-copied"), false);
 });
+
+test("the delivery reconciliation condition is copied and stays null when unobserved", () => {
+  const status = statusFixture();
+  status.components.missions = {
+    enabled: true,
+    counts: { total: 2, byStatus: { failed: 0 } },
+    deliveryRecovery: {
+      state: "stranded",
+      at: "2026-12-06T18:00:30.000Z",
+      scanned: 1,
+      advanced: 0,
+      failedMissions: 0,
+      deferred: 0,
+      findings: [{ deliveryId: "tsk_1", missionId: "msn_1", code: "delivery_proof_unverified" }]
+    }
+  };
+  const payload = buildCockpitPayload({ status });
+  assert.equal(payload.delivery.state, "stranded");
+  assert.equal(payload.delivery.scanned, 1);
+  assert.equal(payload.delivery.findings[0].code, "delivery_proof_unverified");
+
+  const absent = buildCockpitPayload({ status: statusFixture() });
+  assert.equal(absent.delivery, null, "an unobserved reconciliation is not presented as clear");
+});

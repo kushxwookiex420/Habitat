@@ -12,6 +12,51 @@ export const TERMINAL_STATES = Object.freeze(["completed", "failed", "timed_out"
 export const ALLOWED_EVENTS = Object.freeze(["issue_comment", "pull_request_review_comment"]);
 // A directive is an explicit marker, so ordinary discussion never becomes executable work.
 export const DIRECTIVE_MARKER = "/habitat-task";
+// The task table has one bounded free-text column for a terminal outcome. The largest legitimate
+// proof is the verifier's compact CI record (about 230 characters), so 500 is enough for every real
+// proof. Evidence that does not fit is refused, never cut: a truncated JSON proof is unreadable and
+// recovery would report it as unverified while the caller believed it had stored a success.
+export const DELIVERY_EVIDENCE_MAX = 500;
+
+/**
+ * A failed delivery is only permanent when the work itself is bad. A GitHub outage, a rate limit or
+ * CI that has not produced a run yet is transient: it must not burn the mission into a failed state
+ * that no recovery can rewrite. The worker sends these reasons as plain text.
+ */
+export function deliveryFailureClass(evidence) {
+  const text = typeof evidence === "string"
+    ? evidence
+    : typeof evidence?.error === "string"
+      ? evidence.error
+      : String(evidence?.text || "");
+  if (/no workflow runs matched|github api returned http (?:429|5\d\d)|rate limit|timed? ?out|network|econn/i.test(text)) return "retryable";
+  return "permanent";
+}
+
+/**
+ * Bound terminal evidence for the one free-text column. A JSON proof is stored in compact form, so
+ * formatting can never consume the budget or make an otherwise valid proof look oversized. The
+ * caller gets `ok:false` and the exact length when the value does not fit; this function never cuts.
+ */
+export function boundedDeliveryEvidence(evidence) {
+  if (evidence === null || evidence === undefined || evidence === "") return { ok: true, text: null, length: 0 };
+  let text;
+  if (typeof evidence === "string") {
+    const raw = evidence;
+    text = raw;
+    if (raw.trim().startsWith("{")) {
+      try {
+        const parsed = JSON.parse(raw);
+        if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) text = JSON.stringify(parsed);
+      } catch { /* a plain-text reason is stored as sent */ }
+    }
+  } else if (typeof evidence === "object") {
+    text = JSON.stringify(evidence);
+  } else {
+    text = String(evidence);
+  }
+  return { ok: text.length <= DELIVERY_EVIDENCE_MAX, text, length: text.length };
+}
 
 function safeEqual(left, right) {
   const a = Buffer.from(String(left));
@@ -326,11 +371,19 @@ export async function completeTask({
 } = {}) {
   if (!taskId || !owner) return { ok: false, code: "completion_arguments_required" };
   if (!TERMINAL_STATES.includes(state)) return { ok: false, code: "completion_state_invalid" };
+  const bounded = boundedDeliveryEvidence(evidence);
+  // A completed outcome is a proof: refuse rather than truncate, because a cut proof is not a proof.
+  // A failed outcome is a diagnostic reason; the delivery path already sends a bounded, marked document
+  // for it, so a generic caller keeps the previous bounded behavior instead of changing contract.
+  if (!bounded.ok && state === "completed") {
+    return { ok: false, code: "delivery_evidence_too_large", length: bounded.length, max: DELIVERY_EVIDENCE_MAX };
+  }
+  const storedEvidence = bounded.ok ? bounded.text : bounded.text.slice(0, DELIVERY_EVIDENCE_MAX);
   const updated = await query(
     "UPDATE habitat_ax_task_deliveries SET state = ?, last_error = ?, mission_id = COALESCE(?, mission_id), " +
     "lease_expires_at = NULL, updated_at = ? WHERE delivery_id = ? AND lease_owner = ? AND state = 'running' " +
     "AND lease_expires_at > ? RETURNING delivery_id",
-    [state, evidence ? String(evidence).slice(0, 500) : null, missionId || null, now(), String(taskId), String(owner), now()]
+    [state, storedEvidence, missionId || null, now(), String(taskId), String(owner), now()]
   );
   if (!Array.isArray(updated) || updated.length !== 1) {
     const current = await readTask({ query, taskId });

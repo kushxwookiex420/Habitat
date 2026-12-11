@@ -987,6 +987,19 @@ export function createBoundedScheduler({
       const missionAdvanced = missionReport && Number(missionReport.recovered || 0) > 0
         ? "missions_advanced:" + Number(missionReport.recovered)
         : null;
+      // Delivery reconciliation rides in the mission pass. It is written to the durable tick ledger so
+      // a stranded advancement or a reconciled permanent failure is observable after the fact, not
+      // only in the response of the call that happened to fix it. A clear pass adds nothing.
+      const deliveryRecovery = missionReport && typeof missionReport.deliveryRecovery === "object"
+        ? missionReport.deliveryRecovery
+        : null;
+      const deliveryDetail = deliveryRecovery?.state === "stranded"
+        ? "delivery_stranded:" + (Number(deliveryRecovery.stranded || 0) || Number(deliveryRecovery.failed || 0) || 1)
+        : deliveryRecovery?.state === "recovered"
+          ? "delivery_recovered:" + (Number(deliveryRecovery.advanced || 0) + Number(deliveryRecovery.failedMissions || 0))
+          : deliveryRecovery?.state === "deferred"
+            ? "delivery_deferred:" + Number(deliveryRecovery.deferred || 0)
+            : null;
       // Reconciliation: says whether the work this tick started had stopped when the ledger closed.
       const settleDetail = settledAfterDeadline === true
         ? "settled_after_deadline"
@@ -1028,7 +1041,7 @@ export function createBoundedScheduler({
       // A pristine ok tick keeps the exact ledger contract it always had (no detail). Phase timings
       // become durable as soon as the tick records anything at all, which is when they matter for
       // explaining duration; they are always returned to the caller and never rounded into a claim.
-      const detailParts = [failureCode, maintenanceDetail, missionDetail, missionAdvanced, settleDetail, timingDetail].filter(Boolean);
+      const detailParts = [failureCode, maintenanceDetail, missionDetail, missionAdvanced, deliveryDetail, settleDetail, timingDetail].filter(Boolean);
       const detail = outcome === "ok" && detailParts.length === 1 ? null : (detailParts.join(";") || null);
       const closed = await tickRuns.finish({
         runId: id,

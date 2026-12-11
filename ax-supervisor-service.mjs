@@ -129,7 +129,10 @@ export function signalsFromSystemStatus(status = {}, extras = {}) {
         enabled: components.missions.enabled === true,
         active: num(components.missions.counts?.active, 0),
         failed: num(components.missions.counts?.failed, 0),
-        lastRunAt: components.missions.lastRunAt || null
+        lastRunAt: components.missions.lastRunAt || null,
+        // Passed through from the collector: a stranded delivery advancement is a mission fault the
+        // supervisor can see, not a fact only the scheduler ledger knows.
+        deliveryRecovery: components.missions.deliveryRecovery || null
       }
       : null,
     scheduler: {

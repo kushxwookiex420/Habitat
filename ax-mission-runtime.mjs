@@ -1,4 +1,5 @@
 import { createMissionEngine, missionIdForSpec, MISSION_FLAG, MISSION_MIGRATION } from "./ax-mission-engine.mjs";
+import { deliveryFailureClass } from "./ax-task-deliveries.mjs";
 import { createMissionRepository, createD1MissionRepository, MISSION_TABLE_NAMES } from "./d1-mission-repository.mjs";
 import { createD1RowQuery } from "./nexus-runtime.mjs";
 import { createAdvanceLoop, ADVANCE_STATUS } from "./ax-advance-loop.mjs";
@@ -24,6 +25,20 @@ const CI_STATUS_DIRECTIVE = /ci\.status\s+([0-9a-f]{40})/i;
 function ciCommitFromDirective(directive) {
   const match = CI_STATUS_DIRECTIVE.exec(String(directive || ""));
   return match ? match[1].toLowerCase() : null;
+}
+
+/** The failure reason a durable failed delivery names; a plain worker message stays `delivery_failed`. */
+function deliveryFailureCode(evidence) {
+  const fromObject = (value) => (value && typeof value === "object" && typeof value.error === "string" && value.error.trim()
+    ? value.error.trim().slice(0, 60)
+    : null);
+  const direct = fromObject(evidence);
+  if (direct) return direct;
+  try {
+    return fromObject(JSON.parse(String(evidence || ""))) || "delivery_failed";
+  } catch {
+    return "delivery_failed";
+  }
 }
 
 export function missionConfiguration({ env = process.env } = {}) {
@@ -236,33 +251,105 @@ export function createMissionRuntime({
   }
 
   /**
-   * Bounded reconciliation of the one crash window the completion route cannot close by itself: the
-   * delivery proof is durable and the mission is not. It runs inside `advance`, so the owner's
-   * scheduler or recovery control drives it; there is no timer and no unbounded loop. Only a completed
-   * delivery whose stored proof is a successful CI verification of its own commit can advance a
-   * mission, and only a mission that still owns an external delivery task is touched. Joining the
-   * mission table keeps every terminal mission out of the scan, so a repair is never repeated.
+   * Bounded reconciliation of the two crash windows the completion route cannot close by itself: a
+   * durable completed delivery whose mission is not advanced, and a durable permanent failure whose
+   * mission failure was not recorded. It runs inside `advance`, so the owner's scheduler or the
+   * `/ax/v1/recover` control drives it; there is no timer and no unbounded loop.
+   *
+   * A completed delivery advances only when its stored proof is a successful CI verification of its own
+   * commit. A failed delivery is recorded with the existing `failed` mission status only when its stored
+   * reason is permanent; a retryable GitHub failure is counted as deferred and can never become a
+   * terminal mission failure. Only a mission that still owns the external delivery task is touched, and
+   * joining the mission table keeps every terminal mission out of the scan. A version conflict is
+   * settled by re-reading the mission, so two concurrent sweeps apply one outcome between them.
    */
   async function reconcileDeliveryOutcomes({ limit = 20 } = {}) {
+    const empty = { scanned: 0, completed: 0, failed: 0, advanced: 0, failedMissions: 0, deferred: 0, stranded: 0, findings: [] };
     const allowed = guard();
-    if (!allowed.ok) return { ok: false, skipped: allowed.code === "missions_disabled", code: allowed.code, scanned: 0, advanced: 0, failed: 0, findings: [] };
+    if (!allowed.ok) return { ok: false, skipped: allowed.code === "missions_disabled", code: allowed.code, state: "unavailable", ...empty };
     const bounded = Math.max(1, Math.min(50, Number(limit) || 20));
     let rows = [];
     try {
       rows = await resolveQuery()(
-        "SELECT d.delivery_id, d.mission_id, d.directive, d.last_error " +
+        "SELECT d.delivery_id, d.mission_id, d.directive, d.state, d.last_error " +
         "FROM habitat_ax_task_deliveries d JOIN habitat_ax_missions m ON m.id = d.mission_id " +
-        "WHERE d.state = 'completed' AND d.mission_id IS NOT NULL AND m.status IN ('planned', 'running') " +
-        "ORDER BY d.updated_at ASC LIMIT ?",
+        "WHERE d.state IN ('completed', 'failed') AND d.mission_id IS NOT NULL AND m.status IN ('planned', 'running') " +
+        // A completed proof is work waiting to be applied; a deferred failure is deliberately parked.
+        // Serving completions first means a durable success can never be starved by retryable failures.
+        "ORDER BY CASE d.state WHEN 'completed' THEN 0 ELSE 1 END, d.updated_at ASC LIMIT ?",
         [bounded]
       );
     } catch {
-      return { ok: false, code: "delivery_recovery_unavailable", scanned: 0, advanced: 0, failed: 0, findings: [{ code: "delivery_recovery_unavailable" }] };
+      return { ok: false, code: "delivery_recovery_unavailable", state: "unavailable", ...empty, failed: 1, findings: [{ code: "delivery_recovery_unavailable" }] };
     }
     let advanced = 0;
+    let failedMissions = 0;
+    let deferred = 0;
     let failed = 0;
+    let completed = 0;
     const findings = [];
+    // A conflict means another sweep wrote first. If the mission already reached the target status the
+    // outcome is applied, not lost; if it did not, the failure is real and stays visible.
+    const settled = async (outcome, missionId, target) => {
+      if (outcome?.ok) return { ok: true, status: outcome.missionStatus };
+      const conflict = outcome?.code === "mission_state_persist_failed" &&
+        ["mission_conflict", "mission_version_conflict"].includes(String(outcome.persistenceCode || ""));
+      if (conflict) {
+        const reread = await engine.get(String(missionId));
+        const status = reread?.record?.status;
+        if (target.includes(status)) return { ok: true, status, converged: true };
+      }
+      return { ok: false, code: outcome?.code || "mission_advance_failed" };
+    };
     for (const row of rows || []) {
+      const missionId = String(row.mission_id);
+      const deliveryId = String(row.delivery_id);
+      const found = await engine.get(missionId);
+      const tasks = found?.record?.tasks || [];
+      if (!tasks.some((task) => task.id === "delivery" && task.external === true)) continue;
+
+      if (row.state === "failed") {
+        const reason = row.last_error ? String(row.last_error) : "";
+        let stored = null;
+        try { stored = JSON.parse(reason); } catch { stored = null; }
+        // The gateway stores the class it decided from the full reason, so a bounded diagnostic keeps
+        // its meaning across a crash. A legacy plain-text row is classified from its own text.
+        const failureClass = stored?.class === "retryable"
+          ? "retryable"
+          : stored?.class === "permanent"
+            ? "permanent"
+            : deliveryFailureClass(stored?.reason ?? reason);
+        if (failureClass === "retryable") {
+          // Transient: the delivery is durable, the mission stays nonterminal, and a later sweep says
+          // the same thing. This path never writes the mission.
+          deferred += 1;
+          continue;
+        }
+        const outcome = await engine.attachExternalOutcome({
+          missionId,
+          taskId: "delivery",
+          status: "failed",
+          evidence: reason ? [reason] : [],
+          verifierEvidence: [],
+          code: deliveryFailureCode(reason),
+          by: "recovery:delivery:" + deliveryId
+        });
+        const result = await settled(outcome, missionId, ["failed", "verification_failed"]);
+        if (!result.ok) {
+          failed += 1;
+          findings.push({ deliveryId, missionId, code: result.code });
+          continue;
+        }
+        if (!["failed", "verification_failed"].includes(result.status)) {
+          failed += 1;
+          findings.push({ deliveryId, missionId, code: "mission_failure_not_recorded" });
+          continue;
+        }
+        failedMissions += 1;
+        continue;
+      }
+
+      completed += 1;
       const commit = ciCommitFromDirective(row.directive);
       let proof = null;
       try {
@@ -271,33 +358,34 @@ export function createMissionRuntime({
         proof = null;
       }
       if (!commit || !proof || proof.conclusion !== "success" || String(proof.commitSha || "").toLowerCase() !== commit) {
-        findings.push({ deliveryId: row.delivery_id, missionId: row.mission_id, code: "delivery_proof_unverified" });
+        findings.push({ deliveryId, missionId, code: "delivery_proof_unverified" });
         continue;
       }
-      const found = await engine.get(String(row.mission_id));
-      const tasks = found?.record?.tasks || [];
-      if (!tasks.some((task) => task.id === "delivery" && task.external === true)) continue;
       const outcome = await engine.attachExternalOutcome({
-        missionId: String(row.mission_id),
+        missionId,
         taskId: "delivery",
         status: "completed",
         evidence: [JSON.stringify(proof)],
         verifierEvidence: [JSON.stringify(proof)],
-        by: "recovery:delivery:" + String(row.delivery_id)
+        by: "recovery:delivery:" + deliveryId
       });
-      if (!outcome?.ok) {
+      const result = await settled(outcome, missionId, ["completed"]);
+      if (!result.ok) {
         failed += 1;
-        findings.push({ deliveryId: row.delivery_id, missionId: row.mission_id, code: outcome?.code || "mission_advance_failed" });
+        findings.push({ deliveryId, missionId, code: result.code });
         continue;
       }
-      if (outcome.missionStatus !== "completed") {
+      if (result.status !== "completed") {
         failed += 1;
-        findings.push({ deliveryId: row.delivery_id, missionId: row.mission_id, code: "mission_not_completed" });
+        findings.push({ deliveryId, missionId, code: "mission_not_completed" });
         continue;
       }
       advanced += 1;
     }
-    return { ok: failed === 0, scanned: (rows || []).length, advanced, failed, findings };
+    // Every finding is a durable delivery that could not be applied, so it is stranded even when no
+    // write errored. An unverified proof is exactly that: work is durable, the mission is not moved.
+    const state = failed > 0 || findings.length > 0 ? "stranded" : (advanced > 0 || failedMissions > 0) ? "recovered" : deferred > 0 ? "deferred" : "clear";
+    return { ok: failed === 0 && findings.length === 0, state, scanned: (rows || []).length, completed, advanced, failedMissions, deferred, failed, stranded: findings.length, findings };
   }
 
   async function intake(spec, options = {}) {
@@ -373,8 +461,11 @@ export function createMissionRuntime({
       try {
         deliveryRecovery = await reconcileDeliveryOutcomes({ limit });
       } catch (error) {
-        deliveryRecovery = { ok: false, code: "delivery_recovery_failed", scanned: 0, advanced: 0, failed: 1, findings: [{ code: String(error?.message || error).slice(0, 80) }] };
+        deliveryRecovery = { ok: false, code: "delivery_recovery_failed", state: "unavailable", scanned: 0, completed: 0, advanced: 0, failedMissions: 0, deferred: 0, failed: 1, stranded: 1, findings: [{ code: String(error?.message || error).slice(0, 80) }] };
       }
+      // A durable observation for the cockpit and supervisor: the last bounded pass and what it found.
+      // It is history with a timestamp, never a claim that the condition is still current.
+      state.lastDeliveryRecovery = deliveryRecovery ? { ...deliveryRecovery, at: now() } : null;
       return { ...report, deliveryRecovery };
     } finally {
       state.running = false;
@@ -438,6 +529,8 @@ export function createMissionRuntime({
       nexusRuntimeEnabled: configuration.nexusRuntimeEnabled,
       counts: { total: counts.total || 0, byStatus: counts.byStatus || {} },
       operations,
+      // `null` means no bounded delivery pass has run in this process; it never means "clear".
+      deliveryRecovery: state.lastDeliveryRecovery || null,
       artifactStorage: state.initialized && typeof sharedService?.artifactStorage === "function"
         ? sharedService.artifactStorage()
         : { ready: false, durable: false, backend: "unavailable", migration: "0032_ax_artifacts", appliedByRuntime: false },

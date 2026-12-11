@@ -67,6 +67,30 @@ test("a fully observed baseline is HEALTHY", () => {
   }
 });
 
+test("a stranded delivery advancement is its own DEGRADED mission condition", () => {
+  const stranded = evaluateSubsystemHealth(healthySignals({
+    missions: {
+      enabled: true,
+      active: 1,
+      failed: 0,
+      deliveryRecovery: { state: "stranded", findings: [{ code: "delivery_proof_unverified" }, { code: "mission_not_completed" }] }
+    }
+  }), { now: NOW });
+  const missions = pick(stranded, "missions");
+  assert.equal(missions.state, "DEGRADED");
+  assert.equal(missions.reason, "delivery_advancement_stranded");
+  assert.equal(missions.evidence.deliveryState, "stranded");
+  assert.equal(missions.evidence.deliveryFindings, 2);
+
+  // A pass that repaired or deferred everything is not a stranded fault.
+  for (const state of ["recovered", "deferred", "clear"]) {
+    const healthy = evaluateSubsystemHealth(healthySignals({
+      missions: { enabled: true, active: 0, failed: 0, deliveryRecovery: { state, findings: [] } }
+    }), { now: NOW });
+    assert.equal(pick(healthy, "missions").state, "HEALTHY", state);
+  }
+});
+
 test("an unreachable API is UNAVAILABLE and dominates the overall state", () => {
   const result = evaluateSubsystemHealth(healthySignals({
     api: { checked: true, reachable: false, httpStatus: 502 }
