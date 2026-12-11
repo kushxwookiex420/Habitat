@@ -149,6 +149,9 @@ export function buildMissionPlan({ objective, acceptanceCriteria, tasks = null, 
         dependsOn: list(raw.dependsOn).map(item => clean(item, 60)).filter(Boolean),
         criteria: list(raw.criteria).map(Number).filter(value => Number.isInteger(value) && value >= 0 && value < criteria.length),
         approvalRequired: raw.approvalRequired === true,
+        // An external task is closed only by a verified outcome from another durable lane. The engine
+        // never assigns it to an agent, so a scheduler tick cannot execute work that already happened.
+        external: raw.external === true,
         // The authorization an owner signs must survive planning: dropping these would silently bind every
         // approval to a null target and a null parameter set.
         action: clean(raw.action, 200) || null,
@@ -1704,7 +1707,33 @@ export function createMissionEngine({
     await emit(missionId, status === "completed" ? "task.external_verified" : "task.external_failed", {
       taskId, by, evidence: task.evidence.length, verifierAgentId: task.verifierAgentId
     });
-    return { ok: true, replay: false, mission, missionStatus: mission.status };
+    // A mission that just reached its accepted terminal state needs the same durable completion event
+    // the advancement path emits. If that event is not durable, keep a repair marker instead of
+    // reporting a clean completion that no audit trail can prove.
+    let completionEvent = null;
+    if (status === "completed" && mission.status === "completed") {
+      completionEvent = await emit(missionId, "mission.completed", { tasks: mission.tasks.length, external: true, taskId, by });
+      if (!completionEvent.durable) {
+        mission.completionEventPending = { tasks: mission.tasks.length, at: now(), reason: completionEvent.code || "mission_event_not_durable" };
+        const repaired = await persist(mission);
+        if (!repaired.ok) {
+          return {
+            ok: false,
+            code: "mission_completion_event_not_durable",
+            eventCode: completionEvent.code || null,
+            missionId,
+            missionStatus: mission.status
+          };
+        }
+      }
+    }
+    return {
+      ok: true,
+      replay: false,
+      mission,
+      missionStatus: mission.status,
+      completionEventDurable: completionEvent ? completionEvent.durable : null
+    };
   }
 
   function deriveStatus(mission) {
@@ -1933,6 +1962,7 @@ export function createMissionEngine({
       interrupted = stopReason(signal, deadlineMs);
       if (interrupted) break;
       const ready = mission.tasks.find(task => ["pending", "running"].includes(task.status) &&
+        task.external !== true &&
         task.dependsOn.every(dependency => mission.tasks.find(item => item.id === dependency)?.status === "completed"));
       if (!ready) break;
       // A task the plan itself marks as owner-required must never start. Work that has not begun cannot be

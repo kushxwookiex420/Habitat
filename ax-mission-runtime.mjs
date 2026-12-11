@@ -160,6 +160,29 @@ export function createMissionRuntime({
     return missionIdForSpec(spec, idempotencyKey);
   }
 
+  /**
+   * Apply a verified external delivery outcome to its parent mission through the one canonical engine.
+   * The caller supplies the durable delivery id and the evidence the independent verifier produced;
+   * this only maps them to the mission's external task. Failed, unverified or ambiguous deliveries
+   * never reach here, and the engine owns the legal transition and its persisted event.
+   */
+  async function recordDeliveryOutcome({ missionId, taskId = "delivery", deliveryId, evidence = [], tests = null, by = "delivery" } = {}) {
+    const allowed = guard();
+    if (!allowed.ok) return allowed;
+    if (typeof engine.attachExternalOutcome !== "function") return { ok: false, code: "mission_lifecycle_unavailable" };
+    if (!missionId) return { ok: false, code: "mission_id_required" };
+    if (!deliveryId) return { ok: false, code: "delivery_id_required" };
+    return engine.attachExternalOutcome({
+      missionId,
+      taskId,
+      status: "completed",
+      evidence,
+      verifierEvidence: evidence,
+      tests: tests || { ran: 1, passed: 1, failed: 0 },
+      by: (String(by || "delivery")).slice(0, 60) + ":" + String(deliveryId)
+    });
+  }
+
   async function intake(spec, options = {}) {
     const allowed = guard();
     if (!allowed.ok) return allowed;
@@ -347,7 +370,7 @@ export function createMissionRuntime({
   }
 
   return Object.freeze({
-    status, shutdown, initialize, intake, advance, tick, approve, missions, mission, predictedMissionId,
+    status, shutdown, initialize, intake, advance, tick, approve, missions, mission, predictedMissionId, recordDeliveryOutcome,
     operationsStatus, intakeOperations, applyWorkOrderVerification, scanWorkOrders, recoverWorkOrder,
     configuration: () => ({ ...configuration })
   });

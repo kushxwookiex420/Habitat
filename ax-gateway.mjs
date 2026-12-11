@@ -7,6 +7,17 @@ import { blockMissionTask, claimExpectedTask, claimNextTask, claimTask, complete
 import { bridgeDeliveryToCommand } from "./ax-command-intake.mjs";
 import { isProviderAgentDirective } from "./ax-agent-task-worker.mjs";
 
+/** A stored delivery proof is JSON text; keep an unreadable value as inert text, never as a crash. */
+function parseStoredEvidence(value) {
+  if (!value) return {};
+  if (typeof value === "object") return value;
+  try {
+    return JSON.parse(String(value));
+  } catch {
+    return { text: String(value).slice(0, 500) };
+  }
+}
+
 /**
  * Authenticated Ax ↔ Habitat gateway.
  *
@@ -546,6 +557,46 @@ export function registerAxGateway(app, {
 
   const taskOwner = (req) => String(req.axClient?.id || "");
 
+  // The one mission task a delivery outcome may close. The gateway plans it at intake and records its
+  // verified outcome here; no other task id is accepted.
+  const DELIVERY_MISSION_TASK_ID = "delivery";
+
+  // A completed delivery owns exactly one mission: the one named on the durable delivery row. The
+  // mission is only advanced through the canonical engine, and only when it carries the external
+  // delivery task. A mission created before this contract has no such task and is left alone.
+  const advanceParentMission = async ({ task, evidence }) => {
+    const missionId = String(task?.mission_id || "").trim();
+    if (!missionId) return { ok: false, code: "delivery_mission_missing" };
+    if (!missionRuntime || typeof missionRuntime.recordDeliveryOutcome !== "function") {
+      return { ok: false, code: "mission_lifecycle_unavailable" };
+    }
+    let mission = null;
+    try {
+      const found = await missionRuntime.mission(missionId);
+      mission = found?.ok ? found.mission : null;
+    } catch {
+      return { ok: false, code: "mission_read_failed", missionId };
+    }
+    if (!mission) return { ok: false, code: "mission_not_found", missionId };
+    const external = (mission.tasks || []).find((item) => item.id === DELIVERY_MISSION_TASK_ID && item.external === true);
+    if (!external) return { ok: true, skipped: true, reason: "mission_has_no_external_delivery_task", missionId };
+    let outcome = null;
+    try {
+      outcome = await missionRuntime.recordDeliveryOutcome({
+        missionId,
+        taskId: DELIVERY_MISSION_TASK_ID,
+        deliveryId: String(task?.delivery_id || ""),
+        evidence: [JSON.stringify(evidence || {})],
+        by: "delivery"
+      });
+    } catch {
+      return { ok: false, code: "mission_advance_failed", missionId };
+    }
+    if (!outcome || outcome.ok !== true) return { ok: false, code: outcome?.code || "mission_advance_failed", missionId };
+    if (outcome.missionStatus !== "completed") return { ok: false, code: "mission_not_completed", missionId };
+    return { ok: true, missionId, missionStatus: outcome.missionStatus };
+  };
+
   route("post", "/ax/v1/tasks/claim-next", "tasks:write", async (req, res) => {
     const claimed = await claimNextTask({ query: repository.query, owner: taskOwner(req), now });
     if (!claimed.ok) return fail(res, req, 404, claimed.code || "no_claimable_task");
@@ -616,14 +667,24 @@ export function registerAxGateway(app, {
     // A deterministic CI task completes only on independently verified CI evidence. The worker's
     // text is ignored for this kind; only the verifier's record is stored.
     const ciCommit = ciTaskCommit(existing.task?.directive);
+    let verified = null;
     // A completed task answers a replay from its stored proof without a network call, so an outage
-    // can never turn a real success into an error.
+    // can never turn a real success into an error. The mission step still runs: a crash after the
+    // delivery write leaves it behind, and a replay is the repair path.
     if (ciCommit && outcome === "completed" && existing.task?.state === "completed" && existing.task?.lease_owner === taskOwner(req)) {
-      return ok(res, req, { taskId: req.params.id, state: "completed", replay: true }, 200, "task_completed");
+      const advanced = await advanceParentMission({ task: existing.task, evidence: parseStoredEvidence(existing.task?.evidence) });
+      if (!advanced.ok) return fail(res, req, 502, advanced.code || "mission_advance_failed", { taskId: req.params.id, retryable: true });
+      return ok(res, req, {
+        taskId: req.params.id,
+        state: "completed",
+        replay: true,
+        missionId: advanced.missionId || null,
+        missionStatus: advanced.missionStatus || null,
+        missionSkipped: advanced.skipped === true
+      }, 200, "task_completed");
     }
     if (ciCommit && outcome === "completed") {
       if (typeof ciVerifier !== "function") return fail(res, req, 503, "ci_verification_unavailable");
-      let verified;
       try {
         verified = await ciVerifier({ commit: ciCommit, taskId: req.params.id });
       } catch {
@@ -669,11 +730,34 @@ export function registerAxGateway(app, {
       // error, and it never rewrites evidence or the completion time.
       const current = await readTask({ query: repository.query, taskId: req.params.id });
       if (current.ok && current.task?.state === outcome && current.task?.lease_owner === taskOwner(req)) {
-        return ok(res, req, { taskId: req.params.id, state: outcome, replay: true }, 200, "task_completed");
+        const advanced = ciCommit && outcome === "completed"
+          ? await advanceParentMission({ task: current.task, evidence: parseStoredEvidence(current.task?.evidence) })
+          : { ok: true, skipped: true };
+        if (!advanced.ok) return fail(res, req, 502, advanced.code || "mission_advance_failed", { taskId: req.params.id, retryable: true });
+        return ok(res, req, {
+          taskId: req.params.id,
+          state: outcome,
+          replay: true,
+          missionId: advanced.missionId || null,
+          missionStatus: advanced.missionStatus || null,
+          missionSkipped: advanced.skipped === true
+        }, 200, "task_completed");
       }
       return fail(res, req, 409, completed.code || "task_not_completable");
     }
-    return ok(res, req, completed, 200, "task_completed");
+    // A completed delivery is not finished until its own mission has advanced. The advanced state is
+    // part of the response, and a failure is a retryable 502: the delivery stays durable and a repeat
+    // repairs the mission instead of reporting a success the mission cannot prove.
+    const advanced = ciCommit && outcome === "completed"
+      ? await advanceParentMission({ task: existing.task, evidence: verified?.evidence || parseStoredEvidence(existing.task?.evidence) })
+      : { ok: true, skipped: true };
+    if (!advanced.ok) return fail(res, req, 502, advanced.code || "mission_advance_failed", { taskId: req.params.id, retryable: true });
+    return ok(res, req, {
+      ...completed,
+      missionId: advanced.missionId || null,
+      missionStatus: advanced.missionStatus || null,
+      missionSkipped: advanced.skipped === true
+    }, 200, "task_completed");
   });
 
   route("get", "/ax/v1/tasks/:id", "tasks:write", async (req, res) => {
@@ -693,6 +777,18 @@ export function registerAxGateway(app, {
 
     const clientId = String(authenticatedClient.id);
     const { idempotencyKey, payloadHash, spec, delivery } = validated;
+    // A delivery mission is completed by its delivery, not by the default agent plan: the plan is one
+    // external task covering every acceptance criterion. The advancement loop never executes an
+    // external task; only a verified delivery outcome closes it.
+    const missionSpec = {
+      ...spec,
+      tasks: [{
+        id: DELIVERY_MISSION_TASK_ID,
+        title: "Complete the verified " + String(delivery?.kind || "external") + " delivery",
+        external: true,
+        criteria: (spec.acceptanceCriteria || []).map((_, index) => index)
+      }]
+    };
     let reservation;
     try {
       reservation = await reserveSubmission({
@@ -713,7 +809,7 @@ export function registerAxGateway(app, {
     const missionKey = "chatgpt:" + clientId + ":" + idempotencyKey;
     // The mission id is deterministic, so the task can name its mission before the mission exists.
     const predictedMissionId = typeof missionRuntime.predictedMissionId === "function"
-      ? missionRuntime.predictedMissionId(spec, missionKey)
+      ? missionRuntime.predictedMissionId(missionSpec, missionKey)
       : null;
     // Durable intent before the mission exists. A prepared row is not claimable, so a crash cannot
     // leave accepted work with no task record, and no worker can run it before promotion.
@@ -748,7 +844,7 @@ export function registerAxGateway(app, {
     // A null reservation mission id is a recoverable interruption. Intake is deterministic and
     // insert-if-absent, so concurrent/retried requests converge on the same persisted mission.
     if (!submitted) {
-      submitted = await missionRuntime.intake(spec, {
+      submitted = await missionRuntime.intake(missionSpec, {
         submittedBy: "gateway:" + clientId,
         idempotencyKey: missionKey
       });

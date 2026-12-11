@@ -624,6 +624,24 @@ test("queued verification rechecks staging identity and the deployed commit befo
   assert.equal(staleCalls.some((url) => url.includes("/ax/v1/tasks")), false, "no task may be read or claimed after a commit mismatch");
 });
 
+test("queued verification stops on a /system/status outage before any queue or task request", async () => {
+  await writeAcceptanceFixture();
+  const urls = [];
+  const outage = async (url) => {
+    urls.push(url);
+    if (new URL(url).pathname !== "/system/status") throw new Error("must not request " + url);
+    return { ok: true, status: 503, async text() { return JSON.stringify({ ok: false, code: "status_unavailable" }); } };
+  };
+  const result = await verifyQueued(env({ GITHUB_TOKEN: "github-test" }), {
+    fetchImpl: outage,
+    checkWorker: async () => { throw new Error("the worker gate must not run when status is down"); }
+  });
+  assert.equal(result.ok, false);
+  assert.equal(result.code, "status_unavailable");
+  assert.equal(urls.length, 1);
+  assert.equal(urls.some((url) => url.includes("/ax/v1/tasks")), false, "an outage must not read or claim a task");
+});
+
 test("queued verification refuses a submission recorded for another commit without a request", async () => {
   const workerFile = await writeAcceptanceFixture({ commit: "c".repeat(40) });
   assert.ok(workerFile);

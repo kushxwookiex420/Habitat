@@ -23,7 +23,7 @@ function queryFrom(db) {
   };
 }
 
-export async function createMission020Stack({ ciVerifier = null } = {}) {
+export async function createMission020Stack({ ciVerifier = null, advanceFailure = null } = {}) {
   const db = new DatabaseSync(":memory:");
   db.exec(readFileSync(new URL("../../migrations/0025_ax_task_deliveries.sql", import.meta.url), "utf8"));
   const query = queryFrom(db);
@@ -66,13 +66,25 @@ export async function createMission020Stack({ ciVerifier = null } = {}) {
     log: quiet
   });
   await missionRuntime.initialize();
+  // A test can inject a bounded advancement failure: the delivery path must report it and a retry
+  // must repair the mission. The real runtime object is frozen, so wrap it without changing it.
+  const runtime = advanceFailure ? {
+    ...missionRuntime,
+    async recordDeliveryOutcome(args) {
+      if (Number(advanceFailure.remaining) > 0) {
+        advanceFailure.remaining -= 1;
+        return { ok: false, code: advanceFailure.code || "mission_state_persist_failed" };
+      }
+      return missionRuntime.recordDeliveryOutcome(args);
+    }
+  } : missionRuntime;
 
   const app = express();
   app.use(express.json({ limit: "64kb", verify: (req, _res, buffer) => { req.rawBody = buffer.toString("utf8"); } }));
   registerAxGateway(app, {
     enabled: true,
     repository: gatewayRepo,
-    missionRuntime,
+    missionRuntime: runtime,
     ownerVerifier,
     ciVerifier: ciVerifier || (async ({ commit }) => ({
       ok: true,
@@ -100,7 +112,7 @@ export async function createMission020Stack({ ciVerifier = null } = {}) {
     db,
     query,
     base,
-    missionRuntime,
+    missionRuntime: runtime,
     gatewayRepo,
     ownerVerifier,
     async issue(scopes) {
