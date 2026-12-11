@@ -14,7 +14,12 @@ test("task worker workflow passes the environment names the worker reads", () =>
   assert.match(workflow, /node scripts\/habitat-worker\.mjs/);
   assert.match(workflow, /timeout-minutes: 5/);
   assert.match(workflow, /contents: read/);
+  assert.match(workflow, /issues: write/);
   assert.match(workflow, /cron: "\*\/15 \* \* \* \*"/);
+  // A failed run must open one durable alert keyed by run id, with no credential.
+  assert.match(workflow, /if: failure\(\)/);
+  assert.match(workflow, /node scripts\/worker-alert\.mjs/);
+  assert.match(workflow, /RUN_ID: \$\{\{ github\.run_id \}\}/);
 });
 
 test("scheduler workflows use the gate variable and the token that exists", () => {
