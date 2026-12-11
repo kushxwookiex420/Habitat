@@ -159,14 +159,20 @@ export function validateQueuedTask(task, expected, missionId) {
   return { ok: true };
 }
 
-export function validateTerminalTask(task, expected) {
+export function validateTerminalTask(task, expected, { requireLeaseOwner = true } = {}) {
   if (!task || typeof task !== "object") return { ok: false, code: "task_missing" };
   if (text(task.delivery_id) !== expected.taskId) return { ok: false, code: "task_identity_mismatch" };
   if (task.state !== "completed") return { ok: false, code: "task_not_completed", evidence: task.state ?? null };
   if (Number(task.attempts) !== 1) return { ok: false, code: "task_attempts_not_one", evidence: task.attempts ?? null };
-  const leaseOwner = text(expected.leaseOwner);
-  if (!leaseOwner) return { ok: false, code: "expected_lease_owner_missing" };
-  if (text(task.lease_owner) !== leaseOwner) return { ok: false, code: "task_owner_mismatch" };
+  if (requireLeaseOwner) {
+    const leaseOwner = text(expected.leaseOwner);
+    if (!leaseOwner) return { ok: false, code: "expected_lease_owner_missing" };
+    if (text(task.lease_owner) !== leaseOwner) return { ok: false, code: "task_owner_mismatch" };
+  } else if (!text(task.lease_owner)) {
+    // Reconciliation has no worker result, but a completed one-attempt task must still name the owner
+    // that executed it. The row is cross-checked against its mission below.
+    return { ok: false, code: "task_lease_owner_missing" };
+  }
   if (text(task.directive) !== "/habitat-task ci.status " + expected.commit) return { ok: false, code: "task_commit_mismatch" };
   if (text(task.mission_id) !== expected.missionId) return { ok: false, code: "task_mission_mismatch" };
   const evidence = task.evidence;
@@ -210,7 +216,7 @@ export function validateMissionStatus(body) {
  * task, and the mission is the submitted mission. The delivery row read back separately proves that
  * this plan is bound to the submitted delivery task id.
  */
-export function validateMissionPlan(body, { missionId, taskId }) {
+export function validateMissionPlan(body, { missionId, taskId, requireCompleted = false }) {
   const mission = body?.mission;
   if (!mission || typeof mission !== "object") return { ok: false, code: "mission_read_body_missing" };
   const found = text(mission.missionId || mission.id);
@@ -225,9 +231,31 @@ export function validateMissionPlan(body, { missionId, taskId }) {
     return { ok: false, code: "mission_task_not_the_delivery_task", evidence: { planTaskId: text(task.id) || null } };
   }
   if (task.external !== true) return { ok: false, code: "mission_task_not_external" };
+  // A terminal read-back must show the mission's own single task completed, not merely a completed
+  // delivery row that names it. Submission reads the fresh plan before any work, so it does not ask.
+  if (requireCompleted && text(task.status) !== "completed") {
+    return { ok: false, code: "mission_task_not_completed", evidence: { status: task.status ?? null } };
+  }
   // The plan task carries no delivery id. The link is proven by the authenticated delivery row read
   // back under the same mission id, plus the verifier evidence on that row.
-  return { ok: true, missionId: found, planTaskId: DELIVERY_PLAN_TASK_ID, taskCount: 1, taskId: text(taskId) };
+  return {
+    ok: true, missionId: found, planTaskId: DELIVERY_PLAN_TASK_ID, taskCount: 1,
+    taskStatus: text(task.status) || null, taskId: text(taskId)
+  };
+}
+
+/** The first run's useful local evidence, kept when a later run replays the same acceptance. */
+function originalEvidence(record) {
+  return {
+    at: record.at ?? null,
+    status: record.status ?? null,
+    missionId: record.missionId ?? null,
+    taskId: record.taskId ?? null,
+    preflightTaskIds: record.preflightTaskIds ?? null,
+    newTaskCount: record.newTaskCount ?? null,
+    queuedTask: record.queuedTask ?? null,
+    missionPlan: record.missionPlan ?? null
+  };
 }
 
 export function taskDifference(before, after) {
@@ -414,26 +442,47 @@ export async function submit(env = process.env, {
 
   const payload = acceptancePayload({ commit: config.commit, idempotencyKey: config.idempotencyKey });
 
+  // Read the previous run's local evidence before this attempt overwrites the file below.
+  let previous = null;
+  try { previous = await readJson(SUBMISSION_PATH); } catch { previous = null; }
+
   const posted = await call(config.base, "/ax/v1/chatgpt/missions", {
     method: "POST", token: config.missionToken, body: payload, fetchImpl
   });
   const raw = { status: posted.status, at: new Date().toISOString(), body: posted.json };
-  await writeJson(SUBMISSION_PATH, raw);
-  if (!posted.ok) return failed(posted.json?.code || posted.error || "mission_submit_http_" + posted.status, { submit: raw });
+  if (!posted.ok) {
+    // A failed attempt never replaces earlier evidence with a partial record.
+    const preserved = previous
+      ? (previous.duplicate === true ? previous.original ?? null : originalEvidence(previous))
+      : null;
+    await writeJson(SUBMISSION_PATH, { ...raw, original: preserved, attempt: { failed: true } });
+    return failed(posted.json?.code || posted.error || "mission_submit_http_" + posted.status, { submit: raw });
+  }
 
   // A replay is the durable key working. The gateway returned the mission and task of an earlier
   // run, so this run must not execute or create anything. It fails closed and names the owner
   // action instead of accepting the old work as this run's result.
   if (posted.json?.duplicate === true || posted.json?.delivery?.replay === true) {
+    // This is a second run of the same acceptance. Keep the first run's local evidence instead of
+    // overwriting it with a snapshot taken after the work was already done. A fresh runner has no
+    // earlier file, so `original` stays null and reconciliation proves the acceptance from the
+    // service read-back alone. The retry snapshot is recorded separately and is never used as proof.
+    const missionId = text(posted.json?.missionId) || null;
+    const taskId = text(posted.json?.taskId) || null;
+    // A second retry has no original of its own, so it carries run 1's record forward unchanged.
+    const keepsOriginal = previous && (previous.duplicate === true ||
+      (text(previous.missionId) === text(missionId) && text(previous.taskId) === text(taskId)));
     const existing = {
       ...raw,
-      missionId: text(posted.json?.missionId) || null,
-      taskId: text(posted.json?.taskId) || null,
+      schemaVersion: 2,
+      missionId,
+      taskId,
       idempotencyKey: config.idempotencyKey,
       commit: config.commit,
       duplicate: true,
       delivery: posted.json?.delivery || null,
-      preflightTaskIds: before.queue?.taskIds || []
+      original: keepsOriginal ? (previous.duplicate === true ? previous.original ?? null : originalEvidence(previous)) : null,
+      retry: { at: raw.at, status: raw.status, preflightTaskIds: before.queue?.taskIds || [] }
     };
     await writeJson(SUBMISSION_PATH, existing);
     return failed("existing_acceptance_found", {
@@ -498,7 +547,7 @@ export async function verifyQueued(env = process.env, {
   try {
     submission = await readJson(SUBMISSION_PATH);
   } catch {
-    return failed("submission_required");
+    return failed("submission_evidence_missing_or_corrupt");
   }
   if (!submission.missionId || !submission.taskId) return failed("submission_identity_missing");
   // A replayed submission is an earlier run's work, never a queued acceptance for this run.
@@ -543,11 +592,11 @@ export async function verifyQueued(env = process.env, {
 }
 
 /**
- * Read one terminal acceptance from the service. `verify` and `reconcile` share this so both prove
- * the same facts: the deployed commit, the mission, its persisted plan, the linked delivery row and
- * the surrounding queue. Only the local worker evidence differs between them.
+ * Read the acceptance facts from the service: the deployed commit, the mission, its persisted plan,
+ * the delivery row and the whole queue. No local queue snapshot is used here, so a retry's fresh
+ * preflight baseline can never stand in for the original run's work.
  */
-async function readTerminalAcceptance(config, submission, fetchImpl) {
+async function readAcceptanceFacts(config, submission, fetchImpl) {
   const status = await call(config.base, "/system/status", { fetchImpl });
   if (!status.ok) return failed(status.json?.code || status.error || "system_status_http_" + status.status);
   const identity = validateStagingIdentity(status.json, config.commit);
@@ -559,7 +608,9 @@ async function readTerminalAcceptance(config, submission, fetchImpl) {
   if (!missionRead.ok || !missionRead.json?.mission) return failed(missionRead.json?.code || "mission_read_failed");
   const mission = missionRead.json.mission;
   if (text(mission.missionId || mission.id) !== submission.missionId) return failed("mission_identity_mismatch");
-  const plan = validateMissionPlan(missionRead.json, { missionId: submission.missionId, taskId: submission.taskId });
+  const plan = validateMissionPlan(missionRead.json, {
+    missionId: submission.missionId, taskId: submission.taskId, requireCompleted: true
+  });
   if (!plan.ok) return plan;
   const missionStatus = validateMissionStatus(missionRead.json);
   if (!missionStatus.ok) return missionStatus;
@@ -569,21 +620,28 @@ async function readTerminalAcceptance(config, submission, fetchImpl) {
   });
   if (!taskRead.ok || !taskRead.json?.task) return failed(taskRead.json?.code || "terminal_task_read_failed");
 
-  const baseline = Array.isArray(submission.preflightTaskIds) ? submission.preflightTaskIds : null;
-  if (!baseline) return failed("preflight_baseline_missing");
   const queue = await listAllTasks(config.base, config.tasksToken, fetchImpl);
   if (!queue.ok) return queue;
-  const added = taskDifference(baseline, queue.tasks);
-  if (added.length !== 1 || String(added[0].delivery_id) !== submission.taskId || added[0].state !== "completed") {
-    return failed("new_task_count_invalid", { added: added.map((task) => ({ id: task.delivery_id, state: task.state })) });
+  return { ok: true, identity, missionRead, mission, plan, missionStatus, taskRead, queue };
+}
+
+/**
+ * No task other than the acceptance task may be active, and the acceptance task's own queue row must
+ * be terminal. This uses only fields the list route returns; it never claims a mission link from it.
+ */
+export function validateNoOtherActiveWork(submission, queue) {
+  const tasks = Array.isArray(queue?.tasks) ? queue.tasks : [];
+  const self = tasks.find((task) => String(task.delivery_id) === String(submission.taskId));
+  if (self && !TERMINAL_TASK_STATES.includes(String(self.state || ""))) {
+    return failed("acceptance_task_not_terminal", { state: self.state ?? null });
   }
-  const otherActive = activeTasks(queue.tasks).filter((task) => String(task.delivery_id) !== submission.taskId);
+  const otherActive = activeTasks(tasks).filter((task) => String(task.delivery_id) !== String(submission.taskId));
   if (otherActive.length) {
     return failed("other_active_work_present", {
       active: otherActive.map((task) => ({ id: task.delivery_id, state: task.state }))
     });
   }
-  return { ok: true, identity, missionRead, mission, plan, missionStatus, taskRead, queue, added, otherActive };
+  return { ok: true, otherActive: [], selfPresent: Boolean(self) };
 }
 
 export async function verify(env = process.env, workerResultPath = REPORT_DIR + "/worker-result.json", {
@@ -595,7 +653,7 @@ export async function verify(env = process.env, workerResultPath = REPORT_DIR + 
   try {
     submission = await readJson(submissionPath);
   } catch {
-    return failed("submission_required");
+    return failed("submission_evidence_missing_or_corrupt");
   }
   if (!submission.missionId || !submission.taskId) return failed("submission_identity_missing");
   // A replayed submission is an earlier run's work. The always() verify step must fail closed and
@@ -624,13 +682,23 @@ export async function verify(env = process.env, workerResultPath = REPORT_DIR + 
     return failed("worker_lifecycle_incomplete", { worker });
   }
 
-  const read = await readTerminalAcceptance(config, submission, fetchImpl);
-  if (!read.ok) return read;
-  const { missionRead, mission, plan, missionStatus, taskRead, queue, added, otherActive } = read;
+  const facts = await readAcceptanceFacts(config, submission, fetchImpl);
+  if (!facts.ok) return facts;
+  const { missionRead, mission, plan, missionStatus, taskRead, queue } = facts;
   const terminal = validateTerminalTask(taskRead.json.task, {
     taskId: submission.taskId, commit: config.commit, missionId: submission.missionId, leaseOwner
   });
   if (!terminal.ok) return terminal;
+  // This run submitted the task itself, so its own preflight baseline is valid proof that exactly one
+  // task was added. Reconciliation cannot use this baseline: its preflight runs after the work.
+  const baseline = Array.isArray(submission.preflightTaskIds) ? submission.preflightTaskIds : null;
+  if (!baseline) return failed("preflight_baseline_missing");
+  const added = taskDifference(baseline, queue.tasks);
+  if (added.length !== 1 || String(added[0].delivery_id) !== submission.taskId || added[0].state !== "completed") {
+    return failed("new_task_count_invalid", { added: added.map((task) => ({ id: task.delivery_id, state: task.state })) });
+  }
+  const activeGate = validateNoOtherActiveWork(submission, queue);
+  if (!activeGate.ok) return activeGate;
 
   const lifecycle = {
     schemaVersion: 1,
@@ -673,7 +741,7 @@ export async function verify(env = process.env, workerResultPath = REPORT_DIR + 
       count: queue.tasks.length,
       newTasks: added.length,
       newTaskId: added[0].delivery_id,
-      activeOther: otherActive.length
+      activeOther: activeGate.otherActive.length
     },
     outcome: { state: "PASS", code: null }
   };
@@ -685,7 +753,8 @@ export async function verify(env = process.env, workerResultPath = REPORT_DIR + 
  * Explicit owner reconciliation of a previous acceptance run after `--submit` failed closed with
  * `existing_acceptance_found`. It never submits, never runs a worker and never ticks a scheduler:
  * it authenticates, reads the linked mission and task back, and reports PASS only when the persisted
- * plan, the task evidence and the mission delivery already prove one completed acceptance.
+ * plan, the mission-linked delivery row, the task evidence and the mission delivery already prove one
+ * completed acceptance. The retry's fresh preflight snapshot is recorded but never used as proof.
  */
 export async function reconcile(env = process.env, {
   submissionPath = SUBMISSION_PATH, lifecyclePath = LIFECYCLE_PATH, fetchImpl = globalThis.fetch
@@ -696,22 +765,28 @@ export async function reconcile(env = process.env, {
   try {
     submission = await readJson(submissionPath);
   } catch {
-    return failed("submission_required");
+    return failed("submission_evidence_missing_or_corrupt");
   }
   if (!submission.missionId || !submission.taskId) return failed("submission_identity_missing");
   if (text(submission.commit).toLowerCase() !== config.commit) return failed("submission_commit_mismatch");
   if (text(submission.idempotencyKey) !== config.idempotencyKey) return failed("submission_key_mismatch");
 
-  const read = await readTerminalAcceptance(config, submission, fetchImpl);
-  if (!read.ok) return read;
-  const { identity, missionRead, plan, missionStatus, taskRead, queue, added, otherActive } = read;
+  const facts = await readAcceptanceFacts(config, submission, fetchImpl);
+  if (!facts.ok) return facts;
+  const { identity, missionRead, plan, missionStatus, taskRead, queue } = facts;
+  // There is no worker result on a retry, but the persisted row must still be one completed attempt
+  // with independent verifier evidence and the same mission and commit as the submission.
   const terminal = validateTerminalTask(taskRead.json.task, {
     taskId: submission.taskId,
     commit: config.commit,
-    missionId: submission.missionId,
-    leaseOwner: text(taskRead.json.task.lease_owner)
-  });
+    missionId: submission.missionId
+  }, { requireLeaseOwner: false });
   if (!terminal.ok) return terminal;
+  // The mission's own record above already proved exactly one external delivery task, completed.
+  // The authenticated row read proved that task names this mission. The list is used only to prove
+  // that no other work is active; it carries no mission id and is never used as plan proof.
+  const activeGate = validateNoOtherActiveWork(submission, queue);
+  if (!activeGate.ok) return activeGate;
 
   const lifecycle = {
     schemaVersion: 1,
@@ -736,6 +811,18 @@ export async function reconcile(env = process.env, {
     },
     task: { id: submission.taskId, terminal: taskRead.json.task, evidence: terminal.evidence },
     reconciled: true,
+    proof: {
+      source: "mission_record_and_task_row",
+      missionPlanTasks: plan.taskCount,
+      missionPlanTaskId: plan.planTaskId,
+      missionTaskStatus: plan.taskStatus,
+      deliveryRowMissionId: text(taskRead.json.task.mission_id) || null,
+      retryPreflightUsedAsProof: false
+    },
+    retryEvidence: submission.duplicate === true ? {
+      preflightTaskIds: Array.isArray(submission.retry?.preflightTaskIds) ? submission.retry.preflightTaskIds : null,
+      original: submission.original ?? null
+    } : null,
     readback: {
       taskState: taskRead.json.task.state,
       missionStatus: missionStatus.status,
@@ -743,9 +830,8 @@ export async function reconcile(env = process.env, {
     },
     queueAfter: {
       count: queue.tasks.length,
-      newTasks: added.length,
-      newTaskId: added[0].delivery_id,
-      activeOther: otherActive.length
+      activeOther: activeGate.otherActive.length,
+      acceptanceTaskInQueue: activeGate.selfPresent
     },
     outcome: { state: "PASS", code: null }
   };

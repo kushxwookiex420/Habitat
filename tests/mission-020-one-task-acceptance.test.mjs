@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { mkdir, readFile, writeFile } from "node:fs/promises";
+import { mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
 
 import {
@@ -84,7 +84,7 @@ function queuedTask(overrides = {}) {
   };
 }
 
-function missionBody({ missionId = "mis_020", status = "completed", tasks = [{ id: "delivery", external: true }] } = {}) {
+function missionBody({ missionId = "mis_020", status = "completed", tasks = [{ id: "delivery", external: true, status: "completed" }] } = {}) {
   return {
     mission: { missionId, status, tasks },
     delivery: { received: true, executed: status !== "planned", verified: status === "completed" }
@@ -724,6 +724,10 @@ test("the persisted mission plan must be exactly one external delivery task", ()
   assert.equal(validateMissionPlan(missionBody({ tasks: [{ id: "delivery", external: true }, { id: "t2", external: true }] }), expected).code, "mission_task_count_invalid");
   assert.equal(validateMissionPlan(missionBody({ tasks: [{ id: "t1", external: true }] }), expected).code, "mission_task_not_the_delivery_task");
   assert.equal(validateMissionPlan(missionBody({ tasks: [{ id: "delivery", external: false }] }), expected).code, "mission_task_not_external");
+  // A terminal read-back must also show the mission's own single task completed.
+  const completed = { ...expected, requireCompleted: true };
+  assert.equal(validateMissionPlan(missionBody(), completed).ok, true);
+  assert.equal(validateMissionPlan(missionBody({ tasks: [{ id: "delivery", external: true, status: "running" }] }), completed).code, "mission_task_not_completed");
 });
 
 test("submission reads the mission plan back and refuses a wrong task count before success", async () => {
@@ -813,6 +817,8 @@ test("an interrupted submission cannot create a second mission on retry", async 
   assert.equal(artifact.missionId, "mis_020");
   assert.equal(artifact.taskId, "tsk_020");
   assert.equal(artifact.idempotencyKey, acceptanceKeyFor(SHA));
+  assert.equal(artifact.original.newTaskCount, 1, "the first run's result is preserved on replay");
+  assert.deepEqual(artifact.retry.preflightTaskIds, [], "the retry snapshot is recorded separately");
 
   // A failed submit can never be turned into a PASS by the always() verify step.
   const original = globalThis.fetch;
@@ -836,12 +842,25 @@ async function writeReplayFixture() {
   }));
 }
 
-function reconcileRoutes({ mission = missionBody(), task = terminalTask(), tasks = [terminalTask()] } = {}) {
+function reconcileRoutes({
+  mission = missionBody(), task = terminalTask(), tasks = [terminalTask()],
+  missionStatus = 200, taskStatus = 200, statusBody = status()
+} = {}) {
   return async (url) => {
     const parsed = new URL(url);
-    if (parsed.pathname === "/system/status") return { ok: true, status: 200, async text() { return JSON.stringify(status()); } };
-    if (parsed.pathname === "/ax/v1/missions/mis_020") return { ok: true, status: 200, async text() { return JSON.stringify(mission); } };
-    if (parsed.pathname === "/ax/v1/tasks/tsk_020") return { ok: true, status: 200, async text() { return JSON.stringify({ ok: true, task }); } };
+    if (parsed.pathname === "/system/status") return { ok: true, status: 200, async text() { return JSON.stringify(statusBody); } };
+    if (parsed.pathname === "/ax/v1/missions/mis_020") {
+      return {
+        ok: missionStatus === 200, status: missionStatus,
+        async text() { return JSON.stringify(missionStatus === 200 ? mission : { ok: false, code: "mission_read_unavailable" }); }
+      };
+    }
+    if (parsed.pathname === "/ax/v1/tasks/tsk_020") {
+      return {
+        ok: taskStatus === 200, status: taskStatus,
+        async text() { return JSON.stringify(taskStatus === 200 ? { ok: true, task } : { ok: false, code: "task_read_unavailable" }); }
+      };
+    }
     if (parsed.pathname === "/ax/v1/tasks") return { ok: true, status: 200, async text() { return JSON.stringify({ ok: true, tasks }); } };
     throw new Error("unexpected request " + url);
   };
@@ -895,4 +914,185 @@ test("final verification fails closed when the persisted mission plan has more t
   });
   assert.equal(result.ok, false);
   assert.equal(result.code, "mission_task_count_invalid");
+});
+
+function twoRunHarness() {
+  const state = { missionId: null, missionCount: 0, taskCount: 0, posts: 0, task: null, sideEffects: [] };
+  const fetchImpl = async (url, init = {}) => {
+    const parsed = new URL(url);
+    if (init.method && init.method !== "GET") state.sideEffects.push(parsed.pathname);
+    if (parsed.pathname === "/system/status") {
+      return { ok: true, status: 200, async text() { return JSON.stringify(status()); } };
+    }
+    if (parsed.pathname === "/ax/v1/tasks") {
+      return { ok: true, status: 200, async text() { return JSON.stringify({ ok: true, tasks: state.task ? [state.task] : [] }); } };
+    }
+    if (parsed.pathname === "/ax/v1/missions/msn_scope_probe_020") {
+      return { ok: false, status: 404, async text() { return JSON.stringify({ ok: false, code: "mission_not_found" }); } };
+    }
+    if (parsed.pathname === "/ax/v1/missions/mis_020") {
+      return { ok: true, status: 200, async text() { return JSON.stringify({ ok: true, ...missionBody() }); } };
+    }
+    if (parsed.pathname === "/ax/v1/tasks/tsk_020") {
+      return { ok: true, status: 200, async text() { return JSON.stringify({ ok: true, task: state.task }); } };
+    }
+    if (parsed.pathname === "/ax/v1/chatgpt/missions") {
+      state.posts += 1;
+      if (state.missionId) {
+        return {
+          ok: true, status: 202,
+          async text() {
+            return JSON.stringify({
+              ...submission(), duplicate: true,
+              delivery: { ...submission().delivery, state: state.task.state, replay: true }
+            });
+          }
+        };
+      }
+      state.missionId = "mis_020";
+      state.missionCount += 1;
+      state.taskCount += 1;
+      state.task = queuedTask();
+      return { ok: true, status: 202, async text() { return JSON.stringify(submission()); } };
+    }
+    throw new Error("unexpected request " + url);
+  };
+  return { state, fetchImpl };
+}
+
+test("a two-run retry reconciles the original acceptance without creating or executing work", async () => {
+  const dir = path.join(process.cwd(), ".scratch/mission-020");
+  await mkdir(dir, { recursive: true });
+  const { state, fetchImpl } = twoRunHarness();
+  const checkWorker = async () => ({ ok: true, workflow: COMPETING_WORKER_WORKFLOW, state: "disabled_manually", activeRuns: 0 });
+  const checkCi = async () => ({ ok: true, evidence: { commitSha: SHA, runId: 1, workflow: ".github/workflows/build.yml" } });
+
+  // Run 1: an empty preflight, one mission and one queued task.
+  const firstPreflight = await preflight(env({ GITHUB_TOKEN: "github-test" }), { fetchImpl, checkWorker, checkCi });
+  assert.equal(firstPreflight.ok, true);
+  assert.equal(firstPreflight.report.queue.count, 0);
+  const firstSubmit = await submit(env({ GITHUB_TOKEN: "github-test" }), { fetchImpl, checkWorker });
+  assert.equal(firstSubmit.ok, true);
+  assert.equal(firstSubmit.report.newTaskCount, 1);
+
+  // The worker completes the task, then run 1 stops before the final verification step.
+  state.task = terminalTask();
+  assert.equal(state.missionCount, 1);
+  assert.equal(state.taskCount, 1);
+
+  // Run 2: a fresh preflight only sees the already completed task, then the submission replays.
+  const secondPreflight = await preflight(env({ GITHUB_TOKEN: "github-test" }), { fetchImpl, checkWorker, checkCi });
+  assert.equal(secondPreflight.ok, true);
+  assert.deepEqual(secondPreflight.report.queue.taskIds, ["tsk_020"]);
+  assert.equal(secondPreflight.report.queue.active.length, 0);
+  const retrySubmit = await submit(env({ GITHUB_TOKEN: "github-test" }), { fetchImpl, checkWorker });
+  assert.equal(retrySubmit.ok, false);
+  assert.equal(retrySubmit.code, "existing_acceptance_found");
+  assert.equal(state.posts, 2, "the retry only replays the idempotent route");
+  assert.equal(state.missionCount, 1, "no second mission");
+  assert.equal(state.taskCount, 1, "no second task");
+
+  const replayRecord = JSON.parse(await readFile(path.join(dir, "submission.json"), "utf8"));
+  assert.equal(replayRecord.duplicate, true);
+  assert.deepEqual(replayRecord.original.preflightTaskIds, [], "the first run's empty baseline is kept");
+  assert.deepEqual(replayRecord.retry.preflightTaskIds, ["tsk_020"]);
+
+  // A third retry must not replace the first run's preserved evidence with the second run's record.
+  const thirdSubmit = await submit(env({ GITHUB_TOKEN: "github-test" }), { fetchImpl, checkWorker });
+  assert.equal(thirdSubmit.code, "existing_acceptance_found");
+  const thirdRecord = JSON.parse(await readFile(path.join(dir, "submission.json"), "utf8"));
+  assert.equal(thirdRecord.original.newTaskCount, 1, "run 1's evidence survives two replays");
+  assert.deepEqual(thirdRecord.original.preflightTaskIds, []);
+  assert.equal(state.missionCount, 1);
+  assert.equal(state.taskCount, 1);
+
+  // Reconciliation must prove the acceptance from the mission-linked row, not from the retry snapshot
+  // that already contains the completed task.
+  const sideEffects = [];
+  const guardedFetch = async (url, init = {}) => {
+    const parsed = new URL(url);
+    if (init.method && init.method !== "GET") sideEffects.push(parsed.pathname);
+    return fetchImpl(url, init);
+  };
+  const result = await reconcile(env({ WORKER_ID: "" }), { fetchImpl: guardedFetch });
+  assert.equal(result.ok, true, JSON.stringify(result));
+  assert.equal(result.lifecycle.outcome.state, "PASS");
+  assert.equal(result.lifecycle.proof.source, "mission_record_and_task_row");
+  assert.equal(result.lifecycle.proof.retryPreflightUsedAsProof, false);
+  assert.equal(result.lifecycle.proof.missionPlanTasks, 1);
+  assert.equal(result.lifecycle.proof.deliveryRowMissionId, "mis_020");
+  assert.equal(result.lifecycle.proof.missionTaskStatus, "completed");
+  assert.deepEqual(result.lifecycle.retryEvidence.preflightTaskIds, ["tsk_020"], "the retry snapshot is reported, not used as proof");
+  assert.equal(result.lifecycle.retryEvidence.original.newTaskCount, 1);
+  assert.equal(result.lifecycle.queueAfter.acceptanceTaskInQueue, true);
+  assert.equal(result.lifecycle.task.evidence.commitSha, SHA);
+  assert.equal(result.lifecycle.mission.status, "completed");
+  assert.equal(result.lifecycle.mission.verified, true);
+  assert.deepEqual(sideEffects, [], "reconciliation must not write, claim or execute");
+  assert.equal(state.missionCount, 1);
+  assert.equal(state.taskCount, 1);
+  assert.equal(state.posts, 3);
+});
+
+test("reconciliation fails closed on an incomplete, wrongly linked or unreadable previous run", async () => {
+  await writeReplayFixture();
+  const expectCode = async (options, code) => {
+    const result = await reconcile(env({ WORKER_ID: "" }), { fetchImpl: reconcileRoutes(options) });
+    assert.equal(result.ok, false, code);
+    assert.equal(result.code, code, JSON.stringify(result));
+  };
+
+  // A queued original task never completed.
+  await expectCode({ task: queuedTask(), tasks: [queuedTask()] }, "task_not_completed");
+  // A failed original task is terminal but not an acceptance.
+  await expectCode({ task: terminalTask({ state: "failed" }), tasks: [terminalTask({ state: "failed" })] }, "task_not_completed");
+  // More than one task attached to the mission, or the mission's own task not completed.
+  await expectCode({ mission: missionBody({ tasks: [{ id: "delivery", external: true }, { id: "t2", external: true }] }) }, "mission_task_count_invalid");
+  await expectCode({ mission: missionBody({ tasks: [{ id: "delivery", external: true, status: "running" }] }) }, "mission_task_not_completed");
+  // The delivery row belongs to another mission.
+  await expectCode({ task: terminalTask({ mission_id: "mis_other" }), tasks: [terminalTask({ mission_id: "mis_other" })] }, "task_mission_mismatch");
+  // The acceptance task's own queue row must be terminal when the list returns it.
+  await expectCode({ tasks: [terminalTask({ state: "running" })] }, "acceptance_task_not_terminal");
+  // Missing verifier evidence, wrong attempt count, wrong directive and wrong verifier commit.
+  await expectCode({ task: terminalTask({ evidence: null }) }, "task_evidence_missing");
+  await expectCode({ task: terminalTask({ attempts: 2 }) }, "task_attempts_not_one");
+  await expectCode({ task: terminalTask({ directive: "/habitat-task ci.status " + "b".repeat(40) }) }, "task_commit_mismatch");
+  await expectCode({ task: terminalTask({ evidence: { ...terminalTask().evidence, commitSha: "b".repeat(40) } }) }, "verifier_commit_mismatch");
+  // Mission or task read-back unavailable, and staging moved.
+  await expectCode({ missionStatus: 503 }, "mission_read_unavailable");
+  await expectCode({ taskStatus: 503 }, "task_read_unavailable");
+  await expectCode({ statusBody: status({ commit: "b".repeat(40) }) }, "deployed_commit_mismatch");
+  // Other active work is never allowed next to a reconciled acceptance.
+  await expectCode({ tasks: [terminalTask(), { delivery_id: "tsk_active_020", mission_id: "mis_other", state: "queued" }] }, "other_active_work_present");
+});
+
+test("reconciliation fails closed when the local submission evidence is missing or corrupt", async () => {
+  const dir = path.join(process.cwd(), ".scratch/mission-020");
+  await mkdir(dir, { recursive: true });
+  const file = path.join(dir, "submission.json");
+  let calls = 0;
+  const fetchImpl = async () => { calls += 1; throw new Error("no request is allowed"); };
+
+  await rm(file, { force: true });
+  const missing = await reconcile(env({ WORKER_ID: "" }), { fetchImpl });
+  assert.equal(missing.ok, false);
+  assert.equal(missing.code, "submission_evidence_missing_or_corrupt");
+
+  await writeFile(file, "{not json");
+  const corrupt = await reconcile(env({ WORKER_ID: "" }), { fetchImpl });
+  assert.equal(corrupt.ok, false);
+  assert.equal(corrupt.code, "submission_evidence_missing_or_corrupt");
+
+  await writeFile(file, JSON.stringify({ duplicate: true, commit: SHA, idempotencyKey: acceptanceKeyFor(SHA) }));
+  const noIdentity = await reconcile(env({ WORKER_ID: "" }), { fetchImpl });
+  assert.equal(noIdentity.code, "submission_identity_missing");
+
+  await writeFile(file, JSON.stringify({ missionId: "mis_020", taskId: "tsk_020", commit: "b".repeat(40), idempotencyKey: acceptanceKeyFor(SHA) }));
+  const wrongCommit = await reconcile(env({ WORKER_ID: "" }), { fetchImpl });
+  assert.equal(wrongCommit.code, "submission_commit_mismatch");
+
+  await writeFile(file, JSON.stringify({ missionId: "mis_020", taskId: "tsk_020", commit: SHA, idempotencyKey: acceptanceKeyFor("b".repeat(40)) }));
+  const wrongKey = await reconcile(env({ WORKER_ID: "" }), { fetchImpl });
+  assert.equal(wrongKey.code, "submission_key_mismatch");
+  assert.equal(calls, 0, "no request without usable local evidence");
 });

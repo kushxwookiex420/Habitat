@@ -11,7 +11,9 @@ name: Staging one-task acceptance (manual, one shot)
 # The idempotency key is derived from expected_commit, so a retry of the same acceptance claims the
 # same mission and fails closed with `existing_acceptance_found` instead of creating a second one.
 # The owner must inspect the previous mission and run `--reconcile` by hand; this workflow never
-# reconciles, retries or resubmits on its own.
+# reconciles, retries or resubmits on its own. A retry sees the completed task in its own preflight,
+# so reconciliation proves the single mission-linked delivery task from the service read-back and
+# never treats that retry snapshot as proof that the original task was newly created.
 #
 # Manual dispatch only. The target and repository are pinned in the step environment. The staging
 # database id must be present and must differ from production before any write.
