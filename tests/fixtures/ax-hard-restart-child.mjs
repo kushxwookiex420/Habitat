@@ -25,7 +25,10 @@ const env = await buildMissionEnvironment({
   artifactsDir: dbPath + ".artifacts",
   dbPath,
   maxTaskAttempts: 1,
-  leaseTtlMs: 2_000,
+  // 4 s, not 2 s: phase B starts a new process and must arrive while the dead process's lease is still
+  // live. A 2 s lease made that a race with process start-up (~1-2 s), which flaked under load. Phase C
+  // still waits 5.8 s for expiry, so the assertion "a live lease is never re-executed" is unchanged.
+  leaseTtlMs: 4_000,
   leaseRenewIntervalMs: 500,
   leases: async ({ query }) => {
     const repository = createWorkforceV1Repository({ query, now: () => new Date().toISOString() });

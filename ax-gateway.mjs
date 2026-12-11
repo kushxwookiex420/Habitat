@@ -42,6 +42,39 @@ function parseStoredEvidence(value) {
 }
 
 /**
+ * Codes that mean "try again later": a read that failed, a persistence or version conflict, or an
+ * advancement that was interrupted. Everything else is permanent, because retrying a missing, terminal
+ * or mismatched mission can never succeed and a worker told to retry would spin forever.
+ */
+const RETRYABLE_ADVANCE_CODES = new Set([
+  "mission_read_failed",
+  "mission_advance_failed",
+  "mission_not_completed",
+  "mission_failure_not_recorded",
+  "delivery_read_failed",
+  "mission_state_persist_failed",
+  "mission_completion_event_not_durable",
+  "mission_event_not_durable",
+  "mission_conflict",
+  "mission_version_conflict"
+]);
+
+/**
+ * Classify an advancement error for the caller. A retryable error keeps the 502 the worker already treats
+ * as transient; a permanent one is a 409 with `retryable: false`, so the worker stops instead of retrying a
+ * mission that can never accept the outcome. Neither is ever reported as a success.
+ */
+export function advanceFailureResponse(code, persistenceCode = null) {
+  const primary = String(code || "mission_advance_failed");
+  const retryable = RETRYABLE_ADVANCE_CODES.has(primary) ||
+    (persistenceCode ? RETRYABLE_ADVANCE_CODES.has(String(persistenceCode)) : false);
+  const status = retryable
+    ? 502
+    : ["mission_lifecycle_unavailable", "missions_disabled"].includes(primary) ? 503 : 409;
+  return { code: primary, retryable, status };
+}
+
+/**
  * Authenticated Ax ↔ Habitat gateway.
  *
  * This is the interface ChatGPT (or any integration) uses to read Habitat and submit missions. It is
@@ -589,7 +622,11 @@ export function registerAxGateway(app, {
   // delivery task. A mission created before this contract has no such task and is left alone.
   const advanceParentMission = async ({ task, evidence, outcome = "completed", failureClass = null }) => {
     const missionId = String(task?.mission_id || "").trim();
-    if (!missionId) return { ok: false, code: "delivery_mission_missing" };
+    // A standalone delivery owns no mission. This is the signed GitHub intake path: the task is the whole
+    // result, so its completion is a success with nothing to advance. The durable row and its evidence
+    // are untouched, and no mission read is attempted. A row that names a mission is still advanced,
+    // and a bad or foreign id still fails closed below.
+    if (!missionId) return { ok: true, skipped: true, reason: "delivery_mission_missing", missionId: null };
     if (!missionRuntime || typeof missionRuntime.recordDeliveryOutcome !== "function") {
       return { ok: false, code: "mission_lifecycle_unavailable" };
     }
@@ -629,7 +666,9 @@ export function registerAxGateway(app, {
     } catch {
       return { ok: false, code: "mission_advance_failed", missionId };
     }
-    if (!applied || applied.ok !== true) return { ok: false, code: applied?.code || "mission_advance_failed", missionId };
+    if (!applied || applied.ok !== true) {
+      return { ok: false, code: applied?.code || "mission_advance_failed", persistenceCode: applied?.persistenceCode || null, missionId };
+    }
     if (outcome === "failed") {
       if (applied.missionStatus === "completed") return { ok: false, code: "mission_failure_not_recorded", missionId };
       return { ok: true, missionId, missionStatus: applied.missionStatus };
@@ -714,7 +753,10 @@ export function registerAxGateway(app, {
     // delivery write leaves it behind, and a replay is the repair path.
     if (ciCommit && outcome === "completed" && existing.task?.state === "completed" && existing.task?.lease_owner === taskOwner(req)) {
       const advanced = await advanceParentMission({ task: existing.task, evidence: parseStoredEvidence(existing.task?.evidence), outcome: "completed" });
-      if (!advanced.ok) return fail(res, req, 502, advanced.code || "mission_advance_failed", { taskId: req.params.id, retryable: true });
+      if (!advanced.ok) {
+        const failure = advanceFailureResponse(advanced.code, advanced.persistenceCode);
+        return fail(res, req, failure.status, failure.code, { taskId: req.params.id, retryable: failure.retryable });
+      }
       return ok(res, req, {
         taskId: req.params.id,
         state: "completed",
@@ -799,7 +841,10 @@ export function registerAxGateway(app, {
               failureClass: outcome === "failed" && current.task?.last_error ? deliveryFailure(current.task.last_error).class : null
             })
           : { ok: true, skipped: true };
-        if (!advanced.ok) return fail(res, req, 502, advanced.code || "mission_advance_failed", { taskId: req.params.id, retryable: true });
+        if (!advanced.ok) {
+          const failure = advanceFailureResponse(advanced.code, advanced.persistenceCode);
+          return fail(res, req, failure.status, failure.code, { taskId: req.params.id, retryable: failure.retryable });
+        }
         return ok(res, req, {
           taskId: req.params.id,
           state: outcome,
@@ -827,7 +872,10 @@ export function registerAxGateway(app, {
           failureClass: outcome === "failed" ? deliveryFailure(evidence).class : null
         })
       : { ok: true, skipped: true };
-    if (!advanced.ok) return fail(res, req, 502, advanced.code || "mission_advance_failed", { taskId: req.params.id, retryable: true });
+    if (!advanced.ok) {
+      const failure = advanceFailureResponse(advanced.code, advanced.persistenceCode);
+      return fail(res, req, failure.status, failure.code, { taskId: req.params.id, retryable: failure.retryable });
+    }
     return ok(res, req, {
       ...completed,
       missionId: advanced.missionId || null,

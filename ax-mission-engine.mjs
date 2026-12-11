@@ -1732,6 +1732,12 @@ export function createMissionEngine({
         }
       }
     }
+    // Known limit, not covered by the pending-event repair: a crash between the `persist` above and the
+    // `mission.completed` emit leaves a durable completed mission with no marker. The next `advance`
+    // returns at its terminal check before that repair, and a replay returns at the status check above,
+    // so the event is not re-emitted. Mission status, task evidence and the accepted read-back are
+    // correct; the audit event is missing. Only a crash is affected: a failed emit in this process is
+    // marked `completionEventPending` and repaired by the next advance.
     return {
       ok: true,
       replay: false,

@@ -2,6 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 
 import { acceptancePayload } from "../scripts/mission-020-one-task-acceptance.mjs";
+import { advanceFailureResponse } from "../ax-gateway.mjs";
 import { createMission020Stack } from "./helpers/mission-020-stack.mjs";
 
 const SHA = "a".repeat(40);
@@ -845,6 +846,141 @@ test("a long permanent failure is recorded with an explicit truncation marker", 
   } finally {
     await stack.close();
   }
+});
+
+/**
+ * A standalone delivery: a signed GitHub intake task that names no mission. Mission 020's own submission
+ * always links one, so this is the older supported path that must keep completing.
+ */
+async function standaloneTask(stack, { missionId = null } = {}) {
+  const tasks = await stack.issue(["tasks:write"]);
+  const taskId = "tsk_standalone_" + (++nonceSeq);
+  const at = new Date(NOW).toISOString();
+  await stack.query(
+    "INSERT INTO habitat_ax_task_deliveries (delivery_id, source, github_delivery_id, actor_id, issue_number, kind, directive, state, attempts, mission_id, created_at, updated_at) " +
+    "VALUES (?, 'github', ?, '332042599', 149, 'ci.status', ?, 'queued', 0, ?, ?, ?)",
+    [taskId, "gh-" + taskId, "/habitat-task ci.status " + SHA, missionId, at, at]
+  );
+  return { taskId, token: tasks.token };
+}
+
+/** Count the mission reads the gateway makes, so "skipped" can be proven, not assumed. */
+function countingRuntime(counter) {
+  return (runtime) => ({
+    ...runtime,
+    async mission(id) {
+      counter.reads += 1;
+      return runtime.mission(id);
+    }
+  });
+}
+
+test("a standalone ci.status delivery completes without a mission", async () => {
+  const counter = { reads: 0 };
+  const stack = await createMission020Stack({ wrapRuntime: countingRuntime(counter) });
+  try {
+    const { taskId, token } = await standaloneTask(stack);
+    assert.equal((await claimExpected(stack, token, taskId)).status, 200, "the exact task is claimable");
+    assert.equal((await post(stack, token, "/ax/v1/tasks/" + taskId + "/start", "start")).status, 200);
+
+    const completed = await post(stack, token, "/ax/v1/tasks/" + taskId + "/complete", "complete");
+    assert.equal(completed.status, 200, JSON.stringify(completed.body));
+    assert.equal(completed.body.state, "completed");
+    assert.equal(completed.body.missionSkipped, true, "there is no mission to advance");
+    assert.equal(completed.body.missionId, null);
+    assert.equal(counter.reads, 0, "a standalone delivery never reads a mission");
+
+    const row = await deliveryRow(stack, taskId);
+    assert.equal(row.state, "completed");
+    assert.equal(row.mission_id, null);
+    assert.ok(row.last_error && JSON.parse(row.last_error).conclusion === "success", "the verifier proof is durable");
+    const missions = await stack.query("SELECT COUNT(*) AS n FROM habitat_ax_missions");
+    assert.equal(Number(missions[0].n), 0, "no mission row is invented");
+  } finally {
+    await stack.close();
+  }
+});
+
+test("a standalone delivery replay returns its durable state without another mission lookup", async () => {
+  const counter = { reads: 0 };
+  const stack = await createMission020Stack({ wrapRuntime: countingRuntime(counter) });
+  try {
+    const { taskId, token } = await standaloneTask(stack);
+    await claimExpected(stack, token, taskId);
+    await post(stack, token, "/ax/v1/tasks/" + taskId + "/start", "start");
+    const first = await post(stack, token, "/ax/v1/tasks/" + taskId + "/complete", "complete");
+    assert.equal(first.status, 200, JSON.stringify(first.body));
+    const storedBefore = await deliveryRow(stack, taskId);
+
+    const replay = await post(stack, token, "/ax/v1/tasks/" + taskId + "/complete", "completeReplay");
+    assert.equal(replay.status, 200, JSON.stringify(replay.body));
+    assert.equal(replay.body.replay, true);
+    assert.equal(replay.body.state, "completed");
+    assert.equal(replay.body.missionSkipped, true);
+    assert.equal(counter.reads, 0, "the replay does not look up a mission either");
+    assert.deepEqual(await deliveryRow(stack, taskId), storedBefore, "the replay rewrites no durable state");
+  } finally {
+    await stack.close();
+  }
+});
+
+test("a standalone failed delivery completes without attempting mission advancement", async () => {
+  const counter = { reads: 0 };
+  const stack = await createMission020Stack({ wrapRuntime: countingRuntime(counter) });
+  try {
+    const { taskId, token } = await standaloneTask(stack);
+    await claimExpected(stack, token, taskId);
+    await post(stack, token, "/ax/v1/tasks/" + taskId + "/start", "start");
+    const failed = await post(stack, token, "/ax/v1/tasks/" + taskId + "/complete", "complete", {
+      outcome: "failed",
+      evidence: "ci.status GitHub API returned HTTP 503"
+    });
+    assert.equal(failed.status, 200, JSON.stringify(failed.body));
+    assert.equal(failed.body.state, "failed");
+    assert.equal(failed.body.missionSkipped, true, "a standalone failure fails only its own task");
+    assert.equal(counter.reads, 0, "a failed standalone delivery reads no mission");
+    assert.equal((await deliveryRow(stack, taskId)).state, "failed");
+  } finally {
+    await stack.close();
+  }
+});
+
+test("a delivery that names an unknown mission still fails closed and is not retryable", async () => {
+  const counter = { reads: 0 };
+  const stack = await createMission020Stack({ wrapRuntime: countingRuntime(counter) });
+  try {
+    const { taskId, token } = await standaloneTask(stack, { missionId: "msn_missing_020" });
+    await claimExpected(stack, token, taskId);
+    await post(stack, token, "/ax/v1/tasks/" + taskId + "/start", "start");
+    const refused = await post(stack, token, "/ax/v1/tasks/" + taskId + "/complete", "complete");
+    assert.equal(refused.status, 409, JSON.stringify(refused.body));
+    assert.equal(refused.body.code, "mission_not_found");
+    assert.equal(refused.body.retryable, false, "a missing mission can never succeed on retry");
+    assert.equal(counter.reads, 1, "a named mission is looked up exactly once");
+    assert.equal((await deliveryRow(stack, taskId)).state, "completed", "the delivery stays durable");
+    const missions = await stack.query("SELECT COUNT(*) AS n FROM habitat_ax_missions");
+    assert.equal(Number(missions[0].n), 0);
+  } finally {
+    await stack.close();
+  }
+});
+
+test("advancement errors are retryable only when a retry can succeed", () => {
+  for (const code of ["mission_not_found", "mission_terminal", "delivery_mission_mismatch", "delivery_not_linked", "external_outcome_failed_terminal", "status_invalid", "unknown_future_code"]) {
+    const failure = advanceFailureResponse(code);
+    assert.equal(failure.retryable, false, code + " is permanent");
+    assert.equal(failure.status, 409, code + " is refused, not retried");
+    assert.equal(failure.code, code);
+  }
+  for (const code of ["mission_state_persist_failed", "mission_read_failed", "mission_advance_failed", "mission_not_completed", "mission_failure_not_recorded", "delivery_read_failed"]) {
+    const failure = advanceFailureResponse(code);
+    assert.equal(failure.retryable, true, code + " is transient");
+    assert.equal(failure.status, 502, code + " asks the worker to retry");
+  }
+  // A persist conflict carries its own code: it is the concurrency case, so it stays retryable.
+  const conflict = advanceFailureResponse("mission_state_persist_failed", "mission_version_conflict");
+  assert.equal(conflict.retryable, true);
+  assert.equal(advanceFailureResponse("mission_lifecycle_unavailable").status, 503);
 });
 
 test("a long retryable failure stays retryable across a restart", async () => {
