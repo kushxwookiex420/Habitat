@@ -152,6 +152,17 @@ test("terminal evidence must match the verifier shape and one worker attempt", (
   assert.equal(validateTerminalTask(terminalTask({ evidence: { ...terminalTask().evidence, runId: null } }), expected).code, "verifier_run_id_missing");
 });
 
+test("the worker refuses any host except the pinned staging host before a request", async () => {
+  let called = false;
+  const result = await runRemoteWorker({
+    baseUrl: "https://habitat.example.com", token: TOKENS.tasks, repo: "kushxwookiex420/Habitat",
+    expectedTaskId: "tsk_expected", fetchImpl: async () => { called = true; throw new Error("must not call"); }
+  });
+  assert.equal(result.ok, false);
+  assert.equal(result.code, "worker_host_not_staging");
+  assert.equal(called, false);
+});
+
 test("an atomic expected-task conflict is refused without starting or completing anything", async () => {
   const calls = [];
   const fetchImpl = async (url, init = {}) => {
@@ -169,7 +180,7 @@ test("an atomic expected-task conflict is refused without starting or completing
     throw new Error("must not use the claim-next path or execute: " + url);
   };
   const result = await runRemoteWorker({
-    baseUrl: "https://staging.example.test", token: TOKENS.tasks, repo: "kushxwookiex420/Habitat",
+    baseUrl: "https://habitat-staging-e3ie.onrender.com", token: TOKENS.tasks, repo: "kushxwookiex420/Habitat",
     expectedTaskId: "tsk_expected", fetchImpl, workerId: "worker-mission-020-123-1"
   });
   assert.equal(result.ok, false);
@@ -197,7 +208,7 @@ test("the worker refuses to claim while another active task is queued", async ()
     throw new Error("unexpected request " + url);
   };
   const result = await runRemoteWorker({
-    baseUrl: "https://staging.example.test", token: TOKENS.tasks, repo: "kushxwookiex420/Habitat",
+    baseUrl: "https://habitat-staging-e3ie.onrender.com", token: TOKENS.tasks, repo: "kushxwookiex420/Habitat",
     expectedTaskId: "tsk_expected", fetchImpl, workerId: "worker-mission-020-123-1"
   });
   assert.equal(result.code, "queue_not_isolated_before_claim");
@@ -210,7 +221,7 @@ test("the worker records acknowledged, started, progress, completion and complet
   const fetchImpl = async (url, init = {}) => {
     const parsed = new URL(url);
     const body = init.body ? JSON.parse(init.body) : null;
-    if (parsed.origin === "https://staging.example.test") gatewayInits.push(init);
+    if (parsed.origin === "https://habitat-staging-e3ie.onrender.com") gatewayInits.push(init);
     if (parsed.pathname === "/ax/v1/tasks" && init.method === "GET") {
       return { ok: true, status: 200, json: async () => ({ ok: true, tasks: [{ delivery_id: "tsk_020", state: "queued" }] }) };
     }
@@ -238,7 +249,7 @@ test("the worker records acknowledged, started, progress, completion and complet
     throw new Error("unexpected request " + url);
   };
   const result = await runRemoteWorker({
-    baseUrl: "https://staging.example.test",
+    baseUrl: "https://habitat-staging-e3ie.onrender.com",
     token: TOKENS.tasks,
     repo: "kushxwookiex420/Habitat",
     fetchImpl,
