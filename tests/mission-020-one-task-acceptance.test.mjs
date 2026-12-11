@@ -9,6 +9,7 @@ import {
   taskDifference,
   submit,
   validateConfig,
+  verify,
   validateQueuedTask,
   validateStagingIdentity,
   validateSubmission,
@@ -204,9 +205,11 @@ test("the worker refuses to claim while another active task is queued", async ()
 
 test("the worker records acknowledged, started, progress, completion and completed read-back", async () => {
   let state = "queued";
+  const gatewayInits = [];
   const fetchImpl = async (url, init = {}) => {
     const parsed = new URL(url);
     const body = init.body ? JSON.parse(init.body) : null;
+    if (parsed.origin === "https://staging.example.test") gatewayInits.push(init);
     if (parsed.pathname === "/ax/v1/tasks" && init.method === "GET") {
       return { ok: true, status: 200, json: async () => ({ ok: true, tasks: [{ delivery_id: "tsk_020", state: "queued" }] }) };
     }
@@ -253,6 +256,55 @@ test("the worker records acknowledged, started, progress, completion and complet
   assert.ok(steps.indexOf("started") < steps.indexOf("progress"));
   assert.ok(steps.indexOf("progress") < steps.indexOf("completion"));
   assert.ok(steps.indexOf("completion") < steps.lastIndexOf("readback"));
+  assert.ok(gatewayInits.length > 0);
+  assert.equal(gatewayInits.every((init) => init.redirect === "error"), true, "every gateway request must refuse redirects");
+});
+
+test("final verification accepts historical terminal tasks and requires exactly one new completed task", async () => {
+  const dir = path.join(process.cwd(), ".scratch/mission-020");
+  await mkdir(dir, { recursive: true });
+  const workerFile = ".scratch/mission-020/worker-result.json";
+  await writeFile(path.join(dir, "submission.json"), JSON.stringify({
+    at: "2026-12-11T12:00:00.000Z", status: 202, missionId: "mis_020", taskId: "tsk_020",
+    idempotencyKey: "mission-020-live-123", commit: SHA,
+    staging: { name: "staging", marked: true, databaseGuardActive: true },
+    preflightTaskIds: ["tsk_old_done", "tsk_old_failed"],
+    queuedTask: queuedTask()
+  }));
+  await writeFile(path.join(process.cwd(), workerFile), JSON.stringify({
+    ok: true, status: "completed", taskId: "tsk_020", readBack: true,
+    lifecycle: [
+      { step: "acknowledged" }, { step: "started" }, { step: "progress" },
+      { step: "completion" }, { step: "readback", state: "completed" }
+    ]
+  }));
+  const original = globalThis.fetch;
+  globalThis.fetch = async (url) => {
+    const parsed = new URL(url);
+    if (parsed.pathname === "/ax/v1/tasks/tsk_020") {
+      return { ok: true, status: 200, async text() { return JSON.stringify({ ok: true, task: terminalTask() }); } };
+    }
+    if (parsed.pathname === "/ax/missions/mis_020") {
+      return { ok: true, status: 200, async text() { return JSON.stringify({ ok: true, mission: { missionId: "mis_020", status: "planned" }, events: [] }); } };
+    }
+    if (parsed.pathname === "/ax/v1/tasks") {
+      return { ok: true, status: 200, async text() { return JSON.stringify({ ok: true, tasks: [
+        terminalTask(),
+        { delivery_id: "tsk_old_done", state: "completed" },
+        { delivery_id: "tsk_old_failed", state: "failed" }
+      ] }); } };
+    }
+    throw new Error("unexpected request " + url);
+  };
+  try {
+    const result = await verify(env(), workerFile);
+    assert.equal(result.ok, true);
+    assert.equal(result.lifecycle.queueAfter.newTasks, 1);
+    assert.equal(result.lifecycle.queueAfter.newTaskId, "tsk_020");
+    assert.equal(result.lifecycle.staging.name, "staging");
+  } finally {
+    globalThis.fetch = original;
+  }
 });
 
 test("submission re-reads identity and an isolated queue immediately before the one write", async () => {

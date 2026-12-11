@@ -286,6 +286,7 @@ export async function submit(env = process.env) {
     idempotencyKey: config.idempotencyKey,
     commit: config.commit,
     staging: identity.environment,
+    preflightTaskIds: before.queue?.taskIds || [],
     newTaskCount: added.length,
     queuedTask: taskRead.json.task,
     iteration: after.tasks.length - (before.queue?.count || 0)
@@ -361,10 +362,14 @@ export async function verify(env = process.env, workerResultPath = REPORT_DIR + 
   const mission = missionRead.json.mission;
   if (text(mission.missionId || mission.id) !== submission.missionId) return failed("mission_identity_mismatch");
 
+  const baseline = Array.isArray(submission.preflightTaskIds) ? submission.preflightTaskIds : null;
+  if (!baseline) return failed("preflight_baseline_missing");
   const queue = await listAllTasks(config.base, config.tasksToken);
   if (!queue.ok) return queue;
-  const added = taskDifference(submission.queuedTask ? [submission.queuedTask] : [], queue.tasks);
-  if (added.length !== 0) return failed("extra_task_created", { added: added.map((task) => ({ id: task.delivery_id, state: task.state })) });
+  const added = taskDifference(baseline, queue.tasks);
+  if (added.length !== 1 || String(added[0].delivery_id) !== submission.taskId || added[0].state !== "completed") {
+    return failed("new_task_count_invalid", { added: added.map((task) => ({ id: task.delivery_id, state: task.state })) });
+  }
   const otherActive = activeTasks(queue.tasks).filter((task) => String(task.delivery_id) !== submission.taskId);
   if (otherActive.length) {
     return failed("other_active_work_present", {
@@ -408,6 +413,7 @@ export async function verify(env = process.env, workerResultPath = REPORT_DIR + 
     queueAfter: {
       count: queue.tasks.length,
       newTasks: added.length,
+      newTaskId: added[0].delivery_id,
       activeOther: otherActive.length
     },
     outcome: { state: "PASS", code: null }

@@ -39,7 +39,7 @@ export async function runRemoteWorker({
       "x-ax-nonce": nonce(),
       "x-ax-timestamp": now()
     };
-    const init = { method, headers };
+    const init = { method, headers, redirect: "error" };
     if (body !== undefined) {
       headers["content-type"] = "application/json";
       init.body = JSON.stringify(body);
