@@ -6,7 +6,7 @@ const recurring = readFileSync(new URL("../.github/workflows/staging-scheduler-r
 const health = readFileSync(new URL("../.github/workflows/staging-scheduler-health.yml", import.meta.url), "utf8");
 
 test("recurring scheduler remains owner-gated and staging-pinned", () => {
-  assert.match(recurring, /schedule:\s*\n\s+- cron: "\*\/10 \* \* \* \*"/);
+  assert.match(recurring, /schedule:\s*\n\s+- cron: "3,13,23,33,43,53 \* \* \* \*"/);
   assert.match(recurring, /SCHEDULER_ENABLED: \$\{\{ vars\.HABITAT_STAGING_SCHEDULER_ENABLED \}\}/);
   assert.match(recurring, /EVENT_ACTOR: \$\{\{ github\.actor \}\}/);
   assert.match(recurring, /REPOSITORY_OWNER: \$\{\{ github\.repository_owner \}\}/);
@@ -25,6 +25,18 @@ test("recurring scheduler remains owner-gated and staging-pinned", () => {
   assert.match(recurring, /No tick was sent\./, "a gated-off run says that no tick occurred");
   assert.match(recurring, /habitat_ax_scheduler_locks/, "migration 0033 fencing is checked before the tick");
   assert.doesNotMatch(recurring, /NEXUS_RUNTIME_ENABLED:\s*["']?(true|1)/i);
+});
+
+test("both scheduler schedules avoid round boundaries", () => {
+  for (const text of [recurring, health]) {
+    const match = text.match(/cron: "([^"]+)"/);
+    assert.ok(match, "a schedule is required");
+    for (const minute of match[1].split(" ")[0].split(",").map(Number)) {
+      // Only the start of the hour is a documented high-load time; the other round boundaries are
+      // avoided as a mitigation, not because GitHub documents them as peaks.
+      assert.ok(![0, 15, 30, 45].includes(minute), "round boundary used: " + minute);
+    }
+  }
 });
 
 test("independent scheduler health is silent until the same owner gate is enabled", () => {

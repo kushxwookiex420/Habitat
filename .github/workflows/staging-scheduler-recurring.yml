@@ -8,8 +8,11 @@ name: Staging scheduler recurring tick
 # Render keepalive is separate (.github/workflows/habitat-staging-keepalive.yml). This workflow only
 # performs a short health warm-up and then exactly one scheduler tick.
 on:
+  # Off-minute schedule. This workflow produced zero schedule runs after it was added on
+  # 2026-12-10. GitHub documents high load only at the start of each hour; a file change may ask for
+  # a new registration, but it does not guarantee one or prove delivery.
   schedule:
-    - cron: "*/10 * * * *"
+    - cron: "3,13,23,33,43,53 * * * *"
   workflow_dispatch:
     inputs:
       confirm:

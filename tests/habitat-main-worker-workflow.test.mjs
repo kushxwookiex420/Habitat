@@ -34,7 +34,25 @@ test("a failed run opens one alert with the issues permission", () => {
 
 test("the worker still has a schedule and a manual dispatch entry", () => {
   assert.match(workflow, /workflow_dispatch:/);
-  assert.match(workflow, /cron: "\*\/15 \* \* \* \*"/);
+  assert.match(workflow, /cron: "7,22,37,52 \* \* \* \*"/);
   assert.match(workflow, /concurrency:/);
   assert.match(workflow, /timeout-minutes: 10/);
+});
+
+test("the schedule avoids round boundaries and keeps a fifteen-minute cadence", () => {
+  const match = workflow.match(/cron: "([^"]+)"/);
+  assert.ok(match, "a cron entry is required");
+  const [minute, hour, day, month, weekday] = match[1].split(" ");
+  assert.equal(hour + " " + day + " " + month + " " + weekday, "* * * *");
+  const minutes = minute.split(",").map(Number);
+  assert.equal(minutes.length, 4);
+  for (const value of minutes) {
+    assert.ok(Number.isInteger(value) && value >= 0 && value <= 59);
+    // GitHub documents high load only at the start of each hour. This test keeps the run off the
+    // round boundaries as a mitigation, not because the other three are documented peaks.
+    assert.ok(![0, 15, 30, 45].includes(value), "a round boundary must not be used");
+  }
+  for (let index = 1; index < minutes.length; index += 1) {
+    assert.equal(minutes[index] - minutes[index - 1], 15);
+  }
 });
