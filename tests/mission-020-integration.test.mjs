@@ -180,6 +180,21 @@ test("the real worker and gateway complete one exact task, keep another queued, 
     assert.equal(conflictVerify.ok, false);
     assert.equal(conflictVerify.code, "worker_tick_not_completed", "a conflict worker result cannot pass final verification");
 
+    // The delivery task is terminal, but nothing in this flow advances the mission record: it stays
+    // `planned`. The strict status gate must refuse that read-back rather than treat it as verified.
+    const deliveryOnly = await verify(env, workerPath, { submissionPath, lifecyclePath, fetchImpl });
+    assert.equal(deliveryOnly.ok, false);
+    assert.equal(deliveryOnly.code, "mission_status_not_terminal", "a planned mission is not a verified completion");
+
+    // Stand in for the mission runtime reaching the accepted terminal state. The delivery-only flow
+    // never does this on its own; every assertion below tests the queue and evidence rules instead.
+    const stored = await stack.query("SELECT record_json FROM habitat_ax_missions WHERE id = ?", [accepted.missionId]);
+    assert.equal(JSON.parse(stored[0].record_json).status, "planned");
+    await stack.query(
+      "UPDATE habitat_ax_missions SET status = 'completed', record_json = ? WHERE id = ?",
+      [JSON.stringify({ ...JSON.parse(stored[0].record_json), status: "completed" }), accepted.missionId]
+    );
+
     const blockedVerify = await verify(env, workerPath, { submissionPath, lifecyclePath, fetchImpl });
     assert.equal(blockedVerify.ok, false);
     assert.equal(blockedVerify.code, "other_active_work_present", "unrelated active work fails final verification");
@@ -193,6 +208,8 @@ test("the real worker and gateway complete one exact task, keep another queued, 
     assert.equal(verified.lifecycle.task.terminal.lease_owner, tasks.clientId);
     assert.equal(verified.lifecycle.queueAfter.newTasks, 1);
     assert.equal(verified.lifecycle.queueAfter.newTaskId, accepted.taskId);
+    assert.equal(verified.lifecycle.readback.missionStatus, "completed");
+    assert.equal(verified.lifecycle.readback.missionVerified, true);
   } finally {
     await rm(reportDir, { recursive: true, force: true });
     await stack.close();
