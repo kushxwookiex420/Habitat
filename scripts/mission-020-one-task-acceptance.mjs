@@ -32,6 +32,22 @@ function text(value) {
   return String(value || "").trim();
 }
 
+export function acceptancePayload({ commit, idempotencyKey }) {
+  return {
+    idempotencyKey,
+    spec: {
+      objective: "Verify the deployed staging commit's completed CI runs for one bounded acceptance task",
+      acceptanceCriteria: [
+        "The exact deployed staging commit has at least one completed successful workflow run",
+        "The linked task records independent CI verification evidence and a completed read-back"
+      ],
+      project: "staging-acceptance",
+      constraints: ["read-only", "no deploy", "no provider", "no spend"]
+    },
+    delivery: { kind: "ci.status", commit }
+  };
+}
+
 export function validateConfig(env = {}) {
   const base = text(env.STAGING_BASE_URL).replace(/\/$/, "");
   if (base !== STAGING_BASE) return { ok: false, code: "staging_target_not_pinned" };
@@ -242,19 +258,7 @@ export async function submit(env = process.env) {
     });
   }
 
-  const payload = {
-    idempotencyKey: config.idempotencyKey,
-    spec: {
-      objective: "Verify the deployed staging commit's completed CI runs for one bounded acceptance task",
-      acceptanceCriteria: [
-        "The exact deployed staging commit has at least one completed successful workflow run",
-        "The linked task records independent CI verification evidence and a completed read-back"
-      ],
-      project: "staging-acceptance",
-      constraints: ["read-only", "no deploy", "no provider", "no spend"]
-    },
-    delivery: { kind: "ci.status", commit: config.commit }
-  };
+  const payload = acceptancePayload({ commit: config.commit, idempotencyKey: config.idempotencyKey });
 
   const posted = await call(config.base, "/ax/v1/chatgpt/missions", {
     method: "POST", token: config.commandToken, body: payload

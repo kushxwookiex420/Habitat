@@ -5,9 +5,11 @@ import path from "node:path";
 
 import {
   STAGING_BASE,
+  LIFECYCLE_PATH,
   activeTasks,
   taskDifference,
   submit,
+  main,
   validateConfig,
   verify,
   validateQueuedTask,
@@ -299,6 +301,31 @@ test("final verification accepts historical terminal tasks and requires exactly 
   } finally {
     globalThis.fetch = original;
   }
+});
+
+test("a failed final verification writes the worker lifecycle and the actual failure reason", async () => {
+  const dir = path.join(process.cwd(), ".scratch/mission-020");
+  await mkdir(dir, { recursive: true });
+  await writeFile(path.join(dir, "submission.json"), JSON.stringify({
+    at: "2026-12-11T12:00:00.000Z", status: 202, missionId: "mis_020", taskId: "tsk_020",
+    idempotencyKey: "mission-020-live-123", commit: SHA, preflightTaskIds: [], queuedTask: queuedTask()
+  }));
+  await writeFile(path.join(dir, "worker-result.json"), JSON.stringify({
+    ok: false, status: "failed", taskId: "tsk_020", workerId: "worker-mission-020-123-1", readBack: true,
+    code: "no_workflow_runs", lifecycle: [
+      { step: "acknowledged" }, { step: "started" }, { step: "progress" },
+      { step: "completion", state: "failed" }, { step: "readback", state: "failed" }
+    ]
+  }));
+  const exitCode = await main(["--verify"], env());
+  assert.equal(exitCode, 1);
+  const artifact = JSON.parse(await readFile(path.join(process.cwd(), LIFECYCLE_PATH), "utf8"));
+  assert.equal(artifact.outcome.state, "FAIL");
+  assert.equal(artifact.outcome.code, "worker_tick_not_completed");
+  assert.equal(artifact.submission.taskId, "tsk_020");
+  assert.equal(artifact.worker.status, "failed");
+  assert.equal(artifact.worker.lifecycle.some((item) => item.step === "completion" && item.state === "failed"), true);
+  assert.equal(artifact.worker.lifecycle.some((item) => item.step === "readback" && item.state === "failed"), true);
 });
 
 test("submission re-reads identity and an isolated queue immediately before the one write", async () => {

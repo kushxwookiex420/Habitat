@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { mkdir, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
 
-import { STAGING_BASE, verify } from "../scripts/mission-020-one-task-acceptance.mjs";
+import { STAGING_BASE, acceptancePayload, verify } from "../scripts/mission-020-one-task-acceptance.mjs";
 import { runRemoteWorker, workerExitCode } from "../scripts/habitat-worker.mjs";
 import { createMission020Stack } from "./helpers/mission-020-stack.mjs";
 
@@ -13,16 +13,7 @@ const NOW = Date.parse("2026-12-11T12:00:00.000Z");
 const REPORT_DIR = ".scratch/mission-020-integration";
 
 function submission(key = "mission020_integration_0001") {
-  return {
-    idempotencyKey: key,
-    spec: {
-      objective: "Verify one exact staging revision through the deterministic worker",
-      acceptanceCriteria: ["The exact commit has a completed successful workflow run"],
-      project: "staging-acceptance",
-      constraints: ["read-only", "no external action", "no spend"]
-    },
-    delivery: { kind: "ci.status", commit: SHA }
-  };
+  return acceptancePayload({ commit: SHA, idempotencyKey: key });
 }
 
 function mappedFetch(base, calls) {
