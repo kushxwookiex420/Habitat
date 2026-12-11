@@ -237,16 +237,18 @@ export async function checkCompetingWorker({
   return { ok: true, workflow, state, activeRuns: 0 };
 }
 
-export async function preflight(env = process.env) {
+export async function preflight(env = process.env, {
+  fetchImpl = globalThis.fetch, checkWorker = checkCompetingWorker
+} = {}) {
   const config = validateConfig(env);
   if (!config.ok) return config;
 
-  const status = await call(config.base, "/system/status");
+  const status = await call(config.base, "/system/status", { fetchImpl });
   if (!status.ok) return failed(status.json?.code || status.error || "system_status_http_" + status.status);
   const identity = validateStagingIdentity(status.json, config.commit);
   if (!identity.ok) return identity;
 
-  const queue = await listAllTasks(config.base, config.tasksToken);
+  const queue = await listAllTasks(config.base, config.tasksToken, fetchImpl);
   if (!queue.ok) return queue;
   const active = activeTasks(queue.tasks);
   if (active.length) {
@@ -257,8 +259,8 @@ export async function preflight(env = process.env) {
 
   // A registered task worker can start after this check. It is safe only when the competing workflow
   // is disabled. This guard fails closed; it does not claim to remove races from re-enabled work.
-  const competing = await checkCompetingWorker({
-    token: text(env.GITHUB_TOKEN), workflow: COMPETING_WORKER_WORKFLOW, fetchImpl: env.HABITAT_FETCH_IMPL || globalThis.fetch
+  const competing = await checkWorker({
+    token: text(env.GITHUB_TOKEN), workflow: COMPETING_WORKER_WORKFLOW, fetchImpl
   });
   if (!competing.ok) return competing;
 
@@ -276,7 +278,9 @@ export async function preflight(env = process.env) {
   return { ok: true, report };
 }
 
-export async function submit(env = process.env) {
+export async function submit(env = process.env, {
+  fetchImpl = globalThis.fetch, checkWorker = checkCompetingWorker
+} = {}) {
   const config = validateConfig(env);
   if (!config.ok) return config;
   let before;
@@ -290,11 +294,11 @@ export async function submit(env = process.env) {
   // The preflight file is a snapshot, not permission. Re-read identity and queue immediately
   // before the one write, so a stale snapshot cannot authorize a mission after staging moved or
   // another task became active.
-  const status = await call(config.base, "/system/status");
+  const status = await call(config.base, "/system/status", { fetchImpl });
   if (!status.ok) return failed(status.json?.code || status.error || "system_status_http_" + status.status);
   const identity = validateStagingIdentity(status.json, config.commit);
   if (!identity.ok) return identity;
-  const fenceQueue = await listAllTasks(config.base, config.tasksToken);
+  const fenceQueue = await listAllTasks(config.base, config.tasksToken, fetchImpl);
   if (!fenceQueue.ok) return fenceQueue;
   const fenceActive = activeTasks(fenceQueue.tasks);
   if (fenceActive.length) {
@@ -302,11 +306,15 @@ export async function submit(env = process.env) {
       activeTasks: fenceActive.map((task) => ({ id: task.delivery_id, state: task.state }))
     });
   }
+  const competing = await checkWorker({
+    token: text(env.GITHUB_TOKEN), workflow: COMPETING_WORKER_WORKFLOW, fetchImpl
+  });
+  if (!competing.ok) return competing;
 
   const payload = acceptancePayload({ commit: config.commit, idempotencyKey: config.idempotencyKey });
 
   const posted = await call(config.base, "/ax/v1/chatgpt/missions", {
-    method: "POST", token: config.missionToken, body: payload
+    method: "POST", token: config.missionToken, body: payload, fetchImpl
   });
   const raw = { status: posted.status, at: new Date().toISOString(), body: posted.json };
   await writeJson(SUBMISSION_PATH, raw);
@@ -315,7 +323,7 @@ export async function submit(env = process.env) {
   const submission = validateSubmission(posted.json, { commit: config.commit });
   if (!submission.ok) return { ...submission, submit: raw };
 
-  const after = await listAllTasks(config.base, config.tasksToken);
+  const after = await listAllTasks(config.base, config.tasksToken, fetchImpl);
   if (!after.ok) return after;
   const added = taskDifference(before.queue?.taskIds || [], after.tasks);
   if (added.length !== 1 || String(added[0].delivery_id) !== submission.taskId) {
@@ -325,7 +333,7 @@ export async function submit(env = process.env) {
   }
   if (added[0].state !== "queued") return failed("new_task_not_queued", { state: added[0].state });
 
-  const taskRead = await call(config.base, "/ax/v1/tasks/" + encodeURIComponent(submission.taskId), { token: config.tasksToken });
+  const taskRead = await call(config.base, "/ax/v1/tasks/" + encodeURIComponent(submission.taskId), { token: config.tasksToken, fetchImpl });
   if (!taskRead.ok || !taskRead.json?.task) return failed(taskRead.json?.code || "queued_task_read_failed");
   const queued = validateQueuedTask(taskRead.json.task, { taskId: submission.taskId, commit: config.commit }, submission.missionId);
   if (!queued.ok) return queued;
@@ -346,7 +354,9 @@ export async function submit(env = process.env) {
   return { ok: true, report };
 }
 
-export async function verifyQueued(env = process.env) {
+export async function verifyQueued(env = process.env, {
+  fetchImpl = globalThis.fetch, checkWorker = checkCompetingWorker
+} = {}) {
   const config = validateConfig(env);
   if (!config.ok) return config;
   let submission;
@@ -355,7 +365,7 @@ export async function verifyQueued(env = process.env) {
   } catch {
     return failed("submission_required");
   }
-  const queue = await listAllTasks(config.base, config.tasksToken);
+  const queue = await listAllTasks(config.base, config.tasksToken, fetchImpl);
   if (!queue.ok) return queue;
   const active = activeTasks(queue.tasks);
   if (active.length !== 1 || String(active[0].delivery_id) !== submission.taskId) {
@@ -364,10 +374,14 @@ export async function verifyQueued(env = process.env) {
     });
   }
   if (active[0].state !== "queued") return failed("task_not_ready_before_tick", { state: active[0].state });
-  const read = await call(config.base, "/ax/v1/tasks/" + encodeURIComponent(submission.taskId), { token: config.tasksToken });
+  const read = await call(config.base, "/ax/v1/tasks/" + encodeURIComponent(submission.taskId), { token: config.tasksToken, fetchImpl });
   if (!read.ok || !read.json?.task) return failed(read.json?.code || "queued_task_read_failed");
   const queued = validateQueuedTask(read.json.task, { taskId: submission.taskId, commit: config.commit }, submission.missionId);
   if (!queued.ok) return queued;
+  const competing = await checkWorker({
+    token: text(env.GITHUB_TOKEN), workflow: COMPETING_WORKER_WORKFLOW, fetchImpl
+  });
+  if (!competing.ok) return competing;
   await writeJson(SUBMISSION_PATH, { ...submission, preTickQueue: { count: queue.tasks.length, active: active.length, checkedAt: new Date().toISOString() } });
   return { ok: true, taskId: submission.taskId };
 }

@@ -9,6 +9,7 @@ import {
   activeTasks,
   taskDifference,
   submit,
+  preflight,
   main,
   checkCompetingWorker,
   COMPETING_WORKER_WORKFLOW,
@@ -331,6 +332,46 @@ test("a failed final verification writes the worker lifecycle and the actual fai
   assert.equal(artifact.worker.lifecycle.some((item) => item.step === "readback" && item.state === "failed"), true);
 });
 
+test("preflight records the competing-worker gate and refuses when the worker is active", async () => {
+  const fetchImpl = async (url) => {
+    const parsed = new URL(url);
+    if (parsed.pathname === "/system/status") return { ok: true, status: 200, async text() { return JSON.stringify(status()); } };
+    if (parsed.pathname === "/ax/v1/tasks") return { ok: true, status: 200, async text() { return JSON.stringify({ ok: true, tasks: [] }); } };
+    throw new Error("unexpected request " + url);
+  };
+  const ok = await preflight(env({ GITHUB_TOKEN: "github-test" }), {
+    fetchImpl, checkWorker: async () => ({ ok: true, workflow: COMPETING_WORKER_WORKFLOW, state: "disabled_manually", activeRuns: 0 })
+  });
+  assert.equal(ok.ok, true);
+  assert.equal(ok.report.competingWorker.state, "disabled_manually");
+  assert.equal(ok.report.competingWorker.activeRuns, 0);
+  const blocked = await preflight(env({ GITHUB_TOKEN: "github-test" }), {
+    fetchImpl, checkWorker: async () => ({ ok: false, code: "competing_worker_not_disabled" })
+  });
+  assert.equal(blocked.ok, false);
+  assert.equal(blocked.code, "competing_worker_not_disabled");
+});
+
+test("submission refuses before the one write when the competing worker is not disabled", async () => {
+  const dir = path.join(process.cwd(), ".scratch/mission-020");
+  await mkdir(dir, { recursive: true });
+  await writeFile(path.join(dir, "preflight.json"), JSON.stringify({ staging: { commit: SHA }, queue: { count: 0, taskIds: [] } }));
+  let posts = 0;
+  const fetchImpl = async (url) => {
+    const parsed = new URL(url);
+    if (parsed.pathname === "/system/status") return { ok: true, status: 200, async text() { return JSON.stringify(status()); } };
+    if (parsed.pathname === "/ax/v1/tasks") return { ok: true, status: 200, async text() { return JSON.stringify({ ok: true, tasks: [] }); } };
+    if (parsed.pathname === "/ax/v1/chatgpt/missions") { posts += 1; throw new Error("must not post"); }
+    throw new Error("unexpected request " + url);
+  };
+  const result = await submit(env({ GITHUB_TOKEN: "github-test" }), {
+    fetchImpl, checkWorker: async () => ({ ok: false, code: "competing_worker_not_disabled" })
+  });
+  assert.equal(result.ok, false);
+  assert.equal(result.code, "competing_worker_not_disabled");
+  assert.equal(posts, 0, "no mission may be written while the competing worker is enabled");
+});
+
 test("submission re-reads identity and an isolated queue immediately before the one write", async () => {
   const dir = path.join(process.cwd(), ".scratch/mission-020");
   await mkdir(dir, { recursive: true });
@@ -377,7 +418,7 @@ test("the workflow is manual only, ordered, pinned and cannot enable, deploy or 
   assert.match(workflow, /ref: staging\/integration/);
   assert.match(workflow, /actions: read/);
   assert.match(workflow, /git rev-parse HEAD/);
-  assert.match(workflow, /GITHUB_TOKEN: \$\{\{ secrets\.GITHUB_TOKEN \}\}/);
+  assert.equal((workflow.match(/GITHUB_TOKEN: \$\{\{ secrets\.GITHUB_TOKEN \}\}/g) || []).length >= 3, true);
   assert.equal(workflow.includes("HABITAT_STAGING_D1_DATABASE_ID"), true);
   assert.match(workflow, /^\s+HABITAT_D1_DATABASE_ID:/m);
   assert.equal((workflow.match(/node scripts\/habitat-worker\.mjs/g) || []).length, 1);
@@ -410,6 +451,7 @@ test("the acceptance script has one submission route and no retry, deployment or
   assert.equal(source.includes("HABITAT_AX_COMMAND_TOKEN"), false);
   assert.equal(source.includes("/ax/missions/"), false);
   assert.equal(source.includes("/ax/v1/missions/"), true);
+  assert.equal(source.includes("HABITAT_FETCH_IMPL"), false);
 });
 
 test("the competing worker check fails closed unless the scheduled worker is disabled with no active run", async () => {

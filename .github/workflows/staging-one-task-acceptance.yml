@@ -115,6 +115,7 @@ jobs:
           HABITAT_ACCEPTANCE_IDEMPOTENCY_KEY: mission-020-live-${{ github.run_id }}
           WORKER_ID: worker-mission-020-${{ github.run_id }}-${{ github.run_attempt }}
           HABITAT_GITHUB_REPO: kushxwookiex420/Habitat
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: node scripts/mission-020-one-task-acceptance.mjs --submit
 
       - name: Confirm this task is the only queued work before the tick
@@ -128,6 +129,7 @@ jobs:
           HABITAT_ACCEPTANCE_IDEMPOTENCY_KEY: mission-020-live-${{ github.run_id }}
           WORKER_ID: worker-mission-020-${{ github.run_id }}-${{ github.run_attempt }}
           HABITAT_GITHUB_REPO: kushxwookiex420/Habitat
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: node scripts/mission-020-one-task-acceptance.mjs --verify-queued
 
       - name: Run exactly one bounded worker tick
