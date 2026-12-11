@@ -128,6 +128,12 @@ jobs:
         run: |
           set -uo pipefail
           mkdir -p .scratch/mission-020
+          task_id="$(jq -r '.taskId // empty' .scratch/mission-020/submission.json)"
+          if [ -z "${task_id}" ]; then
+            echo "::error::the submission has no task id; refusing to run the worker"
+            exit 1
+          fi
+          export EXPECTED_TASK_ID="${task_id}"
           set +e
           node scripts/habitat-worker.mjs > .scratch/mission-020/worker-result.json 2> .scratch/mission-020/worker-error.log
           status=$?

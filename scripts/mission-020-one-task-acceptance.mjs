@@ -143,6 +143,7 @@ async function call(base, pathname, { method = "GET", token, body = null } = {})
       method,
       headers,
       body: body === null ? undefined : JSON.stringify(body),
+      redirect: "error",
       signal: AbortSignal.timeout(90_000)
     });
     const raw = await response.text();
@@ -223,6 +224,22 @@ export async function submit(env = process.env) {
   }
   if (before.staging?.commit !== config.commit) return failed("preflight_commit_mismatch");
 
+  // The preflight file is a snapshot, not permission. Re-read identity and queue immediately
+  // before the one write, so a stale snapshot cannot authorize a mission after staging moved or
+  // another task became active.
+  const status = await call(config.base, "/system/status", { token: config.commandToken });
+  if (!status.ok) return failed(status.json?.code || status.error || "system_status_http_" + status.status);
+  const identity = validateStagingIdentity(status.json, config.commit);
+  if (!identity.ok) return identity;
+  const fenceQueue = await listAllTasks(config.base, config.tasksToken);
+  if (!fenceQueue.ok) return fenceQueue;
+  const fenceActive = activeTasks(fenceQueue.tasks);
+  if (fenceActive.length) {
+    return failed("queue_not_isolated_before_write", {
+      activeTasks: fenceActive.map((task) => ({ id: task.delivery_id, state: task.state }))
+    });
+  }
+
   const payload = {
     idempotencyKey: config.idempotencyKey,
     spec: {
@@ -268,6 +285,7 @@ export async function submit(env = process.env) {
     taskId: submission.taskId,
     idempotencyKey: config.idempotencyKey,
     commit: config.commit,
+    staging: identity.environment,
     newTaskCount: added.length,
     queuedTask: taskRead.json.task,
     iteration: after.tasks.length - (before.queue?.count || 0)
@@ -421,6 +439,18 @@ export async function main(argv = process.argv.slice(2), env = process.env) {
   else result = await verify(env, args.workerResult);
 
   if (!result.ok) {
+    if (args.mode === "verify") {
+      const soft = async (file) => { try { return await readJson(file); } catch { return null; } };
+      await writeJson(LIFECYCLE_PATH, {
+        schemaVersion: 1,
+        at: new Date().toISOString(),
+        target: STAGING_BASE,
+        production: { touched: false, requestsToProductionHosts: 0 },
+        submission: await soft(SUBMISSION_PATH),
+        worker: await soft(args.workerResult),
+        outcome: { state: "FAIL", code: result.code }
+      });
+    }
     console.error(JSON.stringify({ ok: false, mode: args.mode, code: result.code, detail: result.evidence || result.active || result.added || null }));
     return 1;
   }

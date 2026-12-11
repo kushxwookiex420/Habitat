@@ -21,7 +21,7 @@ function jsonResponse(response) {
 }
 
 export async function runRemoteWorker({
-  baseUrl, token, workerId = "worker-unidentified", repo, fetchImpl = globalThis.fetch,
+  baseUrl, token, workerId = "worker-unidentified", repo, expectedTaskId = "", fetchImpl = globalThis.fetch,
   now = () => new Date().toISOString(), nonce = randomUUID
 } = {}) {
   const base = String(baseUrl || "").replace(/\/$/, "");
@@ -55,15 +55,41 @@ export async function runRemoteWorker({
     return parsed;
   };
 
+  const expected = String(expectedTaskId || "").trim();
+  if (expected) {
+    try {
+      const listed = await request("GET", "/ax/v1/tasks?limit=100");
+      const tasks = Array.isArray(listed.tasks) ? listed.tasks : [];
+      const active = tasks.filter((task) =>
+        !["completed", "failed", "timed_out"].includes(String(task.state || "")) &&
+        String(task.delivery_id || "") !== expected
+      );
+      if (active.length) return { ok: false, status: "idle", code: "queue_not_isolated_before_claim", taskId: expected };
+      const read = await request("GET", "/ax/v1/tasks/" + encodeURIComponent(expected));
+      if (!read.task || String(read.task.delivery_id || "") !== expected || read.task.state !== "queued") {
+        return { ok: false, status: "idle", code: "expected_task_not_queued", taskId: expected };
+      }
+    } catch (error) {
+      return { ok: false, status: "idle", code: error.code || "expected_task_read_failed", taskId: expected };
+    }
+  }
+
   let claim;
   try {
     claim = await request("POST", "/ax/v1/tasks/claim-next", { workerId });
   } catch (error) {
-    if (error.status === 404) return { ok: true, status: "idle", code: error.code };
+    if (error.status === 404) {
+      return expected
+        ? { ok: false, status: "idle", code: "expected_task_not_claimable", taskId: expected }
+        : { ok: true, status: "idle", code: error.code };
+    }
     return { ok: false, code: error.code || "claim_failed" };
   }
   const taskId = String(claim.taskId || "");
   if (!taskId) return { ok: true, status: "idle", code: claim.code || "no_claimable_task" };
+  if (expected && taskId !== expected) {
+    return { ok: false, status: "unexpected_task", taskId, expectedTaskId: expected, code: "unexpected_task_claimed" };
+  }
 
   const lifecycle = [];
   const record = (step, extra = {}) => lifecycle.push({ step, at: now(), ...extra });
@@ -129,7 +155,8 @@ export async function runRemoteWorker({
     await progress("handler ci.status started for " + args);
     const url = "https://api.github.com/repos/" + repository + "/actions/runs?head_sha=" + encodeURIComponent(args) + "&per_page=10";
     const response = await fetchImpl(url, {
-      headers: { accept: "application/vnd.github+json", "user-agent": "habitat-worker" }
+      headers: { accept: "application/vnd.github+json", "user-agent": "habitat-worker" },
+      redirect: "error"
     });
     if (!response.ok) {
       await complete("failed", "ci.status GitHub API returned HTTP " + response.status);
@@ -172,6 +199,7 @@ async function main() {
     baseUrl: process.env.HABITAT_BASE_URL,
     token: process.env.HABITAT_WORKER_TOKEN,
     workerId: process.env.WORKER_ID || "worker-unidentified",
+    expectedTaskId: process.env.EXPECTED_TASK_ID || "",
     repo: process.env.HABITAT_GITHUB_REPO,
     fetchImpl: globalThis.fetch
   });

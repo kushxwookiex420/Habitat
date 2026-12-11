@@ -1,11 +1,13 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { readFile } from "node:fs/promises";
+import { mkdir, readFile, writeFile } from "node:fs/promises";
+import path from "node:path";
 
 import {
   STAGING_BASE,
   activeTasks,
   taskDifference,
+  submit,
   validateConfig,
   validateQueuedTask,
   validateStagingIdentity,
@@ -149,11 +151,65 @@ test("terminal evidence must match the verifier shape and one worker attempt", (
   assert.equal(validateTerminalTask(terminalTask({ evidence: { ...terminalTask().evidence, runId: null } }), expected).code, "verifier_run_id_missing");
 });
 
+test("the worker refuses to execute a different task than the one submitted", async () => {
+  const calls = [];
+  const fetchImpl = async (url, init = {}) => {
+    calls.push({ url, init });
+    const parsed = new URL(url);
+    if (parsed.pathname === "/ax/v1/tasks" && init.method === "GET") {
+      return { ok: true, status: 200, json: async () => ({ ok: true, tasks: [{ delivery_id: "tsk_expected", state: "queued" }] }) };
+    }
+    if (parsed.pathname === "/ax/v1/tasks/tsk_expected" && init.method === "GET") {
+      return { ok: true, status: 200, json: async () => ({ ok: true, task: { delivery_id: "tsk_expected", directive: "/habitat-task ci.status " + SHA, state: "queued" } }) };
+    }
+    if (parsed.pathname.endsWith("/tasks/claim-next")) {
+      return { ok: true, status: 200, json: async () => ({ ok: true, taskId: "tsk_unrelated", state: "acknowledged" }) };
+    }
+    throw new Error("must not read, start or complete another task: " + url);
+  };
+  const result = await runRemoteWorker({
+    baseUrl: "https://staging.example.test", token: TOKENS.tasks, repo: "kushxwookiex420/Habitat",
+    expectedTaskId: "tsk_expected", fetchImpl, workerId: "worker-mission-020-123-1"
+  });
+  assert.equal(result.ok, false);
+  assert.equal(result.code, "unexpected_task_claimed");
+  assert.equal(result.taskId, "tsk_unrelated");
+  assert.equal(calls.some((call) => call.url.includes("/start") || call.url.includes("/progress") || call.url.includes("/complete")), false);
+  assert.equal(calls.some((call) => call.url.includes("api.github.com")), false);
+});
+
+test("the worker refuses to claim while another active task is queued", async () => {
+  let claimed = false;
+  const fetchImpl = async (url, init = {}) => {
+    const parsed = new URL(url);
+    if (parsed.pathname === "/ax/v1/tasks" && init.method === "GET") {
+      return { ok: true, status: 200, json: async () => ({ ok: true, tasks: [
+        { delivery_id: "tsk_expected", state: "queued" },
+        { delivery_id: "tsk_other", state: "running" }
+      ] }) };
+    }
+    if (parsed.pathname.endsWith("/tasks/claim-next")) {
+      claimed = true;
+      return { ok: true, status: 200, json: async () => ({ ok: true, taskId: "tsk_other" }) };
+    }
+    throw new Error("unexpected request " + url);
+  };
+  const result = await runRemoteWorker({
+    baseUrl: "https://staging.example.test", token: TOKENS.tasks, repo: "kushxwookiex420/Habitat",
+    expectedTaskId: "tsk_expected", fetchImpl, workerId: "worker-mission-020-123-1"
+  });
+  assert.equal(result.code, "queue_not_isolated_before_claim");
+  assert.equal(claimed, false);
+});
+
 test("the worker records acknowledged, started, progress, completion and completed read-back", async () => {
   let state = "queued";
   const fetchImpl = async (url, init = {}) => {
     const parsed = new URL(url);
     const body = init.body ? JSON.parse(init.body) : null;
+    if (parsed.pathname === "/ax/v1/tasks" && init.method === "GET") {
+      return { ok: true, status: 200, json: async () => ({ ok: true, tasks: [{ delivery_id: "tsk_020", state: "queued" }] }) };
+    }
     if (parsed.pathname.endsWith("/tasks/claim-next")) {
       state = "acknowledged";
       return { ok: true, status: 200, json: async () => ({ ok: true, taskId: "tsk_020", state }) };
@@ -182,6 +238,7 @@ test("the worker records acknowledged, started, progress, completion and complet
     token: TOKENS.tasks,
     repo: "kushxwookiex420/Habitat",
     fetchImpl,
+    expectedTaskId: "tsk_020",
     workerId: "worker-mission-020-123-1",
     now: () => "2026-12-11T12:00:00.000Z",
     nonce: () => "nonce"
@@ -198,6 +255,39 @@ test("the worker records acknowledged, started, progress, completion and complet
   assert.ok(steps.indexOf("completion") < steps.lastIndexOf("readback"));
 });
 
+test("submission re-reads identity and an isolated queue immediately before the one write", async () => {
+  const dir = path.join(process.cwd(), ".scratch/mission-020");
+  await mkdir(dir, { recursive: true });
+  await writeFile(path.join(dir, "preflight.json"), JSON.stringify({
+    staging: { commit: SHA, environment: { name: "staging" } },
+    queue: { count: 0, taskIds: [] }
+  }));
+  let posts = 0;
+  const original = globalThis.fetch;
+  globalThis.fetch = async (url) => {
+    const parsed = new URL(url);
+    if (parsed.pathname === "/system/status") {
+      return { ok: true, status: 200, async text() { return JSON.stringify(status()); } };
+    }
+    if (parsed.pathname === "/ax/v1/tasks") {
+      return { ok: true, status: 200, async text() { return JSON.stringify({ ok: true, tasks: [{ delivery_id: "tsk_other", state: "queued" }] }); } };
+    }
+    if (parsed.pathname === "/ax/v1/chatgpt/missions") {
+      posts += 1;
+      return { ok: true, status: 202, async text() { return JSON.stringify(submission()); } };
+    }
+    throw new Error("unexpected request " + url);
+  };
+  try {
+    const result = await submit(env());
+    assert.equal(result.ok, false);
+    assert.equal(result.code, "queue_not_isolated_before_write");
+    assert.equal(posts, 0, "no mission may be written when active work appears after preflight");
+  } finally {
+    globalThis.fetch = original;
+  }
+});
+
 test("the workflow is manual only, ordered, pinned and cannot enable, deploy or dispatch", async () => {
   const workflow = await readFile(new URL("../.github/workflows/staging-one-task-acceptance.yml", import.meta.url), "utf8");
   assert.equal((workflow.match(/^on:/gm) || []).length, 1);
@@ -208,7 +298,7 @@ test("the workflow is manual only, ordered, pinned and cannot enable, deploy or 
   assert.equal(workflow.includes("HABITAT_AX_COMMAND_TOKEN"), true);
   assert.equal(workflow.includes("HABITAT_STAGING_TASKS_TOKEN"), true);
   assert.equal(workflow.includes("HABITAT_STAGING_D1_DATABASE_ID"), true);
-  assert.equal(workflow.includes("HABITAT_D1_DATABASE_ID"), true);
+  assert.match(workflow, /^\s+HABITAT_D1_DATABASE_ID:/m);
   assert.equal((workflow.match(/node scripts\/habitat-worker\.mjs/g) || []).length, 1);
   assert.equal(workflow.includes("gh workflow run"), false);
   assert.equal(workflow.includes("wrangler"), false);
@@ -233,6 +323,7 @@ test("the acceptance script has one submission route and no retry, deployment or
   assert.equal(source.includes("wrangler"), false);
   assert.equal(source.includes("/ax/command/"), false);
   assert.equal(source.includes("/ax/v1/recover"), false);
+  assert.equal((source.match(/redirect: "error"/g) || []).length >= 1, true, "staging requests must refuse redirects");
   assert.equal(source.includes("HABITAT_PROVIDER_EXECUTION_ENABLED"), false);
   assert.equal(source.includes("HABITAT_STAGING_SCHEDULER_ENABLED"), false);
 });
