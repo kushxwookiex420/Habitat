@@ -1,4 +1,5 @@
 import { timingSafeEqual } from "node:crypto";
+import { executionRefusal } from "./ax-execution-controls.mjs";
 import { createD1CommandTaskRepository } from "./d1-command-task-repository.mjs";
 import { createToolRegistry } from "./tool-registry.mjs";
 import { createUniversalCommandEngine } from "./universal-command-engine.mjs";
@@ -7,6 +8,7 @@ import { applyMemoryImport, deriveMemoryCandidates } from "./ax-memory-import.mj
 import { buildMissionHistory, missionSummary } from "./mission-history.mjs";
 import { memoryInsights } from "./ax-memory-insights.mjs";
 import { auditPairingLifecycle, capabilityManifest, deriveDeviceState, pairingGuidance } from "./ax-device-capabilities.mjs";
+import { AUTH_LEVELS, authLevelOf, authNameOf, markAuth } from "./ax-route-policy.mjs";
 
 /**
  * The universal command API.
@@ -23,10 +25,13 @@ const STATUS_BY_CODE = Object.freeze({
   not_found: 404,
   invalid_transition: 409,
   approval_pending: 409,
+  approval_expired: 409,
+  approval_binding_mismatch: 409,
   attempt_limit_reached: 409,
   approval_required: 409,
   verification_required: 409,
   objective_conflict: 409,
+  idempotency_conflict: 409,
   budget_exhausted: 409,
   objective_terminal: 409,
   key_reused: 409
@@ -45,7 +50,7 @@ import { buildAxOpenApiSpec } from "./scripts/ax-openapi.mjs";
  * understand instead of guessing. Wrapping res.json means new routes cannot forget it.
  */
 function withEnvelope(handler) {
-  return (req, res, next) => {
+  const wrapped = (req, res, next) => {
     if (!res.__axEnvelope) {
       const send = res.json.bind(res);
       res.json = body => {
@@ -58,6 +63,10 @@ function withEnvelope(handler) {
     }
     return handler(req, res, next);
   };
+  // The route-table verifier must still see the credential proof after the envelope wrapper.
+  const level = authLevelOf(handler);
+  if (level) markAuth(wrapped, level, authNameOf(handler) || handler.name);
+  return wrapped;
 }
 
 function withEnvelopeList(handlers) {
@@ -95,6 +104,8 @@ function reply(res, outcome) {
   });
 }
 
+import { registerControlRoutes } from "./ax-control-routes.mjs";
+
 export function registerUniversalCommandRoutes(app, {
   env = process.env,
   fetchImpl = fetch,
@@ -119,6 +130,25 @@ export function registerUniversalCommandRoutes(app, {
   notificationProvider = null,
   diagnosticsProvider = null,
   providerStatusProvider = null,
+  // Read-only durable provider gateway status. There is deliberately no submit route: external
+  // inference stays off until a separate owner decision, and the gateway enforces its own flag.
+  providerGateway = null,
+  // Missions 052-055: the durable execution control plane, the bounded scheduler and the composed
+  // cockpit payload. When `controls` is absent the control routes are not mounted at all: a surface
+  // that would mutate owner state without a durable store must not exist.
+  controls = null,
+  scheduler = null,
+  cockpitProvider = null,
+  exceptionProvider = null,
+  // Mission 057: the owner readiness report, the AX presence state and the sandboxed acceptance
+  // scenarios. Each is a provider, so an unmounted surface answers 503 instead of inventing state.
+  readiness = null,
+  avatar = null,
+  acceptance = null,
+  // Queue depth for the admission gate. Supplied by the mount so the cap is enforced where work
+  // enters the system, not at the claim that drains it.
+  admissionQueueCount = null,
+  log = console,
   // Mission 10 capabilities. Each is a provider so a surface that is not mounted answers 503
   // instead of inventing state. None of these owns a second task store.
   objectiveProvider = null,
@@ -138,9 +168,15 @@ export function registerUniversalCommandRoutes(app, {
   // Mission 17: the agent work cycle that turns an objective into specialist work and verifies it.
   workProvider = null,
   plannerProvider = null,
+  // Mission 2: the objective → durable mission → real workers pipeline. Absent or disabled, the mission
+  // routes answer 503 and name the flag, rather than pretending a pipeline is mounted.
+  missionProvider = null,
   // P1 capability network: capabilities, supplier catalog, channel eligibility, approvals and
   // treasury reporting. Absent, its routes answer 503 rather than pretending the surface exists.
-  networkProvider = null
+  networkProvider = null,
+  // Mission 040: the autonomous supervisor. Absent, its routes answer 503 rather than inventing a
+  // health verdict. It owns no timer and no task store of its own.
+  supervisorProvider = null
 } = {}) {
   // Two credentials, two permission sets. The bridge token is device-capable and predates this
   // work. The command token may only reach /ax/command, and it can never satisfy an owner action.
@@ -337,7 +373,7 @@ export function registerUniversalCommandRoutes(app, {
     return { retryAfterMs: Math.max(0, rateWindowMs - (now - bucket.start)), limit: rateMax, windowMs: rateWindowMs };
   }
 
-  function requireAx(req, res, next) {
+  const requireAx = markAuth(function requireAx(req, res, next) {
     if (!anyAxToken) {
       return res.status(503).json({
         ok: false,
@@ -378,7 +414,7 @@ export function registerUniversalCommandRoutes(app, {
       });
     }
     return next();
-  }
+  }, AUTH_LEVELS.AUTHENTICATED, "requireAx");
 
   const guard = fn => async (req, res) => {
     try {
@@ -432,6 +468,162 @@ export function registerUniversalCommandRoutes(app, {
     res.json(buildAxOpenApiSpec({ origin: publicOrigin(req, env) }));
   });
 
+  // ------------------------------------------------------------------- missions
+  const missionUnavailable = (res) => res.status(503).json({
+    ok: false,
+    code: "mission_pipeline_unavailable",
+    error: "The mission pipeline is not mounted in this process: set HABITAT_WORKFORCE_ENABLED=true with a complete D1 binding (CLOUDFLARE_ACCOUNT_ID, HABITAT_D1_DATABASE_ID, HABITAT_D1_API_TOKEN) and apply migration 0010_ax_workforce."
+  });
+
+  const missionView = (mission) => mission && ({
+    missionId: mission.id,
+    project: mission.project,
+    objective: mission.objective,
+    status: mission.status,
+    acceptanceCriteria: mission.acceptanceCriteria,
+    approvals: (mission.approvals || []).map((item) => ({ id: item.id, kind: item.kind, status: item.status, reason: item.reason })),
+    commandTaskId: (mission.constraints || []).find((item) => String(item).startsWith("command-task:"))?.slice("command-task:".length) || null,
+    milestones: mission.milestones,
+    createdAt: mission.createdAt,
+    updatedAt: mission.updatedAt,
+    tasks: (mission.tasks || []).map((task) => ({
+      id: task.id,
+      title: task.title,
+      requires: task.requires,
+      dependsOn: task.dependsOn,
+      status: task.status,
+      agentId: task.agentId,
+      // The durable assignment id is the link between the task record and its task.assigned event. It was
+      // missing from this projection, so a completed mission could not be audited against its assignments.
+      assignmentId: task.assignmentId || null,
+      verifierAgentId: task.verifierAgentId,
+      evidence: task.evidence,
+      verificationEvidence: task.verificationEvidence,
+      tests: task.tests,
+      error: task.error
+    }))
+  });
+
+  route.post("/ax/missions", requireAx, serviceGuard(async (req, res) => {
+    const missions = resolveService(missionProvider);
+    if (!missions || typeof missions.submit !== "function") return missionUnavailable(res);
+    const objective = String(req.body?.objective || "").trim();
+    if (!objective) return res.status(400).json({ ok: false, code: "objective_required", error: "An objective is required." });
+    const outcome = await missions.submit({
+      objective,
+      acceptanceCriteria: req.body?.acceptanceCriteria,
+      tasks: Array.isArray(req.body?.tasks) ? req.body.tasks : null,
+      project: req.body?.project,
+      constraints: Array.isArray(req.body?.constraints) ? req.body.constraints : [],
+      priority: Number.isInteger(req.body?.priority) ? req.body.priority : null,
+      signals: req.body?.signals ?? null,
+      idempotencyKey: String(req.body?.idempotencyKey || req.headers?.["idempotency-key"] || "").trim() || null,
+      submittedBy: "owner"
+    });
+    if (!outcome.ok) {
+      const status = outcome.code === "approval_required_for_task" ? 409 : 400;
+      return res.status(status).json({ ok: false, code: outcome.code, error: outcome.detail || outcome.code, taskId: outcome.taskId || null });
+    }
+    const mission = await missions.get(outcome.missionId);
+    return res.status(outcome.replay ? 200 : 201).json({ ok: true, replay: outcome.replay === true, commandTaskId: outcome.commandTaskId || null, mission: missionView(mission) });
+  }));
+
+  route.get("/ax/missions/:missionId", requireAx, serviceGuard(async (req, res) => {
+    const missions = resolveService(missionProvider);
+    if (!missions) return missionUnavailable(res);
+    const mission = await missions.get(String(req.params?.missionId || ""));
+    if (!mission) return res.status(404).json({ ok: false, code: "mission_not_found" });
+    const events = typeof missions.events === "function" ? await missions.events(mission.id) : [];
+    return res.json({ ok: true, mission: missionView(mission), events: events.slice(-50) });
+  }));
+
+  route.post("/ax/missions/:missionId/approve", requireAx, serviceGuard(async (req, res) => {
+    // AUTH-001: an approval is an owner action. The Ax service token may ask; only a verified owner
+    // device may decide. Checked before the mission service is resolved, so a refused caller cannot
+    // reach the engine at all.
+    const deviceId = await authorizeOwnerAction(req, res, "Mission approval");
+    if (!deviceId) return undefined;
+    const missions = resolveService(missionProvider);
+    if (!missions || typeof missions.approve !== "function") return missionUnavailable(res);
+    const missionId = String(req.params?.missionId || "");
+    const existing = await missions.get(missionId);
+    if (!existing) return res.status(404).json({ ok: false, code: "mission_not_found" });
+    const decision = req.body?.decision === "reject" ? "reject" : "approve";
+    const outcome = await missions.approve({
+      missionId,
+      decision,
+      taskId: req.body?.taskId ? String(req.body.taskId) : null,
+      approvalId: req.body?.approvalId ? String(req.body.approvalId) : null,
+      attestation: req.body?.attestation && typeof req.body.attestation === "object" ? req.body.attestation : null,
+      reason: req.body?.reason ? String(req.body.reason).slice(0, 300) : null,
+      // `by` is part of the signed statement, so it stays the stable owner identity the client signs.
+      // The verified device is recorded separately in the audit trail below, never taken from the body.
+      by: "owner"
+    });
+    if (!outcome.ok) return res.status(409).json({ ok: false, code: outcome.code });
+    await recordAudit({
+      event: decision === "approve" ? "mission.approval.approved" : "mission.approval.rejected",
+      actorDeviceId: deviceId,
+      targetDeviceId: missionId,
+      detail: req.body?.reason ? String(req.body.reason).slice(0, 200) : null
+    });
+    res.json({ ok: true, decision, mission: outcome.mission });
+  }));
+
+  route.get("/ax/missions/:missionId/authorizations", requireAx, serviceGuard(async (req, res) => {
+    const missions = resolveService(missionProvider);
+    if (!missions || typeof missions.authorizations !== "function") return missionUnavailable(res);
+    const view = await missions.authorizations({ missionId: String(req.params?.missionId || "") });
+    if (!view.ok) return res.status(404).json({ ok: false, code: view.code });
+    return res.json(view);
+  }));
+
+  route.post("/ax/missions/:missionId/revoke", requireAx, serviceGuard(async (req, res) => {
+    // Revoking a granted approval is the same owner decision in reverse: a service token is not enough.
+    const deviceId = await authorizeOwnerAction(req, res, "Mission revocation");
+    if (!deviceId) return undefined;
+    const missions = resolveService(missionProvider);
+    if (!missions || typeof missions.revoke !== "function") return missionUnavailable(res);
+    const missionId = String(req.params?.missionId || "");
+    const taskId = req.body?.taskId ? String(req.body.taskId) : null;
+    const approvalId = req.body?.approvalId ? String(req.body.approvalId) : null;
+    if (!taskId && !approvalId) return res.status(400).json({ ok: false, code: "approval_target_required" });
+    const existing = await missions.get(missionId);
+    if (!existing) return res.status(404).json({ ok: false, code: "mission_not_found" });
+    // The device credential is forwarded unchanged: the engine re-verifies it at the durable boundary,
+    // so the HTTP check above is the first gate, not the only one.
+    const outcome = await missions.revoke({
+      missionId, taskId, approvalId,
+      reason: req.body?.reason ? String(req.body.reason).slice(0, 200) : null,
+      ownerDevice: {
+        deviceId: String(req.headers?.["x-owner-device-id"] || "").trim(),
+        token: String(req.headers?.["x-owner-device-token"] || "").trim()
+      }
+    });
+    if (!outcome.ok) return res.status(409).json({ ok: false, code: outcome.code });
+    await recordAudit({ event: "mission.approval.revoked", actorDeviceId: deviceId, targetDeviceId: missionId });
+    return res.json({ ok: true, revoked: outcome.revoked, mission: missionView(outcome.mission) });
+  }));
+
+  route.post("/ax/missions/:missionId/run", requireAx, serviceGuard(async (req, res) => {
+    // Pause and stop must hold at every execution boundary. Authentication says who calls; it never
+    // authorizes execution. A missing or unreadable control plane is a refusal too, so the check runs
+    // before the mission service is even resolved and no callback can start.
+    const refusal = await executionRefusal(controls);
+    if (refusal) {
+      return res.status(409).json({ ok: false, ran: false, code: refusal.code, state: refusal.state ?? null, error: refusal.error });
+    }
+    const missions = resolveService(missionProvider);
+    if (!missions || typeof missions.run !== "function") return missionUnavailable(res);
+    const missionId = String(req.params?.missionId || "");
+    const existing = await missions.get(missionId);
+    if (!existing) return res.status(404).json({ ok: false, code: "mission_not_found" });
+    const maxRounds = Math.max(1, Math.min(5, Number(req.body?.maxRounds) || 3));
+    const run = await missions.run(missionId, { maxRounds });
+    const mission = await missions.get(missionId);
+    return res.json({ ok: true, run, mission: missionView(mission) });
+  }));
+
   route.get("/ax/command/presence", requireAx, async (req, res) => {
     let report = null;
     try {
@@ -474,6 +666,15 @@ export function registerUniversalCommandRoutes(app, {
   route.post("/ax/command/runs", requireAx, guard(async (req, res) => {
     const orchestrator = orchestratorUnavailable(res);
     if (!orchestrator) return undefined;
+    const refusal = await executionRefusal(controls);
+    if (refusal) {
+      return res.status(409).json({
+        ok: false,
+        code: refusal.code,
+        state: refusal.state,
+        error: refusal.error
+      });
+    }
     const objective = String(req.body?.objective || "").trim();
     if (!objective) {
       return reply(res, { ok: false, code: "invalid_objective", error: "An objective is required." });
@@ -560,12 +761,30 @@ export function registerUniversalCommandRoutes(app, {
   route.get("/ax/command/tools", requireAx, (_req, res) => res.json(registryInstance.summary()));
 
   route.post("/ax/command/tasks", requireAx, guard(async (req, res) => {
+    // Queue cap at admission: a saturated queue refuses new work without blocking the claims that
+    // drain it. An unreadable queue depth fails closed rather than admitting unbounded work.
+    if (controls && typeof controls.gateAdmission === "function" && typeof admissionQueueCount === "function") {
+      let queueSize = null;
+      try { queueSize = await admissionQueueCount(); } catch { queueSize = null; }
+      const gate = await controls.gateAdmission({ queueSize });
+      if (gate && gate.ok === false) {
+        return res.status(gate.code === "queue_saturated" ? 429 : 503).json({
+          ok: false,
+          code: gate.code,
+          error: "New work is not being admitted: " + gate.code + "."
+        });
+      }
+    }
     const outcome = await engine.submit({
       objective: req.body?.objective,
       requestedBy: "ax",
       role: req.body?.role || "ax",
       idempotencyKey: req.body?.idempotencyKey || null,
-      adapter: req.body?.adapter ?? null
+      adapter: req.body?.adapter ?? null,
+      input: req.body?.input ?? null,
+      // Left undefined when absent so the engine can derive a suggestion from the signals.
+      priority: req.body?.priority,
+      signals: req.body?.signals ?? null
     });
     if (outcome.ok && !outcome.replayed) {
       res.status(201).json(outcome);
@@ -946,7 +1165,7 @@ export function registerUniversalCommandRoutes(app, {
   // A credential distinct from Ax's. The direction of a message is decided by which guard admitted
   // the call, so Ax cannot post as NEXUS and NEXUS cannot submit as Ax. When AX_NEXUS_TOKEN is
   // unset the surface fails closed with 503 instead of accepting the bridge token.
-  function requireNexus(req, res, next) {
+  const requireNexus = markAuth(function requireNexus(req, res, next) {
     if (!nexusToken) {
       return res.status(503).json({
         ok: false,
@@ -961,7 +1180,7 @@ export function registerUniversalCommandRoutes(app, {
     }
     req.nexusRole = "nexus";
     return next();
-  }
+  }, AUTH_LEVELS.INTERNAL, "requireNexus");
 
   const nexusRoute = {
     get: (path, ...handlers) => app.get(path, ...withEnvelopeList(handlers)),
@@ -1373,6 +1592,12 @@ export function registerUniversalCommandRoutes(app, {
   // durable lifecycle and the task engine: one dispatch, one deterministic run key, tasks attached
   // to the objective. It never completes the objective; acceptance checks still decide that.
   route.post("/ax/command/objectives/:id/dispatch", requireAx, serviceGuard(async (req, res) => {
+    // Dispatch starts an orchestrator run. Refuse before the objective service or the orchestrator is
+    // resolved, so a paused, stopped, missing or unreadable plane cannot reach a provider.
+    const refusal = await executionRefusal(controls);
+    if (refusal) {
+      return res.status(409).json({ ok: false, ran: false, code: refusal.code, state: refusal.state ?? null, error: refusal.error });
+    }
     const service = objectives();
     if (!service) return capabilityUnavailable(res, "objectives_not_configured", "Durable objectives are not mounted on this service.");
     const orchestrator = orchestratorUnavailable(res);
@@ -1473,6 +1698,12 @@ export function registerUniversalCommandRoutes(app, {
   // One objective -> ordered specialist work -> independent verification -> completion.
   // The cycle never approves anything and never completes an objective whose criteria did not pass.
   route.post("/ax/command/objectives/:id/work", requireAx, serviceGuard(async (req, res) => {
+    // One work cycle executes specialist work and verifies it. It needs the same affirmative control
+    // snapshot as any other execution path, checked before the cycle is resolved or called.
+    const refusal = await executionRefusal(controls);
+    if (refusal) {
+      return res.status(409).json({ ok: false, ran: false, code: refusal.code, state: refusal.state ?? null, error: refusal.error });
+    }
     const service = objectives();
     if (!service) return capabilityUnavailable(res, "objectives_not_configured", "Durable objectives are not mounted on this service.");
     const cycle = typeof workProvider === "function" ? workProvider() : null;
@@ -1647,7 +1878,7 @@ export function registerUniversalCommandRoutes(app, {
   }));
 
   // ------------------------------------------------------- security audit and scheduler contract
-  function requireScheduler(req, res, next) {
+  const requireScheduler = markAuth(function requireScheduler(req, res, next) {
     const manual = Boolean(anyAxToken) && axRole(req) !== null;
     const external = Boolean(schedulerToken) && safeEqual(String(req.headers?.["x-scheduler-token"] || ""), schedulerToken);
     if (!manual && !external) {
@@ -1655,7 +1886,7 @@ export function registerUniversalCommandRoutes(app, {
       return res.status(401).json({ ok: false, code: "scheduler_auth_required", error: "A scheduler token or Ax credential is required for a tick." });
     }
     next();
-  }
+  }, AUTH_LEVELS.AUTHENTICATED, "requireScheduler");
 
   route.get("/ax/command/security/events", requireAx, serviceGuard(async (req, res) => {
     const service = securityService();
@@ -1680,17 +1911,78 @@ export function registerUniversalCommandRoutes(app, {
     res.json(verified);
   }));
 
-  route.get("/ax/command/scheduler/status", requireAx, serviceGuard(async (_req, res) => {
+  route.get("/ax/command/provider/gateway", requireAx, serviceGuard(async (_req, res) => {
+    const current = typeof providerGateway === "function" ? await providerGateway() : providerGateway;
+    if (!current) {
+      return capabilityUnavailable(res, "provider_gateway_not_configured", "The durable provider gateway is not attached to this service.");
+    }
+    res.set("cache-control", "no-store");
+    res.json(current);
+  }));
+
+  // Read-only scheduler status. It accepts the same two credentials as the tick: the Ax command
+  // bearer credential, or the scheduler token in `x-scheduler-token`. The scheduler token was
+  // previously usable only for a tick, which left the credential with no read-only way to be
+  // verified; this adds no new authority (a tick is strictly stronger) and performs no work.
+  route.get("/ax/command/scheduler/status", requireScheduler, serviceGuard(async (_req, res) => {
     const scheduler = resolveService(schedulerProvider);
     if (!scheduler) return capabilityUnavailable(res, "scheduler_not_configured", "The scheduler contract is not mounted on this service.");
     res.json(await scheduler.status());
   }));
 
   route.post("/ax/command/scheduler/tick", requireScheduler, serviceGuard(async (req, res) => {
+    // Authentication identifies the caller; it does not authorize execution. Refuse before
+    // resolving the provider because provider construction may initialize resources or have effects.
+    const refusal = await executionRefusal(controls);
+    if (refusal) {
+      return res.status(409).json({
+        ok: false,
+        ran: false,
+        code: refusal.code || "control_unavailable",
+        state: refusal.state ?? null,
+        error: refusal.error || "Execution is not authorized."
+      });
+    }
     const scheduler = resolveService(schedulerProvider);
     if (!scheduler) return capabilityUnavailable(res, "scheduler_not_configured", "The scheduler contract is not mounted on this service.");
-    const outcome = await scheduler.tick({ trigger: req.body?.trigger || (req.headers?.["x-scheduler-token"] ? "external" : "manual") });
+    const outcome = await scheduler.tick({
+      trigger: req.body?.trigger || (req.headers?.["x-scheduler-token"] ? "external" : "manual"),
+      // An overrun blocks every later tick until an authenticated caller acknowledges it. The
+      // acknowledgement is audited by the bounded scheduler itself; this route only forwards it.
+      acknowledgeOverrun: req.body?.acknowledgeOverrun === true
+    });
     res.status(outcome.ok === true ? 200 : outcome.code === "tick_overlap" ? 409 : 500).json(outcome);
+  }));
+
+  // ------------------------------------------------------------ autonomous supervisor (mission 040)
+  //
+  // Reading is a plain Ax capability. Running a pass is bounded and idempotent per cycle id. Raising
+  // the autonomy level is NOT: only the device-capable bridge credential may raise it, because a
+  // supervisor that can grant itself permission has no permission boundary at all. Lowering it is
+  // always allowed, so anyone who notices a problem can reduce the blast radius immediately.
+  route.get("/ax/command/supervisor", requireAx, serviceGuard(async (_req, res) => {
+    const supervisor = resolveService(supervisorProvider);
+    if (!supervisor) return capabilityUnavailable(res, "supervisor_not_configured", "The autonomous supervisor is not mounted on this service.");
+    res.set("cache-control", "no-store");
+    // An unreadable history is not an empty one: the body says so and the status code agrees.
+    const described = await supervisor.describe({ eventLimit: 25 });
+    res.status(described?.ok === false ? 503 : 200).json(described);
+  }));
+
+  route.post("/ax/command/supervisor/cycle", requireAx, serviceGuard(async (req, res) => {
+    const supervisor = resolveService(supervisorProvider);
+    if (!supervisor) return capabilityUnavailable(res, "supervisor_not_configured", "The autonomous supervisor is not mounted on this service.");
+    const outcome = await supervisor.cycle({ trigger: String(req.body?.trigger || "ax").slice(0, 60) });
+    res.status(outcome.ok === true ? 200 : 503).json(outcome);
+  }));
+
+  route.post("/ax/command/supervisor/autonomy", requireAx, serviceGuard(async (req, res) => {
+    const supervisor = resolveService(supervisorProvider);
+    if (!supervisor) return capabilityUnavailable(res, "supervisor_not_configured", "The autonomous supervisor is not mounted on this service.");
+    const presented = String(req.headers?.authorization || "").replace(/^Bearer\s+/i, "").trim();
+    const owner = Boolean(bridgeToken) && safeEqual(presented, bridgeToken);
+    const outcome = await supervisor.setAutonomyLevel({ level: req.body?.level, by: owner ? "owner" : "ax" });
+    res.status(outcome.ok === true ? 200 : 403).json(outcome);
   }));
 
   // ------------------------------------------------------------------ project intelligence
@@ -1942,5 +2234,33 @@ export function registerUniversalCommandRoutes(app, {
     networkReply(res, outcome);
   }));
 
-  return { engine, registry: registryInstance, store: () => store };
+  // Owner control surface. Authenticated with the same Ax credential as every other route; the
+  // consequential actions (stop, reset, limits, cancel) additionally require the owner's paired
+  // device, reusing the existing authorization path rather than a second one.
+  let controlSurface = null;
+  if (controls) {
+    const requireOwnerDevice = async (req, res, next) => {
+      const deviceId = await authorizeOwnerAction(req, res, "Execution control action");
+      if (!deviceId) return undefined;
+      req.ownerDeviceId = deviceId;
+      return next();
+    };
+    controlSurface = registerControlRoutes(app, {
+      requireAx,
+      requireOwnerDevice,
+      controls,
+      scheduler,
+      cockpit: cockpitProvider ? { load: cockpitProvider } : null,
+      exceptions: exceptionProvider || null,
+      readiness: readiness || null,
+      avatar: avatar || null,
+      acceptance: acceptance || null,
+      audit: event => controls.audit(event),
+      engine,
+      taskRepository: store,
+      log
+    });
+  }
+
+  return { engine, registry: registryInstance, store: () => store, controlSurface };
 }

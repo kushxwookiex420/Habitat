@@ -1,0 +1,106 @@
+name: Staging D1 migration 0032 only (owner dispatch)
+
+# Adds only the durable artifact tables required by Mission 079's independent verifier.
+# Manual dispatch only. The runner performs a read-only schema preflight, validates that the
+# staging D1 identity differs from production, verifies a D1 Time Travel restore point, and
+# applies exactly 0032_ax_artifacts.sql. This workflow does not enable provider execution.
+
+on:
+  workflow_dispatch:
+    inputs:
+      confirm:
+        description: "Type apply-0032-staging to apply only migration 0032 to staging"
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: habitat-staging-d1-migration-0032
+  cancel-in-progress: false
+
+jobs:
+  migrate:
+    if: github.actor == github.repository_owner && github.ref == 'refs/heads/staging/integration'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Require exact owner confirmation
+        id: guard
+        shell: bash
+        env:
+          CONFIRM: ${{ inputs.confirm || '' }}
+          ACTOR: ${{ github.actor }}
+          OWNER: ${{ github.repository_owner }}
+        run: |
+          set -euo pipefail
+          if [[ "${ACTOR,,}" != "${OWNER,,}" ]]; then
+            echo "::error::only the repository owner may apply staging migration 0032"
+            exit 1
+          fi
+          if [[ "${CONFIRM}" != "apply-0032-staging" ]]; then
+            echo "::error::confirmation must be exactly apply-0032-staging; no database access occurred"
+            exit 1
+          fi
+          echo "execute=true" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Apply exactly migration 0032 and verify schema
+        if: steps.guard.outputs.execute == 'true'
+        shell: bash
+        env:
+          CLOUDFLARE_ACCOUNT_ID: ${{ vars.CLOUDFLARE_ACCOUNT_ID }}
+          HABITAT_D1_API_TOKEN: ${{ secrets.HABITAT_D1_API_TOKEN }}
+          STAGING_D1_DATABASE_ID: ${{ vars.HABITAT_STAGING_D1_DATABASE_ID }}
+          PRODUCTION_D1_DATABASE_ID: ${{ vars.HABITAT_D1_DATABASE_ID }}
+          STAGING_MIGRATE_FROM: "0032"
+          STAGING_MIGRATE_EXPECT: "0032_ax_artifacts.sql"
+        run: |
+          set -euo pipefail
+          set +e
+          node scripts/staging-migrate.mjs > staging-migration-0032.raw.json 2> staging-migration-0032.log
+          runner_status=$?
+          set -e
+          if [[ "$runner_status" -ne 0 ]]; then
+            jq 'del(.databaseId)' staging-migration-0032.raw.json > staging-migration-0032.json || true
+            rm -f staging-migration-0032.raw.json
+            echo "::error::0032 staging migration refused or failed; inspect redacted evidence"
+            exit "$runner_status"
+          fi
+          jq -e '
+            .ok == true and
+            .mode == "migrate" and
+            .fromMigration == "0032" and
+            .productionIdDiffers == true and
+            .applied == ["0032_ax_artifacts.sql"] and
+            (.after.tables | index("habitat_ax_artifact_objects")) != null and
+            (.after.tables | index("habitat_ax_artifact_chunks")) != null and
+            (.after.tables | index("habitat_ax_artifact_manifests")) != null and
+            (.after.tables | index("habitat_ax_artifact_verifications")) != null and
+            (.after.indexes | index("habitat_ax_artifact_objects_created")) != null and
+            (.after.indexes | index("habitat_ax_artifact_manifests_created")) != null and
+            (.after.indexes | index("habitat_ax_artifact_verifications_state")) != null and
+            (.recovery.timestamp | type == "string") and
+            (.recovery.restore | type == "string") and
+            ((.recovery | has("bookmark")) == false)
+          ' staging-migration-0032.raw.json > /dev/null
+          jq 'del(.databaseId)' staging-migration-0032.raw.json > staging-migration-0032.json
+          rm -f staging-migration-0032.raw.json
+          echo "Exactly 0032_ax_artifacts.sql applied; all four tables and three indexes verified."
+
+      - name: Upload redacted migration evidence
+        if: always() && steps.guard.outputs.execute == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: habitat-staging-d1-migration-0032
+          path: |
+            staging-migration-0032.json
+            staging-migration-0032.log
+          if-no-files-found: warn
+          retention-days: 30

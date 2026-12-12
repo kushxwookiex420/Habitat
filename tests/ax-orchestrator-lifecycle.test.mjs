@@ -2,10 +2,12 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { DatabaseSync } from "node:sqlite";
+import { applyTickLedger } from "./helpers/apply-tick-ledger.mjs";
 import { registerUniversalCommandRoutes } from "../command-routes.mjs";
 import { createD1CommandTaskRepository } from "../d1-command-task-repository.mjs";
 import { createD1AxRunRepository } from "../d1-ax-run-repository.mjs";
-import { createD1Query, createNexusWorker, NEXUS_HEARTBEAT_TABLE_SQL } from "../nexus-runtime.mjs";
+import { createD1Query, createD1RowQuery, createNexusWorker, NEXUS_HEARTBEAT_TABLE_SQL } from "../nexus-runtime.mjs";
+import { enableTestExecutionControls } from "./helpers/enable-test-execution-controls.mjs";
 import { evidenceDigest, taskIdForKey } from "../universal-command-engine.mjs";
 import { READ_ONLY_ADAPTER_NAMES } from "../nexus-adapter-registration.mjs";
 import {
@@ -90,7 +92,7 @@ async function invoke(app, key, req = {}) {
 
 async function setup({ replies = [], envOverrides = {}, failRunWrites = false } = {}) {
   const cfg = env(envOverrides);
-  const db = new DatabaseSync(":memory:");
+  const db = applyTickLedger(new DatabaseSync(":memory:"));
   const modelRequests = [];
   const queued = [...replies];
   let failing = failRunWrites;
@@ -134,6 +136,7 @@ async function setup({ replies = [], envOverrides = {}, failRunWrites = false } 
 
   await tasks.initialize();
   await runs.initialize();
+  const controls = await enableTestExecutionControls({ query: createD1RowQuery({ accountId: CREDS.CLOUDFLARE_ACCOUNT_ID, databaseId: CREDS.HABITAT_D1_DATABASE_ID, apiToken: CREDS.HABITAT_D1_API_TOKEN, fetchImpl }) });
 
   const app = makeApp();
   const state = { orchestrator: null };
@@ -141,6 +144,7 @@ async function setup({ replies = [], envOverrides = {}, failRunWrites = false } 
     env: cfg,
     fetchImpl,
     repository: tasks,
+    controls,
     orchestratorProvider: () => state.orchestrator
   });
 

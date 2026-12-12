@@ -37,7 +37,11 @@ class MainActivity : Activity() {
     private val heartbeatIntervalMs = 60_000L
     private val heartbeatRunnable = object : Runnable {
         override fun run() {
-            brain.heartbeat()
+            brain.heartbeat { ok, _ ->
+                runOnUiThread {
+                    if (::ui.isInitialized) ui.setCoreStatus(if (ok) "API OK" else "API OFFLINE")
+                }
+            }
             heartbeatHandler.postDelayed(this, heartbeatIntervalMs)
         }
     }
@@ -47,8 +51,9 @@ class MainActivity : Activity() {
         requestWindowFeature(Window.FEATURE_NO_TITLE)
         window.setFlags(WindowManager.LayoutParams.FLAG_FULLSCREEN, WindowManager.LayoutParams.FLAG_FULLSCREEN)
         window.navigationBarColor = Color.BLACK
-        brain = BrainAdapter(this)
-        deviceBridge = AndroidDeviceBridge(this) { status ->
+        // The Activity never owns the background connection: HabitatBridgeService does. This instance
+        // only polls while a screen is visible and may be stopped in onPause without dropping the link.
+        deviceBridge = AndroidDeviceBridge(this, startForegroundService = false) { status ->
             runOnUiThread {
                 deviceBridgeButton?.text = when {
                     !deviceBridge.isConfigured() -> "LINK"
@@ -61,6 +66,7 @@ class MainActivity : Activity() {
                 }
             }
         }
+        brain = BrainAdapter(this, deviceBridge)
         lastTaskId = taskPrefs.getString("live_system_check_task_id", null)
 
         val root = FrameLayout(this)
@@ -390,6 +396,7 @@ class MainActivity : Activity() {
                 runOnUiThread {
                     when (result.state) {
                         BrainAdapter.State.CONNECTED -> {
+                            ui.setMeshStatus("API OK")
                             val lines = result.text.lines()
                             val status = lines.firstOrNull { it.startsWith("STATUS:") }
                                 ?.removePrefix("STATUS:")?.trim().orEmpty().ifEmpty { "UNKNOWN" }
@@ -401,10 +408,13 @@ class MainActivity : Activity() {
                                 lines.contains("CAN RUN CHECK: YES")
                             )
                         }
-                        BrainAdapter.State.ERROR -> ui.setWorkerDetail(
+                        BrainAdapter.State.ERROR -> {
+                            ui.setMeshStatus("API OFFLINE")
+                            ui.setWorkerDetail(
                             id, workerTitle(id), "ERROR",
                             listOf("Worker detail could not be loaded.", result.detail), false, false
-                        )
+                            )
+                        }
                         else -> Unit
                     }
                 }
@@ -488,13 +498,16 @@ class MainActivity : Activity() {
         // Register this live Android client with Ax before the System Check runs,
         // then refresh the heartbeat every 60 seconds so the backend's 120-second
         // liveness window never expires while Habitat is running.
+        ui.setCoreStatus("CHECKING")
         brain.heartbeat { ok, detail ->
             runOnUiThread {
+                ui.setCoreStatus(if (ok) "API OK" else "API OFFLINE")
                 if (ok) ui.addChatMessage("AX", "Android device heartbeat: VERIFIED")
             }
         }
         heartbeatHandler.postDelayed(heartbeatRunnable, heartbeatIntervalMs)
         if (deviceBridge.isConfigured()) {
+            HabitatBridgeService.start(this)
             deviceBridge.start()
             DeviceBridgeScheduler.schedule(this)
         }
@@ -738,6 +751,9 @@ class MainActivity : Activity() {
                             try {
                                 if (success) {
                                     deviceBridgeButton?.text = "AX SET"
+                                    // Pairing must survive the owner leaving the app: hand the live
+                                    // connection to the foreground service before polling locally.
+                                    HabitatBridgeService.start(this)
                                     deviceBridge.start()
                                     DeviceBridgeScheduler.schedule(this)
                                     status.text = "Phone credential saved. Starting secure check-in…"
@@ -852,11 +868,15 @@ class MainActivity : Activity() {
     override fun onResume() {
         super.onResume()
         if (::deviceBridge.isInitialized && deviceBridge.isConfigured()) {
+            HabitatBridgeService.start(this)
             deviceBridge.start()
             DeviceBridgeScheduler.schedule(this)
         }
     }
 
+    // Leaving the app must not disconnect the phone. Before this change onPause stopped the
+    // foreground service as well, so check-ins fell back to a 15-minute periodic job and the phone
+    // looked offline. Only this Activity's own poll loop is released here.
     override fun onPause() {
         if (::deviceBridge.isInitialized) deviceBridge.stop()
         super.onPause()

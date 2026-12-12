@@ -6,6 +6,7 @@ import { createMemorySecurityEventRepository } from "../ax-security-event-reposi
 import { createSchedulerService } from "../ax-scheduler.mjs";
 import { createMemorySchedulerRepository } from "../ax-scheduler-repository.mjs";
 import { createProjectRegistry } from "../ax-projects.mjs";
+import { runningControls } from "./helpers/running-controls.mjs";
 
 const AX_TOKEN = "ax-m11-secret";
 const auth = { authorization: "Bearer " + AX_TOKEN };
@@ -63,7 +64,7 @@ function mount(overrides = {}) {
   const securityRepository = createMemorySecurityEventRepository();
   const security = createSecurityEventService({ repository: securityRepository });
   const ticks = createMemorySchedulerRepository();
-  const scheduler = createSchedulerService({ ticks });
+  const scheduler = createSchedulerService({ controls: runningControls(), ticks });
   const projects = createProjectRegistry();
   const app = makeApp();
   registerUniversalCommandRoutes(app, {
@@ -77,6 +78,9 @@ function mount(overrides = {}) {
     },
     registry: { get() { return null; }, approvalRequiredFor() { return { required: false, known: true }; }, summary() { return { ok: true, count: 0, tools: [] }; } },
     securityProvider: () => security,
+    // The tick route checks the authoritative control plane (mission 078). This suite states a running
+    // plane; the refusal cases live in tests/mission-078-scheduler-bypass.test.mjs.
+    controls: runningControls(),
     schedulerProvider: () => scheduler,
     projectProvider: () => projects,
     ...overrides

@@ -7,9 +7,10 @@ import { createHash } from "node:crypto";
  * from configuration alone. Findings become durable incidents, deduplicated by fingerprint.
  *
  * Recovery is deliberately narrow. Only reversible, non-destructive actions are in the allowlist:
- * re-reading a run, re-probing a subsystem, starting an already-configured scheduler, asking a phone
- * to check in, or notifying the owner. There is no path here to deploy, migrate, delete a row, change
- * a permission or reset a credential, and a caller cannot add one at request time.
+ * re-reading a run, re-probing a subsystem, asking a phone to check in, reloading incidents, or
+ * notifying the owner. Scheduler activation is not a safe recovery action. There is no path here to
+ * deploy, migrate, delete a row, change a permission or reset a credential, and a caller cannot add
+ * one at request time.
  */
 
 export const INCIDENT_SEVERITIES = Object.freeze(["info", "warning", "high", "critical"]);
@@ -19,7 +20,6 @@ export const INCIDENT_STATUSES = Object.freeze(["open", "resolved", "suppressed"
 export const SAFE_RECOVERY_ACTIONS = Object.freeze([
   "reconcile_run",
   "probe_subsystems",
-  "start_scheduler",
   "request_device_checkin",
   "notify_owner",
   "reload_incidents"
@@ -237,7 +237,7 @@ export function createOperationalMonitor({
       if (!report.executor?.configured) {
         add("scheduler.not_mounted", "warning", "executor", "NEXUS executor is not mounted", report.executor?.reason || "executor_not_mounted", "Set NEXUS_RUNTIME_ENABLED=true and configure D1 when execution is intended.", "probe_subsystems");
       } else if (!report.executor?.started) {
-        add("scheduler.stopped", "high", "executor", "NEXUS executor is mounted but not started", report.executor?.state || "not_started", "Start the worker; queued tasks cannot progress without it.", "start_scheduler");
+        add("scheduler.stopped", "high", "executor", "NEXUS executor is mounted but not started", report.executor?.state || "not_started", "An owner must start the worker; queued tasks cannot progress without it.", "notify_owner");
       }
       const queue = report.queue;
       if (queue && queue.ok === false) {
@@ -249,7 +249,7 @@ export function createOperationalMonitor({
         }
         const live = Number(report.heartbeat?.liveWorkers || 0);
         if (live === 0 && Number(queue.queued || 0) > 0) {
-          add("workers.none_live", "high", "workers", "Queued work with no live worker", Number(queue.queued) + " task(s) queued and 0 live workers.", "Start or recover a worker before blaming the tasks.", "start_scheduler");
+          add("workers.none_live", "high", "workers", "Queued work with no live worker", Number(queue.queued) + " task(s) queued and 0 live workers.", "An owner must start a worker before blaming the tasks.", "notify_owner");
         }
       }
     }

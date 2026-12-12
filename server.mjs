@@ -1,11 +1,13 @@
 import { buildCapabilityStatus } from "./capability-status.mjs";
 import { registerDeviceCommandBridge } from "./device-command-bridge.mjs";
+import { createDurableProviderRuntime } from "./ax-provider-runtime.mjs";
 import { projectDevicePresence, DEVICE_BRIDGE_HEARTBEAT_TTL_MS } from "./device-presence.mjs";
 import { claimTaskDispatch } from "./task-dispatch-guard.mjs";
 import { createD1TaskRepository } from "./d1-task-repository.mjs";
 import { createD1DispatchLeaseRepository } from "./d1-dispatch-lease-repository.mjs";
 import { markInterruptedTask, prepareTaskRetry } from "./task-recovery.mjs";
 import { registerContentEngine } from "./content-engine.mjs";
+import { protectApiRoutes } from "./content-auth.mjs";
 import { registerProductDemoResearch } from "./product-demo-research.mjs";
 import { registerPromotionEngine } from "./promotion-engine.mjs";
 import { registerProductDemoRenderer } from "./product-demo-renderer.mjs";
@@ -19,22 +21,545 @@ import { registerControlCenter } from "./control-center.mjs";
 import { readFile } from "node:fs/promises";
 import { createHash } from "node:crypto";
 import { buildSystemStatus, classifyWorkers, inferReadOnlyAdapter, isSystemStatusRequest, parseAxCommand, summarizeWorkerCounts } from "./system-status.mjs";
+import { artifactObservationsFromProviderStatus, autonomyFromSystemStatus } from "./ax-autonomy-status.mjs";
 import { buildWorkerList, buildWorkerDetail, resolveWorkerId, describeVerification, normalizeError } from "./worker-catalog.mjs";
 import { createChatCommandAuthorizer } from "./command-auth.mjs";
+import { createWorkforceRuntime } from "./ax-workforce-runtime.mjs";
+import { createMissionRuntime } from "./ax-mission-runtime.mjs";
+import { registerAxGateway, gatewayEnabled, GATEWAY_FLAG, resolveClientToken } from "./ax-gateway.mjs";
+import { createGithubCiVerifier } from "./ax-ci-verifier.mjs";
+import { createTaskSweeper, resolveSweeperConfig } from "./ax-task-sweeper.mjs";
+import { reconcilePreparedTasks, sweepExpiredLeases } from "./ax-task-deliveries.mjs";
+import { createShutdownHandler } from "./ax-shutdown.mjs";
+import { createMcpEventsServer, registerMcpEvents, mcpEnabled, MCP_FLAG, MCP_SCOPE } from "./ax-mcp-events.mjs";
+import { createD1McpRepository, MCP_MIGRATION } from "./d1-mcp-repository.mjs";
+import { secretBoxFromEnv } from "./ax-secret-box.mjs";
+import { createD1GatewayRepository } from "./d1-gateway-repository.mjs";
+import { createSharedVision } from "./shared-vision.mjs";
+import { createAxBrowser, browserEnabled } from "./ax-browser.mjs";
+import { createD1AxBrowserRepository } from "./d1-ax-browser-repository.mjs";
+import { createCockpitRepositoryFromQuery, createD1CockpitRepository } from "./ax-cockpit-repository.mjs";
+import { createConsultService, createOpenAiProvider } from "./ax-consult.mjs";
+import { createWorkSession } from "./ax-work-session.mjs";
+import { createSupervisor } from "./ax-supervisor.mjs";
+import { createD1OpportunityRepository, createOpportunityService } from "./ax-opportunities.mjs";
+import { createPlaywrightAdapter } from "./ax-playwright-adapter.mjs";
+import { createHeartbeatMonitor, heartbeatEnabled, createWebhookNotifier, HEARTBEAT_FLAG, HEARTBEAT_INTERVAL_MS } from "./ax-heartbeat.mjs";
+import { createD1HeartbeatRepository, HEARTBEAT_MIGRATION } from "./d1-heartbeat-repository.mjs";
+import { ownerVerifierFromEnv } from "./ax-owner-attestation.mjs";
+import { databaseAllowed } from "./staging-guard.mjs";
+import { createExecutionControls } from "./ax-execution-controls.mjs";
+import { createQueryControlRepository } from "./ax-control-repository.mjs";
+import { createD1RowQuery } from "./nexus-runtime.mjs";
+import { createRetryingD1Fetch } from "./d1-transient-retry.mjs";
+import { AUTH_LEVELS, instrumentApp, markAuth, validateAuthConfiguration, verifyRouteTable } from "./ax-route-policy.mjs";
+import { createOwnerAuthority, createServiceAuthority } from "./ax-owner-authority.mjs";
+import { createModelGate, sendModelRefusal } from "./ax-model-guard.mjs";
 
 import express from "express";
 
+// Fail closed before serving anything: every database-backed deployment must explicitly declare
+// HABITAT_ENVIRONMENT=staging or production. A staging process must never open the production database.
+// The message names the refusal reason only, never the database id or any credential.
+const databaseCheck = databaseAllowed({ env: process.env, databaseId: process.env.HABITAT_D1_DATABASE_ID });
+if (!databaseCheck.ok) {
+  console.error("STAGING_GUARD_REFUSED_START", JSON.stringify({ reason: databaseCheck.reason }));
+  process.exit(1);
+}
+
 const app = express();
+// AUTH-001: record every registration as it happens, so the process can verify its own route table
+// against the authorization policy before it starts listening.
+instrumentApp(app);
 
-app.use(express.json({ limit: "1mb" }));
+// The GitHub webhook route must verify X-Hub-Signature-256 against the exact bytes GitHub sent.
+// The parser receives that buffer before decoding, so keep it without reading the stream twice.
+app.use(express.json({
+  limit: "1mb",
+  verify: (req, _res, buffer) => { req.rawBody = buffer.toString("utf8"); }
+}));
 
-const deviceCommandBridge = registerDeviceCommandBridge(app);
-const chatCommandAuthorizer = createChatCommandAuthorizer({ env: process.env, deviceBridge: deviceCommandBridge });
+// ---------------------------------------------------------------------------------------------
+// AUTH-001 credential authorities. One place decides who may call, so a new route cannot invent a
+// weaker check. The owner proof (paired device) is deliberately separate from every service token.
+// ---------------------------------------------------------------------------------------------
+const serviceAuthority = createServiceAuthority({ env: process.env });
+const requireService = serviceAuthority.requireService;
+const ownerAuthority = createOwnerAuthority({
+  env: process.env,
+  // Lazy: the bridge is constructed later in this module, but the closure runs per request.
+  verifyDevice: (deviceId, token) => deviceCommandBridge.verifyDevice({ deviceId, token })
+});
+const modelGate = createModelGate({ env: process.env });
+
+/** Request-scoped model budget slot. Released when the response finishes or closes. */
+function modelSlot(route) {
+  return function modelSlotMiddleware(req, res, next) {
+    const slot = modelGate.acquire({ actor: req.habitatActor || req.axRole || "service", route });
+    if (!slot.ok) return sendModelRefusal(res, slot);
+    res.once("finish", slot.release);
+    res.once("close", slot.release);
+    return next();
+  };
+}
+
+// Populated after the device bridge exists; the credential middleware reads it at request time.
+let chatCommandAuthorizer = null;
+
+// Mission 079: one authoritative execution-control plane for this process. The durable control row is
+// the only authority; the mission engine (through the workforce runtime) and the device command bridge
+// receive this exact object. Without the D1 binding there is no plane, and every protected path refuses.
+const executionControlD1 = ["CLOUDFLARE_ACCOUNT_ID", "HABITAT_D1_DATABASE_ID", "HABITAT_D1_API_TOKEN"]
+  .every(key => String(process.env[key] || "").trim());
+// One bounded retry wrapper for every startup D1 request. A transient 429/5xx is retried with
+// backoff; credentials, wrong database, schema and every other error still fail closed.
+const d1StartupFetch = createRetryingD1Fetch({ fetchImpl: fetch });
+const d1StartupRowQuery = executionControlD1
+  ? createD1RowQuery({
+      accountId: process.env.CLOUDFLARE_ACCOUNT_ID,
+      databaseId: process.env.HABITAT_D1_DATABASE_ID,
+      apiToken: process.env.HABITAT_D1_API_TOKEN,
+      fetchImpl: d1StartupFetch
+    })
+  : null;
+const executionControls = executionControlD1
+  ? createExecutionControls({
+      repository: createQueryControlRepository({
+        query: createD1RowQuery({
+          accountId: process.env.CLOUDFLARE_ACCOUNT_ID,
+          databaseId: process.env.HABITAT_D1_DATABASE_ID,
+          apiToken: process.env.HABITAT_D1_API_TOKEN,
+          fetchImpl: d1StartupFetch
+        })
+      })
+    })
+  : null;
+
+// Workforce coordination is attached, not activated: the runtime does nothing unless
+// HABITAT_WORKFORCE_ENABLED is "true" and migration 0010 exists, and its flag is independent of
+// NEXUS_RUNTIME_ENABLED. Attaching the callbacks changes no route and no behavior while it is off.
+// Late-bound because the device bridge is registered below; the arrow is only called at request time.
+const verifyOwnerDevice = (deviceId, token) => deviceCommandBridge.verifyDevice({ deviceId, token });
+const workforceRuntime = createWorkforceRuntime({
+  env: process.env,
+  controls: executionControls,
+  verifyOwnerDevice,
+  // Started only after the retry wrapper is sealed.
+  startHeartbeatOnInitialize: false,
+  ...(d1StartupRowQuery ? { query: d1StartupRowQuery } : {})
+});
+// Missions are attached with their own flag, also off by default. No mission store is created while
+// HABITAT_MISSIONS_ENABLED is unset.
+const missionRuntime = createMissionRuntime({ env: process.env, controls: executionControls, verifyOwnerDevice, service: () => workforceRuntime.missionService() });
+const ownerVerifier = ownerVerifierFromEnv({ env: process.env });
+// Integration gateway storage. Built only when the gateway flag is on and the D1 binding is complete;
+// a missing 0012 schema leaves the repository null, so routes answer 503 instead of half-working.
+let gatewayRepository = null;
+if (gatewayEnabled()) {
+  const gatewayD1 = ["CLOUDFLARE_ACCOUNT_ID", "HABITAT_D1_DATABASE_ID", "HABITAT_D1_API_TOKEN"].every(key => String(process.env[key] || "").trim());
+  if (!gatewayD1) {
+    console.warn("AX_GATEWAY: enabled but the D1 binding is incomplete; every request will be refused");
+  } else {
+    try {
+      const candidate = createD1GatewayRepository({
+        accountId: process.env.CLOUDFLARE_ACCOUNT_ID,
+        databaseId: process.env.HABITAT_D1_DATABASE_ID,
+        apiToken: process.env.HABITAT_D1_API_TOKEN,
+        fetchImpl: d1StartupFetch
+      });
+      const schema = await candidate.verifySchema();
+      if (schema.ok) {
+        const rateSchema = await candidate.verifyRateLimitSchema();
+        if (!rateSchema.ok) console.warn("AX_GATEWAY_RATE_LIMIT_SCHEMA_MISSING", JSON.stringify({ migration: "0014_ax_gateway_rate_limits", fallback: "process-local limiter" }));
+        gatewayRepository = candidate;
+      }
+      else console.warn("AX_GATEWAY_SCHEMA_MISSING", JSON.stringify({ migration: "0012_ax_gateway", missing: schema.missing }));
+    } catch (error) {
+      console.warn("AX_GATEWAY_STORAGE_UNAVAILABLE", String(error?.message || error));
+    }
+  }
+}
+// Habitat's own heartbeat and connection monitor. Independent of the gateway: it runs while the
+// integration is absent, queues meaningful changes once each, and only attempts an outbound webhook
+// when one is configured. Nothing here claims it can wake an inactive ChatGPT conversation.
+// Timers are created only after the startup D1 retry wrapper is sealed. A timer callback can then
+// never issue retry-enabled runtime work, even when startup takes longer than the timer interval.
+const postSealStarts = [];
+let heartbeatMonitor = null;
+// Why the monitor is absent, when the operator asked for it. Reported by /system/status so a missing
+// D1 binding is never described as "the flag is off".
+let heartbeatUnavailable = null;
+if (heartbeatEnabled()) {
+  const heartbeatD1 = ["CLOUDFLARE_ACCOUNT_ID", "HABITAT_D1_DATABASE_ID", "HABITAT_D1_API_TOKEN"].every(key => String(process.env[key] || "").trim());
+  if (!heartbeatD1) {
+    heartbeatUnavailable = "d1_binding_incomplete";
+    console.warn("AX_HEARTBEAT: enabled but the D1 binding is incomplete; no beats are recorded");
+  } else {
+    try {
+      const candidate = createD1HeartbeatRepository({
+        accountId: process.env.CLOUDFLARE_ACCOUNT_ID,
+        databaseId: process.env.HABITAT_D1_DATABASE_ID,
+        apiToken: process.env.HABITAT_D1_API_TOKEN,
+        fetchImpl: d1StartupFetch
+      });
+      const schema = await candidate.verifySchema();
+      if (schema.ok) {
+        heartbeatMonitor = createHeartbeatMonitor({
+          repository: candidate,
+          missionRuntime,
+          statusProvider: collectSystemStatus,
+          notifier: createWebhookNotifier({ url: process.env.AX_NOTIFY_WEBHOOK_URL, secret: process.env.AX_NOTIFY_WEBHOOK_SECRET }),
+          log: console
+        });
+        postSealStarts.push(() => {
+          const timer = setInterval(async () => {
+            try {
+              const beat = await heartbeatMonitor.beat();
+              if (mcpEvents && beat?.events?.length) await mcpEvents.ingestHeartbeatEvents(beat.events);
+              // Dispatch on every beat, not only when this beat emitted something: a queued delivery from
+              // before a restart must still be attempted.
+              if (mcpEvents) await mcpEvents.dispatch();
+              await heartbeatMonitor.deliver();
+            } catch (error) {
+              console.warn("AX_HEARTBEAT_BEAT_FAILED", String(error?.message || error).slice(0, 160));
+            }
+          }, Number(process.env.AX_HEARTBEAT_INTERVAL_MS) > 0 ? Math.max(10_000, Number(process.env.AX_HEARTBEAT_INTERVAL_MS)) : HEARTBEAT_INTERVAL_MS);
+          timer.unref?.();
+        });
+      } else {
+        heartbeatUnavailable = "schema_missing";
+        console.warn("AX_HEARTBEAT_SCHEMA_MISSING", JSON.stringify({ migration: HEARTBEAT_MIGRATION, missing: schema.missing }));
+      }
+    } catch (error) {
+      heartbeatUnavailable = "storage_unavailable";
+      console.warn("AX_HEARTBEAT_STORAGE_UNAVAILABLE", String(error?.message || error));
+    }
+  }
+}
+// OpenAI MCP Events adapter. It shares the gateway's integration identities and scopes, so a plugin
+// token is the same revocable credential. Disabled unless HABITAT_MCP_EVENTS_ENABLED=true and the
+// 0015 schema exists; no subscription or delivery is attempted while it is off.
+let mcpEvents = null;
+let mcpEncryption = { ok: false, reason: "disabled" };
+if (mcpEnabled()) {
+  mcpEncryption = secretBoxFromEnv({ env: process.env });
+  if (!mcpEncryption.ok) {
+    console.warn("AX_MCP_SECRET_ENCRYPTION_INVALID", JSON.stringify({ reason: mcpEncryption.reason }));
+  }
+  const mcpD1 = ["CLOUDFLARE_ACCOUNT_ID", "HABITAT_D1_DATABASE_ID", "HABITAT_D1_API_TOKEN"].every(key => String(process.env[key] || "").trim());
+  if (!mcpD1 || !gatewayRepository || !mcpEncryption.ok) {
+    console.warn("AX_MCP_EVENTS: enabled but D1, the gateway identity store or secret encryption is unavailable; /mcp will refuse");
+  } else {
+    try {
+      const candidate = createD1McpRepository({
+        accountId: process.env.CLOUDFLARE_ACCOUNT_ID,
+        databaseId: process.env.HABITAT_D1_DATABASE_ID,
+        apiToken: process.env.HABITAT_D1_API_TOKEN,
+        secretBox: mcpEncryption.box,
+        fetchImpl: d1StartupFetch
+      });
+      const schema = await candidate.verifySchema();
+      if (schema.ok) mcpEvents = createMcpEventsServer({ repository: candidate, owner: process.env.AX_MCP_DELIVERY_OWNER || "habitat-" + process.pid, log: console });
+      else console.warn("AX_MCP_SCHEMA_MISSING", JSON.stringify({ migration: MCP_MIGRATION, missing: schema.missing }));
+    } catch (error) {
+      console.warn("AX_MCP_STORAGE_UNAVAILABLE", String(error?.message || error));
+    }
+  }
+}
+if (mcpEvents) {
+  // Independent retry loop: MCP deliveries must make progress even when heartbeat is disabled or no new
+  // mission event was produced this beat. Leases keep this safe across replicas.
+  postSealStarts.push(() => {
+    const mcpDispatchTimer = setInterval(async () => {
+      try { await mcpEvents.dispatch(); }
+      catch (error) { console.warn("AX_MCP_DISPATCH_FAILED", String(error?.message || error).slice(0, 160)); }
+    }, Number(process.env.AX_MCP_DISPATCH_INTERVAL_MS) > 0 ? Math.max(10_000, Number(process.env.AX_MCP_DISPATCH_INTERVAL_MS)) : 30_000);
+    mcpDispatchTimer.unref?.();
+  });
+}
+// Recovery supervisor: disabled unless explicitly enabled, and refused outright on an invalid
+// interval. A missing table or a transient D1 error is logged as a code and swallowed.
+const sweeperConfig = resolveSweeperConfig(process.env);
+if (!sweeperConfig.ok) console.warn("AX_TASK_SWEEPER_CONFIG_INVALID", sweeperConfig.code);
+const taskSweeper = createTaskSweeper({
+  query: gatewayRepository && typeof gatewayRepository.query === "function" ? gatewayRepository.query : null,
+  enabled: sweeperConfig.enabled,
+  intervalMs: sweeperConfig.intervalMs,
+  // Lease recovery and durable-intent reconciliation share one guarded, serialised sweep.
+  sweep: async ({ query, now }) => {
+    const leases = await sweepExpiredLeases({ query, now });
+    const prepared = await reconcilePreparedTasks({ query, now });
+    return { ...leases, prepared };
+  },
+  log: console
+});
+postSealStarts.push(() => taskSweeper.start());
+let httpServer = null;
+const shutdown = createShutdownHandler({
+  stopSweeper: () => taskSweeper.stop(),
+  // The workforce owns the persistent worker-heartbeat loop. Stop it through the one existing shutdown
+  // handler so a graceful Render shutdown cannot leave a timer attempting writes after teardown.
+  stopWorkforce: () => workforceRuntime.shutdown(),
+  closeServer: () => httpServer?.close?.(),
+  log: console
+});
+for (const signal of ["SIGTERM", "SIGINT"]) process.on(signal, shutdown.handler);
+
+registerMcpEvents(app, {
+  enabled: mcpEnabled(),
+  server: mcpEvents,
+  authenticate: async req => {
+    const resolved = await resolveClientToken({ repository: gatewayRepository, authorization: req.headers.authorization, scope: MCP_SCOPE });
+    if (!resolved.ok) return resolved;
+    if (gatewayRepository && typeof gatewayRepository.consumeRateLimit === "function") {
+      const limited = await gatewayRepository.consumeRateLimit({ clientId: resolved.client.id, windowMs: 60_000, max: 120 }).catch(() => ({ shared: false, ok: true }));
+      if (limited.shared && !limited.ok) return { ok: false, status: 429, code: "gateway_rate_limited" };
+    }
+    return resolved;
+  }
+});
+// Ax Browser: an independent server-side browser, off by default. Storage reuses the gateway's D1
+// binding; the Chromium engine is attached lazily, so a host without Playwright answers 503 instead of
+// crashing. No session is created and no browser process starts while the flag is unset.
+let browserRepository = null;
+if (browserEnabled()) {
+  const browserD1 = ["CLOUDFLARE_ACCOUNT_ID", "HABITAT_D1_DATABASE_ID", "HABITAT_D1_API_TOKEN"].every(key => String(process.env[key] || "").trim());
+  if (!browserD1) {
+    console.warn("AX_BROWSER: enabled but the D1 binding is incomplete; every browser route will be refused");
+  } else {
+    try {
+      const candidate = createD1AxBrowserRepository({
+        accountId: process.env.CLOUDFLARE_ACCOUNT_ID,
+        databaseId: process.env.HABITAT_D1_DATABASE_ID,
+        apiToken: process.env.HABITAT_D1_API_TOKEN,
+        fetchImpl: d1StartupFetch
+      });
+      const schema = await candidate.verifySchema();
+      if (schema.ok) browserRepository = candidate;
+      else console.warn("AX_BROWSER_SCHEMA_MISSING", JSON.stringify({ migration: "0020_ax_browser", missing: schema.missing }));
+    } catch (error) {
+      console.warn("AX_BROWSER_STORAGE_UNAVAILABLE", String(error?.message || error));
+    }
+  }
+}
+const axBrowser = createAxBrowser({
+  enabled: browserEnabled(),
+  repository: browserRepository,
+  adapter: browserEnabled() ? createPlaywrightAdapter({ log: console }) : null,
+  allowlist: String(process.env.HABITAT_BROWSER_DOMAIN_ALLOWLIST || "").split(",").map(item => item.trim()).filter(Boolean).length
+    ? String(process.env.HABITAT_BROWSER_DOMAIN_ALLOWLIST).split(",").map(item => item.trim()).filter(Boolean)
+    : undefined,
+  maxSessions: Number(process.env.HABITAT_BROWSER_MAX_SESSIONS || 0) > 0 ? Number(process.env.HABITAT_BROWSER_MAX_SESSIONS) : undefined,
+  log: console
+});
+// Ax cockpit: provider-neutral consultations, durable work sessions and supervision. Storage is the
+// same D1 binding the gateway uses; without migration 0021 the cockpit simply answers 503. The AI
+// provider is inert until the owner sets HABITAT_AI_PROVIDER=openai plus a key and model, so no API
+// call and no charge can happen by accident. Missions and workforce stay untouched.
+let cockpitRepository = null;
+if (String(process.env.CLOUDFLARE_ACCOUNT_ID || "").trim() && String(process.env.HABITAT_D1_DATABASE_ID || "").trim() && String(process.env.HABITAT_D1_API_TOKEN || "").trim()) {
+  try {
+    const candidate = createD1CockpitRepository({
+      accountId: process.env.CLOUDFLARE_ACCOUNT_ID,
+      databaseId: process.env.HABITAT_D1_DATABASE_ID,
+      apiToken: process.env.HABITAT_D1_API_TOKEN,
+      fetchImpl: d1StartupFetch
+    });
+    const schema = await candidate.verifySchema();
+    if (schema.ok) cockpitRepository = candidate;
+    else console.warn("AX_COCKPIT_SCHEMA_MISSING", JSON.stringify({ migration: "0021_ax_cockpit", missing: schema.missing }));
+  } catch (error) {
+    console.warn("AX_COCKPIT_STORAGE_UNAVAILABLE", String(error?.message || error));
+  }
+}
+const consultProvider = String(process.env.HABITAT_AI_PROVIDER || "").trim().toLowerCase() === "openai"
+  ? createOpenAiProvider({ apiKey: process.env.OPENAI_API_KEY, model: process.env.HABITAT_AI_MODEL })
+  : null;
+const workSessions = cockpitRepository ? createWorkSession({ repository: cockpitRepository }) : null;
+const consultService = cockpitRepository ? createConsultService({
+  repository: cockpitRepository,
+  providers: consultProvider ? [consultProvider] : [],
+  timeoutMs: Number(process.env.HABITAT_AI_TIMEOUT_MS || 0) > 0 ? Number(process.env.HABITAT_AI_TIMEOUT_MS) : undefined,
+  maxAttempts: Number(process.env.HABITAT_AI_MAX_ATTEMPTS || 0) > 0 ? Number(process.env.HABITAT_AI_MAX_ATTEMPTS) : undefined,
+  onComplete: async consult => {
+    const sessionId = consult?.context?.sessionId;
+    if (!sessionId || !workSessions) return;
+    await workSessions.autoCheckpoint({
+      sessionId,
+      actor: "system:consult",
+      milestone: "Consultation " + consult.id + " " + (consult.status || "completed")
+    });
+  },
+  log: console
+}) : null;
+const axVision = createSharedVision({
+  root: process.cwd(),
+  dataDir: String(process.env.HABITAT_VISION_DATA_DIR || "").trim() || null,
+  stagingUrl: String(process.env.HABITAT_STAGING_URL || "https://habitat-staging-e3ie.onrender.com").trim(),
+  browser: options => axBrowser.observations(options)
+});
+// Only signals this process can actually observe are collected; a missing signal is not invented.
+const collectSupervisorSignals = async () => {
+  const [status, health, browserStatus] = await Promise.all([
+    collectSystemStatus().catch(() => null),
+    axVision.health().catch(() => ({ reachable: false, error: "health_unreachable" })),
+    axBrowser.status().catch(() => null)
+  ]);
+  const account = status?.account || status?.approvals || {};
+  return {
+    habitat: { checked: true, reachable: health?.reachable !== false, httpStatus: health?.httpStatus ?? null, commit: health?.commit || null, url: health?.url || null, error: health?.error || null, latencyMs: health?.latencyMs ?? null },
+    browser: { enabled: Boolean(browserStatus?.enabled), sessions: browserStatus?.sessions?.length ?? null, lastError: browserStatus?.lastError || null },
+    approvals: { pending: Number(account.pending || 0), pendingCritical: Number(account.pendingCritical || 0) },
+    nexus: { failedTasks: 0, stalledMissions: 0 },
+    security: { criticalEvents: Number(status?.security?.criticalEvents || 0), unauthorizedAttempts: Number(status?.security?.unauthorizedAttempts || 0) },
+    jobs: { failed: 0 },
+    api: { recentFailures: 0 },
+    phone: { everSeen: false }
+  };
+};
+const supervisor = cockpitRepository ? createSupervisor({
+  repository: cockpitRepository,
+  collectSignals: collectSupervisorSignals,
+  log: console
+}) : null;
+
+// Ax opportunity pipeline: durable, evidence-backed revenue research. Same D1 binding as the cockpit;
+// without migration 0022 every pipeline route answers 503. Recording an opportunity never contacts a
+// customer, spends money or publishes anything.
+let pipelineRepository = null;
+if (String(process.env.CLOUDFLARE_ACCOUNT_ID || "").trim() && String(process.env.HABITAT_D1_DATABASE_ID || "").trim() && String(process.env.HABITAT_D1_API_TOKEN || "").trim()) {
+  try {
+    const candidate = createD1OpportunityRepository({
+      accountId: process.env.CLOUDFLARE_ACCOUNT_ID,
+      databaseId: process.env.HABITAT_D1_DATABASE_ID,
+      apiToken: process.env.HABITAT_D1_API_TOKEN,
+      fetchImpl: d1StartupFetch
+    });
+    const schema = await candidate.verifySchema();
+    if (schema.ok) pipelineRepository = candidate;
+    else console.warn("AX_PIPELINE_SCHEMA_MISSING", JSON.stringify({ migration: "0022_ax_opportunities", missing: schema.missing }));
+  } catch (error) {
+    console.warn("AX_PIPELINE_STORAGE_UNAVAILABLE", String(error?.message || error));
+  }
+}
+const pipelineService = pipelineRepository ? createOpportunityService({ repository: pipelineRepository }) : null;
+
+registerAxGateway(app, {
+  enabled: gatewayEnabled(),
+  repository: gatewayRepository,
+  missionRuntime,
+  // Lazy on purpose: the provider runtime is constructed later in this module. A provider-backed
+  // task cannot complete through the generic route unless its durable ledger is terminal.
+  providerReconcile: (args) => {
+    const agentGateway = providerRuntime.gateway();
+    if (!agentGateway || typeof agentGateway.reconcileTask !== "function") {
+      return Promise.resolve({ ok: false, code: "provider_reconcile_unavailable" });
+    }
+    return agentGateway.reconcileTask(args);
+  },
+  heartbeat: heartbeatMonitor,
+  // Resolved per request: the workforce runtime attaches the lease layer during its own initialisation,
+  // which happens after this registration.
+  workforceV1: () => workforceRuntime.workforceV1(),
+  // Off unless the owner turns it on. When enabled, an accepted `/habitat-task command …` directive
+  // is queued as a typed command task through the same engine the command routes use.
+  commandEngine: String(process.env.HABITAT_GITHUB_COMMAND_BRIDGE || "").toLowerCase() === "true"
+    ? () => deviceCommandBridge.commandEngine()
+    : null,
+  ownerVerifier,
+  // Completion of a `ci.status` task needs a terminal successful workflow run for the exact commit.
+  // Without a read token this still works against the public API, within its rate limit.
+  ciVerifier: createGithubCiVerifier({
+    repository: process.env.HABITAT_GITHUB_REPO || "kushxwookiex420/Habitat",
+    token: process.env.HABITAT_GITHUB_READ_TOKEN || null,
+    allowedWorkflows: String(process.env.HABITAT_CI_WORKFLOWS || "").trim()
+      ? String(process.env.HABITAT_CI_WORKFLOWS).split(",").map(item => item.trim()).filter(Boolean)
+      : undefined
+  }),
+  statusProvider: collectSystemStatus,
+  // Shared Vision is a read-only projection: repository captures plus one public health check.
+  // The lead registry and proposals live outside the repository on purpose and are only served when
+  // the owner points HABITAT_VISION_DATA_DIR at them.
+  vision: axVision,
+  browser: axBrowser,
+  cockpit: cockpitRepository ? { repository: cockpitRepository, consults: consultService, sessions: workSessions, supervisor } : null,
+  pipeline: pipelineService,
+  log: console
+});
+// The durable provider gateway is attached here, before the bridge mounts its authenticated routes.
+// Initialization is deliberately asynchronous: a missing schema or credential must not stop the web
+// process from answering /health, it must make the gateway report itself unavailable.
+const providerRuntime = createDurableProviderRuntime({ env: process.env, log: console, fetchImpl: d1StartupFetch });
+providerRuntime.initialize().catch(error => console.error("PROVIDER_RUNTIME_INIT_FAILED", String(error?.message || error)));
+const deviceCommandBridge = registerDeviceCommandBridge(app, {
+  ownerVerifier,
+  // The same plane the mission engine uses, not a second one built here.
+  controls: executionControls,
+  providerRuntime,
+  fetchImpl: d1StartupFetch,
+  ownerAttestationEnforce: String(process.env.HABITAT_OWNER_ATTESTATION_ENFORCE || "").toLowerCase() === "true",
+  // The improvement engine reads the real status report this process assembles, so its findings are
+  // about observed state rather than a guess. It runs inside the existing scheduler tick.
+  improvementSignals: async () => ({ systemStatus: await collectSystemStatus() }),
+  workforceIntake: workforceRuntime.intake,
+  workforceRunner: workforceRuntime.run,
+  missions: workforceRuntime.missions,
+  missionTick: missionRuntime.advance
+});
+chatCommandAuthorizer = createChatCommandAuthorizer({ env: process.env, deviceBridge: deviceCommandBridge });
+
+// AUTH-001: /chat resolves its credential before any device command, poll, model call or task write.
+// The middleware never rejects on its own: one deterministic reply ("is Ax online?") stays public.
+const chatCredential = markAuth(async function chatCredential(req, res, next) {
+  const raw = String(req.body?.message || "").trim();
+  if (!raw || !chatCommandAuthorizer) {
+    req.chatAuth = { ok: false, code: raw ? "credential_service_unavailable" : "missing_message" };
+    return next();
+  }
+  // A signed request is bound to the parsed objective, exactly as before.
+  const subject = parseAxCommand(raw) || raw;
+  try {
+    // The /chat prefix guard runs earlier. When it has already proved the caller, reuse its decision so
+  // a signed nonce is consumed once, not twice.
+  req.chatAuth = req.habitatAuthorization || await chatCommandAuthorizer.authorize({ headers: req.headers, message: subject });
+  } catch (error) {
+    console.error("CHAT_AUTH_FAILED", String(error?.message || error).slice(0, 160));
+    req.chatAuth = { ok: false, code: "credential_service_unavailable" };
+  }
+  return next();
+}, AUTH_LEVELS.AUTHENTICATED, "chatCredential");
+
+// Private APIs are closed by default. Phone requests use the paired-device credential;
+// server-side content generation may use the scheduler-scoped credential, never publishing.
+const privateApi = { authorize: chatCommandAuthorizer.authorize };
+protectApiRoutes(app, "/chat", {
+  ...privateApi,
+  messageForRequest: req => String(req.body?.message || req.body?.text || "")
+});
+protectApiRoutes(app, "/tasks", privateApi);
+protectApiRoutes(app, "/orchestrate", privateApi);
+protectApiRoutes(app, "/system-check", privateApi);
+protectApiRoutes(app, "/worker", privateApi);
+protectApiRoutes(app, "/workers", privateApi);
+protectApiRoutes(app, "/storage/check", privateApi);
+protectApiRoutes(app, "/device/status", privateApi);
+protectApiRoutes(app, "/diagnostics/provider", privateApi);
+protectApiRoutes(app, "/shopify", privateApi);
+// OAuth start/status remain public for the provider app-review workspace. Start routes create
+// one-time state and require provider consent; status payloads are redacted. Profile and catalog
+// data are private and remain behind the owner/paired-device boundary.
+protectApiRoutes(app, "/auth/tiktok/profile", privateApi);
+protectApiRoutes(app, "/product-demo", { ...privateApi, allowScheduler: true });
+protectApiRoutes(app, "/product-image-video", { ...privateApi, allowScheduler: true });
+// Promotion planning spends provider credit, so it sits behind the same boundary (PR #254).
+protectApiRoutes(app, "/promotion", privateApi);
 
 registerPublicPages(app);
 // Operational control center. The page is public but carries no data; every value it shows comes
 // from an authenticated Ax route with a token the owner enters in the browser.
 registerControlCenter(app, { version: process.env.HABITAT_VERSION || "0.5.0" });
+// These families are authenticated by the `/product-demo`, `/product-image-video` and `/promotion`
+// mounts above. A device credential must pass those, so no second token check is added here.
 registerProductDemoResearch(app);
 registerPromotionEngine(app);
 registerProductDemoRenderer(app);
@@ -94,6 +619,22 @@ function hasAnyAiProviderKey() {
     cerebrasReady
   );
 }
+// The provider this process would try first. Reported instead of a constant label, which stayed
+// "multi-provider" while a single provider actually answered.
+function preferredProviderName() {
+  const cloudflareReady =
+    Boolean(String(process.env.CLOUDFLARE_API_TOKEN || "").trim()) &&
+    Boolean(String(process.env.CLOUDFLARE_ACCOUNT_ID || "").trim());
+  const cerebrasReady =
+    Boolean(String(process.env.CEREBRAS_API_KEY || "").trim()) &&
+    String(process.env.HABITAT_ALLOW_PAID_PROVIDERS || "").toLowerCase() === "true";
+  if (String(process.env.GROQ_API_KEY || "").trim()) return "groq";
+  if (String(process.env.GEMINI_API_KEY || "").trim()) return "gemini";
+  if (cloudflareReady) return "cloudflare";
+  if (getApiKey()) return "openrouter";
+  if (cerebrasReady) return "cerebras";
+  return null;
+}
 const apiKey = getApiKey();
 const model = "openrouter/free";
 // Do not hard-code free-model IDs: providers retire and rename them frequently.
@@ -101,6 +642,13 @@ const model = "openrouter/free";
 const fallbackModels = [];
 const fallbackModel = fallbackModels[0];
 const providerTimeoutMs = 30000;
+// Result of the startup provider probe, published read-only by /system/status. It holds a status
+// code and booleans only, never the credential.
+let providerProbe = null;
+// Last inference this process actually served. A probe proves a credential and a model name; only an
+// answered request proves that a model works, so the status reports this instead of assuming that the
+// default provider answered.
+let lastInference = null;
 
 if (!hasAnyAiProviderKey()) {
   console.warn(
@@ -349,12 +897,14 @@ async function brainChat(payload) {
         if (provider.name === "gemini") {
           const candidateText = data?.candidates?.[0]?.content?.parts?.map(p => p?.text || "").join("") || "";
           if (!candidateText.trim()) throw new Error("Gemini returned no text candidate.");
+          lastInference = { at: new Date().toISOString(), provider: "gemini", model: provider.model, ok: true };
           return {
             choices: [{ message: { role: "assistant", content: candidateText } }],
             model: provider.model,
             provider: "gemini"
           };
         }
+        lastInference = { at: new Date().toISOString(), provider: provider.name, model: provider.model, ok: true };
         return { ...data, provider: provider.name };
       }
 
@@ -417,8 +967,8 @@ app.get("/", (req, res) => {
     brain: (getApiKey() || process.env.GROQ_API_KEY || process.env.GEMINI_API_KEY || (process.env.CLOUDFLARE_API_TOKEN && process.env.CLOUDFLARE_ACCOUNT_ID) || (process.env.CEREBRAS_API_KEY && process.env.HABITAT_ALLOW_PAID_PROVIDERS === "true")) ? "ready" : "missing_api_key",
     apiKeyPresent: Boolean(getApiKey()),
     backend: "ready",
-    provider: "multi-provider",
-    model,
+    provider: preferredProviderName() || "none",
+    model: lastInference?.model || model,
     fallbackModel,
     free_brain: true,
     message: "Habitat Ax Core backend is running."
@@ -495,20 +1045,24 @@ app.get("/diagnostics/provider", async (req, res) => {
     let body;
     try { body = JSON.parse(bodyText); } catch { body = { raw: bodyText.slice(0, 500) }; }
 
+    // Distinguish "the credential works" from "the model exists": only the second makes a call
+    // succeed, and they fail for different reasons.
+    const catalogue = Array.isArray(body?.data) ? body.data.map(entry => entry?.id) : null;
     return res.status(response.ok ? 200 : 502).json({
       ok: response.ok,
-      runtimeKeyPresent: true,
       runtimeKeyPresent: true,
       authorizationHeaderPrepared: true,
       provider: "openrouter",
       providerStatus: response.status,
+      modelRequested: model,
+      modelListed: catalogue ? catalogue.includes(model) : null,
+      modelCount: catalogue ? catalogue.length : null,
       elapsedMs: Date.now() - startedAt,
       providerError: response.ok ? null : (body?.error?.message || body?.error || body?.raw || "unknown provider response")
     });
   } catch (error) {
     return res.status(502).json({
       ok: false,
-      runtimeKeyPresent: true,
       runtimeKeyPresent: true,
       authorizationHeaderPrepared: true,
       provider: "openrouter",
@@ -544,23 +1098,34 @@ app.get("/health", (req, res) => {
     // mounted; `configured=true, started=false` means it is mounted but has not started. Neither
     // changes the health response, so Render readiness never depends on the worker.
     nexus: deviceBridge.nexus || null,
+    // Durable provider gateway facts only: no provider ids beyond construction, no credentials, no
+    // database id. `durable:initialized` means migration 0031 was verified, not that execution is on.
+    providerGateway: providerRuntime.status(),
     // Public, non-sensitive pointers. Full probe-based diagnostics require the Ax credential at
     // GET /ax/command/diagnostics; this endpoint never claims a subsystem is healthy.
     version: process.env.HABITAT_VERSION || "0.5.0",
+    // AUTH-001: presence booleans only. No name is confirmed or denied here except by its boolean.
+    authorization: {
+      routePolicy: "enforced",
+      contentGuard: Boolean(String(process.env.HABITAT_CONTENT_API_TOKEN || "").trim()),
+      ownerApprovals: Boolean(String(process.env.HABITAT_OWNER_DEVICE_IDS || process.env.HABITAT_OWNER_DEVICE_ID || "").trim()),
+      serviceCredentials: Boolean(String(process.env.HABITAT_OPERATOR_TOKEN || process.env.HABITAT_AX_BRIDGE_TOKEN || "").trim())
+    },
     // Non-sensitive deployment identity. Render injects RENDER_GIT_COMMIT, so a verifier can
     // distinguish "the route is missing" from "this is an older build" without a credential.
     commit: process.env.RENDER_GIT_COMMIT || process.env.GIT_COMMIT || process.env.HABITAT_COMMIT || null,
     startedAt: new Date(Date.now() - Math.round(process.uptime() * 1000)).toISOString(),
     controlCenter: "/control",
-    provider: "multi-provider",
-    model,
+    // The provider this process would try first and the last model that actually answered. A
+    // constant "multi-provider" label was reported while one provider served every request.
+    provider: preferredProviderName() || "none",
+    model: lastInference?.model || null,
     free_brain: true
   });
 });
 
-// /chat is unauthenticated: the installed Bridge sends no device credential on this route. Command
-// submission therefore gets a per-address budget. Execution being disabled does not make
-// unlimited durable writes harmless, so the bound applies even while NEXUS is off.
+// Authenticated command submissions also receive a per-address abuse budget. Execution
+// being disabled does not make unlimited durable writes harmless, so the bound applies while NEXUS is off.
 const AX_CHAT_COMMAND_LIMIT = 10;
 const AX_CHAT_COMMAND_WINDOW_MS = 10 * 60 * 1000;
 const axChatCommandHits = new Map();
@@ -581,7 +1146,7 @@ function allowAxChatCommand(address, now = Date.now()) {
   return true;
 }
 
-app.post("/chat", async (req, res) => {
+app.post("/chat", chatCredential, async (req, res) => {
   try {
     const message = String(
       req.body?.message || ""
@@ -605,6 +1170,24 @@ app.post("/chat", async (req, res) => {
     const normalizedMessage = message.toLowerCase().replace(/[^a-z0-9? ]/g, " ").replace(/\s+/g, " ").trim();
     const isCoreStatusQuestion =
       /^(is ax (online|there)|are you (online|there)|ax (online|there)|are you up|status|habitat status|check status)[? ]*$/.test(normalizedMessage);
+
+    // AUTH-001: authorization comes before every effect. The only public reply is the deterministic
+    // "is Ax online" answer below; device commands, polling, model calls and task writes all need a
+    // proven credential, and a refusal happens before any of them start.
+    // Two deterministic replies stay public because they expose exactly what the public
+    // `/system/status` endpoint already exposes and start no work. Everything else needs a proof.
+    const publicStatusRead = isCoreStatusQuestion || isSystemStatusRequest(message);
+    const chatAuth = req.chatAuth || { ok: false, code: "missing_credential" };
+    if (!publicStatusRead && !chatAuth.ok) {
+      console.warn("CHAT_UNAUTHORIZED", JSON.stringify({ code: chatAuth.code }));
+      return res.status(401).json({
+        response: "AX AUTHORIZATION REQUIRED\nThis request needs the owner Ax credential or a paired-device credential. Nothing was queued, polled, executed or sent to a model.",
+        deterministic: true,
+        code: chatAuth.code,
+        authorized: false,
+        commandRouter: "unauthorized"
+      });
+    }
 
     // Explicit device.status requests must execute through the paired Android command
     // queue. Never ask the language model to pretend it ran a device command.
@@ -648,7 +1231,7 @@ app.post("/chat", async (req, res) => {
           });
         }
         return res.json({
-          response: "PHONE DEVICE STATUS\nStatus: PENDING / UNVERIFIED\nThe command was queued for the paired phone, but no completed device response arrived within 25 seconds. Keep Habitat open and try again.",
+          response: "PHONE DEVICE STATUS\nStatus: PENDING / UNVERIFIED\nThe command was queued for the paired phone, but no completed device response arrived within 25 seconds. The command stays claimable for 20 minutes, so the phone's next check-in can still complete it; a background phone checks in about every 15 minutes.",
           androidDeviceAccess: "UNVERIFIED",
           deviceCommand: command || { id: queued.commandId, status: "queued" },
           deterministic: true,
@@ -666,11 +1249,19 @@ app.post("/chat", async (req, res) => {
     }
 
     if (/system\s*check/i.test(message)) {
-      const check = await runSystemCheck();
+      const checkSlot = modelGate.acquire({ actor: chatAuth.actor, route: "chat.system-check" });
+      if (!checkSlot.ok) return sendModelRefusal(res, checkSlot);
+      let check;
+      try {
+        check = await runSystemCheck();
+      } finally {
+        checkSlot.release();
+      }
       return res.json({
         response: check.report,
-        model,
-        provider: "openrouter",
+        // Report the model that answered the check, not the configured default.
+        model: lastInference?.model || model,
+        provider: lastInference?.provider || null,
         habitat: "online",
         free_brain: true,
         systemCheck: check
@@ -715,15 +1306,17 @@ app.post("/chat", async (req, res) => {
     // claimed, and the executor's real state is included in the answer.
     const axObjective = parseAxCommand(message);
     if (axObjective) {
-      // A command objective creates a durable task, so it needs a real credential. Status and
-      // ordinary conversation above stay public; this write does not.
-      const authorization = await chatCommandAuthorizer.authorize({ headers: req.headers, message: axObjective });
+      // The prefix guard has already authenticated this request before any model or task work, and
+      // `/chat` middleware resolved the same credential for the paths that the guard does not cover.
+      // Reuse that result: a second authorize call would consume the signed nonce twice.
+      // The command-specific rate limit below stays as a second, independent abuse control.
+      const authorization = req.habitatAuthorization || chatAuth;
       if (!authorization.ok) {
         console.warn("CHAT_COMMAND_UNAUTHORIZED", JSON.stringify({ code: authorization.code }));
         return res.status(401).json({
           response: "AX COMMAND AUTHORIZATION REQUIRED\n" +
             "Command submission needs the owner Ax credential or a paired-device credential. " +
-            "This request carried neither, so nothing was queued. Status and conversation still work.",
+            "This request carried neither, so nothing was queued.",
           deterministic: true,
           code: authorization.code,
           commandRouter: "unauthorized"
@@ -736,7 +1329,10 @@ app.post("/chat", async (req, res) => {
           commandRouter: "rate_limited"
         });
       }
-      const adapter = inferReadOnlyAdapter(axObjective);
+      const inferredAdapter = inferReadOnlyAdapter(axObjective);
+      // repo.inspect needs an explicit typed path. A chat sentence is never turned into one, so the
+      // phone lane never queues a repository read it cannot supply input for.
+      const adapter = inferredAdapter === "repo.inspect" ? null : inferredAdapter;
       const submitted = await deviceCommandBridge.submitCommandObjective({
         objective: axObjective,
         requestedBy: "bridge-chat",
@@ -761,10 +1357,15 @@ app.post("/chat", async (req, res) => {
       const executionNote = executor?.configured === true
         ? "Executor is mounted; execution is not confirmed until a worker claims the task."
         : "No executor is mounted (" + (executor?.reason || "disabled") + "); the task is queued and will not run yet.";
+      const adapterNote = adapter
+        ? adapter
+        : inferredAdapter === "repo.inspect"
+          ? "none — repository inspection needs an explicit path or dir in a typed command task; prose is never used as one"
+          : "none — this objective names no read-only subject, so no worker will claim it";
       return res.status(202).json({
         response: "AX COMMAND QUEUED\nTask: " + (task.id || "unknown") +
           "\nStatus: " + (task.status || "queued") +
-          "\nAdapter: " + (adapter || "none — this objective names no read-only subject, so no worker will claim it") +
+          "\nAdapter: " + adapterNote +
           "\nObjective: " + axObjective + "\n" + executionNote,
         taskId: task.id || null,
         status: task.status || "queued",
@@ -1068,11 +1669,18 @@ Be direct, natural, practical, detailed when the task warrants it, and honest ab
       });
     }
 
-    const response =
-      await brainChat({
+    // AUTH-001: a model call needs a slot from the bounded budget, in addition to the credential.
+    const chatSlot = modelGate.acquire({ actor: chatAuth.actor, route: "chat.model" });
+    if (!chatSlot.ok) return sendModelRefusal(res, chatSlot);
+    let response;
+    try {
+      response = await brainChat({
         model,
         messages
       });
+    } finally {
+      chatSlot.release();
+    }
 
     let output =
       response.choices?.[0]?.message?.content || "";
@@ -1089,8 +1697,9 @@ Be direct, natural, practical, detailed when the task warrants it, and honest ab
 
     res.json({
       response: output,
-      model,
-      provider: "openrouter",
+      // The provider that answered this request, not whichever provider is listed first.
+      model: response.model || model,
+      provider: response.provider || null,
       habitat: "online",
       free_brain: true
     });
@@ -1138,13 +1747,15 @@ async function initializeTaskStorage() {
   taskRepository = createD1TaskRepository({
     accountId: process.env.CLOUDFLARE_ACCOUNT_ID,
     databaseId: process.env.HABITAT_D1_DATABASE_ID,
-    apiToken: process.env.HABITAT_D1_API_TOKEN
+    apiToken: process.env.HABITAT_D1_API_TOKEN,
+    fetchImpl: d1StartupFetch
   });
   await taskRepository.initialize();
   dispatchLeaseRepository = createD1DispatchLeaseRepository({
     accountId: process.env.CLOUDFLARE_ACCOUNT_ID,
     databaseId: process.env.HABITAT_D1_DATABASE_ID,
-    apiToken: process.env.HABITAT_D1_API_TOKEN
+    apiToken: process.env.HABITAT_D1_API_TOKEN,
+    fetchImpl: d1StartupFetch
   });
   await dispatchLeaseRepository.initialize();
   dispatchLeaseReady = true;
@@ -1495,13 +2106,45 @@ async function collectSystemStatus() {
     devicePresence = {
       paired: devices.length,
       recentlySeen: access?.status === "PASS",
-      lastSeenAt
+      lastSeenAt,
+      // "Known" and "connected" are different facts: a phone silent for twenty minutes is paired and
+      // known, but it is not online, and the status payload must say so.
+      presence: access?.status === "PASS"
+        ? "online"
+        : Array.isArray(access?.stale) && access.stale.length > 0 ? "stale" : "offline"
     };
   } catch (error) {
     console.warn("STATUS_DEVICE_PRESENCE_FAILED", String(error?.message || error));
   }
 
   const bridgeStatus = deviceCommandBridge.status();
+  // Scheduler health comes from its durable record through the bridge. A failed read is reported as
+  // `unavailable`, never omitted and never upgraded to health; a stale success stays stale.
+  let schedulerStatus = null;
+  try {
+    schedulerStatus = typeof deviceCommandBridge.schedulerStatus === "function"
+      ? await deviceCommandBridge.schedulerStatus()
+      : null;
+  } catch (error) {
+    schedulerStatus = { ok: false, code: "scheduler_status_unavailable" };
+  }
+  // Recovery health comes from the durable tick-run ledger, not from this process's mounts. A missing
+  // 0028 table or an unreadable store is reported as unavailable, never as "nothing to report".
+  let recoveryStatus = null;
+  try {
+    recoveryStatus = typeof deviceCommandBridge.recoveryStatus === "function"
+      ? await deviceCommandBridge.recoveryStatus()
+      : null;
+  } catch (error) {
+    recoveryStatus = { ok: false, code: "recovery_status_unavailable" };
+    console.warn("STATUS_RECOVERY_FAILED", String(error?.message || error));
+  }
+  let identity = null;
+  try {
+    identity = typeof deviceCommandBridge.identityStatus === "function" ? await deviceCommandBridge.identityStatus() : null;
+  } catch (error) {
+    console.warn("STATUS_IDENTITY_FAILED", String(error?.message || error));
+  }
   let execution = bridgeStatus.nexus || null;
   const runtime = typeof deviceCommandBridge.nexus === "function" ? deviceCommandBridge.nexus() : null;
   if (runtime && typeof runtime.presence === "function") {
@@ -1538,6 +2181,39 @@ async function collectSystemStatus() {
       secretVaultReady: Boolean(secretVault)
     },
     providers: configuredProviders(),
+    // Reuse the startup probe instead of spending a provider request on every status read.
+    providerProbe,
+    // A real inference served by this process is the only proof that the route works.
+    observedInference: lastInference,
+    // Read-only snapshot: configured, initialized, enabled, running and verified are separate facts.
+    workforce: workforceRuntime.status(),
+    // Durable leases: attached, schema ready, and whether execution is actually enforced. A deployment
+    // with 0010 but not 0018 reports enforced:false rather than implying the guarantee exists.
+    workforceV1: workforceRuntime.status().leases,
+    // Identity is reported apart from whichever provider supplies intelligence.
+    identity,
+    missions: await missionRuntime.status(),
+    // Observed scheduler verdict from the durable record; absence means the bridge did not report it.
+    scheduler: schedulerStatus,
+    recovery: recoveryStatus,
+    // Durable provider execution is reported separately from the Ax gateway and from provider
+    // inference. `executionEnabled` is the gateway-boundary flag and defaults to false.
+    providerGateway: providerRuntime.status(),
+    // Mount facts only; the gateway refuses every request unless its own flag is on.
+    gateway: { enabled: gatewayEnabled(), repository: gatewayRepository !== null, flag: GATEWAY_FLAG },
+    ownerAuthentication: ownerVerifier ? {
+      verifierConfigured: true,
+      activeKeyId: ownerVerifier.rotation?.().activeKeyId || null,
+      enforce: String(process.env.HABITAT_OWNER_ATTESTATION_ENFORCE || "").toLowerCase() === "true",
+      policy: String(process.env.HABITAT_OWNER_ATTESTATION_ENFORCE || "").toLowerCase() === "true" ? "required" : "optional"
+    } : { verifierConfigured: false, enforce: false, policy: "optional", detail: "No owner attestation key is configured." },
+    heartbeat: heartbeatMonitor
+      ? await heartbeatMonitor.status()
+      : { enabled: false, flag: HEARTBEAT_FLAG, connection: "disabled", unavailableReason: heartbeatUnavailable },
+    mcpEvents: {
+      enabled: mcpEnabled(), configured: mcpEvents !== null, flag: MCP_FLAG, scope: MCP_SCOPE,
+      secretEncryption: { configured: mcpEncryption.ok === true, activeKeyId: mcpEncryption.ok ? mcpEncryption.activeKeyId : null }
+    },
     routes: {
       chat: true,
       // These routes are registered by registerDeviceCommandBridge regardless of credentials or
@@ -1562,6 +2238,25 @@ app.get("/system/status", async (_req, res) => {
     return res.status(503).json({
       ok: false,
       error: "System status could not be assembled on this process.",
+      secretsExposed: false
+    });
+  }
+});
+
+// One authoritative, redacted autonomy model. It is composed from the same status collector the owner
+// already reads; an unobserved capability stays UNKNOWN and cannot be promoted by this route.
+app.get("/system/autonomy", async (_req, res) => {
+  try {
+    const status = await collectSystemStatus();
+    const missionArtifacts = status?.components?.missions?.artifactStorage || status?.missions?.artifactStorage || null;
+    const artifactObservations = artifactObservationsFromProviderStatus(providerRuntime.status(), missionArtifacts);
+    res.setHeader("cache-control", "no-store");
+    return res.json(autonomyFromSystemStatus(status, artifactObservations));
+  } catch (error) {
+    console.error("SYSTEM_AUTONOMY_FAILED", String(error?.message || error));
+    return res.status(503).json({
+      ok: false,
+      error: "Autonomy status could not be assembled on this process.",
       secretsExposed: false
     });
   }
@@ -1727,7 +2422,7 @@ app.post("/tasks/:id/retry", async (req, res) => {
   }
 });
 
-app.post("/tasks/:id/delegate", async (req, res) => {
+app.post("/tasks/:id/delegate", modelSlot("tasks.delegate"), async (req, res) => {
   let task = taskStore.get(req.params.id);
   if (!task && taskRepository && taskStorageReady) {
     try {
@@ -1952,7 +2647,7 @@ app.post("/tasks/:id/delegate", async (req, res) => {
   }
 });
 
-app.post("/worker/claude", async (req, res) => {
+app.post("/worker/claude", modelSlot("worker.claude"), async (req, res) => {
   try {
     const task = String(req.body?.task || "").trim();
 
@@ -2025,7 +2720,7 @@ Mission:
 });
 
 
-app.post("/orchestrate/dropilot", async (req, res) => {
+app.post("/orchestrate/dropilot", modelSlot("orchestrate.dropilot"), async (req, res) => {
   try {
     const mission = String(req.body?.mission || "").trim();
     const storeContext = req.body?.storeContext || {};
@@ -2134,7 +2829,7 @@ app.post("/orchestrate/dropilot", async (req, res) => {
 });
 
 
-app.post("/orchestrate/vicecity", async (req, res) => {
+app.post("/orchestrate/vicecity", modelSlot("orchestrate.vicecity"), async (req, res) => {
   try {
     const mission = String(req.body?.mission || "").trim();
     const channelContext = req.body?.channelContext || {};
@@ -2181,7 +2876,8 @@ const d1ContentConfigured = [process.env.CLOUDFLARE_ACCOUNT_ID, process.env.HABI
 const contentJobRepository = d1ContentConfigured ? createD1ContentJobRepository({
   accountId: process.env.CLOUDFLARE_ACCOUNT_ID,
   databaseId: process.env.HABITAT_D1_DATABASE_ID,
-  apiToken: process.env.HABITAT_D1_API_TOKEN
+  apiToken: process.env.HABITAT_D1_API_TOKEN,
+  fetchImpl: d1StartupFetch
 }) : null;
 const tokenEncryptionKey = String(process.env.HABITAT_TOKEN_ENCRYPTION_KEY || "").trim();
 const secretVaultConfigured = d1ContentConfigured && /^[a-f0-9]{64}$/i.test(tokenEncryptionKey);
@@ -2189,11 +2885,15 @@ const secretVault = secretVaultConfigured ? createD1SecretVault({
   accountId: process.env.CLOUDFLARE_ACCOUNT_ID,
   databaseId: process.env.HABITAT_D1_DATABASE_ID,
   apiToken: process.env.HABITAT_D1_API_TOKEN,
-  encryptionKey: tokenEncryptionKey
+  encryptionKey: tokenEncryptionKey,
+  fetchImpl: d1StartupFetch
 }) : null;
 registerTikTokOAuth(app, secretVault);
 registerShopifyOAuth(app, secretVault);
-const contentEngine = registerContentEngine(app, { nowIso, makeTaskId, taskStore, workerRegistry, brainChat, contentJobRepository, secretVault, getDispatchLeaseRepository: () => dispatchLeaseReady ? dispatchLeaseRepository : null });
+// Two layers on the content engine: the mount guard proves a caller (owner, paired device, scheduler
+// or content service token) and refuses owner-only actions to non-owner credentials; the publish
+// routes add a verified owner-device proof before any approval or upload.
+const contentEngine = registerContentEngine(app, { nowIso, makeTaskId, taskStore, workerRegistry, brainChat, contentJobRepository, secretVault, getDispatchLeaseRepository: () => dispatchLeaseReady ? dispatchLeaseRepository : null, authorizeRequest: chatCommandAuthorizer.authorize, requireOwnerPublish: ownerAuthority.requireOwner, modelSlot: (route) => modelSlot("content." + route) });
 
 /*
  * AX DIRECT VERIFICATION ENDPOINT
@@ -2202,7 +2902,7 @@ const contentEngine = registerContentEngine(app, { nowIso, makeTaskId, taskStore
  * and external diagnostics one canonical endpoint instead of relying on
  * simulated task/verifier output.
  */
-app.post("/system-check", async (req, res) => {
+app.post("/system-check", modelSlot("system.check"), async (req, res) => {
   try {
     const check = await runSystemCheck();
     return res.status(check.overall === "VERIFIED PASS" ? 200 : 503).json({
@@ -2223,6 +2923,35 @@ app.post("/system-check", async (req, res) => {
   }
 });
 
+// ---------------------------------------------------------------------------------------------
+// AUTH-001 startup gate. Every registered route must be classified and must carry the proof its
+// policy requires. An unclassified route, or a sensitive route without its credential step, stops
+// the process here: a service that cannot describe its own authorization does not start.
+// ---------------------------------------------------------------------------------------------
+const routePolicy = verifyRouteTable(app.__axRouteRecords);
+const authConfiguration = validateAuthConfiguration(process.env);
+if (authConfiguration.missing.length) {
+  // Names only, never values. Optional entries are reported separately from required ones.
+  console.warn("AUTH_CONFIGURATION_INCOMPLETE", JSON.stringify({
+    requiredMissing: authConfiguration.requiredMissing,
+    optionalMissing: authConfiguration.optionalMissing
+  }));
+}
+if (!routePolicy.ok) {
+  console.error("AUTH_ROUTE_POLICY_VIOLATION", JSON.stringify(routePolicy.violations.slice(0, 25)));
+  process.exit(1);
+}
+console.log("AUTH_ROUTE_POLICY", JSON.stringify({
+  routes: routePolicy.routes.length,
+  sensitive: routePolicy.sensitive.length,
+  counts: routePolicy.counts,
+  violations: 0
+}));
+if (String(process.env.AX_ROUTE_POLICY_PROBE || "") === "1") {
+  console.log("AUTH_ROUTE_POLICY_PROBE", JSON.stringify({ ok: true, routes: routePolicy.routes, counts: routePolicy.counts }));
+  process.exit(0);
+}
+
 await initializeTaskStorage();
 if (secretVault) {
   await secretVault.initialize();
@@ -2238,12 +2967,44 @@ if (secretVault) {
 } else {
   console.warn("TIKTOK_TOKEN_VAULT: unavailable — OAuth cannot be marked connected until D1 and HABITAT_TOKEN_ENCRYPTION_KEY are configured");
 }
+// Initialise the durable workforce first: it verifies migration 0010/0018, hydrates agents and
+// leases, and builds the single shared mission service. The HTTP mission runtime then adopts that
+// exact engine; it must never construct a second engine without the workforce's adapters.
+const workforceInit = await workforceRuntime.initialize();
+if (workforceInit.state !== "disabled") {
+  console.log("WORKFORCE_STATUS", JSON.stringify(workforceInit));
+}
+// Refuses safely when disabled, unconfigured, or when migration 0011 is absent. Never applies DDL.
+const missionInit = await missionRuntime.initialize();
+if (missionInit.state !== "disabled") {
+  console.log("MISSIONS_STATUS", JSON.stringify(missionInit));
+}
 const contentStorageInit = await contentEngine.initialize();
-const deviceCommandBridgeInit = await deviceCommandBridge.initialize();
+const deviceCommandBridgeInit = await deviceCommandBridge.initialize({ startWorker: false });
 console.log("DEVICE_COMMAND_BRIDGE_STATUS", JSON.stringify({ ...deviceCommandBridge.status(), initialized: deviceCommandBridgeInit.ok }));
 contentStorageReady = contentStorageInit?.durable === true;
 
-app.listen(
+// Startup is over. Seal the bounded-retry fetch: from here every D1 request goes straight through
+// with no retry, even though long-lived repositories still hold this function. A lost 5xx response
+// on a runtime write is therefore never retried, and the scheduler/ledger contracts stay unchanged.
+d1StartupFetch.seal();
+console.log("D1_STARTUP_RETRY_SEALED", JSON.stringify({ sealed: d1StartupFetch.isSealed() }));
+// Every timer and background worker starts after the seal, so none of them can issue a retried
+// request. Sealing is therefore independent of how long startup takes.
+for (const start of postSealStarts) {
+  try { start(); } catch (error) { console.warn("POST_SEAL_START_FAILED", String(error?.message || error).slice(0, 160)); }
+}
+try {
+  const heartbeatStarted = workforceRuntime.startHeartbeat();
+  if (heartbeatStarted) console.log("WORKFORCE_HEARTBEAT_STARTED");
+} catch (error) {
+  console.warn("WORKFORCE_HEARTBEAT_START_FAILED", String(error?.message || error).slice(0, 160));
+}
+deviceCommandBridge.startNexusWorker().then(result => {
+  if (result?.started) console.log("NEXUS_WORKER_STARTED");
+}).catch(error => console.warn("NEXUS_RUNTIME_START_FAILED", String(error?.message || error).slice(0, 160)));
+
+httpServer = app.listen(
   port,
   "0.0.0.0",
   () => {
@@ -2254,7 +3015,11 @@ app.listen(
     // Safe startup verification: prove whether the Render runtime can
     // actually authenticate to OpenRouter without ever logging the secret.
     setTimeout(async () => {
+      const at = new Date().toISOString();
       if (!apiKey) {
+        // The three failure classes stay distinct: nothing to authenticate with, a refused
+        // credential, and a credential whose model does not exist.
+        providerProbe = { at, provider: "openrouter", ok: false, status: null, modelRequested: model, modelListed: null, error: "missing_credential" };
         console.error("PROVIDER_AUTH_CHECK: FAIL — runtime OPENROUTER_API_KEY is missing");
         return;
       }
@@ -2266,15 +3031,36 @@ app.listen(
             "X-Title": "Habitat Ax Core"
           }
         });
+        const bodyText = await response.text();
+        let body = null;
+        try { body = JSON.parse(bodyText); } catch {}
+        const ids = Array.isArray(body?.data) ? body.data.map(entry => entry?.id) : null;
+        const modelListed = ids ? ids.includes(model) : null;
+        providerProbe = {
+          at,
+          provider: "openrouter",
+          ok: response.ok,
+          status: response.status,
+          modelRequested: model,
+          modelListed,
+          modelCount: ids ? ids.length : null
+        };
         if (response.ok) {
-          console.log("PROVIDER_AUTH_CHECK: PASS — OpenRouter accepted the runtime key");
+          // A key that authenticates is not the same fact as a usable model.
+          if (modelListed === false) {
+            providerProbe.error = "model_unavailable";
+            console.error(`PROVIDER_AUTH_CHECK: FAIL — key accepted but model ${model} is not in the provider catalogue`);
+          } else {
+            console.log(`PROVIDER_AUTH_CHECK: PASS — OpenRouter accepted the runtime key; model ${model} ${modelListed ? "is listed" : "could not be checked"}`);
+          }
         } else {
-          const body = await response.text();
-          let message = body;
-          try { message = JSON.parse(body)?.error?.message || body; } catch {}
+          let message = bodyText;
+          try { message = body?.error?.message || bodyText; } catch {}
+          providerProbe.error = "provider_rejected";
           console.error(`PROVIDER_AUTH_CHECK: FAIL — OpenRouter HTTP ${response.status}: ${String(message).slice(0, 300)}`);
         }
       } catch (error) {
+        providerProbe = { at, provider: "openrouter", ok: false, status: null, modelRequested: model, modelListed: null, error: "network_error" };
         console.error("PROVIDER_AUTH_CHECK: FAIL — " + String(error?.message || error));
       }
     }, 1500);

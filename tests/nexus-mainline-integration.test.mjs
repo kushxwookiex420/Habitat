@@ -4,7 +4,8 @@ import { createHash } from "node:crypto";
 import { DatabaseSync } from "node:sqlite";
 import { registerDeviceCommandBridge } from "../device-command-bridge.mjs";
 import { createD1CommandTaskRepository, d1DatabaseEndpoint } from "../d1-command-task-repository.mjs";
-import { createD1Query } from "../nexus-runtime.mjs";
+import { createD1Query, createD1RowQuery } from "../nexus-runtime.mjs";
+import { enableTestExecutionControls } from "./helpers/enable-test-execution-controls.mjs";
 
 /**
  * Mainline integration properties.
@@ -229,6 +230,7 @@ test("an unregistered adapter fails the task instead of fabricating completion",
     log: { log() {}, warn() {}, error() {} }
   });
   await bridge.initialize();
+  await enableTestExecutionControls({ query: createD1RowQuery({ accountId: "acct-1", databaseId: LIVE_DB, apiToken: API_TOKEN, fetchImpl: transport.fetchImpl }) });
   assert.ok(bridge.nexus(), "runtime mounted");
   assert.equal(bridge.status().nexus.started, true, "worker started");
 

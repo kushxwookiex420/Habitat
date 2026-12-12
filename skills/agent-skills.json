@@ -1,0 +1,70 @@
+{
+  "version": 1,
+  "description": "Optional, versioned agent skills. Skills are instructions and configuration a client loads for one task; they are not background workers, queues or memory stores. Every skill is disabled by default and is scoped to a phase of the mission graph.",
+  "capabilityLevels": [
+    "research",
+    "branch.create",
+    "workspace.edit",
+    "tests.run",
+    "pr.draft",
+    "staging.validate",
+    "consequential.require_owner"
+  ],
+  "skills": [
+    {
+      "id": "superpowers.brainstorm",
+      "version": "1.0.0",
+      "source": "superpowers-style workflow, reimplemented as a prompt contract",
+      "phase": "plan",
+      "scopes": ["research"],
+      "enabled": false,
+      "purpose": "Turn an objective into options and a recommended approach before any edit.",
+      "exitEvidence": "a written option list and recommendation in the task result",
+      "notes": "No file writes; the mission planner remains deterministic."
+    },
+    {
+      "id": "superpowers.plan",
+      "version": "1.0.0",
+      "source": "superpowers-style workflow, reimplemented as a prompt contract",
+      "phase": "plan",
+      "scopes": ["research"],
+      "enabled": false,
+      "purpose": "Convert the chosen approach into ordered tasks with dependencies and verification steps.",
+      "exitEvidence": "task graph accepted by ax-mission-graph validation",
+      "notes": "The graph validator, not the skill, decides what is admissible."
+    },
+    {
+      "id": "superpowers.implement",
+      "version": "1.0.0",
+      "source": "superpowers-style workflow, reimplemented as a prompt contract",
+      "phase": "execute",
+      "scopes": ["branch.create", "workspace.edit", "tests.run"],
+      "enabled": false,
+      "purpose": "Make the smallest change in an isolated workspace and run the affected tests.",
+      "exitEvidence": "command evidence plus tests that ran and passed",
+      "notes": "Workspace containment is enforced by the provider adapter, not by the skill text."
+    },
+    {
+      "id": "superpowers.verify",
+      "version": "1.0.0",
+      "source": "superpowers-style workflow, reimplemented as a prompt contract",
+      "phase": "verify",
+      "scopes": ["research", "tests.run"],
+      "enabled": false,
+      "purpose": "Re-derive the result independently: rerun tests, inspect diffs, name what was not checked.",
+      "exitEvidence": "independent verifier verdict",
+      "notes": "A skill can never mark its own output verified; only ax-task-verifier can."
+    },
+    {
+      "id": "context7.docs",
+      "version": "1.0.0",
+      "source": "Context7 documentation retrieval (optional client integration)",
+      "phase": "research",
+      "scopes": ["research"],
+      "enabled": false,
+      "purpose": "Retrieve current library documentation instead of relying on model memory.",
+      "exitEvidence": "cited documentation URLs in the research result",
+      "notes": "Read-only. No Habitat service, key or paid plan is required for the skill contract; the client supplies retrieval."
+    }
+  ]
+}
