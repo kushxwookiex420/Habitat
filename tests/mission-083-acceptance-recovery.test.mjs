@@ -45,6 +45,27 @@ function assess(overrides = {}) {
   });
 }
 
+function completedTask() {
+  return {
+    ...task(),
+    state: "completed",
+    last_error: null,
+    evidence: {
+      repository: "kushxwookiex420/Habitat",
+      commitSha: SHA,
+      runId: 49019864562,
+      workflow: ".github/workflows/test_runner.yml",
+      conclusion: "success"
+    }
+  };
+}
+
+function completedMission() {
+  return {
+    mission: mission({ status: "verified", tasks: [{ id: "delivery", external: true, status: "completed" }] })
+  };
+}
+
 test("the observed blocked acceptance task is eligible for an owner-gated assessment only", () => {
   const result = assess();
   assert.equal(result.ok, true, JSON.stringify(result));
@@ -72,8 +93,14 @@ test("no recovery can be assessed without the exact owner approval phrase", () =
 
 test("only the exact full commit and directive can be recovered", () => {
   assert.equal(assess({ commit: SHA.slice(0, 12) }).code, "commit_not_full");
-  assert.equal(assess({ commit: "f".repeat(40) }).code, "task_commit_mismatch");
+  assert.equal(assess({ commit: "f".repeat(40) }).code, "recovery_commit_not_pinned");
   assert.equal(assess({ task: task({ directive: "/habitat-task ci.status " + "f".repeat(40) }) }).code, "task_commit_mismatch");
+});
+
+test("only the one known task, mission and commit can be assessed", () => {
+  assert.equal(assess({ task: task({ delivery_id: "tsk_other" }) }).code, "recovery_task_not_pinned");
+  assert.equal(assess({ task: task({ mission_id: "msn_other" }) }).code, "recovery_mission_not_pinned");
+  assert.equal(assess({ commit: "a".repeat(40) }).code, "recovery_commit_not_pinned");
 });
 
 test("the task must be blocked, on its first attempt, for the known pending-run reason", () => {
@@ -131,8 +158,86 @@ test("a recovery proof must show one terminal completion with no changed attempt
   assert.equal(validateRecoveryEvidence({ before, after: { ...after, attempts: 2 }, missionAfter, recoveryRecord: record }).code, "recovery_attempts_changed");
   assert.equal(validateRecoveryEvidence({ before, after: { ...after, state: "blocked" }, missionAfter, recoveryRecord: record }).code, "recovery_after_not_completed");
   assert.equal(validateRecoveryEvidence({ before, after: { ...after, lease_expires_at: NOW }, missionAfter, recoveryRecord: record }).code, "recovery_lease_not_released");
-  assert.equal(validateRecoveryEvidence({ before, after: { ...after, evidence: null }, missionAfter, recoveryRecord: record }).code, "recovery_proof_missing");
+  assert.equal(validateRecoveryEvidence({ before, after: { ...after, evidence: null }, missionAfter, verification: { ok: true }, recoveryRecord: record }).code, "recovery_proof_missing");
   assert.equal(validateRecoveryEvidence({ before, after, missionAfter, verification: { ok: false, code: "ci_run_not_terminal" }, recoveryRecord: record }).code, "recovery_verification_not_ok");
-  assert.equal(validateRecoveryEvidence({ before, after, missionAfter, recoveryRecord: null }).code, "recovery_record_missing");
+  assert.equal(validateRecoveryEvidence({ before, after, missionAfter, verification: { ok: true }, recoveryRecord: null }).code, "recovery_record_missing");
   assert.equal(validateRecoveryEvidence({ before: { ...before, state: "running" }, after, missionAfter, recoveryRecord: record }).code, "recovery_before_not_blocked");
+});
+
+test("the recovery proof requires a present and successful independent verification", () => {
+  const before = task();
+  const after = completedTask();
+  const missionAfter = completedMission();
+  const record = { at: NOW, attempts: 1 };
+
+  assert.equal(validateRecoveryEvidence({ before, after, missionAfter, recoveryRecord: record }).code, "recovery_verification_missing");
+  assert.equal(validateRecoveryEvidence({ before, after, missionAfter, verification: null, recoveryRecord: record }).code, "recovery_verification_missing");
+  assert.equal(validateRecoveryEvidence({ before, after, missionAfter, verification: { ok: false }, recoveryRecord: record }).code, "recovery_verification_not_ok");
+  assert.equal(validateRecoveryEvidence({ before, after, missionAfter, verification: { ok: "true" }, recoveryRecord: record }).code, "recovery_verification_not_ok");
+});
+
+test("the stored proof must name an allowed workflow, a positive run id and success", () => {
+  const before = task();
+  const missionAfter = completedMission();
+  const record = { at: NOW, attempts: 1 };
+  const verification = { ok: true };
+  const withProof = (patch) => ({ ...completedTask(), evidence: { ...completedTask().evidence, ...patch } });
+
+  for (const runId of [undefined, null, 0, -1, 1.5, "abc", "0", "01", "1e5"]) {
+    assert.equal(
+      validateRecoveryEvidence({ before, after: withProof({ runId }), missionAfter, verification, recoveryRecord: record }).code,
+      "recovery_run_id_invalid", String(runId)
+    );
+  }
+  assert.equal(
+    validateRecoveryEvidence({ before, after: withProof({ workflow: ".github/workflows/staging-one-task-acceptance.yml" }), missionAfter, verification, recoveryRecord: record }).code,
+    "recovery_workflow_not_allowed"
+  );
+  assert.equal(
+    validateRecoveryEvidence({ before, after: withProof({ workflow: ".github/workflows/unknown.yml" }), missionAfter, verification, recoveryRecord: record }).code,
+    "recovery_workflow_not_allowed"
+  );
+  for (const conclusion of ["failure", "cancelled", "timed_out", null]) {
+    assert.equal(
+      validateRecoveryEvidence({ before, after: withProof({ conclusion }), missionAfter, verification, recoveryRecord: record }).code,
+      "recovery_conclusion_not_success", String(conclusion)
+    );
+  }
+});
+
+test("the validator refuses a proof for a different commit, task or mission", () => {
+  const record = { at: NOW, attempts: 1 };
+  const verification = { ok: true };
+  const before = task();
+  const missionAfter = completedMission();
+
+  // Proof names another commit, with a matching other-commit directive.
+  const otherCommit = "f".repeat(40);
+  const otherCommitBefore = task({ directive: "/habitat-task ci.status " + otherCommit });
+  const otherCommitAfter = { ...completedTask(), evidence: { ...completedTask().evidence, commitSha: otherCommit } };
+  assert.equal(
+    validateRecoveryEvidence({ before: otherCommitBefore, after: otherCommitAfter, missionAfter, verification, recoveryRecord: record }).code,
+    "recovery_proof_commit_not_pinned"
+  );
+  assert.equal(
+    validateRecoveryEvidence({ before, after: { ...completedTask(), evidence: { ...completedTask().evidence, commitSha: otherCommit } }, missionAfter, verification, recoveryRecord: record }).code,
+    "recovery_proof_commit_mismatch"
+  );
+
+  // A different task is refused before any proof is trusted.
+  const otherTask = "tsk_other";
+  assert.equal(
+    validateRecoveryEvidence({ before: task({ delivery_id: otherTask }), after: { ...completedTask(), delivery_id: otherTask }, missionAfter, verification, recoveryRecord: record }).code,
+    "recovery_task_not_pinned"
+  );
+  assert.equal(
+    validateRecoveryEvidence({ before, after: { ...completedTask(), delivery_id: otherTask }, missionAfter, verification, recoveryRecord: record }).code,
+    "recovery_task_identity_changed"
+  );
+
+  // A completed read-back for another mission is refused.
+  assert.equal(
+    validateRecoveryEvidence({ before, after: completedTask(), missionAfter: { mission: { ...missionAfter.mission, missionId: "msn_other" } }, verification, recoveryRecord: record }).code,
+    "recovery_mission_not_pinned"
+  );
 });
