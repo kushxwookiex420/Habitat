@@ -25,6 +25,12 @@ function oneShotRun(overrides = {}) {
     startedAt: iso(-5_000),
     finishedAt: iso(0),
     checkpointStore: "d1",
+    // Per-capability lifecycle facts, as the one-shot tick records them.
+    capabilities: {
+      handoffReconciliation: { state: "mounted", lastResult: "ok", at: iso(-4_000) },
+      admissionSweep: { state: "mounted", lastResult: "ok", at: iso(-3_000) },
+      checkpointPersistence: { state: "mounted", store: "d1", writes: "ok", at: iso(-1_000) }
+    },
     ...overrides
   };
 }
@@ -59,7 +65,14 @@ test("recovery counts the capabilities the one-shot tick actually mounted", () =
 test("a one-shot tick without a checkpoint store reports checkpoint unavailable", () => {
   const status = buildRecoveryStatus({
     ok: true,
-    run: oneShotRun({ checkpointStore: null })
+    run: oneShotRun({
+      checkpointStore: null,
+      capabilities: {
+        handoffReconciliation: { state: "mounted", lastResult: "ok", at: iso(-4_000) },
+        admissionSweep: { state: "mounted", lastResult: "ok", at: iso(-3_000) },
+        checkpointPersistence: { state: "unavailable", code: "checkpoint_store_unavailable", at: iso(-1_000) }
+      }
+    })
   }, { nowMs: NOW });
   assert.equal(status.mountedCount, 3);
   assert.equal(status.capabilities.checkpointPersistence.state, "unavailable");
