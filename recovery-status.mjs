@@ -36,6 +36,41 @@ function timestamp(value) {
 }
 
 /**
+ * Capability evidence from the process that wrote the latest durable run.
+ *
+ * The web process does not mount handoff reconciliation, admission sweeping or checkpoint
+ * persistence; the one-shot tick does. A run owned by `nexus-tick` is therefore positive evidence
+ * that the tick entrypoint mounted all three. The checkpoint store field is the only durable
+ * per-capability availability fact in the ledger, so a missing store is unavailable, not assumed.
+ */
+export function recoveryCapabilitiesFromRun(run = null) {
+  const row = run && typeof run === "object" ? run : null;
+  if (!row || row.owner !== "nexus-tick" || !RUN_OUTCOMES.has(row.outcome)) return {};
+  const at = timestamp(row.finishedAt) || timestamp(row.startedAt);
+  if (!at) return {};
+  const common = {
+    mounted: true,
+    runsIn: "scripts/nexus-tick.mjs",
+    detail: "Mounted in the one-shot tick that wrote the latest durable run."
+  };
+  const store = typeof row.checkpointStore === "string" && row.checkpointStore.trim()
+    ? row.checkpointStore.trim().slice(0, 20)
+    : null;
+  return {
+    handoffReconciliation: { ...common },
+    admissionSweep: { ...common },
+    checkpointPersistence: store
+      ? { ...common, available: true, detail: "Mounted with the " + store + " checkpoint store." }
+      : {
+          ...common,
+          available: false,
+          code: "checkpoint_store_unavailable",
+          detail: "The tick ran without a checkpoint store; persistence is not available."
+        }
+  };
+}
+
+/**
  * One capability's state. `available: false` is distinct from "not mounted": the component is wired
  * but its dependency (a table, a schema) is missing, which is an actionable deployment fact rather
  * than silence.
@@ -116,8 +151,11 @@ function runSummary(run, { nowMs, staleAfterMs }) {
  */
 export function buildRecoveryStatus(input = null, { nowMs = Date.now() } = {}) {
   const source = input && typeof input === "object" ? input : {};
+  const derived = recoveryCapabilitiesFromRun(source.run);
   const capabilities = {};
-  for (const spec of RECOVERY_CAPABILITIES) capabilities[spec.id] = capability(spec, source[spec.id]);
+  for (const spec of RECOVERY_CAPABILITIES) {
+    capabilities[spec.id] = capability(spec, source[spec.id] !== undefined ? source[spec.id] : derived[spec.id]);
+  }
 
   const mounted = Object.values(capabilities).filter(item => item.mounted);
   const observed = Object.values(capabilities).filter(item => item.state === "observed");
