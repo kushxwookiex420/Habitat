@@ -22,7 +22,8 @@ const MIGRATIONS = [
   "0025_ax_task_deliveries.sql",
   "0026_ax_run_checkpoints.sql",
   "0027_ax_wake_admissions.sql",
-  "0028_ax_tick_runs.sql"
+  "0028_ax_tick_runs.sql",
+  "0035_ax_tick_run_capabilities.sql"
 ];
 const CREDS = {
   CLOUDFLARE_ACCOUNT_ID: "acct-tick-runs",
@@ -97,7 +98,7 @@ test("a run is opened, closed once, and read back with counters", async () => {
   // Diagnostics only: nothing payload-shaped is stored or exposed.
   assert.deepEqual(
     Object.keys(latest).sort(),
-    ["capabilities", "checkpointStore", "code", "counters", "detail", "finishedAt", "lane", "outcome", "owner", "runId", "stage", "startedAt"]
+    ["capabilities", "capabilityEvidence", "checkpointStore", "code", "counters", "detail", "finishedAt", "lane", "outcome", "owner", "runId", "stage", "startedAt"]
   );
 });
 
@@ -152,12 +153,20 @@ test("retention removes only runs older than the keep window", async () => {
   const runs = createQueryTickRuns({ query: rowQuery });
   await runs.begin({ runId: "tick_ancient", startedAt: "2026-10-01T00:00:00.000Z" });
   await runs.finish({ runId: "tick_ancient", outcome: "ok" });
+  await runs.recordCapabilities({ runId: "tick_ancient", capabilities: { handoffReconciliation: { state: "mounted", work: 4 } } });
   await runs.begin({ runId: "tick_today", startedAt: "2026-12-06T00:00:00.000Z" });
   await runs.finish({ runId: "tick_today", outcome: "ok" });
+  await runs.recordCapabilities({ runId: "tick_today", capabilities: { handoffReconciliation: { state: "mounted", work: 2 } } });
 
   const pruned = await runs.prune({ keepDays: 30, nowIso: "2026-12-06T12:00:00.000Z" });
   assert.equal(pruned.pruned, 1);
+  assert.equal(pruned.prunedEvidence, 1, "evidence is pruned with its run");
   assert.equal((await rowQuery("SELECT run_id FROM habitat_ax_tick_runs")).length, 1);
+  assert.deepEqual(
+    (await rowQuery("SELECT run_id FROM habitat_ax_tick_run_capabilities")).map(row => row.run_id),
+    ["tick_today"],
+    "a retained run keeps its evidence"
+  );
   assert.equal((await runs.latest()).runId, "tick_today");
 });
 
