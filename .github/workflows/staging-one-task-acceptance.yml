@@ -99,6 +99,42 @@ jobs:
           fi
           echo "gate passed: owner dispatch, full commit, separate credentials, distinct databases"
 
+      - name: Warm staging /system/status before preflight
+        shell: bash
+        timeout-minutes: 7
+        run: |
+          set -euo pipefail
+          url="https://habitat-staging-e3ie.onrender.com/system/status"
+          for attempt in 1 2 3; do
+            start_ms="$(date +%s%3N)"
+            set +e
+            http_status="$(curl -sS --max-time 120 --connect-timeout 10 -o /dev/null -w '%{http_code}' "${url}" 2>/dev/null)"
+            curl_rc=$?
+            set -e
+            end_ms="$(date +%s%3N)"
+            elapsed_ms=$((end_ms - start_ms))
+            if [ "${curl_rc}" -eq 0 ] && [ "${http_status}" = "200" ]; then
+              echo "warm-up attempt ${attempt}: http_status=200 elapsed_ms=${elapsed_ms} error_class=none result=ready"
+              echo "warm-up outcome: ready after ${attempt} attempt(s)"
+              exit 0
+            fi
+            case "${curl_rc}" in
+              0) error_class="http_${http_status:-000}" ;;
+              6) error_class="dns" ;;
+              7) error_class="connect" ;;
+              28) error_class="timeout" ;;
+              35) error_class="tls" ;;
+              52) error_class="empty_reply" ;;
+              56) error_class="receive" ;;
+              *) error_class="curl_exit_${curl_rc}" ;;
+            esac
+            echo "warm-up attempt ${attempt}: http_status=${http_status:-000} elapsed_ms=${elapsed_ms} error_class=${error_class} result=not_ready"
+            if [ "${attempt}" -lt 3 ]; then sleep 10; fi
+          done
+          echo "::error::warm-up failed after 3 attempts; staging unavailable; preflight not run"
+          echo "warm-up outcome: unavailable after 3 attempts"
+          exit 1
+
       - name: Preflight staging identity and an isolated queue
         env:
           STAGING_BASE_URL: https://habitat-staging-e3ie.onrender.com
