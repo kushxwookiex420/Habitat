@@ -215,7 +215,12 @@ export async function attachMission({ query, clientId, idempotencyKey, missionId
 export function chatgptOpenApi(source) {
   const paths = {};
   for (const path of CHATGPT_VISIBLE_PATHS) {
-    if (source?.paths?.[path]) paths[path] = source.paths[path];
+    if (!source?.paths?.[path]) continue;
+    const visible = { ...source.paths[path] };
+    // Mission creation belongs to the fenced submit path. The general intake needs a scope this
+    // credential never receives, so advertising it would only invite a guaranteed 403.
+    if (path === "/ax/v1/missions") delete visible.post;
+    paths[path] = visible;
   }
   // The adapted submit route has no gateway equivalent (the gateway's POST requires nonce/timestamp
   // headers a ChatGPT Action cannot produce), so its contract is declared here rather than copied.

@@ -120,7 +120,7 @@ async function harness({ gatewayEnabled = true, rateLimit = { windowMs: 60_000, 
   return { db, query, missionStore, gatewayRepo, missionRuntime: exposedRuntime, heartbeat, heartbeatRepository, ownerVerifier, server, base };
 }
 
-async function client(harness, scopes = ["status:read", "missions:read", "missions:write", "missions:approve", "recovery:write", "events:write"], expiresAt = null) {
+async function client(harness, scopes = ["status:read", "missions:read", "missions:create", "missions:write", "missions:approve", "recovery:write", "events:write"], expiresAt = null) {
   const issued = await issueClientToken({ repository: harness.gatewayRepo, label: "ChatGPT", scopes, expiresAt, now: () => new Date(NOW).toISOString() });
   assert.equal(issued.ok, true);
   return issued;
@@ -146,6 +146,22 @@ test("authentication rejects missing, malformed and unknown tokens without leaki
   assert.equal((await fetch(h.base + "/ax/v1/status")).status, 401);
   assert.equal((await fetch(h.base + "/ax/v1/status", { headers: { authorization: "Bearer nope" } })).status, 401);
   assert.equal((await fetch(h.base + "/ax/v1/status", { headers: { authorization: "Bearer axg_gw-abcdef_" + "x".repeat(40) } })).status, 401);
+  h.server.close();
+  h.db.close();
+});
+
+test("the mission credential scopes cannot create a mission outside the acceptance claim", async () => {
+  const h = await harness();
+  const issued = await client(h, ["missions:read", "missions:write"]);
+  const response = await fetch(h.base + "/ax/v1/missions", {
+    method: "POST",
+    headers: { authorization: "Bearer " + issued.token, "content-type": "application/json", ...nonce() },
+    body: JSON.stringify({ objective: "Bypass the acceptance claim", acceptanceCriteria: ["It must not work"] })
+  });
+  assert.equal(response.status, 403);
+  assert.equal((await response.json()).code, "gateway_scope_required");
+  const missions = await h.query("SELECT COUNT(*) AS n FROM habitat_ax_missions");
+  assert.equal(Number(missions[0].n), 0, "the general intake created no mission");
   h.server.close();
   h.db.close();
 });

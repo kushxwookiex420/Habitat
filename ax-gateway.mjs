@@ -106,6 +106,7 @@ export const GATEWAY_MIGRATION = "0012_ax_gateway";
 export const GATEWAY_SCOPES = Object.freeze([
   "status:read",
   "missions:read",
+  "missions:create",
   "missions:write",
   "missions:approve",
   "workforce:read",
@@ -130,7 +131,8 @@ export const GATEWAY_SCOPES = Object.freeze([
 export const SCOPE_DESCRIPTIONS = Object.freeze({
   "status:read": "Read system status, worker counts, mission list and the request audit.",
   "missions:read": "Read mission detail, tasks, evidence and approvals.",
-  "missions:write": "Submit missions and run bounded mission advancement/recovery; cannot approve.",
+  "missions:create": "Create a mission through the general intake. Integration clients submit through their own fenced path and must not hold this scope.",
+  "missions:write": "Submit missions through the ChatGPT acceptance path and run bounded mission advancement/recovery; cannot approve.",
   "missions:approve": "Decide a pending approval; still requires a valid owner attestation.",
   "workforce:read": "Read workforce status, workers, leases, health, recovery history and mission-to-worker links.",
   "workforce:admin": "Owner-attested workforce administration: register or revoke a worker, issue, rotate or revoke a credential, and reconcile an uncertain attempt. Every call also needs an owner attestation.",
@@ -518,7 +520,7 @@ export function registerAxGateway(app, {
     });
   });
 
-  route("post", "/ax/v1/missions", "missions:write", async (req, res) => {
+  route("post", "/ax/v1/missions", "missions:create", async (req, res) => {
     if (!missionRuntime) return fail(res, req, 503, "missions_not_attached");
     const body = req.body || {};
     const spec = {

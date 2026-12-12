@@ -214,6 +214,9 @@ test("the ChatGPT document advertises only the four allowed operations", async (
   const filtered = chatgptOpenApi(OPENAPI);
   const paths = Object.keys(filtered.paths);
   assert.deepEqual(paths.sort(), ["/ax/v1/missions", "/ax/v1/missions/{id}", "/ax/v1/status", CHATGPT_SUBMIT_PATH].sort());
+  assert.equal(filtered.paths["/ax/v1/missions"].post, undefined, "the general intake is not in the ChatGPT contract");
+  assert.ok(filtered.paths["/ax/v1/missions"].get, "mission listing stays available");
+  assert.ok(filtered.paths[CHATGPT_SUBMIT_PATH].post, "the fenced submit path is available");
   assert.equal(paths.some(path => path.includes("decision") || path.includes("recover") || path.includes("supervisor")), false);
   assert.ok(filtered.components?.securitySchemes?.bearerAuth, "bearer auth stays the scheme");
 });

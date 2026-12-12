@@ -402,7 +402,7 @@ test("recovery refuses a stored proof that does not prove the delivery commit", 
 test("recovery never advances a mission that has no external delivery task", async () => {
   const stack = await createMission020Stack();
   try {
-    const missions = await stack.issue(["missions:write", "missions:read"]);
+    const missions = await stack.issue(["missions:create", "missions:write", "missions:read"]);
     const created = await post(stack, missions.token, "/ax/v1/missions", "generic", {
       objective: "A generic agent-planned mission",
       acceptanceCriteria: ["first criterion", "second criterion"],
