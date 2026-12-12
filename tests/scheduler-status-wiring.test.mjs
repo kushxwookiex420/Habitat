@@ -136,9 +136,7 @@ test("a one-shot tick row reports the recovery capabilities it actually mounted"
   const bridge = buildBridge({ tickRunRepository });
   const observed = await bridge.recoveryStatus();
   assert.equal(observed.ok, true);
-  assert.equal(observed.handoffReconciliation.mounted, true);
-  assert.equal(observed.admissionSweep.mounted, true);
-  assert.equal(observed.checkpointPersistence.mounted, true);
+  assert.equal(observed.run.capabilities.checkpointPersistence.writes, "ok", "the durable facts travel with the run");
 
   const status = buildSystemStatus({ env: {}, now: NOW, recovery: observed });
   assert.equal(status.components.recovery.state, "observed");

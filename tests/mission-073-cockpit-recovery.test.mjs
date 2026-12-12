@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { recoveryCapabilitiesFromRun, recoveryFromTickRun } from "../device-command-bridge.mjs";
-import { buildRecoveryStatus } from "../recovery-status.mjs";
+import { recoveryFromTickRun } from "../device-command-bridge.mjs";
+import { buildRecoveryStatus, recoveryCapabilitiesFromRun } from "../recovery-status.mjs";
 
 /**
  * The owner cockpit reads `recovery.state` and `recovery.lastSuccessfulRunAt`. Before this the bridge
