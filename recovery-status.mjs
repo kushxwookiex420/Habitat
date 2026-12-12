@@ -36,6 +36,41 @@ function timestamp(value) {
 }
 
 /**
+ * Capability evidence from the process that wrote the latest durable run.
+ *
+ * The web process does not mount handoff reconciliation, admission sweeping or checkpoint
+ * persistence; the one-shot tick does. A run owned by `nexus-tick` is therefore positive evidence
+ * that the tick entrypoint mounted all three. The checkpoint store field is the only durable
+ * per-capability availability fact in the ledger, so a missing store is unavailable, not assumed.
+ */
+export function recoveryCapabilitiesFromRun(run = null) {
+  const row = run && typeof run === "object" ? run : null;
+  if (!row || row.owner !== "nexus-tick" || !RUN_OUTCOMES.has(row.outcome)) return {};
+  const at = timestamp(row.finishedAt) || timestamp(row.startedAt);
+  if (!at) return {};
+  const common = {
+    mounted: true,
+    runsIn: "scripts/nexus-tick.mjs",
+    detail: "Mounted in the one-shot tick that wrote the latest durable run."
+  };
+  const store = typeof row.checkpointStore === "string" && row.checkpointStore.trim()
+    ? row.checkpointStore.trim().slice(0, 20)
+    : null;
+  return {
+    handoffReconciliation: { ...common },
+    admissionSweep: { ...common },
+    checkpointPersistence: store
+      ? { ...common, available: true, detail: "Mounted with the " + store + " checkpoint store." }
+      : {
+          ...common,
+          available: false,
+          code: "checkpoint_store_unavailable",
+          detail: "The tick ran without a checkpoint store; persistence is not available."
+        }
+  };
+}
+
+/**
  * One capability's state. `available: false` is distinct from "not mounted": the component is wired
  * but its dependency (a table, a schema) is missing, which is an actionable deployment fact rather
  * than silence.
@@ -78,9 +113,14 @@ const RUN_OUTCOMES = new Set(["ok", "failed", "interrupted", "incomplete", "runn
 
 function runSummary(run, { nowMs, staleAfterMs }) {
   if (!run || typeof run !== "object") return null;
-  const outcome = RUN_OUTCOMES.has(run.outcome) ? run.outcome : null;
   const startedAt = timestamp(run.startedAt);
   const finishedAt = timestamp(run.finishedAt);
+  const reportedOutcome = RUN_OUTCOMES.has(run.outcome) ? run.outcome : "incomplete";
+  const closed = ["ok", "failed", "interrupted", "incomplete"].includes(reportedOutcome);
+  // A closed outcome without a durable end is not a completed run. Treat it as incomplete rather
+  // than letting a start-only row claim success.
+  const completionValid = startedAt !== null && finishedAt !== null && Date.parse(finishedAt) >= Date.parse(startedAt);
+  const outcome = closed && !completionValid ? "incomplete" : reportedOutcome;
   const at = finishedAt || startedAt;
   const ageMs = at ? Math.max(0, Number(nowMs) - Date.parse(at)) : null;
   const fresh = ageMs === null ? null : ageMs <= staleAfterMs;
@@ -111,8 +151,11 @@ function runSummary(run, { nowMs, staleAfterMs }) {
  */
 export function buildRecoveryStatus(input = null, { nowMs = Date.now() } = {}) {
   const source = input && typeof input === "object" ? input : {};
+  const derived = recoveryCapabilitiesFromRun(source.run);
   const capabilities = {};
-  for (const spec of RECOVERY_CAPABILITIES) capabilities[spec.id] = capability(spec, source[spec.id]);
+  for (const spec of RECOVERY_CAPABILITIES) {
+    capabilities[spec.id] = capability(spec, source[spec.id] !== undefined ? source[spec.id] : derived[spec.id]);
+  }
 
   const mounted = Object.values(capabilities).filter(item => item.mounted);
   const observed = Object.values(capabilities).filter(item => item.state === "observed");
@@ -131,9 +174,11 @@ export function buildRecoveryStatus(input = null, { nowMs = Date.now() } = {}) {
 
   let state;
   if (source.ok === false) state = "unavailable";
+  // A closed run older than the window is stale before it is anything else. Its capabilities can
+  // still be unavailable, but the dominant fact is that no current evidence exists.
+  else if (runStale) state = "stale";
   else if (runFailed || failing.length || unavailable.length) state = "degraded";
   else if (runOk) state = "observed";
-  else if (runStale) state = "stale";
   else if (runRunning) state = "running";
   else if (!mounted.length) state = "not_mounted";
   else if (observed.length) state = "observed";
@@ -190,7 +235,7 @@ function flagEnabled(value) {
 // opinion. They never override a value the scheduler reported.
 const DEFAULT_TICK_INTERVAL_MS = 60_000;
 const FRESHNESS_MULTIPLIER = 2.5;
-const SCHEDULER_STATES = new Set(["healthy", "stale", "degraded", "failed", "never_run", "disabled", "paused", "stopped"]);
+const SCHEDULER_STATES = new Set(["healthy", "stale", "degraded", "failed", "running", "never_run", "disabled", "paused", "stopped", "control_state_unknown"]);
 
 function positiveNumber(value) {
   const number = Number(value);
@@ -218,6 +263,12 @@ function schedulerObservation(input) {
   if (bounded) {
     const lastRun = bounded.lastRun && typeof bounded.lastRun === "object" ? bounded.lastRun : null;
     const outcome = String(lastRun?.outcome || "").toLowerCase();
+    const startedMs = Date.parse(String(lastRun?.startedAt || ""));
+    const finishedMs = Date.parse(String(lastRun?.finishedAt || ""));
+    const durationMs = Number.isFinite(startedMs) && Number.isFinite(finishedMs) ? Math.max(0, finishedMs - startedMs) : null;
+    const maxDurationMs = positiveNumber(bounded.maxTickDurationMs);
+    const overrunBlocked = bounded.overrunBlocked === true ||
+      (durationMs !== null && maxDurationMs !== null && durationMs > maxDurationMs);
     return {
       ok: input.ok !== false && bounded.ok !== false,
       configured: true,
@@ -230,12 +281,16 @@ function schedulerObservation(input) {
       // Preserve the closed outcome so an interrupted or incomplete run is not mistaken for activity.
       lastTickOutcome: outcome || null,
       lastTickFinishedAt: timestamp(lastRun?.finishedAt),
+      lastRunDurationMs: durationMs,
+      maxTickDurationMs: maxDurationMs,
+      overrunBlocked,
+      acknowledgementRequired: overrunBlocked,
       missedTicks: countOrNull(bounded.missedTicks),
       // The bounded ledger exposes the latest run, not a lifetime count.
       tickCount: null,
       failures: countOrNull(bounded.consecutiveFailures),
       reportedState: SCHEDULER_STATES.has(bounded.state) ? bounded.state : null,
-      code: text(lastRun?.code, 60)
+      code: text(bounded.code || lastRun?.code, 60)
     };
   }
   return {
@@ -285,6 +340,10 @@ export function buildSchedulerStatus({ env = {}, observed = null, execution = nu
       lastTickHealthy: false,
       lastTickOutcome: null,
       lastTickFinishedAt: null,
+      lastRunDurationMs: null,
+      maxTickDurationMs: null,
+      overrunBlocked: false,
+      acknowledgementRequired: false,
       stale: false,
       failed: false,
       operational: false,
@@ -321,6 +380,10 @@ export function buildSchedulerStatus({ env = {}, observed = null, execution = nu
       lastTickHealthy: false,
       lastTickOutcome: null,
       lastTickFinishedAt: null,
+      lastRunDurationMs: null,
+      maxTickDurationMs: null,
+      overrunBlocked: false,
+      acknowledgementRequired: false,
       stale: false,
       failed: false,
       operational: false,
@@ -358,6 +421,10 @@ export function buildSchedulerStatus({ env = {}, observed = null, execution = nu
       lastTickHealthy: false,
       lastTickOutcome: source.lastTickOutcome || null,
       lastTickFinishedAt: source.lastTickFinishedAt || null,
+      lastRunDurationMs: countOrNull(source.lastRunDurationMs),
+      maxTickDurationMs: positiveNumber(source.maxTickDurationMs),
+      overrunBlocked: source.overrunBlocked === true,
+      acknowledgementRequired: source.acknowledgementRequired === true,
       stale: false,
       failed: true,
       operational: false,
@@ -395,6 +462,10 @@ export function buildSchedulerStatus({ env = {}, observed = null, execution = nu
   const lastStatus = ["ok", "failed", "skipped"].includes(source.lastStatus) ? source.lastStatus : null;
   const lastTickOutcome = source.lastTickOutcome || null;
   const lastTickFinishedAt = timestamp(source.lastTickFinishedAt);
+  const lastRunDurationMs = countOrNull(source.lastRunDurationMs);
+  const maxTickDurationMs = positiveNumber(source.maxTickDurationMs);
+  const overrunBlocked = source.overrunBlocked === true ||
+    (lastRunDurationMs !== null && maxTickDurationMs !== null && lastRunDurationMs > maxTickDurationMs);
   const ageMs = lastRunAt === null ? null : Math.max(0, nowMs - Date.parse(lastRunAt));
   const fresh = ageMs !== null && ageMs <= staleAfterMs;
   const missedTicks = countOrNull(source.missedTicks);
@@ -407,12 +478,15 @@ export function buildSchedulerStatus({ env = {}, observed = null, execution = nu
   if (!configured) state = "not_configured";
   else if (!enabled) state = "disabled";
   else if (source.reportedState === "stopped" || source.reportedState === "paused") state = source.reportedState;
-  else if (lastStatus === "failed" || source.reportedState === "failed") state = "failed";
+  // A control plane whose state cannot be read is not permission and not health.
+  else if (source.reportedState === "control_state_unknown") state = "unavailable";
+  else if (lastStatus === "failed" || source.reportedState === "failed" || overrunBlocked) state = "failed";
   else if (!everRan) state = "never_run";
   // The freshness gate comes before degraded: a recorded success that is too old is stale even when
   // the record says "healthy" and even when it also missed ticks, so a scheduler that stopped hours
   // ago is reported as not-current rather than merely behind.
   else if (!fresh || source.reportedState === "stale") state = "stale";
+  else if (lastTickOutcome === "running" || source.reportedState === "running") state = "running";
   else if ((missedTicks !== null && missedTicks > 1) || source.reportedState === "degraded") state = "degraded";
   else state = "healthy";
 
@@ -420,7 +494,7 @@ export function buildSchedulerStatus({ env = {}, observed = null, execution = nu
   // intentionally disabled scheduler with old history is neither a current tick nor a stale alarm.
   const stale = everRan && fresh === false && !["disabled", "paused", "stopped"].includes(state);
   const failed = state === "failed" || state === "unavailable" || ["interrupted", "incomplete"].includes(lastTickOutcome);
-  const lastTickHealthy = lastStatus === "ok" && fresh === true;
+  const lastTickHealthy = lastStatus === "ok" && fresh === true && !overrunBlocked;
   const activelyTicking = source.activelyTicking === true || (lastTickOutcome === "running" && fresh === true);
   const operational = state === "healthy" && runtimeMounted && !stale && !failed;
 
@@ -434,6 +508,10 @@ export function buildSchedulerStatus({ env = {}, observed = null, execution = nu
     lastTickHealthy,
     lastTickOutcome,
     lastTickFinishedAt,
+    lastRunDurationMs,
+    maxTickDurationMs,
+    overrunBlocked,
+    acknowledgementRequired: overrunBlocked || source.acknowledgementRequired === true,
     stale,
     failed,
     operational,
@@ -452,7 +530,9 @@ export function buildSchedulerStatus({ env = {}, observed = null, execution = nu
     tickCount,
     failures,
     serviceState: source.reportedState,
-    code: state === "failed" ? text(source.code, 60) : null,
+    code: state === "failed"
+      ? text(source.code, 60) || (overrunBlocked ? "duration_exceeded_acknowledgement_required" : null)
+      : state === "unavailable" ? text(source.code, 60) || "scheduler_unavailable" : null,
     // Executor state is reported next to, never instead of, scheduler state.
     executorEnabled,
     executorAvailable,
@@ -462,8 +542,14 @@ export function buildSchedulerStatus({ env = {}, observed = null, execution = nu
       : state === "disabled"
         ? "A scheduler is configured but not enabled."
         : state === "failed"
-          ? "The most recent scheduler tick failed."
-          : state === "never_run"
+          ? (overrunBlocked
+            ? "The most recent tick exceeded its bound; the next start needs an explicit owner acknowledgement."
+            : "The most recent scheduler tick failed.")
+          : state === "running"
+            ? "A tick is in progress. It has start evidence but no completion evidence yet, so it is not health."
+            : state === "unavailable"
+              ? "The scheduler's control state could not be read, so no health is claimed."
+              : state === "never_run"
             ? "The scheduler is configured but no tick has ever been recorded."
             : state === "degraded"
               ? "The scheduler has missed more than one expected tick."
