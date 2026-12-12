@@ -117,6 +117,19 @@ function coreFrom(status) {
  * @param {object}     [input.autonomy]   authoritative output of ax-autonomy-status.mjs
  * @param {string}     [input.now]        caller-supplied timestamp
  */
+export function normalizeCockpitRecovery(value) {
+  const recovery = objectOrNull(value);
+  if (!recovery) return null;
+  // `ok` is a success claim, not a read claim. Only an observed recovery may carry it; a failed,
+  // interrupted, running or unverified row must not appear to the owner as a successful recovery.
+  const observed = recovery.state === "observed";
+  return {
+    ...recovery,
+    ok: observed && recovery.ok !== false,
+    lastSuccessfulRunAt: observed ? recovery.lastSuccessfulRunAt ?? null : null
+  };
+}
+
 export function buildCockpitPayload({
   status = null,
   controls = null,
@@ -150,7 +163,7 @@ export function buildCockpitPayload({
     tasks: taskCounts
       ? { running: taskCounts.running, completed: taskCounts.completed, failed: taskCounts.failed, queued: taskCounts.queued, total: taskCounts.total }
       : null,
-    recovery: objectOrNull(components.recovery),
+    recovery: normalizeCockpitRecovery(components.recovery),
     // The explicit mission-delivery condition: a stranded advancement or a reconciled permanent
     // failure is visible in the cockpit itself, not only in the scheduler ledger it came from.
     delivery: summarizeDeliveryRecovery(objectOrNull(components.missions)?.deliveryRecovery),

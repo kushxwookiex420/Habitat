@@ -439,6 +439,16 @@ export function chatgptRollbackStatements() {
   ];
 }
 
+/** 0035 tick capability evidence: additive, dropped before the pre-0008 comparison. */
+export const CAPABILITY_EVIDENCE_TABLES = Object.freeze(["habitat_ax_tick_run_capabilities"]);
+export const CAPABILITY_EVIDENCE_INDEXES = Object.freeze(["habitat_ax_tick_run_capabilities_updated"]);
+export function capabilityEvidenceRollbackStatements() {
+  return [
+    ...CAPABILITY_EVIDENCE_INDEXES.map(name => "DROP INDEX IF EXISTS " + name),
+    ...CAPABILITY_EVIDENCE_TABLES.map(name => "DROP TABLE IF EXISTS " + name)
+  ];
+}
+
 /** 0034 cross-client commit claim: additive, dropped in the 0030+ group. */
 export function acceptanceClaimRollbackStatements() {
   return [
@@ -499,6 +509,9 @@ export async function runRollbackChecks() {
     check("0023 creates every work-order table", WORK_ORDER_TABLES.every(name => tables(db).includes(name)));
     check("0025 creates the task delivery ledger", TASK_DELIVERY_TABLES.every(name => tables(db).includes(name)) && TASK_DELIVERY_INDEXES.every(name => objects(db).includes("index:" + name)));
     check("0028 creates the durable tick-run ledger", TICK_RUN_TABLES.every(name => tables(db).includes(name)) && TICK_RUN_INDEXES.every(name => objects(db).includes("index:" + name)));
+    check("0035 creates the tick capability evidence table and its index",
+      CAPABILITY_EVIDENCE_TABLES.every(name => tables(db).includes(name)) &&
+      CAPABILITY_EVIDENCE_INDEXES.every(name => objects(db).includes("index:" + name)));
     check("0030 creates the mission graph tables and index", MISSION_GRAPH_TABLES.every(name => tables(db).includes(name)) && MISSION_GRAPH_INDEXES.every(name => objects(db).includes("index:" + name)));
     check("0024 creates every ChatGPT submission table", CHATGPT_TABLES.every(name => tables(db).includes(name)) && CHATGPT_INDEXES.every(name => objects(db).includes("index:" + name)));
     // 0018 stands alone: a database that stops there still has a working lease layer.
@@ -552,6 +565,12 @@ export async function runRollbackChecks() {
     check("0010 rollback removes every workforce table and index",
       WORKFORCE_TABLES.every(name => !tables(db).includes(name)) &&
       WORKFORCE_INDEXES.every(name => objects(db).every(item => item !== "index:" + name)));
+    // 0035 depends on 0028, so its rollback runs first and must leave the run ledger in place.
+    for (const statement of capabilityEvidenceRollbackStatements()) db.exec(statement);
+    check("0035 rollback removes the capability evidence table and its index",
+      CAPABILITY_EVIDENCE_TABLES.every(name => !tables(db).includes(name)) &&
+      CAPABILITY_EVIDENCE_INDEXES.every(name => objects(db).every(item => item !== "index:" + name)));
+    check("0035 rollback leaves the tick-run ledger intact", TICK_RUN_TABLES.every(name => tables(db).includes(name)));
     for (const statement of tickRunRollbackStatements()) db.exec(statement);
     check("0028 rollback removes the tick-run table and its indexes",
       TICK_RUN_TABLES.every(name => !tables(db).includes(name)) &&
@@ -641,6 +660,9 @@ export async function runRollbackChecks() {
     check("artifact tables can be recreated after rollback",
       ARTIFACT_TABLES.every(name => tables(db).includes(name)) &&
       ARTIFACT_INDEXES.every(name => objects(db).includes("index:" + name)));
+    check("capability evidence table can be recreated after rollback",
+      CAPABILITY_EVIDENCE_TABLES.every(name => tables(db).includes(name)) &&
+      CAPABILITY_EVIDENCE_INDEXES.every(name => objects(db).includes("index:" + name)));
     check("heartbeat tables can be recreated after rollback", HEARTBEAT_TABLES.every(name => tables(db).includes(name)));
     check("rate-limit table can be recreated after rollback", RATE_LIMIT_TABLES.every(name => tables(db).includes(name)));
     check("MCP events tables can be recreated after rollback", MCP_TABLES.every(name => tables(db).includes(name)));

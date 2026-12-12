@@ -49,7 +49,14 @@ test("the payload copies every section from its owning input", () => {
   assert.equal(payload.workers, status.components.workers);
   assert.equal(payload.queue, queue);
   assert.deepEqual(payload.tasks, { running: 1, completed: 2, failed: 1, queued: 1, total: 5 });
-  assert.equal(payload.recovery, status.components.recovery);
+  // Recovery is the one section that is normalized rather than copied by reference: `ok` and a
+  // success timestamp are success claims, so they may appear only for an observed run.
+  assert.deepEqual(payload.recovery, {
+    ...status.components.recovery,
+    ok: true,
+    lastSuccessfulRunAt: null
+  });
+  assert.equal(status.components.recovery.ok, undefined, "the caller's object is not mutated");
   assert.equal(payload.approvals, approvals);
   assert.deepEqual(payload.events, events);
   assert.deepEqual(payload.exceptions, exceptions);

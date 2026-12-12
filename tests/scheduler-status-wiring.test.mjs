@@ -9,10 +9,11 @@ import { buildSystemStatus } from "../system-status.mjs";
 const app = { get() {}, post() {}, put() {}, delete() {}, use() {}, all() {} };
 const quiet = { info() {}, warn() {}, error() {} };
 
-function buildBridge({ schedulerRepository = null, env = {} } = {}) {
+function buildBridge({ schedulerRepository = null, tickRunRepository = null, env = {} } = {}) {
   return registerDeviceCommandBridge(app, {
     env,
     schedulerRepository,
+    tickRunRepository,
     fetchImpl: async () => { throw new Error("no network in this test"); },
     log: quiet
   });
@@ -111,6 +112,35 @@ test("a scheduler that has never ticked reports never_run, not health", async ()
   const status = buildSystemStatus({ env: {}, now: NOW, scheduler: observed });
   assert.equal(status.components.scheduler.state, "never_run");
   assert.equal(status.components.scheduler.fresh, null);
+});
+
+test("a one-shot tick row reports the recovery capabilities it actually mounted", async () => {
+  const run = {
+    runId: "tick_mounted",
+    lane: "nexus_tick",
+    owner: "nexus-tick",
+    outcome: "ok",
+    startedAt: new Date(NOW - 5_000).toISOString(),
+    finishedAt: new Date(NOW).toISOString(),
+    checkpointStore: "d1",
+    capabilities: {
+      handoffReconciliation: { state: "mounted", lastResult: "ok", at: new Date(NOW - 4_000).toISOString() },
+      admissionSweep: { state: "mounted", lastResult: "ok", at: new Date(NOW - 3_000).toISOString() },
+      checkpointPersistence: { state: "mounted", store: "d1", writes: "ok", at: new Date(NOW - 1_000).toISOString() }
+    }
+  };
+  const tickRunRepository = {
+    async verify() { return { ok: true }; },
+    async latest() { return run; }
+  };
+  const bridge = buildBridge({ tickRunRepository });
+  const observed = await bridge.recoveryStatus();
+  assert.equal(observed.ok, true);
+  assert.equal(observed.run.capabilities.checkpointPersistence.writes, "ok", "the durable facts travel with the run");
+
+  const status = buildSystemStatus({ env: {}, now: NOW, recovery: observed });
+  assert.equal(status.components.recovery.state, "observed");
+  assert.equal(status.components.recovery.mountedCount, 3, "the durable row is the mount evidence");
 });
 
 test("the GitHub scheduler triggers remain manually disabled", async () => {
