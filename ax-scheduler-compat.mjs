@@ -168,8 +168,10 @@ export function createSchedulerCompat({ bounded, legacy = null, autoEnable = fal
       : null;
     const boundedStatus = await bounded.status();
     const interval = Number(boundedStatus?.intervalMs || intervalMs) || intervalMs;
-    const startedMs = boundedStatus?.lastRun?.startedAt ? Date.parse(boundedStatus.lastRun.startedAt) : NaN;
-    const missedRaw = Number.isFinite(startedMs) ? Math.max(0, Math.floor((Date.now() - startedMs) / interval) - 1) : null;
+    // A closed run is measured from its completion; only a running row has no finish yet.
+    const reference = boundedStatus?.lastRun?.finishedAt || boundedStatus?.lastRun?.startedAt;
+    const referenceMs = reference ? Date.parse(reference) : NaN;
+    const missedRaw = Number.isFinite(referenceMs) ? Math.max(0, Math.floor((Date.now() - referenceMs) / interval) - 1) : null;
     // The legacy status surface reports at most MISSED_TICK_WINDOW missed ticks; the excess is the
     // operator's real signal that a window was lost, so it is reported, not folded into the count.
     const missedTicks = missedRaw === null ? 0 : Math.min(MISSED_TICK_WINDOW, missedRaw);
