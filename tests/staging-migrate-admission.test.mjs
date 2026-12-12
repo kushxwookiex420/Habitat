@@ -117,13 +117,25 @@ test("D: running the authorized sequence twice is idempotent", async () => {
   for (const table of EXPECTED_TABLES) assert.ok(target.objects.has("table:" + table));
 });
 
-test("the staging migration workflow is fixed to 0034 only", () => {
+test("the staging migration workflow is fixed to the exact 0034 and 0035 scope", () => {
   const workflow = readFileSync(new URL("../.github/workflows/staging-migrate.yml", import.meta.url), "utf8");
-  assert.match(workflow, /name: Staging migration 0034 only/);
+  const EXACT = "0034_ax_acceptance_claims.sql,0035_ax_tick_run_capabilities.sql";
+  assert.match(workflow, /name: Staging migration 0034 and 0035 \(owner dispatch\)/);
   assert.match(workflow, /SCOPE_FROM: "0034"/);
-  assert.match(workflow, /SCOPE_EXPECT: "0034_ax_acceptance_claims.sql"/);
+  assert.match(workflow, /SCOPE_EXPECT: "0034_ax_acceptance_claims.sql,0035_ax_tick_run_capabilities.sql"/);
   assert.match(workflow, /STAGING_MIGRATE_FROM: "0034"/);
-  assert.match(workflow, /STAGING_MIGRATE_EXPECT: "0034_ax_acceptance_claims.sql"/);
+  assert.match(workflow, /STAGING_MIGRATE_EXPECT: "0034_ax_acceptance_claims.sql,0035_ax_tick_run_capabilities.sql"/);
+  // Exactly one scope assignment each, both the exact ordered two-file list. A broader, narrower,
+  // reordered or separate 0035-only dispatch path would show up as a second or different value.
+  assert.equal((workflow.match(/SCOPE_EXPECT:/g) || []).length, 1, "one scope assignment");
+  assert.equal((workflow.match(/STAGING_MIGRATE_EXPECT:/g) || []).length, 1, "one script scope assignment");
+  assert.equal((workflow.match(/SCOPE_FROM:/g) || []).length, 1, "one start scope assignment");
+  assert.equal((workflow.match(/STAGING_MIGRATE_FROM:/g) || []).length, 1, "one script start scope assignment");
+  assert.equal(workflow.includes(EXACT), true);
+  assert.equal(workflow.includes("0035-only"), false, "no separate 0035-only dispatch path");
+  assert.equal(/STAGING_MIGRATE_FROM: "0035"/.test(workflow), false);
+  assert.equal(/SCOPE_FROM: "0035"/.test(workflow), false);
+  assert.equal(/STAGING_MIGRATE_FROM: "0034"[\s\S]*STAGING_MIGRATE_EXPECT: "0034_ax_acceptance_claims.sql"/.test(workflow), false, "0034 alone is not an accepted scope");
   assert.equal(workflow.includes("0010-latest"), false, "the old unbounded scope is gone");
   assert.equal(workflow.includes("push:"), false, "a commit cannot trigger a migration");
   assert.equal(workflow.includes("schedule:"), false);
