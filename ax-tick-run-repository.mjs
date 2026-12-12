@@ -30,6 +30,9 @@ const CLOSED_OUTCOMES = new Set(["ok", "failed", "interrupted", "incomplete"]);
  * Per-capability lifecycle evidence. The run row says a tick started; these facts say whether each
  * recovery capability was actually reached, and what it answered. Absent evidence is no evidence:
  * a reader must never promote `owner` or a zero counter into "mounted".
+ *
+ * The table is created by migration 0035. This ledger only reads and writes rows: it never creates
+ * or alters schema, because a tick is an execution path and DDL there is an unreviewed migration.
  */
 export const CAPABILITY_EVIDENCE_TABLE = "habitat_ax_tick_run_capabilities";
 export const CAPABILITY_IDS = Object.freeze(["handoffReconciliation", "admissionSweep", "checkpointPersistence"]);
@@ -52,6 +55,13 @@ export function boundedCapabilities(input = {}) {
     if (CAPABILITY_RESULTS.has(entry.lastResult)) record.lastResult = entry.lastResult;
     if (clean(entry.store, 20)) record.store = clean(entry.store, 20);
     if (CAPABILITY_WRITE_STATES.has(entry.writes)) record.writes = entry.writes;
+    // Work actually performed, separately from "the call returned ok". Zero is a fact, not a gap.
+    if (entry.work !== null && entry.work !== undefined && Number.isFinite(Number(entry.work)) && Number(entry.work) >= 0) {
+      record.work = Math.floor(Number(entry.work));
+    }
+    if (entry.scanned !== null && entry.scanned !== undefined && Number.isFinite(Number(entry.scanned)) && Number(entry.scanned) >= 0) {
+      record.scanned = Math.floor(Number(entry.scanned));
+    }
     bounded[id] = record;
   }
   return bounded;
@@ -120,6 +130,7 @@ function summaryOf(row) {
     checkpointStore: row.checkpoint_store || null,
     // Filled by `latest()`: the run row alone proves no capability was mounted.
     capabilities: null,
+    capabilityEvidence: null,
     counters: {
       tasksClaimed: Number(row.tasks_claimed || 0),
       tasksCompleted: Number(row.tasks_completed || 0),
@@ -152,35 +163,23 @@ export function createQueryTickRuns({ query, now = () => new Date().toISOString(
     return result;
   };
   /**
-   * The evidence table holds diagnostics only, so this ledger creates it idempotently the way the
-   * one-shot tick already creates its heartbeat table. A database that cannot create it records no
-   * evidence (the write is reported as failed), never a false one.
-   */
-  let evidenceTable = null;
-  async function ensureEvidenceTable() {
-    if (evidenceTable === null) {
-      evidenceTable = all(
-        "CREATE TABLE IF NOT EXISTS " + CAPABILITY_EVIDENCE_TABLE + " (" +
-        "run_id TEXT PRIMARY KEY, capabilities_json TEXT NOT NULL, updated_at TEXT NOT NULL)"
-      ).then(() => true).catch(() => false);
-    }
-    return evidenceTable;
-  }
-
-  /**
-   * Evidence for one run, or null. An evidence table that does not exist, or an unreadable
-   * answer, is no evidence: it is reported as null and never promoted to "mounted".
+   * Evidence for one run. This ledger never creates or alters schema: the table arrives with
+   * migration 0035. Until that migration is applied the read fails, and the answer is
+   * `unavailable` — a missing store is never reported as "the run recorded nothing".
    */
   async function capabilityEvidenceFor(runId) {
+    let rows;
     try {
-      const rows = await all(
+      rows = await all(
         "SELECT capabilities_json FROM " + CAPABILITY_EVIDENCE_TABLE + " WHERE run_id = ? LIMIT 1",
         [runId]
       );
-      return rows.length ? parseCapabilityEvidence(rows[0].capabilities_json) : null;
     } catch {
-      return null;
+      return { state: "unavailable", evidence: null };
     }
+    if (!rows.length) return { state: "missing", evidence: null };
+    const evidence = parseCapabilityEvidence(rows[0].capabilities_json);
+    return evidence ? { state: "ok", evidence } : { state: "malformed", evidence: null };
   }
 
   let fenceProbe = null;
@@ -288,16 +287,30 @@ export function createQueryTickRuns({ query, now = () => new Date().toISOString(
       const evidence = boundedCapabilities(capabilities);
       const payload = JSON.stringify(evidence);
       if (payload.length > MAX_EVIDENCE_BYTES) throw new TickRunConflict("capability evidence is too large");
-      if (!(await ensureEvidenceTable())) return { ok: false, code: "capability_evidence_table_unavailable", runId: id, recorded: false };
       const at = timestamp(recordedAt) || now();
-      const rows = await all(
-        "INSERT INTO " + CAPABILITY_EVIDENCE_TABLE + " (run_id, capabilities_json, updated_at) " +
-        "SELECT ?, ?, ? WHERE EXISTS (SELECT 1 FROM habitat_ax_tick_runs WHERE run_id = ?) " +
-        "ON CONFLICT (run_id) DO UPDATE SET capabilities_json = excluded.capabilities_json, " +
-        "updated_at = excluded.updated_at RETURNING run_id",
-        [id, payload, at, id]
-      );
-      return { ok: true, runId: id, recorded: rows.length > 0 };
+      // No provisioning here. If 0035 is not applied the insert fails, and that failure is reported
+      // as no evidence: a schema is never created or changed from the tick path.
+      try {
+        const rows = await all(
+          "INSERT INTO " + CAPABILITY_EVIDENCE_TABLE + " (run_id, capabilities_json, updated_at) " +
+          "SELECT ?, ?, ? WHERE EXISTS (SELECT 1 FROM habitat_ax_tick_runs WHERE run_id = ?) " +
+          "ON CONFLICT (run_id) DO UPDATE SET capabilities_json = excluded.capabilities_json, " +
+          "updated_at = excluded.updated_at RETURNING run_id",
+          [id, payload, at, id]
+        );
+        return rows.length
+          ? { ok: true, runId: id, recorded: true }
+          : { ok: false, runId: id, recorded: false, code: "tick_run_missing" };
+      } catch (error) {
+        return {
+          ok: false,
+          runId: id,
+          recorded: false,
+          code: /no such table/i.test(String(error?.message || error))
+            ? "capability_evidence_table_unavailable"
+            : "capability_evidence_write_failed"
+        };
+      }
     },
 
     async latest({ lane = "nexus_tick" } = {}) {
@@ -321,7 +334,13 @@ export function createQueryTickRuns({ query, now = () => new Date().toISOString(
         throw new TickRunConflict("the latest tick run row has no usable start time");
       }
       const summary = summaryOf(row);
-      if (summary !== null) summary.capabilities = await capabilityEvidenceFor(row.run_id);
+      if (summary !== null) {
+        const stored = await capabilityEvidenceFor(row.run_id);
+        summary.capabilities = stored.evidence;
+        // "ok" | "missing" | "unavailable" | "malformed": a reader must tell an empty record from
+        // a store it could not read, because only the first one is a fact about the tick.
+        summary.capabilityEvidence = stored.state;
+      }
       return summary;
     },
 
@@ -373,11 +392,25 @@ export function createQueryTickRuns({ query, now = () => new Date().toISOString(
     async prune({ lane = "nexus_tick", keepDays = 30, nowIso = now() } = {}) {
       const at = timestamp(nowIso) || now();
       const cutoff = new Date(Date.parse(at) - Math.max(1, Number(keepDays) || 0) * 86_400_000).toISOString();
+      const laneName = clean(lane, 40) || "nexus_tick";
+      // Evidence first: it belongs to the runs that are about to go, and the same predicate selects
+      // them, so a retained run keeps its evidence. A database without 0035 has nothing to delete.
+      let prunedEvidence = 0;
+      try {
+        const evidenceRows = await all(
+          "DELETE FROM " + CAPABILITY_EVIDENCE_TABLE + " WHERE run_id IN (" +
+          "SELECT run_id FROM habitat_ax_tick_runs WHERE lane = ? AND started_at < ?) RETURNING run_id",
+          [laneName, cutoff]
+        );
+        prunedEvidence = evidenceRows.length;
+      } catch {
+        prunedEvidence = null;
+      }
       const rows = await all(
         "DELETE FROM habitat_ax_tick_runs WHERE lane = ? AND started_at < ? RETURNING run_id",
-        [clean(lane, 40) || "nexus_tick", cutoff]
+        [laneName, cutoff]
       );
-      return { ok: true, pruned: rows.length };
+      return { ok: true, pruned: rows.length, prunedEvidence };
     }
   };
 }
@@ -446,7 +479,7 @@ export function createMemoryTickRuns({ now = () => new Date().toISOString() } = 
     async recordCapabilities({ runId, capabilities = {}, recordedAt = now() } = {}) {
       const id = clean(runId, 120);
       if (!id) throw new TickRunConflict("recordCapabilities() needs a runId");
-      if (!rows.has(id)) return { ok: true, runId: id, recorded: false };
+      if (!rows.has(id)) return { ok: false, runId: id, recorded: false, code: "tick_run_missing" };
       const evidence = boundedCapabilities(capabilities);
       if (JSON.stringify(evidence).length > MAX_EVIDENCE_BYTES) throw new TickRunConflict("capability evidence is too large");
       evidenceByRun.set(id, { evidence, at: timestamp(recordedAt) || now() });
@@ -461,6 +494,7 @@ export function createMemoryTickRuns({ now = () => new Date().toISOString() } = 
       if (summary !== null) {
         const stored = evidenceByRun.get(summary.runId);
         summary.capabilities = stored ? parseCapabilityEvidence(JSON.stringify(stored.evidence)) : null;
+        summary.capabilityEvidence = summary.capabilities ? "ok" : "missing";
       }
       return summary;
     },
@@ -491,14 +525,15 @@ export function createMemoryTickRuns({ now = () => new Date().toISOString() } = 
       const at = timestamp(nowIso) || now();
       const cutoff = new Date(Date.parse(at) - Math.max(1, Number(keepDays) || 0) * 86_400_000).toISOString();
       let pruned = 0;
+      let prunedEvidence = 0;
       for (const [id, row] of [...rows.entries()]) {
         if (row.lane !== (clean(lane, 40) || "nexus_tick")) continue;
         if (!(row.started_at < cutoff)) continue;
         rows.delete(id);
-        evidenceByRun.delete(id);
+        if (evidenceByRun.delete(id)) prunedEvidence += 1;
         pruned += 1;
       }
-      return { ok: true, pruned };
+      return { ok: true, pruned, prunedEvidence };
     }
   };
 }
