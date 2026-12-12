@@ -314,19 +314,26 @@ async function run() {
   {
     const base = await mkdtemp(path.join(tmpdir(), "m048-deadline-"));
     bases.push(base);
-    const stack = await open(base, {
-      onTask: async ({ real, args }) => {
-        const outcome = await real(args);
-        // Burn past the absolute deadline from inside a started task: the task still finishes, and
-        // the next task must not start.
-        const until = Date.now() + 700;
-        while (Date.now() < until) { /* bounded busy wait */ }
-        return outcome;
-      }
-    });
-    const intake = await stack.runtime.intake(spec("A deadline stops the loop between tasks"), {});
-    const deadlineMs = Date.now() + 500;
-    const result = await stack.runtime.advance({ limit: 1, signal: new AbortController().signal, deadlineMs, runId: "deadline-between-tasks" });
+    // A wall-clock deadline makes this check depend on how fast the host is: under parallel load the
+    // deadline can expire before the first task starts, so the check fails for a test-harness reason.
+    // Freeze Date.now at the start and move it past the deadline only after the first task finishes.
+    // The engine then stops at the between-task boundary on every host and under any parallel load.
+    const clock = { now: Date.now() };
+    const realDateNow = Date.now;
+    Date.now = () => clock.now;
+    let stack = null;
+    let deadlineMs = null;
+    try {
+      stack = await open(base, {
+        onTask: async ({ real, args }) => {
+          const outcome = await real(args);
+          if (Number.isFinite(deadlineMs)) clock.now = deadlineMs + 1;
+          return outcome;
+        }
+      });
+      const intake = await stack.runtime.intake(spec("A deadline stops the loop between tasks"), {});
+      deadlineMs = clock.now + 500;
+      const result = await stack.runtime.advance({ limit: 1, signal: new AbortController().signal, deadlineMs, runId: "deadline-between-tasks" });
     const mission = (await stack.runtime.mission(intake.missionId)).mission;
     const durable = await events(stack.env, intake.missionId);
     const interrupted = missionEvents(durable, "mission.interrupted");
@@ -340,7 +347,10 @@ async function run() {
       interrupted.length === 1 && interrupted[0].code === "deadline_exceeded" &&
       interrupted[0].runId === "deadline-between-tasks",
       { interrupted });
-    stack.env.close();
+    } finally {
+      Date.now = realDateNow;
+      stack?.env.close();
+    }
   }
 
   // ── 6. An expired deadline is refused before any lane or mission starts ──────────────────
