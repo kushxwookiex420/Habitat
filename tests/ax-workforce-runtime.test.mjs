@@ -54,6 +54,40 @@ async function preparedDatabase() {
   return { db, query };
 }
 
+/** A real lease repository with one deterministic failure injected into registration. */
+function leaseRepositoryWith(query, { throwOnGet = null, failOnSave = null } = {}) {
+  const base = createWorkforceV1Repository({ query, now });
+  let saved = 0;
+  return {
+    repository: {
+      ...base,
+      async getWorker(id) {
+        if (id === throwOnGet) throw new Error("simulated worker read failure");
+        return base.getWorker(id);
+      },
+      async saveWorker(worker) {
+        if (worker.id === failOnSave) throw new Error("simulated worker save failure");
+        const result = await base.saveWorker(worker);
+        saved += 1;
+        return result;
+      }
+    },
+    saved: () => saved
+  };
+}
+
+function captureLog() {
+  const lines = [];
+  return {
+    lines,
+    log: {
+      log: (...args) => lines.push(args.join(" ")),
+      warn: (...args) => lines.push(args.join(" ")),
+      error: (...args) => lines.push(args.join(" "))
+    }
+  };
+}
+
 test("the heartbeat loop can be deferred so the server starts it only after sealing retries", async () => {
   const { query } = await preparedDatabase();
   await createWorkforceV1Repository({ query, now }).initialize();
@@ -181,9 +215,92 @@ test("boot registers lease workers from the identity row without loading detail 
   });
   const status = await runtime.initialize();
   assert.equal(status.state, "initialized");
+  assert.equal(status.initialized, true);
+  assert.equal(status.startup.completedStage, "lease_worker_registration");
   assert.equal(detailReads, 0, "registration did not load execution history for each worker");
   const registered = await runtime.workforceV1().workers();
   assert.equal(registered.length, 9, "all agents have a lease identity");
+  assert.ok(runtime.missionService(), "the shared mission service is mounted only after every worker is ready");
+  runtime.shutdown();
+  db.close();
+});
+
+test("a thrown lease registration error stops startup and exposes no mission service", async () => {
+  const { db, query } = await preparedDatabase();
+  await createWorkforceV1Repository({ query, now }).initialize();
+  const { repository } = leaseRepositoryWith(query, { throwOnGet: "worker-qa" });
+  const { lines, log } = captureLog();
+  const runtime = createWorkforceRuntime({
+    controls: runningControls(),
+    env: { HABITAT_WORKFORCE_ENABLED: "true", ...CREDENTIALS },
+    query,
+    leasesRepository: repository,
+    executors: EXECUTORS,
+    startHeartbeatOnInitialize: true,
+    log
+  });
+  const status = await runtime.initialize();
+  assert.equal(status.state, "initialization_failed");
+  assert.equal(status.initialized, false);
+  assert.equal(status.startup.stage, "lease_worker_registration");
+  assert.equal(status.startup.timedOut, false);
+  assert.match(status.lastError, /worker_lease_registration_failed:worker-qa:worker_registration_threw/);
+  assert.equal(status.leases.liveness.timerRunning, false, "failed startup left no heartbeat loop");
+  assert.equal(runtime.missionService(), null, "the partially initialized mission service is not exposed");
+  assert.equal(runtime.missions(), null);
+  assert.equal((await runtime.intake(finding())).code, "workforce_not_initialized");
+  assert.doesNotMatch(lines.join("\n"), /WORKFORCE_INITIALIZED/);
+  assert.doesNotMatch(lines.join("\n"), /acct|token|Bearer/);
+  runtime.shutdown();
+  db.close();
+});
+
+test("an unsuccessful lease registration result stops startup before initialized", async () => {
+  const { db, query } = await preparedDatabase();
+  await createWorkforceV1Repository({ query, now }).initialize();
+  const { repository } = leaseRepositoryWith(query, { failOnSave: "worker-qa" });
+  const { lines, log } = captureLog();
+  const runtime = createWorkforceRuntime({
+    controls: runningControls(),
+    env: { HABITAT_WORKFORCE_ENABLED: "true", ...CREDENTIALS },
+    query,
+    leasesRepository: repository,
+    executors: EXECUTORS,
+    log
+  });
+  const status = await runtime.initialize();
+  assert.equal(status.state, "initialization_failed");
+  assert.equal(status.initialized, false);
+  assert.match(status.lastError, /worker_lease_registration_failed:worker-qa:workforce_storage_unavailable/);
+  assert.equal(runtime.missionService(), null);
+  assert.doesNotMatch(lines.join("\n"), /WORKFORCE_INITIALIZED/);
+  runtime.shutdown();
+  db.close();
+});
+
+test("a partial lease registration followed by failure still stops startup", async () => {
+  const { db, query } = await preparedDatabase();
+  await createWorkforceV1Repository({ query, now }).initialize();
+  // worker-verifier is last in the registry, so earlier workers are persisted before this failure.
+  const { repository, saved } = leaseRepositoryWith(query, { failOnSave: "worker-verifier" });
+  const { lines, log } = captureLog();
+  const runtime = createWorkforceRuntime({
+    controls: runningControls(),
+    env: { HABITAT_WORKFORCE_ENABLED: "true", ...CREDENTIALS },
+    query,
+    leasesRepository: repository,
+    executors: EXECUTORS,
+    log
+  });
+  const status = await runtime.initialize();
+  assert.equal(status.state, "initialization_failed");
+  assert.equal(status.initialized, false);
+  assert.ok(saved() > 0, "at least one identity was persisted before the required failure");
+  assert.ok(saved() < 9, "the failed worker was not counted as registered");
+  assert.match(status.lastError, /worker_lease_registration_failed:worker-verifier:workforce_storage_unavailable/);
+  assert.equal(runtime.missionService(), null);
+  assert.equal(status.leases.liveness.timerRunning, false);
+  assert.doesNotMatch(lines.join("\n"), /WORKFORCE_INITIALIZED/);
   runtime.shutdown();
   db.close();
 });
