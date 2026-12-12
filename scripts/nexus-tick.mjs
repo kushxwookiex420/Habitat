@@ -325,7 +325,7 @@ export async function runTick({ env = process.env, fetchImpl = fetch, rootDir = 
     try {
       handoffs = await reconcileCommandHandoffs({ query: rowQuery, engine });
       await capabilityEvidence.record("handoffReconciliation", handoffs.ok === true
-        ? { state: "mounted", lastResult: "ok", code: null }
+        ? { state: "mounted", lastResult: "ok", work: Number(handoffs.attempted || 0), code: null }
         : handoffs.code === "command_engine_unavailable" || handoffs.code === "handoff_ledger_unavailable"
           ? { state: "unavailable", lastResult: null, code: handoffs.code }
           : { state: "failed", lastResult: "failed", code: handoffs.code || "handoff_reconcile_failed" });
@@ -341,8 +341,12 @@ export async function runTick({ env = process.env, fetchImpl = fetch, rootDir = 
     let admissions = { ok: false, code: "admission_sweep_not_attempted" };
     try {
       admissions = await sweepAdmissions({ query: rowQuery });
+      // `scanned` is how many rows were examined; only a state change is work. A sweep that returns ok
+      // after scanning nothing is an invocation, not recovery work.
+      const admissionWork = Number(admissions.completed || 0) + Number(admissions.failed || 0) +
+        Number(admissions.claimed || 0) + Number(admissions.abandoned || 0);
       await capabilityEvidence.record("admissionSweep", admissions.ok === true
-        ? { state: "mounted", lastResult: "ok", code: null }
+        ? { state: "mounted", lastResult: "ok", work: admissionWork, scanned: Number(admissions.scanned || 0), code: null }
         : admissions.code === "admission_ledger_unavailable"
           ? { state: "unavailable", lastResult: null, code: admissions.code }
           : { state: "failed", lastResult: "failed", code: admissions.code || "admission_sweep_failed" });
@@ -396,6 +400,7 @@ export async function runTick({ env = process.env, fetchImpl = fetch, rootDir = 
       : Number(checkpointCounts.saved) > 0 ? "ok" : "not_attempted";
     await capabilityEvidence.record("checkpointPersistence", {
       writes: checkpointWrites,
+      work: Number(checkpointCounts.saved || 0),
       lastResult: checkpointWrites === "ok" ? "ok" : checkpointWrites === "failed" ? "failed" : null
     });
     let controlSnapshot = null;
