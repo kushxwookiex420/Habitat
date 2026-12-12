@@ -80,18 +80,66 @@ function ledgerRefusal(code, startedAt) {
   };
 }
 
+const TICK_CAPABILITY_IDS = ["handoffReconciliation", "admissionSweep", "checkpointPersistence"];
+
+/**
+ * Per-capability lifecycle evidence, written as the tick reaches each step.
+ *
+ * The run row is written first, so it can only prove that the entrypoint started. This ledger keeps
+ * the separate fact for each capability: reached and mounted, unavailable, failed, or never
+ * attempted. Each step flushes before the tick moves on, so a crash, timeout or exception leaves the
+ * facts that already happened instead of losing all of them at close time.
+ */
+function createCapabilityEvidence({ tickRuns, runRecord }) {
+  const snapshot = Object.fromEntries(TICK_CAPABILITY_IDS.map(id => [id, { state: "not_attempted" }]));
+  async function flush() {
+    if (!tickRuns || typeof tickRuns.recordCapabilities !== "function" || !runRecord?.id) {
+      return { recorded: false, reason: "tick_run_unavailable" };
+    }
+    try {
+      const answer = await tickRuns.recordCapabilities({ runId: runRecord.id, capabilities: snapshot });
+      return answer && answer.ok === true
+        ? { recorded: answer.recorded !== false, reason: null }
+        : { recorded: false, reason: "capability_evidence_rejected" };
+    } catch {
+      return { recorded: false, reason: "capability_evidence_write_failed" };
+    }
+  }
+  async function record(id, patch = {}) {
+    // Merge: a checkpoint store that was mounted stays mounted when the write result is added later.
+    // Null and undefined fields are dropped so the report and the durable record are the same facts.
+    const merged = { ...snapshot[id], ...patch, at: new Date().toISOString() };
+    snapshot[id] = Object.fromEntries(Object.entries(merged).filter(([, value]) => value !== null && value !== undefined));
+    return flush();
+  }
+  return { snapshot: () => ({ ...snapshot }), record, flush };
+}
+
 /**
  * Close the durable run row if one is open. Never throws and never changes the tick's exit code: the
  * ledger is diagnostics, while the task outcome is owned by the fenced task repository. A failure to
  * record is reported so an operator sees an incomplete history instead of a missing one.
  */
-async function closeTickRun({ tickRuns, runRecord, outcome, stage = null, code = null, detail = null, counters = {}, checkpointStore = null }) {
+async function closeTickRun({ tickRuns, runRecord, outcome, stage = null, code = null, detail = null, counters = {}, checkpointStore = null, capabilities = null }) {
   if (!tickRuns || !runRecord || !runRecord.id) return { recorded: false, reason: "tick_run_unavailable" };
+  // The evidence write is separate from the close: a failed evidence write must not stop the run
+  // from being closed, and a closed run must not be reported as evidence it did not store.
+  let evidenceRecorded = false;
+  if (capabilities && typeof tickRuns.recordCapabilities === "function") {
+    try {
+      const answer = await tickRuns.recordCapabilities({ runId: runRecord.id, capabilities });
+      evidenceRecorded = Boolean(answer && answer.ok === true && answer.recorded !== false);
+    } catch {
+      evidenceRecorded = false;
+    }
+  }
   try {
     const closed = await tickRuns.finish({
       runId: runRecord.id, outcome, stage, code, detail, counters, checkpointStore
     });
-    return closed.ok ? { recorded: true, runId: runRecord.id, outcome } : { recorded: false, reason: closed.code || "tick_run_not_open" };
+    return closed.ok
+      ? { recorded: true, runId: runRecord.id, outcome, evidenceRecorded }
+      : { recorded: false, reason: closed.code || "tick_run_not_open" };
   } catch {
     return { recorded: false, reason: "tick_run_finish_failed" };
   }
@@ -132,6 +180,8 @@ export async function runTick({ env = process.env, fetchImpl = fetch, rootDir = 
   let runRecord = null;
   let runState = { available: false, code: null };
   let reapedRuns = 0;
+  // Declared here so both the success path and the catch-all can report the same evidence.
+  let capabilityEvidence = null;
   const missing = missingConfiguration(env);
   if (missing.length) {
     return {
@@ -253,6 +303,10 @@ export async function runTick({ env = process.env, fetchImpl = fetch, rootDir = 
       typeof begun.runId === "string" && begun.runId.trim() !== "" && begun.runId === runId;
     if (!begunValid) return ledgerRefusal("tick_run_begin_rejected", startedAt);
     runRecord = { id: begun.runId, duplicate: false };
+    // Baseline evidence: every capability is explicitly not attempted until its step is reached. A
+    // crash after this point leaves that fact durable instead of leaving the row silent.
+    capabilityEvidence = createCapabilityEvidence({ tickRuns, runRecord });
+    await capabilityEvidence.flush();
     // A row still 'running' past twice the lease window means the previous process vanished.
     // Close it as interrupted before this tick adds its own row.
     try {
@@ -270,8 +324,16 @@ export async function runTick({ env = process.env, fetchImpl = fetch, rootDir = 
     let handoffs = { ok: false, code: "handoff_reconcile_not_attempted" };
     try {
       handoffs = await reconcileCommandHandoffs({ query: rowQuery, engine });
+      await capabilityEvidence.record("handoffReconciliation", handoffs.ok === true
+        ? { state: "mounted", lastResult: "ok", code: null }
+        : handoffs.code === "command_engine_unavailable" || handoffs.code === "handoff_ledger_unavailable"
+          ? { state: "unavailable", lastResult: null, code: handoffs.code }
+          : { state: "failed", lastResult: "failed", code: handoffs.code || "handoff_reconcile_failed" });
     } catch (error) {
       handoffs = { ok: false, code: "handoff_reconcile_failed", error: String(error?.message || error).slice(0, 200) };
+      await capabilityEvidence.record("handoffReconciliation", {
+        state: "failed", lastResult: "failed", code: "handoff_reconcile_failed"
+      });
     }
     // Wake admissions are written once at intake. Sweeping them against the task ledger here is what
     // keeps the one-claim index and the per-agent capacity count from being permanently blocked by a
@@ -279,8 +341,16 @@ export async function runTick({ env = process.env, fetchImpl = fetch, rootDir = 
     let admissions = { ok: false, code: "admission_sweep_not_attempted" };
     try {
       admissions = await sweepAdmissions({ query: rowQuery });
+      await capabilityEvidence.record("admissionSweep", admissions.ok === true
+        ? { state: "mounted", lastResult: "ok", code: null }
+        : admissions.code === "admission_ledger_unavailable"
+          ? { state: "unavailable", lastResult: null, code: admissions.code }
+          : { state: "failed", lastResult: "failed", code: admissions.code || "admission_sweep_failed" });
     } catch (error) {
       admissions = { ok: false, code: "admission_sweep_failed", error: String(error?.message || error).slice(0, 200) };
+      await capabilityEvidence.record("admissionSweep", {
+        state: "failed", lastResult: "failed", code: "admission_sweep_failed"
+      });
     }
     // Durable checkpoints are mounted only when the 0026 table exists. A missing schema is reported
     // and the tick runs exactly as before, so an older database never blocks execution.
@@ -302,6 +372,11 @@ export async function runTick({ env = process.env, fetchImpl = fetch, rootDir = 
         };
       }
     }
+    // The store being reachable is one fact; a checkpoint write succeeding is another, recorded
+    // after the tick so a zero-write run is never presented as a successful persistence.
+    await capabilityEvidence.record("checkpointPersistence", checkpoints
+      ? { state: "mounted", store: checkpointState.store || "injected", code: null }
+      : { state: "unavailable", store: null, code: checkpointState.reason || "checkpoint_store_unavailable" });
     const adapters = adaptersOverride || buildReadOnlyNexusAdapters({
       rootDir,
       allowedPrefixes: READ_ONLY_ADAPTER_PREFIXES,
@@ -315,6 +390,14 @@ export async function runTick({ env = process.env, fetchImpl = fetch, rootDir = 
     const tickElapsedMs = nowMs() - tickStartedMs;
     const tickFailed = tick?.ok === false;
     const counters = worker.counters();
+    const checkpointCounts = typeof worker.checkpoints === "function" ? worker.checkpoints() : {};
+    const checkpointWrites = Number(checkpointCounts.failed) > 0
+      ? "failed"
+      : Number(checkpointCounts.saved) > 0 ? "ok" : "not_attempted";
+    await capabilityEvidence.record("checkpointPersistence", {
+      writes: checkpointWrites,
+      lastResult: checkpointWrites === "ok" ? "ok" : checkpointWrites === "failed" ? "failed" : null
+    });
     let controlSnapshot = null;
     try { controlSnapshot = await controls.snapshot(); } catch { controlSnapshot = null; }
     const tickLimitMs = Number(controlSnapshot?.ok === false ? null : controlSnapshot?.limits?.maxTickDurationMs);
@@ -361,7 +444,8 @@ export async function runTick({ env = process.env, fetchImpl = fetch, rootDir = 
           ? "elapsed " + tickElapsedMs + "ms exceeded " + tickLimitMs + "ms"
           : tickFailed ? String(tick?.error || "tick reported failure").slice(0, 200) : null,
         counters: tickRunCounters({ tick, worker, handoffs, admissions }),
-        checkpointStore: checkpointState.store
+        checkpointStore: checkpointState.store,
+        capabilities: capabilityEvidence.snapshot()
       }))
     };
 
@@ -383,6 +467,8 @@ export async function runTick({ env = process.env, fetchImpl = fetch, rootDir = 
         handoffs,
         admissions,
         checkpoints: { ...checkpointState, ...worker.checkpoints() },
+        // The same per-capability facts that were written to the durable run record.
+        capabilities: capabilityEvidence.snapshot(),
         counters,
         tickRun,
         queue,
@@ -404,7 +490,8 @@ export async function runTick({ env = process.env, fetchImpl = fetch, rootDir = 
         outcome: "failed",
         stage: "tick",
         code: "tick_error",
-        detail: message.slice(0, 200)
+        detail: message.slice(0, 200),
+        capabilities: capabilityEvidence ? capabilityEvidence.snapshot() : null
       }))
     };
     return {
@@ -414,6 +501,7 @@ export async function runTick({ env = process.env, fetchImpl = fetch, rootDir = 
         state: "failed",
         reason: "tick_error",
         error: message,
+        capabilities: capabilityEvidence ? capabilityEvidence.snapshot() : null,
         tickRun,
         tickStartedAt: startedAt,
         finishedAt: new Date().toISOString(),
