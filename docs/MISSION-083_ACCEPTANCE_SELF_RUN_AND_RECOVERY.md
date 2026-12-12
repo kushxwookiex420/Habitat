@@ -208,6 +208,10 @@ non-success conclusion, or a different commit, task or mission all refuse the pr
 The before task must also carry its own pinned `mission_id`. The validator does not read the
 mission from `missionAfter` in its place. A missing or mismatched value is refused.
 
+The after task must carry its own pinned `mission_id` too. A completion read-back with no mission,
+or with another mission, is refused. The validator does not infer the mission from the before task
+or from `missionAfter`.
+
 The post-recovery mission plan must be an array with exactly one task. That task must be
 `id = "delivery"`, `external = true` and `status = "completed"`. A missing, empty, multiple,
 wrong-task, non-external or incomplete plan is refused.
@@ -218,13 +222,14 @@ leases and has no commit column, so it cannot prove this record. A one-time reco
 add a dedicated record with at least:
 
 - `task_id` equal to the pinned task;
-- `mission_id` equal to the pinned mission;
+- `mission_id` equal to the pinned mission; it matches the persisted column name;
 - `commit` equal to the pinned commit;
 - `attempts = 1`;
 - a unique constraint on `task_id` so a replay cannot create a second record.
 
-The validator accepts the in-memory form `{ taskId, commit, attempts }` from that row. A missing
-field, a different task or commit, or any attempt count other than the number `1` is refused. Until
+The validator accepts the in-memory form `{ taskId, missionId, commit, attempts }` from that row;
+`missionId` is the camelCase form of the `mission_id` column. A missing field, a different task,
+mission or commit, or any attempt count other than the number `1` is refused. Until
 the dedicated row exists, no recovery can be called successful; this is a required schema change,
 not a value that can be inferred.
 
