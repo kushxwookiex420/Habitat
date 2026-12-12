@@ -3,12 +3,14 @@ import assert from "node:assert/strict";
 import { DatabaseSync } from "node:sqlite";
 import { readFileSync } from "node:fs";
 import {
-  attachMission, chatgptOpenApi, hashPayload, reserveSubmission, validateSubmission, CHATGPT_MIGRATION, CHATGPT_SUBMIT_PATH
+  attachMission, chatgptOpenApi, hashPayload, reserveSubmission, validateSubmission, CHATGPT_MIGRATION, CHATGPT_SUBMIT_PATH,
+  ACCEPTANCE_CLAIM_MIGRATION, acceptanceClaimKey, claimAcceptance, takeoverAcceptanceClaim
 } from "../ax-chatgpt-contract.mjs";
 
 function db() {
   const database = new DatabaseSync(":memory:");
   database.exec(readFileSync(new URL("../migrations/" + CHATGPT_MIGRATION + ".sql", import.meta.url), "utf8"));
+  database.exec(readFileSync(new URL("../migrations/" + ACCEPTANCE_CLAIM_MIGRATION + ".sql", import.meta.url), "utf8"));
   const query = async (sql, params = []) => {
     const statement = database.prepare(sql);
     if (/^\s*select/i.test(sql) || /\breturning\b/i.test(sql)) return statement.all(...params);
@@ -89,6 +91,62 @@ test("idempotency is isolated per client", async () => {
   const other = await reserveSubmission({ query, clientId: "some-other-client", idempotencyKey: payload.idempotencyKey, payloadHash: payload.payloadHash });
   assert.equal(other.ok, true);
   assert.equal(other.claimed, true);
+});
+
+test("one commit claim is atomic across clients and keys", async () => {
+  const { query } = db();
+  const claimKey = acceptanceClaimKey(BODY.delivery);
+  const first = await claimAcceptance({ query, claimKey, missionId: "msn_a", clientId: "gw-a", idempotencyKey: "key_a_000000000001" });
+  assert.equal(first.ok, true);
+  assert.equal(first.claimed, true);
+  const retry = await claimAcceptance({ query, claimKey, missionId: "msn_a", clientId: "gw-a", idempotencyKey: "key_a_000000000001" });
+  assert.equal(retry.retry, true);
+  assert.equal(retry.claimed, false);
+  const otherKey = await claimAcceptance({ query, claimKey, missionId: "msn_a2", clientId: "gw-a", idempotencyKey: "key_a_000000000002" });
+  assert.equal(otherKey.retry, false);
+  assert.equal(otherKey.missionId, "msn_a");
+  const otherClient = await claimAcceptance({ query, claimKey, missionId: "msn_b", clientId: "gw-b", idempotencyKey: "key_a_000000000001" });
+  assert.equal(otherClient.retry, false);
+  assert.equal(otherClient.missionId, "msn_a");
+  const rows = await query("SELECT COUNT(*) AS n FROM habitat_ax_acceptance_claims");
+  assert.equal(Number(rows[0].n), 1);
+});
+
+test("concurrent different clients cannot both claim one commit", async () => {
+  const { query } = db();
+  const claimKey = acceptanceClaimKey(BODY.delivery);
+  const results = await Promise.all(Array.from({ length: 8 }, (_, index) => claimAcceptance({
+    query, claimKey, missionId: "msn_" + index, clientId: "gw-" + index, idempotencyKey: "key_" + String(index).padStart(16, "0")
+  })));
+  assert.equal(results.filter(result => result.ok && result.claimed).length, 1, "exactly one caller owns the commit");
+  assert.equal(results.filter(result => result.ok && !result.claimed && !result.retry).length, 7);
+});
+
+test("a crashed claim can be taken over once with a compare-and-set", async () => {
+  const { query } = db();
+  const claimKey = acceptanceClaimKey(BODY.delivery);
+  await claimAcceptance({ query, claimKey, missionId: "msn_old", clientId: "gw-a", idempotencyKey: "old_key_0000000001", now: () => "2026-12-09T20:00:00.000Z" });
+  const wrong = await takeoverAcceptanceClaim({
+    query, claimKey, previousMissionId: "msn_other", previousClientId: "gw-a", previousCreatedAt: "2026-12-09T20:00:00.000Z",
+    missionId: "msn_new", clientId: "gw-b", idempotencyKey: "new_key_0000000001", now: () => "2026-12-09T21:00:00.000Z"
+  });
+  assert.equal(wrong.ok, false);
+  const taken = await takeoverAcceptanceClaim({
+    query, claimKey, previousMissionId: "msn_old", previousClientId: "gw-a", previousCreatedAt: "2026-12-09T20:00:00.000Z",
+    missionId: "msn_new", clientId: "gw-b", idempotencyKey: "new_key_0000000001", now: () => "2026-12-09T21:00:00.000Z"
+  });
+  assert.equal(taken.ok, true);
+  const after = await claimAcceptance({ query, claimKey, missionId: "msn_new2", clientId: "gw-c", idempotencyKey: "new_key_0000000002" });
+  assert.equal(after.missionId, "msn_new");
+  assert.equal(after.retry, false);
+});
+
+test("a missing claim table fails closed instead of accepting", async () => {
+  const database = new DatabaseSync(":memory:");
+  const query = async (sql, params = []) => database.prepare(sql).all(...params);
+  const result = await claimAcceptance({ query, claimKey: acceptanceClaimKey(BODY.delivery), missionId: "msn", clientId: "gw", idempotencyKey: "key_0000000000001" });
+  assert.equal(result.ok, false);
+  assert.equal(result.code, "acceptance_claim_unavailable");
 });
 
 test("concurrent identical submissions cannot create a second claim", async () => {

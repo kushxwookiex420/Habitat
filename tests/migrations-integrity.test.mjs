@@ -36,7 +36,7 @@ test("a fresh database installs every migration with the expected tables and lea
   const present = tables(db);
   for (const table of [
     "habitat_ax_workers", "habitat_ax_missions", "habitat_ax_mission_graphs", "habitat_ax_mission_graph_tasks",
-    "habitat_ax_gateway_clients", "habitat_ax_gateway_nonces",
+    "habitat_ax_gateway_clients", "habitat_ax_gateway_nonces", "habitat_ax_acceptance_claims",
     "habitat_ax_gateway_audit", "habitat_ax_gateway_rate_limits", "habitat_ax_heartbeat_state",
     "habitat_ax_heartbeat_events", "habitat_ax_heartbeat_deliveries", "habitat_ax_mcp_subscriptions",
     "habitat_ax_mcp_verifications", "habitat_ax_mcp_events", "habitat_ax_mcp_deliveries",

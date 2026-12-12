@@ -34,6 +34,8 @@ export const EXPECTED_TABLES = Object.freeze([
   "habitat_ax_control_flags",
   // 0024 ChatGPT submission reservations
   "habitat_ax_chatgpt_submissions",
+  // 0034 cross-client commit acceptance claim
+  "habitat_ax_acceptance_claims",
   // 0025 GitHub task delivery ledger
   "habitat_ax_task_deliveries",
   // 0026 durable run checkpoints
@@ -65,6 +67,7 @@ export const EXPECTED_INDEXES = Object.freeze([
   "habitat_ax_session_facts_session", "habitat_ax_supervisor_incidents_status",
   "habitat_ax_supervisor_incidents_severity",
   "habitat_ax_chatgpt_submissions_mission",
+  "habitat_ax_acceptance_claims_mission",
   "habitat_ax_task_deliveries_due", "habitat_ax_task_deliveries_mission",
   "habitat_ax_run_checkpoints_thread",
   "habitat_ax_wake_admissions_agent", "habitat_ax_wake_admissions_task",
@@ -80,10 +83,10 @@ export const EXPECTED_INDEXES = Object.freeze([
 // migrations create (0024/0025 and now 0028) — a table this run is about to create cannot also be
 // a prerequisite of the run.
 export const REQUIRED_PREMIGRATION_TABLES = Object.freeze(
-  EXPECTED_TABLES.filter((name) => !["habitat_ax_chatgpt_submissions", "habitat_ax_task_deliveries", "habitat_ax_tick_runs"].includes(name))
+  EXPECTED_TABLES.filter((name) => !["habitat_ax_chatgpt_submissions", "habitat_ax_acceptance_claims", "habitat_ax_task_deliveries", "habitat_ax_tick_runs"].includes(name))
 );
 export const REQUIRED_PREMIGRATION_INDEXES = Object.freeze(
-  EXPECTED_INDEXES.filter((name) => name !== "habitat_ax_chatgpt_submissions_mission" && !name.startsWith("habitat_ax_task_deliveries_") && !name.startsWith("habitat_ax_tick_runs_"))
+  EXPECTED_INDEXES.filter((name) => name !== "habitat_ax_chatgpt_submissions_mission" && name !== "habitat_ax_acceptance_claims_mission" && !name.startsWith("habitat_ax_task_deliveries_") && !name.startsWith("habitat_ax_tick_runs_"))
 );
 
 // Migrations 0022, 0023 and 0024 form a dependency chain. A run scoped to 0024 skips the
@@ -102,6 +105,10 @@ export const MIGRATION_CREATES = Object.freeze({
   "0024_chatgpt_submissions.sql": Object.freeze({
     tables: Object.freeze(["habitat_ax_chatgpt_submissions"]),
     indexes: Object.freeze(["habitat_ax_chatgpt_submissions_mission"])
+  }),
+  "0034_ax_acceptance_claims.sql": Object.freeze({
+    tables: Object.freeze(["habitat_ax_acceptance_claims"]),
+    indexes: Object.freeze(["habitat_ax_acceptance_claims_mission"])
   }),
   "0025_ax_task_deliveries.sql": Object.freeze({
     tables: Object.freeze(["habitat_ax_task_deliveries"]),

@@ -60,6 +60,7 @@ async function harness({ gatewayEnabled = true, rateLimit = { windowMs: 60_000, 
   await gatewayRepo.initialize();
   await query("CREATE TABLE IF NOT EXISTS habitat_ax_chatgpt_submissions (client_id TEXT NOT NULL, idempotency_key TEXT NOT NULL, payload_hash TEXT NOT NULL, mission_id TEXT, created_at TEXT NOT NULL, PRIMARY KEY (client_id, idempotency_key))");
   await query("CREATE INDEX IF NOT EXISTS habitat_ax_chatgpt_submissions_mission ON habitat_ax_chatgpt_submissions (mission_id)");
+  await query("CREATE TABLE IF NOT EXISTS habitat_ax_acceptance_claims (claim_key TEXT NOT NULL PRIMARY KEY, mission_id TEXT NOT NULL, client_id TEXT NOT NULL, idempotency_key TEXT NOT NULL, created_at TEXT NOT NULL)");
   const ownerVerifier = createOwnerAttestation({ secret: SECRET, now: () => NOW });
   const heartbeatRepository = createHeartbeatRepository({ query, now });
   await heartbeatRepository.initialize();
@@ -978,7 +979,7 @@ test("a prepared task whose mission was never promoted becomes terminal, not str
   }
 });
 
-test("concurrent ChatGPT submissions converge and client identities remain isolated", async () => {
+test("concurrent ChatGPT submissions converge, and a second client cannot claim the same commit", async () => {
   const h = await harness();
   try {
     const firstClient = await client(h);
@@ -996,10 +997,61 @@ test("concurrent ChatGPT submissions converge and client identities remain isola
     );
     assert.equal(ownerRows[0].client_id, firstClient.clientId, "authenticated identity owns the reservation, not the body field");
 
+    // One commit is one acceptance. The other client is refused without learning the mission id.
     const isolatedResponse = await postChatgpt(h, secondClient.token, body);
-    assert.equal(isolatedResponse.status, 202);
+    assert.equal(isolatedResponse.status, 409);
     const isolated = await isolatedResponse.json();
-    assert.notEqual(isolated.missionId, results[0].missionId);
+    assert.ok(["acceptance_claim_conflict", "acceptance_claim_pending"].includes(isolated.code), JSON.stringify(isolated));
+    assert.equal(isolated.missionId, undefined);
+    assert.equal(isolated.taskId, undefined);
+  } finally {
+    h.server.close();
+    h.db.close();
+  }
+});
+
+test("two clients submitting one commit create one mission, one task and one claim", async () => {
+  const h = await harness();
+  try {
+    const firstClient = await client(h);
+    const secondClient = await client(h);
+    const firstBody = chatgptSubmission("mission020_commit_claim_a");
+    const secondBody = chatgptSubmission("mission020_commit_claim_b");
+    const responses = await Promise.all([
+      postChatgpt(h, firstClient.token, firstBody),
+      postChatgpt(h, secondClient.token, secondBody)
+    ]);
+    const winners = responses.filter(response => response.status === 202);
+    const losers = responses.filter(response => response.status === 409);
+    assert.equal(winners.length, 1, JSON.stringify(await Promise.all(responses.map(response => response.clone().json()))));
+    assert.equal(losers.length, 1);
+    const loser = await losers[0].json();
+    assert.ok(["acceptance_claim_conflict", "acceptance_claim_pending"].includes(loser.code), JSON.stringify(loser));
+    assert.equal(loser.missionId, undefined);
+    assert.equal(loser.taskId, undefined);
+
+    const missions = await h.query("SELECT COUNT(*) AS n FROM habitat_ax_missions");
+    assert.equal(Number(missions[0].n), 1);
+    const tasks = await h.query("SELECT COUNT(*) AS n FROM habitat_ax_task_deliveries");
+    assert.equal(Number(tasks[0].n), 1);
+    const claims = await h.query("SELECT COUNT(*) AS n FROM habitat_ax_acceptance_claims");
+    assert.equal(Number(claims[0].n), 1);
+
+    const winnerIndex = responses.findIndex(response => response.status === 202);
+    const winnerBody = winnerIndex === 0 ? firstBody : secondBody;
+    const winnerToken = winnerIndex === 0 ? firstClient.token : secondClient.token;
+    const retry = await postChatgpt(h, winnerToken, winnerBody);
+    assert.equal(retry.status, 202);
+    assert.equal((await retry.json()).duplicate, true);
+
+    // The same client cannot start a second mission for the same commit with a fresh key.
+    const sameClientNewKey = await postChatgpt(h, winnerToken, chatgptSubmission(winnerBody.idempotencyKey + "_2"));
+    assert.equal(sameClientNewKey.status, 409);
+    assert.equal((await sameClientNewKey.json()).code, "acceptance_claim_conflict");
+
+    // A different commit is a different acceptance, not a global block.
+    const otherCommit = await postChatgpt(h, secondClient.token, chatgptSubmission("mission020_commit_claim_c", "Complete a different verified milestone", "b".repeat(40)));
+    assert.equal(otherCommit.status, 202);
   } finally {
     h.server.close();
     h.db.close();

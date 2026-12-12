@@ -77,6 +77,7 @@ export async function runMigrationChecks() {
       "habitat_ax_browser_sessions",
       "habitat_ax_browser_actions",
       "habitat_ax_browser_captures",
+      "habitat_ax_acceptance_claims",
       "habitat_ax_consults",
       "habitat_ax_work_sessions",
       "habitat_ax_session_checkpoints",
