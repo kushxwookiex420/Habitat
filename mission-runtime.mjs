@@ -33,6 +33,32 @@ export const MISSION_LIMITS = Object.freeze({
   maxTasksPerRun: 5
 });
 
+/** A filesystem probe is the only startup step that can wait without a D1 abort signal. */
+export const ARTIFACT_PROBE_TIMEOUT_MS = 5_000;
+
+function probeTimeout() {
+  const error = new Error("artifacts_probe_timeout");
+  error.code = "artifacts_probe_timeout";
+  return error;
+}
+
+async function boundedProbe(operation, timeoutMs) {
+  const work = Promise.resolve().then(operation);
+  work.catch(() => {});
+  let timer = null;
+  try {
+    return await Promise.race([
+      work,
+      new Promise((_, reject) => {
+        timer = setTimeout(() => reject(probeTimeout()), timeoutMs);
+        timer.unref?.();
+      })
+    ]);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
 function resolveArtifactsDir(env) {
   const configured = String(env[MISSION_ENV.artifacts] || "").trim();
   const dir = configured || path.join(os.tmpdir(), "habitat-mission-artifacts");
@@ -48,6 +74,10 @@ export async function createMissionService({
   log = console,
   health = null,
   artifactsDir = null,
+  // Bounded so a stalled mount cannot hold the whole workforce startup open. The probe is optional:
+  // on timeout artifacts are reported unavailable and the mission service still starts.
+  artifactProbeTimeoutMs = ARTIFACT_PROBE_TIMEOUT_MS,
+  probeArtifacts = null,
   // Optional durable lease layer (workforce v1). The mission engine refuses to execute without it when it
   // is attached, and behaves as before when it is not.
   leases = null,
@@ -68,18 +98,27 @@ export async function createMissionService({
   if (!schema.ok) throw new Error("The mission store schema is incomplete: " + schema.missing.join(", "));
 
   const directory = artifactsDir || resolveArtifactsDir(env);
+  const probeTimeoutMs = Math.max(1, Math.min(60_000, Number(artifactProbeTimeoutMs) || ARTIFACT_PROBE_TIMEOUT_MS));
   // A directory existing is not persistence. Probe it: configured by the operator, and actually writable now.
   const artifactsConfigured = Boolean(String(env[MISSION_ENV.artifacts] || "").trim());
   let artifactsWritable = false;
   let artifactsError = null;
-  try {
-    await mkdir(directory, { recursive: true });
-    const probe = path.join(directory, ".habitat-write-probe");
+  const defaultProbe = async (target) => {
+    await mkdir(target, { recursive: true });
+    const probe = path.join(target, ".habitat-write-probe");
     await writeFile(probe, "ok", "utf8");
     await rm(probe, { force: true });
+  };
+  try {
+    await boundedProbe(() => (probeArtifacts || defaultProbe)(directory), probeTimeoutMs);
     artifactsWritable = true;
   } catch (error) {
-    artifactsError = String(error?.message || error).slice(0, 160);
+    if (error?.code === "artifacts_probe_timeout") {
+      artifactsError = error.code;
+      log.warn?.("MISSION_ARTIFACTS_UNAVAILABLE", JSON.stringify({ classification: error.code, timeoutMs: probeTimeoutMs }));
+    } else {
+      artifactsError = String(error?.message || error).slice(0, 160);
+    }
   }
   // Durable mission artifacts are optional until migration 0032 is explicitly applied.
   // Startup only inspects the schema; it never runs DDL. If unavailable, the worker remains
@@ -274,6 +313,7 @@ export async function createMissionService({
       artifactsConfigured,
       artifactsWritable,
       artifactsError,
+      artifactsProbeTimeoutMs: probeTimeoutMs,
       // Persistent means: the operator named a durable location AND it is writable now. A temporary
       // directory is reported as not persistent, because on Render it is lost on every deploy.
       artifactsPersistent: artifactStore?.backend?.durable === true || (artifactsConfigured && artifactsWritable),
