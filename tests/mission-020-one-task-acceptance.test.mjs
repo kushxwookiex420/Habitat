@@ -484,6 +484,64 @@ test("the workflow is manual only, ordered, pinned and cannot enable, deploy or 
   assert.ok(preflight >= 0 && submit > preflight && queued > submit && worker > queued && verify > worker);
 });
 
+test("the cold-start warm-up is bounded, read-only and cannot bypass preflight", async () => {
+  const workflow = await readFile(new URL("../.github/workflows/staging-one-task-acceptance.yml", import.meta.url), "utf8");
+  const source = await readFile(new URL("../scripts/mission-020-one-task-acceptance.mjs", import.meta.url), "utf8");
+  const step = (name) => {
+    const start = workflow.indexOf(`- name: ${name}`);
+    assert.ok(start >= 0, `missing step: ${name}`);
+    const next = workflow.indexOf("\n      - name:", start + 1);
+    return workflow.slice(start, next === -1 ? workflow.length : next);
+  };
+  const warmName = "Warm staging /system/status before preflight";
+  const preflightName = "Preflight staging identity and an isolated queue";
+  const submitName = "Submit exactly one idempotent ci.status mission";
+  const warm = step(warmName);
+  const preflightStep = step(preflightName);
+  const submitStep = step(submitName);
+  const warmIndex = workflow.indexOf(warmName);
+  const preflightIndex = workflow.indexOf(preflightName);
+  const submitIndex = workflow.indexOf(submitName);
+
+  assert.ok(warmIndex >= 0 && warmIndex < preflightIndex && preflightIndex < submitIndex, "warm-up must precede preflight and submission");
+  assert.equal((workflow.match(/Warm staging \/system\/status before preflight/g) || []).length, 1);
+  assert.deepEqual(warm.match(/https:\/\/[^\s"']+/g) || [], ["https://habitat-staging-e3ie.onrender.com/system/status"]);
+  assert.equal(warm.includes("curl -sS"), true);
+  assert.equal(warm.includes("-o /dev/null"), true);
+  assert.equal(warm.includes("--max-time 120"), true);
+  assert.equal(warm.includes("--connect-timeout 10"), true);
+  assert.equal(warm.includes("for attempt in 1 2 3; do"), true);
+  assert.equal(warm.includes("sleep 10"), true);
+  assert.equal(warm.includes("timeout-minutes: 7"), true);
+  assert.equal(warm.includes("exit 1"), true);
+  assert.equal(warm.includes("::error::warm-up failed after 3 attempts"), true);
+  assert.equal(warm.includes("continue-on-error"), false);
+  assert.equal(warm.includes("secrets."), false);
+  assert.equal(warm.includes("HABITAT_"), false);
+  assert.equal(warm.includes("Bearer"), false);
+  assert.equal(/production/i.test(warm), false);
+  assert.equal(/\s-X\s+(POST|PUT|PATCH|DELETE)/i.test(warm), false);
+  assert.equal(warm.includes("--data"), false);
+  assert.equal(warm.includes("--upload-file"), false);
+  assert.equal(warm.includes("--form"), false);
+  for (const diagnostic of ["attempt", "http_status", "elapsed_ms", "error_class", "result="]) {
+    assert.equal(warm.includes(diagnostic), true, `missing diagnostic: ${diagnostic}`);
+  }
+
+  // A failing step stops the job by default; neither later step may opt back in with always().
+  assert.equal(preflightStep.includes("if:"), false);
+  assert.equal(submitStep.includes("if:"), false);
+  assert.equal(preflightStep.includes("node scripts/mission-020-one-task-acceptance.mjs --preflight"), true);
+  assert.equal(preflightStep.includes("HABITAT_STAGING_MISSIONS_TOKEN"), true);
+  assert.equal(preflightStep.includes("HABITAT_EXPECTED_STAGING_COMMIT"), true);
+  assert.equal(preflightStep.includes("HABITAT_D1_DATABASE_ID"), true);
+  assert.equal(workflow.includes("if: github.actor == github.repository_owner"), true);
+  assert.equal(workflow.includes("workflow_dispatch:"), true);
+  assert.equal(workflow.includes("schedule:"), false);
+  assert.match(workflow, /concurrency:\s*\n\s*group: staging-one-task-acceptance/);
+  assert.match(source, /AbortSignal\.timeout\(90_000\)/);
+});
+
 test("the acceptance script has one submission route and no retry, deployment or provider path", async () => {
   const source = await readFile(new URL("../scripts/mission-020-one-task-acceptance.mjs", import.meta.url), "utf8");
   assert.equal((source.match(/\/ax\/v1\/chatgpt\/missions/g) || []).length, 1);
