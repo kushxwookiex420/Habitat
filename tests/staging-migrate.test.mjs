@@ -1,5 +1,8 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { copyFile, mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import path from "node:path";
 import { runStagingMigration, FROM_MIGRATION, EXPECTED_TABLES, EXPECTED_INDEXES } from "../scripts/staging-migrate.mjs";
 import { migrationFiles } from "../scripts/d1-staging-verify.mjs";
 import { P1_TABLES } from "../scripts/migration-rollback-check.mjs";
@@ -9,6 +12,10 @@ const STAGING = "baaa7965-c723-4d42-831c-a9530762f726";
 const PRODUCTION = "3a906029-bc64-4e2a-b648-163e34a2d502";
 const TOKEN = "staging-secret-token-never-print";
 const BOOKMARK = "0000001a-00000000-0000-0000-0000-000000000000";
+const SCOPE_0034 = {
+  STAGING_MIGRATE_FROM: "0034",
+  STAGING_MIGRATE_EXPECT: "0034_ax_acceptance_claims.sql"
+};
 
 const env = () => ({
   CLOUDFLARE_ACCOUNT_ID: ACCOUNT,
@@ -196,6 +203,136 @@ test("a scope that does not match the authorised list refuses before the bookmar
   assert.equal(report.code, "scope_violation");
   assert.match(report.error, /nothing was written/);
   assert.equal(sim.calls.length, 0, "no bookmark request and no SQL");
+});
+
+test("a 0034-only scope applies exactly one migration and records redacted evidence", async () => {
+  const sim = d1Sim();
+  const report = await runStagingMigration({
+    env: { ...env(), ...SCOPE_0034 },
+    fetchImpl: sim.fetchImpl,
+    rootDir: process.cwd()
+  });
+  assert.equal(report.ok, true, JSON.stringify(report));
+  assert.deepEqual(report.applied, ["0034_ax_acceptance_claims.sql"]);
+  assert.deepEqual(report.scope, {
+    from: "0034",
+    expected: ["0034_ax_acceptance_claims.sql"],
+    selected: ["0034_ax_acceptance_claims.sql"]
+  });
+  assert.equal(report.target.environment, "staging");
+  assert.match(report.target.databaseFingerprint, /^[a-f0-9]{16}$/);
+  assert.equal(report.restorePoint.verified, true);
+  assert.match(report.restorePoint.timestamp, /^\d{4}-\d{2}-\d{2}T/);
+  assert.deepEqual(report.result, { ok: true, code: null, applied: ["0034_ax_acceptance_claims.sql"] });
+  const serialised = JSON.stringify(report);
+  assert.equal(serialised.includes(STAGING), false, "the raw target database id is not in evidence");
+  assert.equal(serialised.includes(ACCOUNT), false, "the account id is not in evidence");
+  assert.equal(serialised.includes(TOKEN), false, "the token is not in evidence");
+  const ddl = sim.calls.filter((call) => call.method === "POST" && /CREATE (TABLE|INDEX)/i.test(call.sql || ""));
+  assert.equal(ddl.length, 1, "only the 0034 statement batch is applied");
+});
+
+test("a 0034-only run refuses a broader start scope before any network request", async () => {
+  const sim = d1Sim();
+  const report = await runStagingMigration({
+    env: { ...env(), STAGING_MIGRATE_FROM: "0033", STAGING_MIGRATE_EXPECT: "0034_ax_acceptance_claims.sql" },
+    fetchImpl: sim.fetchImpl,
+    rootDir: process.cwd()
+  });
+  assert.equal(report.ok, false);
+  assert.equal(report.code, "scope_violation");
+  assert.deepEqual(report.result, { ok: false, code: "scope_violation", applied: [] });
+  assert.equal(sim.calls.length, 0, "nothing was sent to Cloudflare");
+});
+
+test("a 0034-only run refuses a wrong expected file before any network request", async () => {
+  const sim = d1Sim();
+  const report = await runStagingMigration({
+    env: { ...env(), STAGING_MIGRATE_FROM: "0034", STAGING_MIGRATE_EXPECT: "0033_ax_scheduler_fencing.sql" },
+    fetchImpl: sim.fetchImpl,
+    rootDir: process.cwd()
+  });
+  assert.equal(report.ok, false);
+  assert.equal(report.code, "scope_violation");
+  assert.equal(sim.calls.length, 0);
+});
+
+test("a 0034-only run refuses a missing expected file before any network request", async () => {
+  const sim = d1Sim();
+  const report = await runStagingMigration({
+    env: { ...env(), STAGING_MIGRATE_FROM: "0034", STAGING_MIGRATE_EXPECT: "0034_missing.sql" },
+    fetchImpl: sim.fetchImpl,
+    rootDir: process.cwd()
+  });
+  assert.equal(report.ok, false);
+  assert.equal(report.code, "scope_violation");
+  assert.equal(sim.calls.length, 0);
+});
+
+test("a 0034-only run refuses an unstated scope before any network request", async () => {
+  const sim = d1Sim();
+  const report = await runStagingMigration({
+    env: { ...env(), STAGING_MIGRATE_FROM: "0034", STAGING_MIGRATE_EXPECT: "" },
+    fetchImpl: sim.fetchImpl,
+    rootDir: process.cwd()
+  });
+  assert.equal(report.ok, false);
+  assert.equal(report.code, "scope_violation");
+  assert.equal(sim.calls.length, 0);
+});
+
+test("a 0034-only run refuses multiple pending migrations before the bookmark", async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), "m034-multiple-"));
+  try {
+    await mkdir(path.join(dir, "migrations"));
+    await copyFile(path.join(process.cwd(), "migrations", "0034_ax_acceptance_claims.sql"), path.join(dir, "migrations", "0034_ax_acceptance_claims.sql"));
+    await writeFile(path.join(dir, "migrations", "0035_future.sql"), "CREATE TABLE IF NOT EXISTS future_only (id TEXT);\n", "utf8");
+    const sim = d1Sim();
+    const report = await runStagingMigration({ env: { ...env(), ...SCOPE_0034 }, fetchImpl: sim.fetchImpl, rootDir: dir });
+    assert.equal(report.ok, false);
+    assert.equal(report.code, "scope_violation");
+    assert.deepEqual(report.scope.selected, ["0034_ax_acceptance_claims.sql", "0035_future.sql"]);
+    assert.equal(sim.calls.length, 0);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("a 0034-only run refuses a missing migration file before any network request", async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), "m034-missing-"));
+  try {
+    await mkdir(path.join(dir, "migrations"));
+    await writeFile(path.join(dir, "migrations", "0035_future.sql"), "CREATE TABLE IF NOT EXISTS future_only (id TEXT);\n", "utf8");
+    const sim = d1Sim();
+    const report = await runStagingMigration({ env: { ...env(), ...SCOPE_0034 }, fetchImpl: sim.fetchImpl, rootDir: dir });
+    assert.equal(report.ok, false);
+    assert.equal(report.code, "scope_violation");
+    assert.deepEqual(report.scope.selected, ["0035_future.sql"]);
+    assert.equal(sim.calls.length, 0);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("a 0034-only run still refuses the production target before any request", async () => {
+  const sim = d1Sim();
+  const report = await runStagingMigration({
+    env: { ...env(), ...SCOPE_0034, STAGING_D1_DATABASE_ID: PRODUCTION },
+    fetchImpl: sim.fetchImpl
+  });
+  assert.equal(report.ok, false);
+  assert.equal(report.code, "staging_is_production");
+  assert.equal(sim.calls.length, 0);
+});
+
+test("a 0034-only run refuses a missing restore point before any DDL", async () => {
+  const sim = d1Sim({ bookmarkStatus: 500 });
+  const report = await runStagingMigration({ env: { ...env(), ...SCOPE_0034 }, fetchImpl: sim.fetchImpl, rootDir: process.cwd() });
+  assert.equal(report.ok, false);
+  assert.equal(report.code, "backup_unavailable");
+  assert.equal(report.restorePoint.verified, false);
+  assert.equal(report.restorePoint.timestamp, null);
+  assert.equal(sim.calls.some((call) => call.method === "POST" && /CREATE (TABLE|INDEX)/i.test(call.sql || "")), false);
 });
 
 test("a malformed scope prefix is refused", async () => {
