@@ -1058,6 +1058,40 @@ test("two clients submitting one commit create one mission, one task and one cla
   }
 });
 
+test("an interrupted claim is pending, then recoverable by one takeover", async () => {
+  const h = await harness();
+  try {
+    const issued = await client(h);
+    const commit = "d".repeat(40);
+    const body = chatgptSubmission("mission020_claim_recovery_01", "Recover an interrupted acceptance", commit);
+    const claimKey = "ci.status:" + commit;
+    await h.query(
+      "INSERT INTO habitat_ax_acceptance_claims (claim_key, mission_id, client_id, idempotency_key, created_at) VALUES (?, ?, ?, ?, ?)",
+      [claimKey, "msn_interrupted_claim", "gw_disconnected", "interrupted_key_0001", new Date(NOW).toISOString()]
+    );
+
+    const pending = await postChatgpt(h, issued.token, body);
+    assert.equal(pending.status, 409);
+    assert.equal((await pending.json()).code, "acceptance_claim_pending");
+    assert.equal(Number((await h.query("SELECT COUNT(*) AS n FROM habitat_ax_missions"))[0].n), 0, "a fresh claim reserves nothing");
+
+    await h.query(
+      "UPDATE habitat_ax_acceptance_claims SET created_at = ? WHERE claim_key = ?",
+      [new Date(NOW - 16 * 60_000).toISOString(), claimKey]
+    );
+    const recovered = await postChatgpt(h, issued.token, body);
+    assert.equal(recovered.status, 202, JSON.stringify(await recovered.clone().json()));
+    const result = await recovered.json();
+    assert.equal(Number((await h.query("SELECT COUNT(*) AS n FROM habitat_ax_missions"))[0].n), 1);
+    const claim = (await h.query("SELECT client_id, mission_id FROM habitat_ax_acceptance_claims WHERE claim_key = ?", [claimKey]))[0];
+    assert.equal(claim.client_id, issued.clientId, "the new owner holds the claim");
+    assert.equal(claim.mission_id, result.missionId);
+  } finally {
+    h.server.close();
+    h.db.close();
+  }
+});
+
 test("ChatGPT route resumes after mission creation but before reservation attachment", async () => {
   const h = await harness();
   try {
