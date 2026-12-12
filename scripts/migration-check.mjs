@@ -78,6 +78,7 @@ export async function runMigrationChecks() {
       "habitat_ax_browser_actions",
       "habitat_ax_browser_captures",
       "habitat_ax_acceptance_claims",
+      "habitat_ax_tick_run_capabilities",
       "habitat_ax_consults",
       "habitat_ax_work_sessions",
       "habitat_ax_session_checkpoints",
@@ -136,7 +137,8 @@ export async function runMigrationChecks() {
       "habitat_ax_provider_executions_task",
       "habitat_ax_artifact_objects_created",
       "habitat_ax_artifact_manifests_created",
-      "habitat_ax_artifact_verifications_state"
+      "habitat_ax_artifact_verifications_state",
+      "habitat_ax_tick_run_capabilities_updated"
     ]) {
       check("fresh index " + name, freshIndexes.includes(name));
     }
