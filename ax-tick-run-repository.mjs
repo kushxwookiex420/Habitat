@@ -26,6 +26,49 @@ export const TICK_LANES = Object.freeze(["nexus_tick"]);
 export const TICK_FENCE_TABLE = "habitat_ax_scheduler_locks";
 export const TICK_OUTCOMES = Object.freeze(["running", "ok", "failed", "interrupted", "incomplete"]);
 const CLOSED_OUTCOMES = new Set(["ok", "failed", "interrupted", "incomplete"]);
+/**
+ * Per-capability lifecycle evidence. The run row says a tick started; these facts say whether each
+ * recovery capability was actually reached, and what it answered. Absent evidence is no evidence:
+ * a reader must never promote `owner` or a zero counter into "mounted".
+ */
+export const CAPABILITY_EVIDENCE_TABLE = "habitat_ax_tick_run_capabilities";
+export const CAPABILITY_IDS = Object.freeze(["handoffReconciliation", "admissionSweep", "checkpointPersistence"]);
+export const CAPABILITY_STATES = Object.freeze(["not_attempted", "mounted", "unavailable", "failed"]);
+const CAPABILITY_WRITE_STATES = new Set(["ok", "failed", "not_attempted"]);
+const CAPABILITY_RESULTS = new Set(["ok", "failed"]);
+const MAX_EVIDENCE_BYTES = 2_000;
+
+/** Bounded, allow-listed evidence. Unknown fields and oversized text are dropped, never stored. */
+export function boundedCapabilities(input = {}) {
+  const source = input && typeof input === "object" && !Array.isArray(input) ? input : {};
+  const bounded = {};
+  for (const id of CAPABILITY_IDS) {
+    const entry = source[id];
+    if (!entry || typeof entry !== "object" || Array.isArray(entry)) continue;
+    if (!CAPABILITY_STATES.includes(entry.state)) continue;
+    const record = { state: entry.state };
+    if (timestamp(entry.at)) record.at = entry.at;
+    if (clean(entry.code, 60)) record.code = clean(entry.code, 60);
+    if (CAPABILITY_RESULTS.has(entry.lastResult)) record.lastResult = entry.lastResult;
+    if (clean(entry.store, 20)) record.store = clean(entry.store, 20);
+    if (CAPABILITY_WRITE_STATES.has(entry.writes)) record.writes = entry.writes;
+    bounded[id] = record;
+  }
+  return bounded;
+}
+
+/** A stored evidence value, or null. A malformed value gives no fact instead of a wrong one. */
+export function parseCapabilityEvidence(value) {
+  if (typeof value !== "string" || !value.trim()) return null;
+  let parsed = null;
+  try {
+    parsed = JSON.parse(value);
+  } catch {
+    return null;
+  }
+  const evidence = boundedCapabilities(parsed);
+  return Object.keys(evidence).length ? evidence : null;
+}
 
 export class TickRunConflict extends Error {
   constructor(message) {
@@ -75,6 +118,8 @@ function summaryOf(row) {
     code: row.code || null,
     detail: row.detail || null,
     checkpointStore: row.checkpoint_store || null,
+    // Filled by `latest()`: the run row alone proves no capability was mounted.
+    capabilities: null,
     counters: {
       tasksClaimed: Number(row.tasks_claimed || 0),
       tasksCompleted: Number(row.tasks_completed || 0),
@@ -106,6 +151,38 @@ export function createQueryTickRuns({ query, now = () => new Date().toISOString(
     }
     return result;
   };
+  /**
+   * The evidence table holds diagnostics only, so this ledger creates it idempotently the way the
+   * one-shot tick already creates its heartbeat table. A database that cannot create it records no
+   * evidence (the write is reported as failed), never a false one.
+   */
+  let evidenceTable = null;
+  async function ensureEvidenceTable() {
+    if (evidenceTable === null) {
+      evidenceTable = all(
+        "CREATE TABLE IF NOT EXISTS " + CAPABILITY_EVIDENCE_TABLE + " (" +
+        "run_id TEXT PRIMARY KEY, capabilities_json TEXT NOT NULL, updated_at TEXT NOT NULL)"
+      ).then(() => true).catch(() => false);
+    }
+    return evidenceTable;
+  }
+
+  /**
+   * Evidence for one run, or null. An evidence table that does not exist, or an unreadable
+   * answer, is no evidence: it is reported as null and never promoted to "mounted".
+   */
+  async function capabilityEvidenceFor(runId) {
+    try {
+      const rows = await all(
+        "SELECT capabilities_json FROM " + CAPABILITY_EVIDENCE_TABLE + " WHERE run_id = ? LIMIT 1",
+        [runId]
+      );
+      return rows.length ? parseCapabilityEvidence(rows[0].capabilities_json) : null;
+    } catch {
+      return null;
+    }
+  }
+
   let fenceProbe = null;
   async function supportsFencing() {
     if (fenceProbe === true) return true;
@@ -200,6 +277,29 @@ export function createQueryTickRuns({ query, now = () => new Date().toISOString(
       return { ok: true, runId: id, outcome, fence: fenced };
     },
 
+    /**
+     * Persist the bounded per-capability lifecycle evidence for one run. Written by the tick at the
+     * point each capability is reached, so a later crash still leaves the evidence that already
+     * happened. Only a run row that exists is annotated; an orphan write is refused.
+     */
+    async recordCapabilities({ runId, capabilities = {}, recordedAt = now() } = {}) {
+      const id = clean(runId, 120);
+      if (!id) throw new TickRunConflict("recordCapabilities() needs a runId");
+      const evidence = boundedCapabilities(capabilities);
+      const payload = JSON.stringify(evidence);
+      if (payload.length > MAX_EVIDENCE_BYTES) throw new TickRunConflict("capability evidence is too large");
+      if (!(await ensureEvidenceTable())) return { ok: false, code: "capability_evidence_table_unavailable", runId: id, recorded: false };
+      const at = timestamp(recordedAt) || now();
+      const rows = await all(
+        "INSERT INTO " + CAPABILITY_EVIDENCE_TABLE + " (run_id, capabilities_json, updated_at) " +
+        "SELECT ?, ?, ? WHERE EXISTS (SELECT 1 FROM habitat_ax_tick_runs WHERE run_id = ?) " +
+        "ON CONFLICT (run_id) DO UPDATE SET capabilities_json = excluded.capabilities_json, " +
+        "updated_at = excluded.updated_at RETURNING run_id",
+        [id, payload, at, id]
+      );
+      return { ok: true, runId: id, recorded: rows.length > 0 };
+    },
+
     async latest({ lane = "nexus_tick" } = {}) {
       const rows = await all(
         "SELECT run_id, lane, owner, started_at, finished_at, outcome, stage, code, detail, " +
@@ -220,7 +320,9 @@ export function createQueryTickRuns({ query, now = () => new Date().toISOString(
       if (row !== null && !Number.isFinite(Date.parse(String(row.started_at || "")))) {
         throw new TickRunConflict("the latest tick run row has no usable start time");
       }
-      return summaryOf(row);
+      const summary = summaryOf(row);
+      if (summary !== null) summary.capabilities = await capabilityEvidenceFor(row.run_id);
+      return summary;
     },
 
     /**
@@ -285,6 +387,7 @@ export function createQueryTickRuns({ query, now = () => new Date().toISOString(
  */
 export function createMemoryTickRuns({ now = () => new Date().toISOString() } = {}) {
   const rows = new Map();
+  const evidenceByRun = new Map();
 
   return {
     adapter: "memory",
@@ -340,11 +443,26 @@ export function createMemoryTickRuns({ now = () => new Date().toISOString() } = 
       return { ok: true, runId: id, outcome };
     },
 
+    async recordCapabilities({ runId, capabilities = {}, recordedAt = now() } = {}) {
+      const id = clean(runId, 120);
+      if (!id) throw new TickRunConflict("recordCapabilities() needs a runId");
+      if (!rows.has(id)) return { ok: true, runId: id, recorded: false };
+      const evidence = boundedCapabilities(capabilities);
+      if (JSON.stringify(evidence).length > MAX_EVIDENCE_BYTES) throw new TickRunConflict("capability evidence is too large");
+      evidenceByRun.set(id, { evidence, at: timestamp(recordedAt) || now() });
+      return { ok: true, runId: id, recorded: true };
+    },
+
     async latest({ lane = "nexus_tick" } = {}) {
       const laneName = clean(lane, 40) || "nexus_tick";
       const candidates = [...rows.values()].filter(row => row.lane === laneName);
       candidates.sort((a, b) => (a.started_at < b.started_at ? 1 : a.started_at > b.started_at ? -1 : 0));
-      return summaryOf(candidates[0] || null);
+      const summary = summaryOf(candidates[0] || null);
+      if (summary !== null) {
+        const stored = evidenceByRun.get(summary.runId);
+        summary.capabilities = stored ? parseCapabilityEvidence(JSON.stringify(stored.evidence)) : null;
+      }
+      return summary;
     },
 
     async reapStale({ lane = "nexus_tick", maxAgeMs = 10 * 60 * 1000, finishedAt = now(), isOwnerLive = null } = {}) {
@@ -377,6 +495,7 @@ export function createMemoryTickRuns({ now = () => new Date().toISOString() } = 
         if (row.lane !== (clean(lane, 40) || "nexus_tick")) continue;
         if (!(row.started_at < cutoff)) continue;
         rows.delete(id);
+        evidenceByRun.delete(id);
         pruned += 1;
       }
       return { ok: true, pruned };
