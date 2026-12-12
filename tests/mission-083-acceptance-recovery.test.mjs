@@ -67,7 +67,7 @@ function completedMission() {
 }
 
 function recoveryRecord(overrides = {}) {
-  return { taskId: TASK_ID, commit: SHA, attempts: 1, at: NOW, ...overrides };
+  return { taskId: TASK_ID, missionId: MISSION_ID, commit: SHA, attempts: 1, at: NOW, ...overrides };
 }
 
 test("the observed blocked acceptance task is eligible for an owner-gated assessment only", () => {
@@ -261,6 +261,33 @@ test("the before task must carry the pinned mission itself", () => {
     validateRecoveryEvidence({ before: task({ mission_id: "msn_other" }), after: completedTask(), missionAfter: completedMission(), verification, recoveryRecord: recovery }).code,
     "recovery_before_mission_mismatch"
   );
+});
+
+test("the after task must carry the pinned mission itself", () => {
+  const verification = { ok: true };
+  const recovery = recoveryRecord();
+  const check = (afterPatch) => validateRecoveryEvidence({
+    before: task(), after: { ...completedTask(), ...afterPatch }, missionAfter: completedMission(), verification, recoveryRecord: recovery
+  }).code;
+
+  assert.equal(check({ mission_id: undefined }), "recovery_after_mission_missing");
+  assert.equal(check({ mission_id: null }), "recovery_after_mission_missing");
+  assert.equal(check({ mission_id: "" }), "recovery_after_mission_missing");
+  assert.equal(check({ mission_id: "msn_other" }), "recovery_after_mission_mismatch");
+  assert.equal(check({}), "recovery_evidence_complete");
+});
+
+test("the recovery record must name the pinned mission itself", () => {
+  const verification = { ok: true };
+  const check = (overrides) => validateRecoveryEvidence({
+    before: task(), after: completedTask(), missionAfter: completedMission(), verification, recoveryRecord: recoveryRecord(overrides)
+  }).code;
+
+  assert.equal(check({ missionId: undefined }), "recovery_record_mission_missing");
+  assert.equal(check({ missionId: null }), "recovery_record_mission_missing");
+  assert.equal(check({ missionId: "" }), "recovery_record_mission_missing");
+  assert.equal(check({ missionId: "msn_other" }), "recovery_record_mission_mismatch");
+  assert.equal(check({}), "recovery_evidence_complete");
 });
 
 test("the post-recovery mission plan must be exactly one completed external delivery task", () => {
