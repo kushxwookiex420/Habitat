@@ -5,6 +5,8 @@ import { createWorkforceRuntime, workforceConfiguration, inspectWorkforceSchema 
 import { createWorkforceRepository } from "../d1-workforce-repository.mjs";
 import { createWorkforceV1Repository } from "../d1-workforce-v1-repository.mjs";
 import { createMissionRepository } from "../d1-mission-repository.mjs";
+import { createDurableWorkforce } from "../ax-durable-workforce.mjs";
+import { createMissionService } from "../mission-runtime.mjs";
 import { createSchedulerService } from "../ax-scheduler.mjs";
 import { createMemorySchedulerRepository } from "../ax-scheduler-repository.mjs";
 import { createImprovementMonitor } from "../ax-improvement.mjs";
@@ -152,6 +154,10 @@ test("with the schema present the runtime hydrates, registers its agents and rep
   // into this same durable workforce; the count is the registry, not a wish.
   assert.equal(status.counts.agents, 9);
   assert.equal(status.migration.ready, true);
+  assert.equal(status.startup.timedOut, false);
+  assert.equal(status.startup.timeoutMs, 45_000);
+  assert.equal(status.startup.completedStage, "heartbeat_registration");
+  assert.ok(Number.isFinite(status.startup.elapsedMs));
   db.close();
 });
 
@@ -280,6 +286,72 @@ test("a hydration failure leaves the workforce stopped, not half-running", async
   assert.ok(calls > 0);
   assert.equal((await runtime.intake(finding())).code, "workforce_not_initialized");
   assert.equal(runtime.status().counts.agents, 0);
+  db.close();
+});
+
+test("a startup stage that never settles is bounded, diagnosed and left stopped", async () => {
+  const db = new DatabaseSync(":memory:");
+  const query = queryFrom(db);
+  await createWorkforceRepository({ query, now }).initialize();
+  const lines = [];
+  const log = {
+    log: (...args) => lines.push(args.join(" ")),
+    warn: (...args) => lines.push(args.join(" ")),
+    error: (...args) => lines.push(args.join(" "))
+  };
+  const hanging = async (sql, params = []) => {
+    if (/FROM habitat_ax_workers/i.test(sql)) return new Promise(() => {});
+    return query(sql, params);
+  };
+  const runtime = createWorkforceRuntime({
+    controls: runningControls(),
+    env: { HABITAT_WORKFORCE_ENABLED: "true", ...CREDENTIALS },
+    query: hanging,
+    startupTimeoutMs: 50,
+    log
+  });
+  const started = Date.now();
+  const status = await runtime.initialize();
+  assert.ok(Date.now() - started < 2_000, "initialization returned at its bound");
+  assert.equal(status.state, "initialization_failed");
+  assert.equal(status.initialized, false);
+  assert.equal(status.startup.timedOut, true);
+  assert.equal(status.startup.stage, "durable_hydration");
+  assert.match(status.lastError, /startup_stage_timeout:durable_hydration/);
+  assert.equal((await runtime.intake(finding())).code, "workforce_not_initialized");
+
+  const stages = lines
+    .filter(line => line.startsWith("WORKFORCE_STARTUP_STAGE "))
+    .map(line => JSON.parse(line.slice("WORKFORCE_STARTUP_STAGE ".length)));
+  assert.ok(stages.some(entry => entry.stage === "schema_inspection" && entry.status === "ok" && Number.isFinite(entry.elapsedMs)));
+  assert.ok(stages.some(entry => entry.stage === "durable_hydration" && entry.status === "timeout" && entry.classification === "startup_stage_timeout"));
+  assert.doesNotMatch(lines.join("\n"), /acct|token|Bearer/);
+  runtime.shutdown();
+  db.close();
+});
+
+test("a stalled mission artifact probe is bounded and does not block the mission service", async () => {
+  const db = new DatabaseSync(":memory:");
+  const query = queryFrom(db);
+  await createWorkforceRepository({ query, now }).initialize();
+  await createMissionRepository({ query, now }).initialize();
+  const workforce = createDurableWorkforce({ repository: createWorkforceRepository({ query, now }), adapters: [], now, log: quiet });
+  await workforce.hydrate();
+  const service = await createMissionService({
+    workforce,
+    query,
+    env: {},
+    artifactsDir: "/tmp/habitat-mission-artifact-probe-test",
+    artifactProbeTimeoutMs: 20,
+    probeArtifacts: () => new Promise(() => {}),
+    now,
+    log: quiet
+  });
+  const status = service.status();
+  assert.equal(status.artifactsWritable, false);
+  assert.equal(status.artifactsError, "artifacts_probe_timeout");
+  assert.equal(status.artifactsProbeTimeoutMs, 20);
+  service.shutdown();
   db.close();
 });
 
