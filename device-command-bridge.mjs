@@ -1697,12 +1697,17 @@ export function registerDeviceCommandBridge(app, {
       if (!scheduler) return { ok: false, code: "scheduler_not_configured" };
       try {
         const status = await scheduler.status();
-        if (status?.ok === false) return { ok: false, code: status.code || "scheduler_status_unavailable" };
+        if (status?.ok === false) {
+          return { ok: false, code: status.code || "scheduler_status_unavailable", runtimeMounted: true };
+        }
         // Execution control state is reported beside scheduler health, from the one durable row.
         const control = controls ? await controls.snapshot().catch(() => null) : null;
         const bounded = status?.bounded || (boundedScheduler ? await boundedScheduler.status().catch(() => null) : null);
         return {
           ok: true,
+          // Mounting is a process fact. A policy row can exist without the bounded scheduler being
+          // mounted here, so this is reported separately from enabled-by-policy.
+          runtimeMounted: true,
           // Pass the full compatibility snapshot when available: it contains the authoritative bounded
           // state, interval and last-run evidence. The status projector will prefer that over legacy history.
           scheduler: schedulerCompat ? status : (status?.scheduler || null),

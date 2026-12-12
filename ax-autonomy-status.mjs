@@ -345,23 +345,43 @@ export function observationsFromSystemStatus(status = {}, extras = {}) {
       degraded: storage.state === "degraded",
       evidence: { state: storage.state || null, adapter: storage.adapter || null, durable: storage.durable === true }
     } : {},
-    scheduler: scheduler && scheduler.state !== "not_configured" ? {
-      configured: true,
-      mounted: scheduler.configured === true,
-      running: scheduler.state === "healthy" || scheduler.state === "degraded" || scheduler.state === "stale",
-      healthy: scheduler.state === "healthy" ? true : undefined,
-      failed: scheduler.state === "failed" || scheduler.state === "unavailable",
-      stale: scheduler.state === "stale",
-      degraded: scheduler.state === "degraded",
-      reason: scheduler.state || null,
-      evidence: {
-        state: scheduler.state || null,
-        enabled: scheduler.enabled === true,
-        lastRunAt: scheduler.lastRunAt || null,
-        missedTicks: scheduler.missedTicks ?? null,
-        fresh: scheduler.fresh ?? null
-      }
-    } : {},
+    scheduler: scheduler && scheduler.state !== "not_configured" ? (() => {
+      // `configured` is a policy record. It is not proof that this process mounted the scheduler.
+      // Missing mount evidence is not confirmed. Only an explicit true from the live bridge is a
+      // mount claim; a legacy payload that omits the field stays unmounted in this projection.
+      const runtimeMounted = scheduler.runtimeMounted === true;
+      const activelyTicking = scheduler.activelyTicking === true;
+      // Health also needs mount evidence. A legacy "healthy" state without the explicit field is
+      // not promoted to operational.
+      const operational = runtimeMounted && (scheduler.operational === true ||
+        (scheduler.operational === undefined && scheduler.state === "healthy"));
+      return {
+        configured: scheduler.configured === true,
+        mounted: runtimeMounted,
+        // Only an observed in-flight tick is "running". A stale or merely healthy history is not.
+        running: activelyTicking,
+        healthy: operational ? true : undefined,
+        failed: scheduler.failed === true || scheduler.state === "failed" || scheduler.state === "unavailable",
+        stale: scheduler.stale === true || scheduler.state === "stale",
+        degraded: scheduler.state === "degraded",
+        operational,
+        reason: scheduler.state || null,
+        evidence: {
+          state: scheduler.state || null,
+          enabled: scheduler.enabled === true,
+          enabledByPolicy: scheduler.enabledByPolicy === true,
+          runtimeMounted,
+          activelyTicking,
+          lastTickHealthy: scheduler.lastTickHealthy === true,
+          lastTickOutcome: scheduler.lastTickOutcome || null,
+          operational,
+          executorAvailable: scheduler.executorAvailable === true,
+          lastRunAt: scheduler.lastRunAt || null,
+          missedTicks: scheduler.missedTicks ?? null,
+          fresh: scheduler.fresh ?? null
+        }
+      };
+    })() : {},
     nexus_worker: execution ? {
       configured: execution.configured === true,
       mounted: execution.configured === true,

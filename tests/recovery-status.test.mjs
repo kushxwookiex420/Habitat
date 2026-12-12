@@ -297,3 +297,111 @@ test("system status cannot turn a stale scheduler into current health", () => {
   // Recovery is untouched by scheduler freshness.
   assert.equal(status.components.recovery.state, "not_mounted");
 });
+
+function boundedObservation({ enabled = true, state = "stale", intervalMs = 300_000, missedTicks = 0, lastRun = null } = {}) {
+  return {
+    ok: true,
+    runtimeMounted: true,
+    bounded: { ok: true, enabled, state, intervalMs, missedTicks, consecutiveFailures: 0, lastRun }
+  };
+}
+
+test("an enabled policy with an old OK tick is stale, inactive and not operational", () => {
+  const status = buildSchedulerStatus({
+    nowMs: NOW,
+    execution: { canExecute: false },
+    observed: boundedObservation({
+      state: "stale",
+      lastRun: {
+        startedAt: iso(NOW - 30 * 60_000),
+        finishedAt: iso(NOW - 29 * 60_000),
+        outcome: "ok"
+      }
+    })
+  });
+  assert.equal(status.enabledByPolicy, true, "the persisted policy is enabled");
+  assert.equal(status.enabled, true, "the legacy field keeps the same policy meaning");
+  assert.equal(status.runtimeMounted, true);
+  assert.equal(status.activelyTicking, false, "old history is not an active tick");
+  assert.equal(status.lastTickHealthy, false);
+  assert.equal(status.stale, true);
+  assert.equal(status.failed, false);
+  assert.equal(status.operational, false);
+  assert.equal(status.executorAvailable, false);
+});
+
+test("an interrupted tick is history, not an active scheduler", () => {
+  const status = buildSchedulerStatus({
+    nowMs: NOW,
+    observed: boundedObservation({
+      state: "failed",
+      lastRun: {
+        startedAt: iso(NOW - 31 * 60_000),
+        finishedAt: iso(NOW - 30 * 60_000),
+        outcome: "interrupted",
+        code: "duration_exceeded_unsettled"
+      }
+    })
+  });
+  assert.equal(status.state, "failed");
+  assert.equal(status.lastStatus, "failed");
+  assert.equal(status.lastTickOutcome, "interrupted", "the closed outcome is preserved");
+  assert.equal(status.activelyTicking, false);
+  assert.equal(status.lastTickHealthy, false);
+  assert.equal(status.stale, true);
+  assert.equal(status.failed, true);
+  assert.equal(status.operational, false);
+  assert.equal(status.code, "duration_exceeded_unsettled");
+});
+
+test("a disabled executor is reported separately from scheduler health", () => {
+  const status = buildSchedulerStatus({
+    env: { NEXUS_RUNTIME_ENABLED: "false" },
+    nowMs: NOW,
+    execution: { canExecute: false },
+    observed: boundedObservation({
+      state: "healthy",
+      lastRun: { startedAt: iso(NOW - 2_000), finishedAt: iso(NOW - 1_000), outcome: "ok" }
+    })
+  });
+  assert.equal(status.state, "healthy");
+  assert.equal(status.operational, true, "the scheduler can be healthy while execution is off");
+  assert.equal(status.executorEnabled, false);
+  assert.equal(status.executorAvailable, false);
+});
+
+test("a restart that re-reads an enabled stale policy remains inactive", () => {
+  const persisted = boundedObservation({
+    state: "stale",
+    lastRun: {
+      startedAt: iso(NOW - 40 * 60_000),
+      finishedAt: iso(NOW - 39 * 60_000),
+      outcome: "ok"
+    }
+  });
+  const first = buildSchedulerStatus({ nowMs: NOW, observed: persisted });
+  const restarted = buildSchedulerStatus({ nowMs: NOW, observed: JSON.parse(JSON.stringify(persisted)) });
+  for (const key of ["enabledByPolicy", "runtimeMounted", "activelyTicking", "lastTickHealthy", "stale", "failed", "operational"]) {
+    assert.equal(restarted[key], first[key], key);
+  }
+  assert.equal(restarted.enabledByPolicy, true);
+  assert.equal(restarted.activelyTicking, false);
+  assert.equal(restarted.operational, false);
+});
+
+test("a recovered scheduler reports the completed tick as healthy and not actively ticking", () => {
+  const status = buildSchedulerStatus({
+    nowMs: NOW,
+    observed: boundedObservation({
+      state: "healthy",
+      lastRun: { startedAt: iso(NOW - 2_000), finishedAt: iso(NOW - 1_000), outcome: "ok" }
+    })
+  });
+  assert.equal(status.state, "healthy");
+  assert.equal(status.operational, true);
+  assert.equal(status.activelyTicking, false);
+  assert.equal(status.lastTickHealthy, true);
+  assert.equal(status.lastTickOutcome, "ok");
+  assert.equal(status.stale, false);
+  assert.equal(status.failed, false);
+});

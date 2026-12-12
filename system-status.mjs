@@ -385,7 +385,7 @@ export function buildSystemStatus({
       recovery: buildRecoveryStatus(recovery, { nowMs: now }),
       // The scheduler's own verdict, bounded by the same clock this report is stamped with, so a
       // historic success cannot be reported as current health.
-      scheduler: buildSchedulerStatus({ env, observed: scheduler, nowMs: now }),
+      scheduler: buildSchedulerStatus({ env, observed: scheduler, execution: executionReport, nowMs: now }),
       // Durable provider execution, kept separate from provider inference and from the Ax gateway.
       // `durable:"initialized"` is a schema fact; `executionEnabled` is the gateway-boundary flag.
       providerGateway: providerGateway || {
@@ -558,6 +558,8 @@ const LABEL = {
   schema_missing: "SCHEMA MISSING",
   initialization_failed: "INITIALIZATION FAILED",
   not_configured: "NOT CONFIGURED",
+  stale: "STALE",
+  failed: "FAILED",
   operational: "OPERATIONAL",
   idle: "IDLE",
   degraded: "DEGRADED",
@@ -663,6 +665,21 @@ export function formatSystemStatus(status) {
     "Execution: " + state(execution.state) + " — " + (execution.detail || "no executor report") +
     (execution.liveWorkers != null ? " liveWorkers=" + execution.liveWorkers : "")
   );
+  const scheduler = components.scheduler || {};
+  if (scheduler.state) {
+    lines.push(
+      "Scheduler: " + state(scheduler.state) +
+      " — configured=" + (scheduler.configured ? "yes" : "no") +
+      ", enabledByPolicy=" + (scheduler.enabledByPolicy ? "yes" : "no") +
+      ", runtimeMounted=" + (scheduler.runtimeMounted ? "yes" : "no") +
+      ", activelyTicking=" + (scheduler.activelyTicking ? "yes" : "no") +
+      ", lastTickHealthy=" + (scheduler.lastTickHealthy ? "yes" : "no") +
+      ", stale=" + (scheduler.stale ? "yes" : "no") +
+      ", failed=" + (scheduler.failed ? "yes" : "no") +
+      ", operational=" + (scheduler.operational ? "yes" : "no") +
+      ", executorAvailable=" + (scheduler.executorAvailable === true ? "yes" : scheduler.executorAvailable === false ? "no" : "unknown")
+    );
+  }
   const environment = components.environment || {};
   lines.push(
     "Environment: " + state(environment.name) + " — guard=" +
