@@ -97,7 +97,7 @@ test("a run is opened, closed once, and read back with counters", async () => {
   // Diagnostics only: nothing payload-shaped is stored or exposed.
   assert.deepEqual(
     Object.keys(latest).sort(),
-    ["checkpointStore", "code", "counters", "detail", "finishedAt", "lane", "outcome", "owner", "runId", "stage", "startedAt"]
+    ["capabilities", "checkpointStore", "code", "counters", "detail", "finishedAt", "lane", "outcome", "owner", "runId", "stage", "startedAt"]
   );
 });
 
@@ -184,8 +184,13 @@ test("the in-memory ledger has the same contract", async () => {
 
 test("a fresh durable run is observed; an old one is stale, not healthy", () => {
   const base = {
-    runId: "tick_1", outcome: "ok", startedAt: "2026-12-06T11:55:00.000Z",
-    finishedAt: "2026-12-06T11:55:30.000Z"
+    runId: "tick_1", owner: "nexus-tick", outcome: "ok", startedAt: "2026-12-06T11:55:00.000Z",
+    finishedAt: "2026-12-06T11:55:30.000Z",
+    capabilities: {
+      handoffReconciliation: { state: "mounted", lastResult: "ok" },
+      admissionSweep: { state: "mounted", lastResult: "ok" },
+      checkpointPersistence: { state: "mounted", store: "d1", writes: "ok" }
+    }
   };
   const fresh = buildRecoveryStatus({ ok: true, run: base }, { nowMs: NOW });
   assert.equal(fresh.state, "observed");
