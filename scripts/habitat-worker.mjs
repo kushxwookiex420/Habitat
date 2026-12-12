@@ -11,6 +11,27 @@ import { randomUUID } from "node:crypto";
 import { pathToFileURL } from "node:url";
 import { STAGING_BASE_URL } from "./habitat-worker-preflight.mjs";
 
+// The only workflow allowed to exclude its own run from a ci.status check. Any other workflow keeps
+// the fail-closed rule: every run for the commit counts, including its own.
+export const ACCEPTANCE_WORKFLOW_PATH = ".github/workflows/staging-one-task-acceptance.yml";
+
+/**
+ * The workflow run that is executing this worker, but only when that workflow is the one-task
+ * acceptance. GitHub sets GITHUB_RUN_ID and GITHUB_WORKFLOW_REF in every step, so the worker learns
+ * its own run without a new input. A missing, malformed or foreign context returns null and the
+ * pending-run check stays strict.
+ */
+export function acceptanceSelfRun(env = {}) {
+  const id = String(env.HABITAT_ACCEPTANCE_RUN_ID || env.GITHUB_RUN_ID || "").trim();
+  const ref = String(env.HABITAT_ACCEPTANCE_WORKFLOW_REF || env.GITHUB_WORKFLOW_REF || "").trim();
+  if (!/^[1-9][0-9]{0,19}$/.test(id)) return null;
+  if (!ref.includes("@")) return null;
+  const [file] = ref.split("@");
+  // GitHub writes `<owner>/<repo>/<path>@<ref>`; accept only this exact workflow file.
+  if (!file.endsWith("/" + ACCEPTANCE_WORKFLOW_PATH)) return null;
+  return { id, workflowPath: ACCEPTANCE_WORKFLOW_PATH, ref };
+}
+
 export function parseWorkerDirective(value) {
   const text = String(value || "").replace(/^\/habitat-task\s*/i, "").trim();
   const [kind = "", ...args] = text.split(/\s+/);
@@ -22,17 +43,20 @@ function jsonResponse(response) {
 }
 
 export async function runRemoteWorker({
-  baseUrl, token, githubToken = "", workerId = "worker-unidentified", repo, expectedTaskId = "", fetchImpl = globalThis.fetch,
+  baseUrl, token, githubToken = "", workerId = "worker-unidentified", repo, expectedTaskId = "", selfRun = null, fetchImpl = globalThis.fetch,
   now = () => new Date().toISOString(), nonce = randomUUID
 } = {}) {
   const base = String(baseUrl || "").replace(/\/$/, "");
   const bearer = String(token || "");
   const repository = String(repo || "");
-  if (!base || !bearer) return { ok: false, code: "worker_configuration_incomplete" };
-  if (!/^https:\/\//i.test(base)) return { ok: false, code: "worker_base_url_invalid" };
-  if (base !== STAGING_BASE_URL) return { ok: false, code: "worker_host_not_staging" };
-  if (!/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(repository)) return { ok: false, code: "worker_repository_invalid" };
-  if (typeof fetchImpl !== "function") return { ok: false, code: "worker_fetch_unavailable" };
+  // Every result names the process identity, including early refusals. A result without it cannot
+  // be matched to the worker that was assigned, so the acceptance verifier must see it as a failure.
+  const worker = String(workerId || "").trim() || "worker-unidentified";
+  if (!base || !bearer) return { ok: false, code: "worker_configuration_incomplete", workerId: worker };
+  if (!/^https:\/\//i.test(base)) return { ok: false, code: "worker_base_url_invalid", workerId: worker };
+  if (base !== STAGING_BASE_URL) return { ok: false, code: "worker_host_not_staging", workerId: worker };
+  if (!/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(repository)) return { ok: false, code: "worker_repository_invalid", workerId: worker };
+  if (typeof fetchImpl !== "function") return { ok: false, code: "worker_fetch_unavailable", workerId: worker };
 
   // The gateway's replay guard reads epoch milliseconds. The lifecycle timestamps stay ISO strings.
   const requestTimestamp = () => {
@@ -70,21 +94,21 @@ export async function runRemoteWorker({
   try {
     claim = expected
       ? await request("POST", "/ax/v1/tasks/" + encodeURIComponent(expected) + "/claim-expected", {})
-      : await request("POST", "/ax/v1/tasks/claim-next", { workerId });
+      : await request("POST", "/ax/v1/tasks/claim-next", { workerId: worker });
   } catch (error) {
-    if (expected) return { ok: false, status: "conflict", taskId: expected, workerId, code: error.code || "expected_task_not_claimable" };
-    if (error.status === 404) return { ok: true, status: "idle", code: error.code };
-    return { ok: false, code: error.code || "claim_failed" };
+    if (expected) return { ok: false, status: "conflict", taskId: expected, workerId: worker, code: error.code || "expected_task_not_claimable" };
+    if (error.status === 404) return { ok: true, status: "idle", code: error.code, workerId: worker };
+    return { ok: false, code: error.code || "claim_failed", workerId: worker };
   }
   const taskId = String(claim.taskId || "");
-  if (!taskId) return { ok: true, status: "idle", code: claim.code || "no_claimable_task" };
+  if (!taskId) return { ok: true, status: "idle", code: claim.code || "no_claimable_task", workerId: worker };
   if (expected && taskId !== expected) {
-    return { ok: false, status: "unexpected_task", taskId, expectedTaskId: expected, code: "unexpected_task_claimed" };
+    return { ok: false, status: "unexpected_task", taskId, expectedTaskId: expected, code: "unexpected_task_claimed", workerId: worker };
   }
 
   const lifecycle = [];
   const record = (step, extra = {}) => lifecycle.push({ step, at: now(), ...extra });
-  const tracked = (value) => ({ ...value, lifecycle });
+  const tracked = (value) => ({ workerId: worker, ...value, lifecycle });
   record("acknowledged", { taskId, state: "acknowledged" });
 
   const taskPath = "/ax/v1/tasks/" + encodeURIComponent(taskId);
@@ -154,20 +178,36 @@ export async function runRemoteWorker({
       return tracked({ ok: false, status: verified.ok ? "failed" : "running", taskId, code: verified.ok ? "github_api_failed" : verified.code });
     }
     const body = await jsonResponse(response);
-    const runs = (body.workflow_runs || []).filter((run) =>
+    let runs = (body.workflow_runs || []).filter((run) =>
       String(run.head_sha || "").toLowerCase().startsWith(args.toLowerCase())
     );
+    // The acceptance workflow runs this worker from the same commit it is verifying, so its own run
+    // is always present and not yet complete. Exclude exactly that run: same id, same path, and only
+    // when the caller proved it is the acceptance workflow. Every independent run still counts.
+    const selfId = selfRun && selfRun.workflowPath === ACCEPTANCE_WORKFLOW_PATH && /^[0-9]+$/.test(String(selfRun.id || ""))
+      ? String(selfRun.id) : "";
+    let excludedSelfRunId = null;
+    if (selfId) {
+      runs = runs.filter((run) => {
+        const isSelf = String(run.id) === selfId && String(run.path || "") === ACCEPTANCE_WORKFLOW_PATH;
+        if (isSelf) excludedSelfRunId = selfId;
+        return !isSelf;
+      });
+    }
     if (!runs.length) {
-      await complete("failed", "ci.status: no workflow runs matched the requested commit");
+      const reason = excludedSelfRunId
+        ? "ci.status: no independent workflow runs remained after excluding the acceptance run"
+        : "ci.status: no workflow runs matched the requested commit";
+      await complete("failed", reason);
       const verified = await readBack("failed");
-      return tracked({ ok: false, status: verified.ok ? "failed" : "running", taskId, code: verified.ok ? "no_workflow_runs" : verified.code });
+      return tracked({ ok: false, status: verified.ok ? "failed" : "running", taskId, code: verified.ok ? "no_workflow_runs" : verified.code, excludedSelfRunId });
     }
 
     const pending = runs.filter((run) => run.status !== "completed");
     if (pending.length) {
       await progress("ci.status waiting: " + pending.length + " workflow run(s) are not complete", true);
       const verified = await readBack("blocked");
-      return tracked({ ok: false, status: verified.ok ? "blocked" : "running", taskId, code: verified.ok ? "workflow_runs_pending" : verified.code });
+      return tracked({ ok: false, status: verified.ok ? "blocked" : "running", taskId, code: verified.ok ? "workflow_runs_pending" : verified.code, excludedSelfRunId });
     }
 
     const failed = runs.filter((run) => run.conclusion !== "success");
@@ -182,7 +222,7 @@ export async function runRemoteWorker({
     // identity, so the acceptance verifier can check both without assuming the client id.
     return tracked({
       ok: outcome === "completed", status: outcome, taskId, evidence, readBack: true,
-      workerId, leaseOwner: verified.task.lease_owner || null
+      workerId: worker, leaseOwner: verified.task.lease_owner || null, excludedSelfRunId
     });
   } catch (error) {
     return tracked({ ok: false, status: "running", taskId, code: error.code || "worker_execution_failed" });
@@ -210,6 +250,7 @@ async function main() {
     workerId: process.env.WORKER_ID || "worker-unidentified",
     expectedTaskId: process.env.EXPECTED_TASK_ID || "",
     repo: process.env.HABITAT_GITHUB_REPO,
+    selfRun: acceptanceSelfRun(process.env),
     fetchImpl: globalThis.fetch
   });
   console.log(JSON.stringify(result));

@@ -1,6 +1,8 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { runRemoteWorker, parseWorkerDirective, workerExitCode } from "../scripts/habitat-worker.mjs";
+import {
+  runRemoteWorker, parseWorkerDirective, workerExitCode, acceptanceSelfRun, ACCEPTANCE_WORKFLOW_PATH
+} from "../scripts/habitat-worker.mjs";
 
 const BASE = "https://habitat-staging-e3ie.onrender.com";
 const TOKEN = "axg_worker_" + "x".repeat(32);
@@ -15,7 +17,7 @@ function response(status, body) {
   };
 }
 
-function harness({ directive = "ci.status " + SHA, runs = [{ name: "Build", head_sha: SHA, status: "completed", conclusion: "success" }], claimStatus = 200 } = {}) {
+function harness({ directive = "ci.status " + SHA, runs = [{ id: 1, name: "Build", path: ".github/workflows/test_runner.yml", head_sha: SHA, status: "completed", conclusion: "success" }], claimStatus = 200 } = {}) {
   const calls = [];
   let state = "queued";
   const fetchImpl = async (url, init = {}) => {
@@ -231,8 +233,149 @@ test("unsupported task kinds are blocked rather than interpreted as commands", a
 test("empty queue is a successful idle tick", async () => {
   const h = harness({ claimStatus: 404 });
   const result = await runRemoteWorker({ baseUrl: BASE, token: TOKEN, repo: REPO, fetchImpl: h.fetchImpl });
-  assert.deepEqual(result, { ok: true, status: "idle", code: "no_claimable_task" });
+  assert.deepEqual(result, { ok: true, status: "idle", code: "no_claimable_task", workerId: "worker-unidentified" });
   assert.equal(h.calls.length, 1);
+});
+
+test("the acceptance reads its own run only from the exact acceptance workflow context", () => {
+  const runId = "49021006671";
+  const ref = "kushxwookiex420/Habitat/" + ACCEPTANCE_WORKFLOW_PATH + "@refs/heads/staging/integration";
+  assert.deepEqual(acceptanceSelfRun({ GITHUB_RUN_ID: runId, GITHUB_WORKFLOW_REF: ref }), {
+    id: runId, workflowPath: ACCEPTANCE_WORKFLOW_PATH, ref
+  });
+  // Another workflow on the same commit must not get the exclusion, even with a valid run id.
+  assert.equal(acceptanceSelfRun({
+    GITHUB_RUN_ID: runId,
+    GITHUB_WORKFLOW_REF: "kushxwookiex420/Habitat/.github/workflows/habitat-task-worker.yml@refs/heads/main"
+  }), null);
+  assert.equal(acceptanceSelfRun({ GITHUB_RUN_ID: runId }), null, "a missing workflow ref is not a context");
+  assert.equal(acceptanceSelfRun({ GITHUB_WORKFLOW_REF: ref }), null, "a missing run id is not a context");
+  assert.equal(acceptanceSelfRun({ GITHUB_RUN_ID: "run-1", GITHUB_WORKFLOW_REF: ref }), null, "a non-numeric id is refused");
+  assert.equal(acceptanceSelfRun({ GITHUB_RUN_ID: "0", GITHUB_WORKFLOW_REF: ref }), null);
+  assert.equal(acceptanceSelfRun({ GITHUB_RUN_ID: runId, GITHUB_WORKFLOW_REF: "x/staging-one-task-acceptance.yml.evil@refs/heads/main" }), null);
+});
+
+test("the current acceptance run is excluded from its own pending check", async () => {
+  const h = harness({ runs: [
+    { id: 49021006671, name: "One bounded staging task", path: ACCEPTANCE_WORKFLOW_PATH, head_sha: SHA, status: "in_progress", conclusion: null },
+    { id: 49019864562, name: "Habitat Build Test", path: ".github/workflows/test_runner.yml", head_sha: SHA, status: "completed", conclusion: "success" }
+  ] });
+  const result = await runRemoteWorker({
+    baseUrl: BASE, token: TOKEN, repo: REPO, workerId: "worker-083", fetchImpl: h.fetchImpl,
+    selfRun: { id: "49021006671", workflowPath: ACCEPTANCE_WORKFLOW_PATH }
+  });
+  assert.equal(result.ok, true, JSON.stringify(result));
+  assert.equal(result.status, "completed");
+  assert.equal(result.workerId, "worker-083");
+  assert.equal(result.excludedSelfRunId, "49021006671");
+  assert.equal(h.state, "completed");
+  const evidence = h.calls.find((call) => call.url.endsWith("/complete")).body.evidence;
+  assert.ok(evidence.includes("Habitat Build Test=success"), evidence);
+  assert.ok(evidence.includes("One bounded staging task") === false, "the acceptance run is not evidence");
+});
+
+test("an independent pending check still blocks after the self run is excluded", async () => {
+  const h = harness({ runs: [
+    { id: 49021006671, path: ACCEPTANCE_WORKFLOW_PATH, head_sha: SHA, status: "in_progress", conclusion: null },
+    { id: 7, name: "Habitat Build Test", path: ".github/workflows/test_runner.yml", head_sha: SHA, status: "queued", conclusion: null }
+  ] });
+  const result = await runRemoteWorker({
+    baseUrl: BASE, token: TOKEN, repo: REPO, workerId: "worker-083", fetchImpl: h.fetchImpl,
+    selfRun: { id: "49021006671", workflowPath: ACCEPTANCE_WORKFLOW_PATH }
+  });
+  assert.equal(result.ok, false);
+  assert.equal(result.status, "blocked");
+  assert.equal(result.code, "workflow_runs_pending");
+  assert.equal(result.workerId, "worker-083");
+  assert.equal(h.state, "blocked");
+  assert.equal(h.calls.some((call) => call.url.endsWith("/complete")), false);
+  const waiting = h.calls.filter((call) => call.url.endsWith("/progress") && call.body.blocked === true);
+  assert.equal(waiting.length, 1);
+  assert.equal(waiting[0].body.note, "ci.status waiting: 1 workflow run(s) are not complete", "only the independent run is counted");
+});
+
+test("an independent failed or cancelled check is never treated as success", async () => {
+  for (const conclusion of ["failure", "cancelled", "timed_out", null]) {
+    const h = harness({ runs: [
+      { id: 49021006671, path: ACCEPTANCE_WORKFLOW_PATH, head_sha: SHA, status: "in_progress", conclusion: null },
+      { id: 8, name: "Habitat Build Test", path: ".github/workflows/test_runner.yml", head_sha: SHA, status: "completed", conclusion }
+    ] });
+    const result = await runRemoteWorker({
+      baseUrl: BASE, token: TOKEN, repo: REPO, workerId: "worker-083", fetchImpl: h.fetchImpl,
+      selfRun: { id: "49021006671", workflowPath: ACCEPTANCE_WORKFLOW_PATH }
+    });
+    assert.equal(result.ok, false, String(conclusion));
+    assert.equal(result.status, "failed", String(conclusion));
+    assert.equal(result.workerId, "worker-083", String(conclusion));
+    assert.equal(h.state, "failed", String(conclusion));
+  }
+});
+
+test("the acceptance run alone is not enough independent evidence", async () => {
+  const h = harness({ runs: [
+    { id: 49021006671, path: ACCEPTANCE_WORKFLOW_PATH, head_sha: SHA, status: "in_progress", conclusion: null }
+  ] });
+  const result = await runRemoteWorker({
+    baseUrl: BASE, token: TOKEN, repo: REPO, workerId: "worker-083", fetchImpl: h.fetchImpl,
+    selfRun: { id: "49021006671", workflowPath: ACCEPTANCE_WORKFLOW_PATH }
+  });
+  assert.equal(result.ok, false);
+  assert.equal(result.status, "failed");
+  assert.equal(result.code, "no_workflow_runs");
+  assert.equal(h.state, "failed");
+});
+
+test("a self run id is not excluded when it is not the acceptance workflow", async () => {
+  const h = harness({ runs: [
+    { id: 49021006671, name: "Acceptance-shaped", path: ".github/workflows/other.yml", head_sha: SHA, status: "in_progress", conclusion: null }
+  ] });
+  const result = await runRemoteWorker({
+    baseUrl: BASE, token: TOKEN, repo: REPO, workerId: "worker-083", fetchImpl: h.fetchImpl,
+    selfRun: { id: "49021006671", workflowPath: ACCEPTANCE_WORKFLOW_PATH }
+  });
+  assert.equal(result.status, "blocked", "the mismatch keeps the run in the pending set");
+  assert.equal(result.excludedSelfRunId, null);
+});
+
+test("a self run id that is absent from the list excludes nothing", async () => {
+  const h = harness({ runs: [
+    { id: 9, name: "Habitat Build Test", path: ".github/workflows/test_runner.yml", head_sha: SHA, status: "in_progress", conclusion: null }
+  ] });
+  const result = await runRemoteWorker({
+    baseUrl: BASE, token: TOKEN, repo: REPO, workerId: "worker-083", fetchImpl: h.fetchImpl,
+    selfRun: { id: "49021006671", workflowPath: ACCEPTANCE_WORKFLOW_PATH }
+  });
+  assert.equal(result.status, "blocked");
+  assert.equal(result.excludedSelfRunId, null);
+});
+
+test("identity is present on blocked and failed outcomes", async () => {
+  const blocked = harness({ runs: [{ id: 1, path: ".github/workflows/test_runner.yml", head_sha: SHA, status: "in_progress", conclusion: null }] });
+  const blockedResult = await runRemoteWorker({ baseUrl: BASE, token: TOKEN, repo: REPO, workerId: "worker-identity", fetchImpl: blocked.fetchImpl });
+  assert.equal(blockedResult.status, "blocked");
+  assert.equal(blockedResult.ok, false);
+  assert.equal(blockedResult.workerId, "worker-identity");
+
+  const failed = harness({ runs: [{ id: 1, path: ".github/workflows/test_runner.yml", head_sha: SHA, status: "completed", conclusion: "failure" }] });
+  const failedResult = await runRemoteWorker({ baseUrl: BASE, token: TOKEN, repo: REPO, workerId: "worker-identity", fetchImpl: failed.fetchImpl });
+  assert.equal(failedResult.status, "failed");
+  assert.equal(failedResult.ok, false);
+  assert.equal(failedResult.workerId, "worker-identity");
+});
+
+test("an interrupted or uncertain GitHub read is a failed running outcome, not success", async () => {
+  const h = harness();
+  const fetchImpl = async (url, init) => {
+    if (new URL(url).hostname === "api.github.com") throw new Error("socket hang up");
+    return h.fetchImpl(url, init);
+  };
+  const result = await runRemoteWorker({ baseUrl: BASE, token: TOKEN, repo: REPO, workerId: "worker-identity", fetchImpl });
+  assert.equal(result.ok, false);
+  assert.equal(result.status, "running");
+  assert.equal(result.code, "worker_execution_failed");
+  assert.equal(result.workerId, "worker-identity");
+  assert.equal(workerExitCode(result), 1);
+  assert.equal(h.state, "running", "an uncertain task stays running; it is never completed");
 });
 
 test("invalid configuration fails before network access", async () => {
