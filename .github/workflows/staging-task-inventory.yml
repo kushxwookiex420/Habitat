@@ -1,0 +1,142 @@
+name: Staging task inventory (read only)
+
+# Owner-dispatched, read-only inventory of the staging delivery queue.
+#
+# It performs four kinds of request, all GET:
+#   1. GET /system/status                    (anonymous; deployed commit and status components)
+#   2. GET /ax/v1/tasks/<exact id>           (the one target task)
+#   3. GET /ax/v1/tasks?limit=100&offset=N   (complete delivery inventory)
+#   4. the same inventory again              (consistency check)
+#
+# It never claims, starts, completes, recovers, retries or submits anything. It reads exactly one
+# credential, HABITAT_STAGING_TASKS_TOKEN, and passes no D1, missions, scheduler or provider
+# credential. The only outputs are a redacted JSON report, a redacted Markdown summary and the
+# step summary.
+#
+# DISPATCHABILITY (important, not proven):
+# GitHub registers `workflow_dispatch` only for a workflow file that exists on the repository
+# DEFAULT branch. This file is added on a feature or staging branch, so the Actions "Run workflow"
+# button will NOT offer it until a separately approved change adds this file to `main`. Do not
+# treat this workflow as usable before that is observed.
+#
+# REF SAFETY:
+#   GitHub loads the workflow definition itself from the ref selected at dispatch time, not from the
+#   checkout. A branch that contains this file can therefore be selected, and its copy of the YAML
+#   is what runs. Checkout pinning alone would NOT protect against a modified workflow definition.
+#   The gate below therefore requires github.ref == refs/heads/main and fails before checkout or the
+#   task token exists; the checkout then pins ref: main, so the executed script is main's script.
+#
+# CONTROLS AND LIMITS:
+#   - There is NO GitHub environment approval gate. The only human controls are the owner actor
+#     check below and the exact confirmation phrase. Do not describe this run as approved by an
+#     environment reviewer.
+#   - A blocked or partial run still uploads its report artifact (`if: always()`). A red run can
+#     therefore leave a valid artifact that contains partial evidence. Read the report `result` and
+#     `code` before using it. There is no separate "partial" artifact type.
+#   - Timeout budget: the script allows 1 status request at 90 s (staging has answered in about
+#     53 s cold) plus 41 task requests at 30 s, which is 1320 s (22 min). Add about 3 minutes for
+#     checkout, setup, summary rendering and upload, then round up: the job timeout is 30 minutes.
+#   - The inventory does not pause or coordinate with the scheduled workers. Its "consistent"
+#     result is not a completeness or isolation proof.
+
+on:
+  workflow_dispatch:
+    inputs:
+      confirm:
+        description: "Type read-tasks to run a read-only inventory"
+        required: true
+        type: string
+      task_id:
+        description: "Exact staging task id (tsk_...); leave empty only for the pinned mission task"
+        required: false
+        default: "tsk_54cdfeb5-3bba-4f9a-ac52-0f971578c810"
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: staging-task-inventory
+  cancel-in-progress: false
+
+jobs:
+  inventory:
+    name: Read-only staging task inventory
+    if: github.actor == github.repository_owner
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Gate the dispatch before any checkout or credential
+        shell: bash
+        env:
+          CONFIRM: ${{ inputs.confirm || '' }}
+          TASK_ID: ${{ inputs.task_id || '' }}
+          REF: ${{ github.ref }}
+        run: |
+          set -euo pipefail
+          if [ "${REF}" != "refs/heads/main" ]; then
+            echo "::error::this workflow only runs from refs/heads/main; got ${REF}; nothing was checked out and no credential was exposed"
+            exit 1
+          fi
+          if [ "${CONFIRM}" != "read-tasks" ]; then
+            echo "::error::confirmation must be exactly 'read-tasks'; nothing was sent"
+            exit 1
+          fi
+          if [ -n "${TASK_ID}" ]; then
+            if ! printf '%s' "${TASK_ID}" | grep -Eq '^tsk_[A-Za-z0-9-]{8,64}$'; then
+              echo "::error::task_id is not a staging task id; nothing was sent"
+              exit 1
+            fi
+            echo "target: explicit task id"
+          else
+            echo "target: pinned mission task (no task_id supplied)"
+          fi
+
+      - name: Check out main (pinned)
+        uses: actions/checkout@v4
+        with:
+          ref: main
+          persist-credentials: false
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Read the queue (GET only)
+        shell: bash
+        env:
+          HABITAT_STAGING_TASKS_TOKEN: ${{ secrets.HABITAT_STAGING_TASKS_TOKEN }}
+          TASK_ID: ${{ inputs.task_id || '' }}
+        run: |
+          set -uo pipefail
+          node scripts/staging-task-inventory.mjs \
+            --task-id "${TASK_ID}" \
+            --out staging-task-inventory.json \
+            --markdown staging-task-inventory.md
+          status=$?
+          echo "inventory_exit=${status}"
+          exit "${status}"
+
+      - name: Publish the redacted summary
+        if: always()
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ -f staging-task-inventory.md ]; then
+            cat staging-task-inventory.md >> "$GITHUB_STEP_SUMMARY"
+            echo "" >> "$GITHUB_STEP_SUMMARY"
+            echo "Note: a red run can still upload a partial report artifact. Check the report result and code." >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "The inventory produced no summary; treat this run as failed evidence." >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - name: Upload the redacted report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: staging-task-inventory-${{ github.run_id }}
+          path: |
+            staging-task-inventory.json
+            staging-task-inventory.md
+          if-no-files-found: warn
+          retention-days: 14
