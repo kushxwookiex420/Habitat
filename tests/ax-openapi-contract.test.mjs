@@ -37,7 +37,7 @@ function spec() {
 test("the published document is a valid OpenAPI 3.1 description", () => {
   const report = validateSpec(spec());
   assert.equal(report.ok, true, report.errors.join("\n"));
-  assert.equal(report.operations, 10, "ten operations are advertised");
+  assert.equal(report.operations, 13, "thirteen operations are advertised");
 });
 
 test("the document describes only endpoints the real module registers", () => {
@@ -45,10 +45,12 @@ test("the document describes only endpoints the real module registers", () => {
   // 84 through Mission 16, plus the three Mission 17 mission-work routes, Mission 19's
   // agents/restore and the 17 P1 capability-network routes. None of the operator routes enter the
   // ChatGPT-facing document, so the advertised surface stays at ten operations.
-  assert.equal(routeKeys.length, 105);
+  // 105 routes plus the three mission-pipeline routes. They are mounted but documented in
+  // docs/openapi-missions.json, because this document may only describe /ax/command paths.
+  assert.equal(routeKeys.length, 115);
   const parity = compareSpecToRoutes(spec(), routeKeys);
   assert.equal(parity.ok, true, parity.errors.join("\n"));
-  assert.equal(parity.documented.length, 10);
+  assert.equal(parity.documented.length, 13);
   assert.ok(parity.excluded.length >= 70, "operator routes are explicitly excluded, not silently missing");
   for (const excluded of parity.excluded) assert.ok(excluded.reason, "every exclusion carries a reason: " + excluded.route);
 });
@@ -152,6 +154,6 @@ test("Express and OpenAPI path templates round-trip", () => {
   assert.equal(specToExpressPath("/ax/command/messages/thread/{correlationId}"), "/ax/command/messages/thread/:correlationId");
   assert.deepEqual(
     specOperations(spec()).map(operation => operation.operationId).sort(),
-    ["answerNexusQuestion", "getEvents", "getNexusThread", "getPresence", "getTask", "listNexusMessages", "listTasks", "listTools", "sendNexusMessage", "submitTask"]
+    ["answerNexusQuestion", "getEvents", "getNexusThread", "getPresence", "getSupervisor", "getTask", "listNexusMessages", "listTasks", "listTools", "runSupervisorCycle", "sendNexusMessage", "setSupervisorAutonomy", "submitTask"]
   );
 });

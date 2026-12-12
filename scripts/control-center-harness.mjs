@@ -11,6 +11,11 @@ import { createIncidentService } from "../ax-recovery.mjs";
 import { createMemoryIncidentRepository } from "../ax-incident-repository.mjs";
 import { createProjectRegistry } from "../ax-projects.mjs";
 import { createNotificationService } from "../ax-notifications.mjs";
+import { createExecutionControls } from "../ax-execution-controls.mjs";
+import { buildReadiness } from "../ax-readiness.mjs";
+import { createAcceptanceMode } from "../ax-acceptance-mode.mjs";
+import { deriveAvatarState } from "../ax-avatar.mjs";
+import { buildCockpitPayload } from "../ax-cockpit.mjs";
 
 /**
  * Local populated-backend harness for the control center.
@@ -25,6 +30,18 @@ const token = String(process.env.HABITAT_AX_COMMAND_TOKEN || "").trim();
 if (!token) {
   console.error("HABITAT_AX_COMMAND_TOKEN is required for the local control-center harness.");
   process.exit(2);
+}
+
+function memoryControlRepository() {
+  let row = null;
+  const events = [];
+  return {
+    async initialize() { return { ok: true }; },
+    async loadSingleton() { return row; },
+    async saveSingleton(next) { row = next; return next; },
+    async appendEvent(event) { events.push({ ...event, at: event.at || new Date().toISOString() }); return { ok: true }; },
+    async listEvents({ limit = 50 } = {}) { return events.slice(-limit); }
+  };
 }
 
 function memoryCommandStore() {
@@ -110,9 +127,70 @@ await scheduler.tick({ trigger: "control-center-harness" });
 const app = express();
 app.use(express.json());
 registerControlCenter(app);
-registerUniversalCommandRoutes(app, {
+
+// Mission 057: the harness mounts the real control plane, readiness, avatar and acceptance surfaces
+// against in-memory storage so the owner screens can be inspected. The presence report below is
+// harness data, labelled as such; no phone or staging worker is involved.
+const controls = createExecutionControls({ repository: memoryControlRepository() });
+const commandStore = memoryCommandStore();
+const harnessPresence = {
+  executor: { configured: true, started: true, state: "ready", canExecute: true },
+  heartbeat: { verified: true, liveWorkers: 1, asleep: false, lastHeartbeatAgeSeconds: 2 },
+  queue: { ok: true, eligible: 0 },
+  canExecute: true
+};
+const readinessSurface = {
+  load: async () => buildReadiness({
+    controls: await controls.snapshot(),
+    presence: harnessPresence,
+    queue: harnessPresence.queue,
+    scheduler: { ok: true, enabled: false },
+    taskStore: { ok: true, detail: "in-memory harness" },
+    checkpoints: { ok: true, detail: "in-memory harness" },
+    notifications: { ok: true },
+    database: { ok: true, detail: "in-memory harness (not D1)" }
+  })
+};
+const cockpitSurface = async () => buildCockpitPayload({
+  status: { generatedAt: new Date().toISOString(), components: { workers: harnessPresence, tasks: null } },
+  controls: await controls.snapshot(),
+  scheduler: { ok: true, enabled: false },
+  queue: harnessPresence.queue,
+  approvals: { count: 0, pending: [] },
+  workloads: [],
+  events: [],
+  exceptions: []
+});
+const exceptionSurface = { list: () => [] };
+const avatarSurface = {
+  load: async () => {
+    const state = deriveAvatarState({ presence: harnessPresence, controls: await controls.snapshot(), activeRuns: 0 });
+    return { ok: true, avatar: { ...state, mode: "online", label: "Online", reason: "local harness", operational: true, pendingApprovals: 0, activeRuns: 0 } };
+  }
+};
+let api = null;
+let acceptanceInstance = null;
+const acceptanceSurface = {
+  scenarios: () => acceptanceMode()?.scenarios() || [],
+  run: args => acceptanceMode()?.run(args) || { ok: false, code: "acceptance_unavailable" },
+  reset: args => acceptanceMode()?.reset(args) || { ok: false, code: "acceptance_unavailable" },
+  lastRuns: args => acceptanceMode()?.lastRuns(args) || []
+};
+function acceptanceMode() {
+  if (!acceptanceInstance && api?.engine) {
+    acceptanceInstance = createAcceptanceMode({ controls, engine: api.engine, taskRepository: commandStore, checkpoints: null });
+  }
+  return acceptanceInstance;
+}
+api = registerUniversalCommandRoutes(app, {
   env: { HABITAT_AX_COMMAND_TOKEN: token },
-  repository: memoryCommandStore(),
+  repository: commandStore,
+  controls,
+  cockpitProvider: cockpitSurface,
+  exceptionProvider: exceptionSurface,
+  readiness: readinessSurface,
+  avatar: avatarSurface,
+  acceptance: acceptanceSurface,
   registry: { get() { return null; }, approvalRequiredFor() { return { required: false, known: true }; }, summary() { return { ok: true, count: 0, tools: [] }; } },
   objectiveProvider: () => objectives,
   securityProvider: () => security,

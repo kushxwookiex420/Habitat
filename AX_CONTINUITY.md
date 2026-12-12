@@ -1,6 +1,6 @@
 # Habitat Ax — Durable Continuity Checkpoint
 
-**Last checkpoint:** 2026-10-12 05:35 UTC  
+**Last checkpoint:** 2026-12-04 09:38 UTC  
 **Repository:** https://github.com/kushxwookiex420/Habitat  
 **Live backend:** https://habitat-1-szzd.onrender.com  
 **Current rule:** Never claim a feature works until the live service or produced artifact has been tested.
@@ -323,3 +323,23 @@ Build Habitat into a dependable Android-first AI control center for DropPilot AI
 - CI, build tests, release checks, and APK build for final source commit `ce0d2d4e2c110dcfaaf815ae84c23dff76a2637b` were queued/in progress at checkpoint time. Do not claim the APK is built or the live Render backend is deployed until the corresponding runs/deployment are confirmed.
 - Next verification: wait for final commit CI/release/build/APK workflows; verify Render deployment for the backend compatibility change; install the newly built APK and attempt pairing using the exact device ID shown by the Bridge app. If pairing fails, the new dialog should expose the server's actual error (e.g. wrong device ID, expired/used code, missing durable storage) rather than masking it.
 
+
+
+## Verified staging recovery checkpoint — 2026-12-04 09:38 UTC
+
+- Staging Render service: `habitat-staging-e3ie`; service ID is held in the operator's Render workspace, not repeated here. Current known staging deployment: `dep-dc92suu7bikc739hb0og`, commit `43409ec4129f0ddb12ecbe1852b2474c7d4bd16e`, reported live.
+- Fresh startup logs at 2026-12-04 09:37–09:38 UTC confirm Cloudflare D1 task storage ready, content-job storage ready, D1-backed dispatch lease ready, persistent AX identity ready, and durable device command queue ready. Task and content-job stores each restored zero records at this boot; do not imply that prior task/job history was recovered.
+- Device bridge startup status reports `ready:true`, `durable:true`, `axTokenConfigured:true`, `perDeviceTokens:true`, workforce intake/runner attached, identity repository present, and mission tick attached. This is startup/configuration evidence only, not proof of a fresh phone heartbeat or a complete phone command roundtrip.
+- Nexus runtime is explicitly disabled: `NEXUS_RUNTIME_ENABLED` is not true. Workforce and mission callbacks are attached but their independent activation flags must remain off until their prerequisites and approval gates are verified.
+- The backend reports no AI provider configured. The latest startup check reports `OPENROUTER_API_KEY` missing. No real inference was verified in this deployment. Do not assume the D1 API token is also authorized for Cloudflare Workers AI.
+- Direct HTTP inspection of staging endpoints was unavailable in the inspection path. Render logs show requests to `/health`, but do not treat request logs alone as proof of successful HTTP responses.
+- Production remains protected and must not be modified. Preserve the existing Android Bridge pairing; do not revoke or re-pair the phone as part of this recovery.
+- A separate free-first provider-default PR is open: [#124](https://github.com/kushxwookiex420/Habitat/pull/124). It changes only the implicit Habitat-native Ax planner provider/model to OpenRouter `openrouter/free`, keeps the explicit orchestrator gate disabled, and adds regression assertions. CI/test execution is not yet verified; do not merge or deploy until checks pass and the diff is reviewed.
+
+### Immediate next actions
+
+1. Configure one supported AI provider on staging only, using the provider's correctly scoped secret; never put the secret in chat, source control, or an APK. Confirm a real inference.
+2. Review and merge PR #124 only after automated checks pass; keep deployment separate from the review.
+3. Inspect Nexus activation dependencies, D1 schema readiness, worker adapter allowlist, and owner-only approval checks before enabling the staging runtime.
+4. Verify the existing phone's fresh heartbeat and a harmless read-only command roundtrip using evidence from the device and server.
+5. Update this checkpoint again only after each item is actually tested. Production stays unchanged.

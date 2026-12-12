@@ -100,16 +100,28 @@ test("a verified repair resolves the incident and records what happened", async 
 test("an unverified repair leaves the incident open with the attempt recorded", async () => {
   const repository = createMemoryIncidentRepository();
   const incidents = createIncidentService({ repository, now });
-  const repairs = { start_scheduler: async () => ({ ok: true, verified: false, detail: "worker did not report started" }) };
+  const repairs = { request_device_checkin: async () => ({ ok: true, verified: false, detail: "device did not check in" }) };
   const recovery = createRecoveryService({ monitor: monitor(), incidents, repairs, now });
-  const recorded = await incidents.record({ kind: "scheduler.stopped", subject: "executor", title: "Worker stopped", safeAction: "start_scheduler" });
-  const outcome = await recovery.recover(recorded.incident.id, { action: "start_scheduler" });
+  const recorded = await incidents.record({ kind: "device.offline", subject: "device", title: "Device offline", safeAction: "request_device_checkin" });
+  const outcome = await recovery.recover(recorded.incident.id, { action: "request_device_checkin" });
   assert.equal(outcome.ok, false);
   assert.equal(outcome.code, "recovery_unverified");
   const current = await incidents.get(recorded.incident.id);
   assert.equal(current.status, "open");
-  assert.equal(current.recovery.action, "start_scheduler");
+  assert.equal(current.recovery.action, "request_device_checkin");
   assert.equal(current.recovery.verification.verified, false);
+});
+
+test("starting the scheduler is not a safe recovery action", async () => {
+  const incidents = createIncidentService({ repository: createMemoryIncidentRepository(), now });
+  const repairs = { start_scheduler: async () => ({ ok: true, verified: true }) };
+  const recovery = createRecoveryService({ monitor: monitor(), incidents, repairs, now });
+  assert.equal(SAFE_RECOVERY_ACTIONS.includes("start_scheduler"), false);
+  const recorded = await incidents.record({ kind: "scheduler.stopped", subject: "executor", title: "Worker stopped" });
+  assert.equal(recorded.incident.safeAction, null, "the action is dropped from the incident");
+  const outcome = await recovery.recover(recorded.incident.id, { action: "start_scheduler" });
+  assert.equal(outcome.ok, false);
+  assert.equal(outcome.code, "unsafe_recovery_refused");
 });
 
 test("scanAndRecord persists every finding as a durable incident", async () => {

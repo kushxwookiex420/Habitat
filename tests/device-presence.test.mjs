@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
-import { projectDevicePresence, DEVICE_BRIDGE_HEARTBEAT_TTL_MS } from "../device-presence.mjs";
+import { projectDevicePresence, DEVICE_BRIDGE_HEARTBEAT_TTL_MS, DEVICE_BRIDGE_ONLINE_TTL_MS } from "../device-presence.mjs";
 
 const NOW = Date.parse("2026-11-23T12:00:00.000Z");
 const ago = (minutes) => new Date(NOW - minutes * 60_000).toISOString();
@@ -56,6 +56,25 @@ test("a device outside the heartbeat window is listed but never counted as activ
   assert.equal(presence.devices.length, 2);
   assert.deepEqual(presence.active.map((device) => device.deviceId), ["fresh"]);
   assert.equal(presence.status, "PASS");
+});
+
+test("a phone silent for minutes is stale, not online", () => {
+  const presence = projectDevicePresence([row({ last_seen_at: ago(23) })], { now: NOW });
+  assert.equal(presence.devices.length, 1, "a known phone is still listed");
+  assert.deepEqual(presence.active, [], "but it is not presence");
+  assert.equal(presence.devices[0].presence, "stale");
+  assert.equal(presence.status, "UNVERIFIED");
+  assert.match(presence.detail, /not connected; its last check-in was 23m ago/);
+  assert.equal(presence.stale.length, 1);
+  assert.equal(DEVICE_BRIDGE_ONLINE_TTL_MS, 180_000);
+});
+
+test("a phone older than the known window is offline rather than stale", () => {
+  const presence = projectDevicePresence([row({ last_seen_at: ago(90) })], { now: NOW });
+  assert.equal(presence.devices[0].presence, "offline");
+  assert.deepEqual(presence.stale, []);
+  assert.equal(presence.status, "UNVERIFIED");
+  assert.match(presence.detail, /No Habitat Android device/);
 });
 
 test("the most recent check-in is first even when rows arrive out of order", () => {

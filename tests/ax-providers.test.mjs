@@ -42,20 +42,20 @@ function planner(name = "openai", options = {}) {
   return createProviderPlanner(provider(name), { prices: PRICES, maxSteps: 4, fetchImpl: options.fetchImpl, ...options });
 }
 
-test("configuration defaults to OpenAI and stays disabled until both the gate and a key exist", () => {
+test("configuration defaults to free-first OpenRouter and stays disabled until both the gate and a key exist", () => {
   const off = resolveAxProviderConfig({});
   assert.equal(off.enabled, false);
   assert.equal(off.code, "provider_unconfigured");
-  assert.match(off.error, /OPENAI_API_KEY/);
+  assert.match(off.error, /OPENROUTER_API_KEY/);
 
-  const gated = resolveAxProviderConfig({ OPENAI_API_KEY: KEY });
+  const gated = resolveAxProviderConfig({ OPENROUTER_API_KEY: KEY });
   assert.equal(gated.enabled, false);
   assert.equal(gated.code, "orchestrator_disabled");
 
-  const on = resolveAxProviderConfig({ OPENAI_API_KEY: KEY, AX_ORCHESTRATOR_ENABLED: "true" });
+  const on = resolveAxProviderConfig({ OPENROUTER_API_KEY: KEY, AX_ORCHESTRATOR_ENABLED: "true" });
   assert.equal(on.enabled, true);
-  assert.equal(on.primary.name, "openai");
-  assert.equal(on.primary.model, "gpt-6-luna");
+  assert.equal(on.primary.name, "openrouter");
+  assert.equal(on.primary.model, "openrouter/free");
 });
 
 test("the status summary never contains a credential", () => {

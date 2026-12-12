@@ -1,0 +1,37 @@
+{
+  "slug": "juniper-rye",
+  "businessName": "Juniper & Rye Bakehouse",
+  "trade": "Neighbourhood bakery and coffee bar",
+  "area": "the Old Market quarter",
+  "phone": "+44 20 7946 0188",
+  "email": "hello@example-juniper-rye.test",
+  "theme": "editorial",
+  "layout": "editorial",
+  "headline": "Bread out of the oven before the shutters go up",
+  "tagline": "A second sample site for a different business type. Same generator, different palette, type and layout, to show one workflow can produce unrelated looks.",
+  "hours": "Tuesday to Sunday, 7am to 3pm",
+  "availability": "Example counter service, no booking",
+  "about": "Juniper & Rye is an example bakery used to test the second visual direction of the template. Real copy here would name the bakers, the flour and the opening story. This sample says none of that, because it is demo content.",
+  "services": [
+    {
+      "name": "Daily sourdough",
+      "detail": "Example: a long-fermented loaf, baked in the morning and sold from the counter.",
+      "price": "Example £5.50 a loaf"
+    },
+    {
+      "name": "Pastries",
+      "detail": "Example: croissants, cardamom buns and a seasonal fruit Danish.",
+      "price": "Example £3.20 to £4.40"
+    },
+    {
+      "name": "Coffee bar",
+      "detail": "Example: espresso, filter and a milk option, served to take away.",
+      "price": "Example from £2.80"
+    },
+    {
+      "name": "Celebration orders",
+      "detail": "Example: a cake or a bread platter ordered a week ahead and collected in store.",
+      "price": "Example quote by email"
+    }
+  ]
+}

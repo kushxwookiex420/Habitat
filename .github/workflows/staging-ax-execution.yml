@@ -1,0 +1,71 @@
+name: Staging Ax execution acceptance (manual)
+
+# P0: one real task executed through Ax's own entrypoint, POST /ax/command/runs, which drives the
+# existing orchestrator (plan, task ids, verified evidence). Deterministic and read-only in scope:
+# it reads the authenticated opportunity summary through the same service. A provider is not
+# required for this objective; if the orchestrator says one is, that is reported, not faked.
+#
+# No new engine, no runtime enable, no spend, no production target.
+on:
+  # Manual dispatch only. This used to trigger on a push to .github/ax-run.request, so an ordinary
+  # commit could start an executed Ax run against the live service without a human decision. Running
+  # an objective is an execution path; only the repository owner may dispatch it.
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: staging-ax-execution
+  cancel-in-progress: false
+
+jobs:
+  run:
+    name: Ax execution acceptance
+    if: github.actor == github.repository_owner
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - name: Execute one objective and read the run back
+        env:
+          HABITAT_BASE_URL: ${{ vars.HABITAT_BASE_URL }}
+          AX: ${{ secrets.HABITAT_AX_COMMAND_TOKEN }}
+        run: |
+          set -euo pipefail
+          base="${HABITAT_BASE_URL%/}"
+          case "${base}" in
+            https://habitat-staging-e3ie.onrender.com) echo "target: staging service" ;;
+            *) echo "::error::not the staging service; refusing"; exit 1 ;;
+          esac
+          [ -n "${AX:-}" ] || { echo "::error::no Ax credential"; exit 1; }
+          auth=(-H "Authorization: Bearer ${AX}")
+          key="staging-run-$(date +%Y%m%dT%H%M%S)"
+          body="$(jq -nc --arg k "${key}" '{objective:"Read the authenticated staging opportunity summary, count the records by status and category, calculate the totals, and return a concise report with the source endpoint and timestamp.", runKey:$k}')"
+
+          echo "--- 1. POST /ax/command/runs"
+          r="$(curl -sS --max-time 180 -X POST "${base}/ax/command/runs" "${auth[@]}" -H 'content-type: application/json' --data "${body}" -w '\n%{http_code}')"
+          code="$(printf '%s' "${r}" | tail -n1)"; out="$(printf '%s' "${r}" | sed '$d')"
+          echo "http ${code}"
+          printf '%s\n' "${out}" | jq -c '{ok, code, error, resumed, status: .run.status, verified: .run.verified, runId: .run.id, steps: ((.run.steps // []) | length), tasks: ((.run.taskIds // .run.tasks // []) | length), cost: .run.cost}'
+          run_id="$(printf '%s' "${out}" | jq -r '.run.id // empty')"
+
+          if [ -n "${run_id}" ]; then
+            echo "--- 2. GET /ax/command/runs/${run_id}"
+            curl -sS --max-time 120 "${base}/ax/command/runs/${run_id}" "${auth[@]}" -o /tmp/run.json -w 'http %{http_code}\n'
+            jq -c '{ok, status: .run.status, verified: .run.verified, steps: ((.run.steps // []) | map({name, status})), evidence: ((.run.evidence // []) | length), result: (.run.result // null | if type=="string" then .[0:400] else . end)}' /tmp/run.json
+          fi
+
+          echo "--- 3. replay the same runKey"
+          r2="$(curl -sS --max-time 180 -X POST "${base}/ax/command/runs" "${auth[@]}" -H 'content-type: application/json' --data "${body}" -w '\n%{http_code}')"
+          echo "http $(printf '%s' "${r2}" | tail -n1)"
+          printf '%s' "${r2}" | sed '$d' | jq -c '{ok, code, resumed, runId: .run.id}'
+
+          {
+            echo "## Ax execution acceptance"
+            echo ""
+            echo "request http: ${code}"
+            echo ""
+            echo '```json'
+            printf '%s\n' "${out}" | jq -c '{ok, code, error, status: .run.status, verified: .run.verified, runId: .run.id}'
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"

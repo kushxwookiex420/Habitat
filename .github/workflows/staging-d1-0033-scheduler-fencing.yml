@@ -1,0 +1,140 @@
+name: Staging D1 migration 0033 only (owner dispatch)
+
+# Applies exactly migrations/0033_ax_scheduler_fencing.sql to the non-production staging database.
+# Manual workflow_dispatch only. No push, schedule or request-file trigger exists. Only the repository
+# owner may dispatch, the exact confirmation phrase is required, and the target must be a valid D1
+# UUID that differs from production. The token is only read from secrets; no identifier or credential
+# is echoed.
+#
+# After the schema check the workflow reads the table back through D1 once. It writes and deletes
+# nothing: the scheduler's own conditional UPSERT creates the single 'global' row on first acquire.
+on:
+  workflow_dispatch:
+    inputs:
+      confirm:
+        description: "Type apply-0033-staging to create the scheduler ownership table"
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: habitat-staging-d1-migration-0033
+  cancel-in-progress: false
+
+jobs:
+  migrate:
+    if: github.ref == 'refs/heads/staging/integration'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Require manual confirmation and a non-production target
+        id: gate
+        env:
+          CONFIRM: ${{ inputs.confirm }}
+          ACTOR: ${{ github.actor }}
+          OWNER: ${{ github.repository_owner }}
+          TARGET: ${{ vars.HABITAT_STAGING_D1_DATABASE_ID }}
+          PRODUCTION: ${{ vars.HABITAT_D1_DATABASE_ID }}
+          ACCOUNT: ${{ vars.CLOUDFLARE_ACCOUNT_ID }}
+          TOKEN: ${{ secrets.HABITAT_D1_API_TOKEN }}
+        run: node scripts/staging-d1-0033-gate.mjs
+
+      - name: Run staging preflight (read only)
+        if: steps.gate.outputs.execute == 'true'
+        env:
+          CLOUDFLARE_ACCOUNT_ID: ${{ vars.CLOUDFLARE_ACCOUNT_ID }}
+          HABITAT_D1_API_TOKEN: ${{ secrets.HABITAT_D1_API_TOKEN }}
+          STAGING_D1_DATABASE_ID: ${{ vars.HABITAT_STAGING_D1_DATABASE_ID }}
+          PRODUCTION_D1_DATABASE_ID: ${{ vars.HABITAT_D1_DATABASE_ID }}
+          STAGING_D1_CONFIRM: provision
+          NEXUS_RUNTIME_ENABLED: ""
+        run: node scripts/staging-preflight.mjs
+
+      - name: Apply exactly 0033 and verify schema
+        if: steps.gate.outputs.execute == 'true'
+        shell: bash
+        env:
+          CLOUDFLARE_ACCOUNT_ID: ${{ vars.CLOUDFLARE_ACCOUNT_ID }}
+          HABITAT_D1_API_TOKEN: ${{ secrets.HABITAT_D1_API_TOKEN }}
+          STAGING_D1_DATABASE_ID: ${{ vars.HABITAT_STAGING_D1_DATABASE_ID }}
+          PRODUCTION_D1_DATABASE_ID: ${{ vars.HABITAT_D1_DATABASE_ID }}
+          STAGING_MIGRATE_FROM: "0033"
+          STAGING_MIGRATE_EXPECT: "0033_ax_scheduler_fencing.sql"
+        run: |
+          set -euo pipefail
+          set +e
+          node scripts/staging-migrate.mjs > staging-migration-evidence.raw.json 2> staging-migration-runner.log
+          runner_status=$?
+          set -e
+          if [[ "$runner_status" -ne 0 ]]; then
+            jq 'del(.databaseId)' staging-migration-evidence.raw.json > staging-migration-evidence.json || true
+            rm -f staging-migration-evidence.raw.json
+            echo "::error::0033 staging migration failed; inspect redacted evidence"
+            exit "$runner_status"
+          fi
+          target="$(printf '%s' "$STAGING_D1_DATABASE_ID" | tr -d '[:space:]')"
+          jq -e --arg target "$target" '
+            .ok == true and
+            .mode == "migrate" and
+            .fromMigration == "0033" and
+            .databaseId == $target and
+            .productionIdDiffers == true and
+            .applied == ["0033_ax_scheduler_fencing.sql"] and
+            (.after.tables | index("habitat_ax_scheduler_locks")) != null and
+            (.recovery.timestamp | type == "string") and
+            (.recovery.restore | type == "string")
+          ' staging-migration-evidence.raw.json > /dev/null
+          jq 'del(.databaseId)' staging-migration-evidence.raw.json > staging-migration-evidence.json
+          rm -f staging-migration-evidence.raw.json
+          echo "Exactly 0033_ax_scheduler_fencing.sql applied; the ownership table exists."
+
+      - name: Read the ownership table back (no writes)
+        if: steps.gate.outputs.execute == 'true'
+        shell: bash
+        env:
+          CF_ACCOUNT: ${{ vars.CLOUDFLARE_ACCOUNT_ID }}
+          CF_TOKEN: ${{ secrets.HABITAT_D1_API_TOKEN }}
+          STAGING_DB: ${{ vars.HABITAT_STAGING_D1_DATABASE_ID }}
+          PROD_DB: ${{ vars.HABITAT_D1_DATABASE_ID }}
+        run: |
+          set -euo pipefail
+          db="$(printf '%s' "${STAGING_DB:-}" | tr -d '[:space:]')"
+          prod="$(printf '%s' "${PROD_DB:-}" | tr -d '[:space:]')"
+          [[ -n "$db" && "$db" != "$prod" ]] || { echo "::error::staging database id missing or equals production; refusing probe"; exit 1; }
+          payload="$(jq -n --arg s "SELECT COUNT(*) AS n FROM habitat_ax_scheduler_locks" '{sql:$s}')"
+          out="$(curl -sS --max-time 60 -X POST \
+            "https://api.cloudflare.com/client/v4/accounts/${CF_ACCOUNT}/d1/database/${db}/query" \
+            -H "Authorization: Bearer ${CF_TOKEN}" \
+            -H "Content-Type: application/json" \
+            --data "$payload")"
+          if [[ "$(printf '%s' "$out" | jq -r '.success // false')" != "true" ]]; then
+            printf '%s\n' "$out" | jq -c '.errors // .' >&2 || true
+            echo "::error::staging D1 read failed" >&2
+            exit 1
+          fi
+          printf '%s' "$out" | jq -e '.result[0].results[0].n | type == "number"' > /dev/null
+          {
+            echo "## Staging scheduler ownership table: PASS"
+            echo ""
+            echo "The migration created \`habitat_ax_scheduler_locks\` in the staging database only."
+            echo "A read-only SELECT confirmed it is queryable. No row was written or removed."
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload redacted migration evidence
+        if: always() && steps.gate.outputs.execute == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: habitat-staging-migration-0033
+          path: |
+            staging-migration-evidence.json
+            staging-migration-runner.log
+          if-no-files-found: warn
+          retention-days: 30

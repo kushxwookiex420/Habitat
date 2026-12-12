@@ -1,0 +1,144 @@
+name: Staging D1 migration 0028 only (owner request)
+
+# One-shot owner-approved staging migration. The request file and commit marker must
+# both match. This workflow can apply exactly 0028_ax_tick_runs.sql and nothing else.
+on:
+  # Manual dispatch only. This used to trigger on a push to a request file, so an ordinary
+  # commit could start a staging write or execution with no human decision. Nothing in a
+  # commit can reach this workflow now; only the repository owner may dispatch it.
+  workflow_dispatch:
+    inputs:
+      confirm:
+        description: "Type run to execute this staging workflow"
+        required: true
+        type: string
+permissions:
+  contents: read
+
+concurrency:
+  group: habitat-staging-d1-migration-0028
+  cancel-in-progress: false
+
+jobs:
+  migrate:
+    if: (github.actor == github.repository_owner) && (github.ref == 'refs/heads/staging/integration')
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Require owner confirmation
+        shell: bash
+        env:
+          CONFIRM: ${{ inputs.confirm || '' }}
+        run: |
+          set -euo pipefail
+          if [ "${CONFIRM}" != "run" ]; then
+            echo "::error::confirmation must be exactly 'run'; nothing was sent"
+            exit 1
+          fi
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Require the exact one-time owner request
+        id: gate
+        shell: bash
+        env:
+          REQUEST_FILE: .github/staging-migration.request
+          COMMIT_MESSAGE: ${{ github.event.head_commit.message }}
+        run: |
+          set -euo pipefail
+          mode="$(tr -d '[:space:]' < "$REQUEST_FILE")"
+          if [[ "$mode" != "apply-0028-nonprod" || "$COMMIT_MESSAGE" != *"[apply-0028-nonprod]"* ]]; then
+            echo "execute=false" >> "$GITHUB_OUTPUT"
+            echo "No exact 0028 owner request; no database access or writes occurred." >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          echo "execute=true" >> "$GITHUB_OUTPUT"
+          echo "Exact 0028-only request accepted; isolation checks remain mandatory." >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Validate staging identity and protected credentials
+        if: steps.gate.outputs.execute == 'true'
+        shell: bash
+        env:
+          TARGET: ${{ vars.HABITAT_STAGING_D1_DATABASE_ID }}
+          PRODUCTION: ${{ vars.HABITAT_D1_DATABASE_ID }}
+          ACCOUNT: ${{ vars.CLOUDFLARE_ACCOUNT_ID }}
+          TOKEN: ${{ secrets.HABITAT_D1_API_TOKEN }}
+        run: |
+          set -euo pipefail
+          target="$(printf '%s' "${TARGET:-}" | tr -d '[:space:]')"
+          production="$(printf '%s' "${PRODUCTION:-}" | tr -d '[:space:]')"
+          account="$(printf '%s' "${ACCOUNT:-}" | tr -d '[:space:]')"
+          uuid_re='^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$'
+          account_re='^[0-9a-fA-F]{32}$'
+          [[ "$target" =~ $uuid_re ]] || { echo "::error::staging D1 id missing or malformed"; exit 1; }
+          [[ "$production" =~ $uuid_re ]] || { echo "::error::production D1 id missing or malformed; cannot prove isolation"; exit 1; }
+          [[ "${target,,}" != "${production,,}" ]] || { echo "::error::staging target equals production; refusing"; exit 1; }
+          [[ "$account" =~ $account_re ]] || { echo "::error::Cloudflare account id missing or malformed"; exit 1; }
+          [[ -n "${TOKEN:-}" ]] || { echo "::error::D1 API token is missing"; exit 1; }
+          echo "staging identity differs from production; identifiers and credentials redacted"
+
+      - name: Run staging preflight (read only)
+        if: steps.gate.outputs.execute == 'true'
+        env:
+          CLOUDFLARE_ACCOUNT_ID: ${{ vars.CLOUDFLARE_ACCOUNT_ID }}
+          HABITAT_D1_API_TOKEN: ${{ secrets.HABITAT_D1_API_TOKEN }}
+          STAGING_D1_DATABASE_ID: ${{ vars.HABITAT_STAGING_D1_DATABASE_ID }}
+          PRODUCTION_D1_DATABASE_ID: ${{ vars.HABITAT_D1_DATABASE_ID }}
+          STAGING_D1_CONFIRM: provision
+          NEXUS_RUNTIME_ENABLED: ""
+        run: node scripts/staging-preflight.mjs
+
+      - name: Apply exactly 0028 and verify schema
+        if: steps.gate.outputs.execute == 'true'
+        shell: bash
+        env:
+          CLOUDFLARE_ACCOUNT_ID: ${{ vars.CLOUDFLARE_ACCOUNT_ID }}
+          HABITAT_D1_API_TOKEN: ${{ secrets.HABITAT_D1_API_TOKEN }}
+          STAGING_D1_DATABASE_ID: ${{ vars.HABITAT_STAGING_D1_DATABASE_ID }}
+          PRODUCTION_D1_DATABASE_ID: ${{ vars.HABITAT_D1_DATABASE_ID }}
+          STAGING_MIGRATE_FROM: "0028"
+          STAGING_MIGRATE_EXPECT: "0028_ax_tick_runs.sql"
+        run: |
+          set -euo pipefail
+          set +e
+          node scripts/staging-migrate.mjs > staging-migration-evidence.raw.json 2> staging-migration-runner.log
+          runner_status=$?
+          set -e
+          if [[ "$runner_status" -ne 0 ]]; then
+            jq 'del(.databaseId)' staging-migration-evidence.raw.json > staging-migration-evidence.json || true
+            rm -f staging-migration-evidence.raw.json
+            echo "::error::0028 staging migration failed; inspect redacted evidence"
+            exit "$runner_status"
+          fi
+          target="$(printf '%s' "$STAGING_D1_DATABASE_ID" | tr -d '[:space:]')"
+          jq -e --arg target "$target" '
+            .ok == true and
+            .mode == "migrate" and
+            .fromMigration == "0028" and
+            .databaseId == $target and
+            .productionIdDiffers == true and
+            .applied == ["0028_ax_tick_runs.sql"] and
+            (.after.tables | index("habitat_ax_tick_runs")) != null and
+            (.after.indexes | index("habitat_ax_tick_runs_lane_started")) != null and
+            (.after.indexes | index("habitat_ax_tick_runs_lane_outcome_started")) != null and
+            (.recovery.timestamp | type == "string") and
+            (.recovery.restore | type == "string") and
+            ((.recovery | has("bookmark")) == false)
+          ' staging-migration-evidence.raw.json > /dev/null
+          jq 'del(.databaseId)' staging-migration-evidence.raw.json > staging-migration-evidence.json
+          rm -f staging-migration-evidence.raw.json
+          echo "Exactly 0028_ax_tick_runs.sql applied; both indexes and table verified."
+
+      - name: Upload redacted migration evidence
+        if: always() && steps.gate.outputs.execute == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: habitat-staging-migration-0028
+          path: |
+            staging-migration-evidence.json
+            staging-migration-runner.log
+          if-no-files-found: warn
+          retention-days: 30

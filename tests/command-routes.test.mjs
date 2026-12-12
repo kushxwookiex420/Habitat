@@ -88,7 +88,7 @@ test("registers the complete command route surface without duplicate paths", () 
   const app = makeApp();
   mountTestApp(app, memoryRepository());
   const paths = [...app.routes.keys()];
-  assert.equal(paths.length, 105, "84 through Mission 16, 3 mission-work routes from Mission 17, agents/restore from Mission 19, and the 17 P1 capability-network routes");
+  assert.equal(paths.length, 115, "the previous 105 plus six mission-pipeline routes, three supervisor routes and the provider-gateway status route");
   assert.equal(new Set(paths).size, paths.length);
   assert.ok(paths.includes("GET /ax/command/roles"));
   assert.ok(paths.includes("GET /ax/command/tools"));
@@ -98,6 +98,7 @@ test("registers the complete command route surface without duplicate paths", () 
   assert.ok(paths.includes("POST /ax/nexus/messages/:id/acknowledge"));
   assert.ok(paths.includes("GET /ax/command/presence"));
   assert.ok(paths.includes("GET /ax/command/openapi.json"));
+  assert.ok(paths.includes("GET /ax/command/provider/gateway"), "the durable provider gateway reports its status");
   assert.ok(paths.includes("POST /ax/command/runs"));
   assert.ok(paths.includes("GET /ax/command/runs"));
   assert.ok(paths.includes("GET /ax/command/runs/:id"));
@@ -485,4 +486,82 @@ test("Ax routes cannot plan, checkpoint or request approval on a worker-owned ta
     assert.equal(stored.checkpoints, undefined);
     assert.equal(stored.approvals.length, 0);
   }
+});
+
+test("the task route carries owner priority into the queue and refuses an out-of-range value", async () => {
+  const app = makeApp();
+  const repository = memoryRepository();
+  mountTestApp(app, repository);
+
+  const submitted = await invoke(app, "POST /ax/command/tasks", {
+    headers: auth,
+    body: { objective: "Repair the staging bridge", priority: 40, idempotencyKey: "priority-route-1" }
+  });
+  assert.equal(submitted.statusCode, 201);
+  assert.equal(submitted.body.task.priority, 40, "priority survives the route, not just the engine");
+  assert.equal(repository.rows.get(submitted.body.task.id).priority, 40, "and is what was persisted");
+
+  const rejected = await invoke(app, "POST /ax/command/tasks", {
+    headers: auth,
+    body: { objective: "Repair the staging bridge", priority: 500, idempotencyKey: "priority-route-2" }
+  });
+  assert.equal(rejected.statusCode, 400);
+  assert.equal(rejected.body.code, "invalid_priority");
+  assert.equal(repository.rows.size, 1, "the refused task was never stored");
+});
+
+test("the task route accepts planner signals and derives a suggested priority", async () => {
+  const app = makeApp();
+  const repository = memoryRepository();
+  mountTestApp(app, repository);
+
+  const derived = await invoke(app, "POST /ax/command/tasks", {
+    headers: auth,
+    body: {
+      objective: "Repair the staging command path",
+      idempotencyKey: "signals-route-1",
+      signals: { urgency: "critical", impact: "critical" }
+    }
+  });
+  assert.equal(derived.statusCode, 201);
+  assert.equal(derived.body.task.priority, 60, "40 urgency + 20 impact, with no deadline");
+  assert.equal(derived.body.task.prioritySource, "derived");
+
+  const explicit = await invoke(app, "POST /ax/command/tasks", {
+    headers: auth,
+    body: { objective: "Repair the staging command path", idempotencyKey: "signals-route-2", priority: 3, signals: { urgency: "critical" } }
+  });
+  assert.equal(explicit.body.task.priority, 3, "an explicit priority wins over signals");
+  assert.equal(explicit.body.task.prioritySource, "owner");
+});
+
+test("the read-only scheduler status accepts the scheduler token and refuses an unknown one", async () => {
+  const app = makeApp();
+  const reads = [];
+  registerUniversalCommandRoutes(app, {
+    env: { HABITAT_AX_BRIDGE_TOKEN: "ax-test-secret", AX_SCHEDULER_TOKEN: "scheduler-test-secret" },
+    registry: registry(),
+    schedulerProvider: {
+      status: async () => {
+        reads.push(1);
+        return { ok: true, state: "disabled" };
+      }
+    }
+  });
+
+  // No credential is still refused, and the scheduler itself is never consulted for a refusal.
+  const anonymous = await invoke(app, "GET /ax/command/scheduler/status", { headers: {} });
+  assert.equal(anonymous.statusCode, 401);
+  assert.equal(reads.length, 0);
+
+  const wrong = await invoke(app, "GET /ax/command/scheduler/status", { headers: { "x-scheduler-token": "not-the-token" } });
+  assert.equal(wrong.statusCode, 401, "an unknown scheduler token must not reach the scheduler");
+  assert.equal(reads.length, 0);
+
+  // The credential Gate 1 must verify read-only: it is accepted, and the read performs no work.
+  const allowed = await invoke(app, "GET /ax/command/scheduler/status", { headers: { "x-scheduler-token": "scheduler-test-secret" } });
+  assert.equal(allowed.statusCode, 200);
+  assert.equal(allowed.body.ok, true);
+  assert.equal(allowed.body.state, "disabled");
+  assert.equal(reads.length, 1);
 });

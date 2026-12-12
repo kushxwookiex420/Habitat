@@ -63,7 +63,18 @@ export function buildAxOpenApiSpec({ origin = "https://habitat-1-szzd.onrender.c
             },
             adapter: {
               type: ["string", "null"],
-              description: "Optional tool name such as runtime.health. Omit to let NEXUS choose; a task with no adapter waits for a human."
+              description: "Optional read-only adapter: repo.inspect, task.inspect, or runtime.health. Omit to leave the task queued for a human."
+            },
+            input: {
+              type: "object",
+              maxProperties: 1,
+              additionalProperties: false,
+              properties: {
+                path: { type: "string", maxLength: 240, description: "Repository-relative path for repo.inspect; resolved against the deployment allowlist." },
+                dir: { type: "string", maxLength: 240, description: "Repository-relative directory for repo.inspect; resolved against the deployment allowlist." },
+                taskId: { type: "string", maxLength: 128, description: "Task identifier for task.inspect; it must be the executing task." }
+              },
+              description: "Optional bounded adapter arguments. repo.inspect accepts exactly one of path or dir; task.inspect accepts taskId; runtime.health accepts no fields."
             },
             idempotencyKey: {
               type: "string",
@@ -215,6 +226,53 @@ export function buildAxOpenApiSpec({ origin = "https://habitat-1-szzd.onrender.c
             "404": errorResponse("No message with that id"),
             "409": errorResponse("The message is not awaiting an answer"),
             "503": errorResponse("The message channel is not mounted")
+          }
+        }
+      },
+      "/ax/command/supervisor": {
+        get: {
+          operationId: "getSupervisor",
+          summary: "Read supervisor state",
+          description:
+            "Returns the supervisor's autonomy level, last pass, recent operational events and recovery decisions. Read-only.",
+          responses: { "200": { description: "Supervisor state" } }
+        }
+      },
+      "/ax/command/supervisor/cycle": {
+        post: {
+          operationId: "runSupervisorCycle",
+          summary: "Run one supervision pass",
+          description:
+            "Runs one bounded pass: health, task supervision, recovery decisions, events and owner alerts. Performs recovery only when the autonomy level and allowlist permit it.",
+          "x-openai-isConsequential": true,
+          responses: {
+            "200": { description: "Pass report" },
+            "503": errorResponse("Supervisor not mounted or the pass failed")
+          }
+        }
+      },
+      "/ax/command/supervisor/autonomy": {
+        post: {
+          operationId: "setSupervisorAutonomy",
+          summary: "Set the autonomy level",
+          description:
+            "Sets the level from 0 (observe) to 4. Raising it requires the device-capable owner credential; lowering it is always allowed.",
+          "x-openai-isConsequential": true,
+          requestBody: {
+            required: true,
+            content: {
+              "application/json": {
+                schema: {
+                  type: "object",
+                  required: ["level"],
+                  properties: { level: { type: "integer", minimum: 0, maximum: 4 } }
+                }
+              }
+            }
+          },
+          responses: {
+            "200": { description: "Level changed" },
+            "403": errorResponse("Refused: the owner credential is required to raise the level")
           }
         }
       },

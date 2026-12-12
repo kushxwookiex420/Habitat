@@ -1,0 +1,37 @@
+{
+  "slug": "harbor-plumbing",
+  "businessName": "Harbor Plumbing & Drain",
+  "trade": "Plumbing and drain repair",
+  "area": "the Harbor district",
+  "phone": "+44 20 7946 0102",
+  "email": "hello@example-harbor-plumbing.test",
+  "theme": "classic",
+  "layout": "classic",
+  "headline": "Leaks, blockages and broken boilers, fixed without the runaround",
+  "tagline": "A sample one-page site for a small plumbing business: clear services, an example price guide and one obvious way to call.",
+  "hours": "Monday to Saturday, 8am to 6pm",
+  "availability": "Same-week appointments in the example schedule",
+  "about": "Harbor Plumbing & Drain is an example business used to show the website template. A real plumbing page would describe the owner, the years of experience, the insurance and the guarantee in this space. The template keeps those claims out until a real business supplies them.",
+  "services": [
+    {
+      "name": "Emergency leak repair",
+      "detail": "Example: isolating a leak, replacing a failed joint and checking the surrounding pipework.",
+      "price": "Example call-out from £95"
+    },
+    {
+      "name": "Blocked drains",
+      "detail": "Example: clearing a kitchen, bathroom or outside drain and confirming the flow before leaving.",
+      "price": "Example from £80"
+    },
+    {
+      "name": "Boiler and heating checks",
+      "detail": "Example: a seasonal check, a radiator balance and a written note of what was found.",
+      "price": "Example from £120"
+    },
+    {
+      "name": "Bathroom fitting",
+      "detail": "Example: replacing a tap, a shower valve or a toilet, with the old unit removed.",
+      "price": "Example quote after a visit"
+    }
+  ]
+}

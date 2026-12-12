@@ -1,0 +1,80 @@
+name: Staging D1 migration 0024 (manual)
+
+on:
+  workflow_dispatch:
+    inputs:
+      confirm:
+        description: "Type nonprod to authorize the staging-only migration workflow"
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: habitat-staging-d1-migration
+  cancel-in-progress: false
+
+jobs:
+  migrate-0024:
+    if: github.ref == 'refs/heads/staging/integration'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Validate explicit confirmation and isolate the staging database
+        env:
+          CONFIRM: ${{ inputs.confirm }}
+          TARGET: ${{ vars.HABITAT_STAGING_D1_DATABASE_ID }}
+          PRODUCTION: ${{ vars.HABITAT_D1_DATABASE_ID }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          target="$(printf '%s' "${TARGET:-}" | tr -d '[:space:]')"
+          production="$(printf '%s' "${PRODUCTION:-}" | tr -d '[:space:]')"
+          if [[ "${CONFIRM:-}" != "nonprod" ]]; then
+            echo "::error::typed confirmation must be exactly nonprod"
+            exit 1
+          fi
+          uuid_re='^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$'
+          if [[ ! "$target" =~ $uuid_re ]]; then
+            echo "::error::staging database id is missing or malformed; refusing"
+            exit 1
+          fi
+          if [[ ! "$production" =~ $uuid_re ]]; then
+            echo "::error::production database id is missing or malformed; refusing"
+            exit 1
+          fi
+          if [[ "${target,,}" == "${production,,}" ]]; then
+            echo "::error::staging target equals production; refusing"
+            exit 1
+          fi
+          echo "staging isolation guard passed; database identifiers redacted"
+
+      - name: Apply only migration 0024 after schema and recovery preflight
+        env:
+          CLOUDFLARE_ACCOUNT_ID: ${{ vars.CLOUDFLARE_ACCOUNT_ID }}
+          HABITAT_D1_API_TOKEN: ${{ secrets.HABITAT_D1_API_TOKEN }}
+          STAGING_D1_DATABASE_ID: ${{ vars.HABITAT_STAGING_D1_DATABASE_ID }}
+          PRODUCTION_D1_DATABASE_ID: ${{ vars.HABITAT_D1_DATABASE_ID }}
+          STAGING_MIGRATE_FROM: "0024"
+          STAGING_MIGRATE_EXPECT: "0024_chatgpt_submissions.sql"
+        shell: bash
+        run: |
+          set -euo pipefail
+          node scripts/staging-migrate.mjs > staging-migration-evidence.json
+          jq -e '.recovery.timestamp and .recovery.restore and ((.recovery | has("bookmark")) == false)' staging-migration-evidence.json >/dev/null
+
+      - name: Upload timestamp-only migration and recovery evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: habitat-staging-0024-evidence
+          path: staging-migration-evidence.json
+          if-no-files-found: warn
+          retention-days: 7

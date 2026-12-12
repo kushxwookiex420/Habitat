@@ -168,35 +168,25 @@ test("visual QA falls back to system FFmpeg when bundled npm binaries are absent
 });
 
 
-test("autonomous scheduler delegates heavy video rendering to the external GitHub runner", async () => {
+test("the autonomous scheduler no longer renders automatically or calls the production host", async () => {
   const scheduler = await fs.readFile(new URL("../.github/workflows/habitat-autonomous-scheduler.yml", import.meta.url), "utf8");
   const renderer = await fs.readFile(new URL("../.github/workflows/artifact_001.yml", import.meta.url), "utf8");
-  assert.ok(scheduler.includes("uses: kushxwookiex420/Habitat/.github/workflows/artifact_001.yml@main"));
-  assert.ok(scheduler.includes("choose-daily-topic"));
-  assert.ok(scheduler.includes("date -u +%F"));
-  assert.ok(scheduler.includes("date -u +%u"));
-  assert.ok(scheduler.includes("needs.choose-daily-topic.outputs.objective"));
-  assert.ok(scheduler.includes("daily-rotated B-roll"));
-  assert.ok(scheduler.includes("natural scene subtitles rather than generic title-card or verified-closing labels"));
-  assert.ok(!scheduler.includes('labels like "title card"'));
-  assert.ok(scheduler.includes("source_ref: main"));
-  assert.ok(renderer.includes("source_ref:"));
-  assert.ok(renderer.includes("ref: ${{ inputs.source_ref || github.sha }}"));
-  assert.ok(scheduler.includes("push:"));
-  assert.ok(scheduler.includes('cron: "17 14 * * *"'));
+  // Manual only: no cron and no push trigger may start a render.
+  assert.ok(!/^\s{2}schedule:/m.test(scheduler), "the scheduler must not run on a cron");
+  assert.ok(!/^\s{2}push:/m.test(scheduler), "the scheduler must not run on a push");
+  assert.ok(scheduler.includes("workflow_dispatch:"));
+  // No indirect automatic execution path into the renderer.
+  assert.ok(!scheduler.includes("uses: kushxwookiex420/Habitat/.github/workflows/artifact_001.yml"));
   assert.ok(!scheduler.includes("/content/autonomous-run"));
-  assert.ok(renderer.includes("workflow_call:"));
-  assert.ok(renderer.includes('inputs.objective || \'Create Artifact 001: Vice City 6: The Next Big Leap\''));
-  assert.ok(scheduler.includes('cron: "17 14 * * *"'));
   assert.ok(!scheduler.includes("deferStagesToCaller"));
-  assert.ok(!scheduler.includes("run_stage research"));
+  // The renderer itself cannot be started by another workflow.
+  assert.ok(!/^\s{2}workflow_call:/m.test(renderer));
+  assert.ok(!/^\s{2}push:/m.test(renderer));
+  assert.ok(renderer.includes("workflow_dispatch:"));
+  assert.ok(renderer.includes("ref: ${{ inputs.source_ref || github.sha }}"));
   assert.ok(renderer.includes("Render real MP4 locally"));
   assert.ok(renderer.includes("Run deterministic visual and audio QA"));
 });
-
-
-
-
 
 test("DropPilot runs a bounded daily rotation of demo-source research without auto-using third-party footage", async () => {
   const workflow = await fs.readFile(new URL("../.github/workflows/droppilot-demo-research-daily.yml", import.meta.url), "utf8");

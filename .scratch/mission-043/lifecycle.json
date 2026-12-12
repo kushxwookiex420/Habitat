@@ -1,0 +1,93 @@
+{
+  "at": "2026-12-06T22:29:56.032Z",
+  "taskId": "cmd_94531ddf1f807276f5140d32",
+  "digest": "16960f2e5feafc4586d17bab7d7ead682924210a500dd1801e0933411ce4ff7d",
+  "verifierId": "verifier:independent",
+  "artifactEvidence": "artifact:cmd_94531ddf1f807276f5140d32/result.txt#sha256:16960f2e5feafc4586d17bab7d7ead682924210a500dd1801e0933411ce4ff7d#bytes:31 | artifact.manifest:cmd_94531ddf1f807276f5140d32#objective_sha256:0bc095e145d15a59b133aa8297b71a80f7c4399e9410d25ae71bd18402fb130b",
+  "worker": {
+    "pid": 23641,
+    "completed": 1,
+    "claimed": 1,
+    "failed": 0,
+    "reason": null
+  },
+  "checks": [
+    {
+      "name": "admission.ok",
+      "ok": true,
+      "detail": "{\"ok\":true,\"replayed\":false,\"task\":{\"id\":\"cmd_94531ddf1f807276f5140d32\",\"objective\":\"Produce a harmless staging artifact that proves the lifecycle\",\"requestedBy\":\"mission-043-acceptance\",\"role\":\"ax\",\""
+    },
+    {
+      "name": "admission.taskId",
+      "ok": true,
+      "detail": "cmd_94531ddf1f807276f5140d32"
+    },
+    {
+      "name": "idempotent.sameTask",
+      "ok": true,
+      "detail": "cmd_94531ddf1f807276f5140d32"
+    },
+    {
+      "name": "idempotent.oneRow",
+      "ok": true,
+      "detail": "1"
+    },
+    {
+      "name": "worker.separateProcess",
+      "ok": true,
+      "detail": "worker pid 23641"
+    },
+    {
+      "name": "worker.completed",
+      "ok": true,
+      "detail": "{\"pid\":23641,\"completed\":1,\"claimed\":1,\"failed\":0,\"reason\":null}"
+    },
+    {
+      "name": "task.status_done",
+      "ok": true,
+      "detail": "done"
+    },
+    {
+      "name": "task.verifiedByVerifier",
+      "ok": true,
+      "detail": "verifier:independent"
+    },
+    {
+      "name": "task.artifactEvidence",
+      "ok": true,
+      "detail": "artifact:cmd_94531ddf1f807276f5140d32/result.txt#sha256:16960f2e5feafc4586d17bab7d7ead682924210a500dd1801e0933411ce4ff7d#bytes:31 | artifact.manifest:cmd_94531ddf1f807276f5140d32#objective_sha256:0bc0"
+    },
+    {
+      "name": "task.digest",
+      "ok": true,
+      "detail": "16960f2e5feafc4586d17bab7d7ead682924210a500dd1801e0933411ce4ff7d"
+    },
+    {
+      "name": "worker.noDuplicateExecution",
+      "ok": true,
+      "detail": "{\"ok\":true,\"at\":\"2026-12-06T22:29:56.015Z\",\"finishedAt\":\"2026-12-06T22:29:56.023Z\",\"claimed\":0,\"completed\":0,\"failed\":0,\"recovered\":0,\"error\":null,\"stage\":\"complete\"}"
+    },
+    {
+      "name": "verify.afterProcessExit",
+      "ok": true,
+      "detail": "artifact exists and matches its manifest"
+    },
+    {
+      "name": "verify.independentIdentity",
+      "ok": true,
+      "detail": "verifier:independent"
+    },
+    {
+      "name": "verify.corruptionRejected",
+      "ok": true,
+      "detail": "artifact.sha256:cmd_94531ddf1f807276f5140d32/result.txt, artifact.bytes:cmd_94531ddf1f807276f5140d32/result.txt"
+    },
+    {
+      "name": "verify.objectiveBindingRejected",
+      "ok": true,
+      "detail": "artifact.sha256:cmd_94531ddf1f807276f5140d32/result.txt, artifact.bytes:cmd_94531ddf1f807276f5140d32/result.txt, artifact.objective:cmd_94531ddf1f807276f5140d32"
+    }
+  ],
+  "passed": 15,
+  "failed": 0
+}

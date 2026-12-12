@@ -51,7 +51,7 @@ export const PROVIDERS = Object.freeze({
     baseUrl: "https://openrouter.ai/api/v1",
     keyEnv: "OPENROUTER_API_KEY",
     modelEnv: "AX_OPENROUTER_MODEL",
-    defaultModel: "openrouter/auto",
+    defaultModel: "openrouter/free",
     tokenField: "max_tokens",
     jsonMode: "object",
     reasoning: false,
@@ -70,16 +70,59 @@ function trimBaseUrl(value, fallback) {
   return String(value || fallback).trim().replace(/\/+$/, "");
 }
 
+/**
+ * Zero-cost model allowlist.
+ *
+ * OpenRouter bills any model listed beside a `:free` model in a fallback array, so "mostly free" is
+ * not free: one substitution is a charge. Ax therefore accepts an EXPLICIT list of zero-price model
+ * identifiers and nothing else. `openrouter/free` is the documented Free Models Router, which only
+ * falls back to other free models; the rest are catalog entries the provider currently lists at $0
+ * for both prompt and completion. There is deliberately no "allow paid" switch: an identifier that is
+ * not on this list is refused, and the planner fails closed instead of spending.
+ *
+ * Evidence: openrouter.ai/docs/guides/routing/model-variants/free (paid fallbacks are billed),
+ * openrouter.ai/docs/api_reference/limits (20/min, 50/day free), openrouter.ai/collections/free-models.
+ */
+export const FREE_OPENROUTER_MODELS = Object.freeze([
+  "openrouter/free",
+  "nvidia/nemotron-3-ultra-550b-a55b:free",
+  "baidu/ernie-5.5-flash-preview:free",
+  "google/gemma-4-31b-it:free",
+  "google/gemma-4-26b-a4b-it:free",
+  "liquid/lfm-3-1.7b:free",
+  "nvidia/nemotron-3.5-lightning:free",
+  "nvidia/nemotron-3.5-super-vl:free",
+  "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free",
+  "recursive/flint-v1.1:free",
+  "scaledown/toolcall:free",
+  "particle-ai/particle-1:free",
+  "perplexity/pplx-decider-v1.3:free"
+]);
+
+export function isApprovedFreeModel(model) {
+  return FREE_OPENROUTER_MODELS.includes(String(model || "").trim());
+}
+
 function buildProvider(name, env) {
   const spec = PROVIDERS[name];
-  return Object.freeze({
+  const requestedModel = String(env[spec.modelEnv] || spec.defaultModel).trim();
+  // Only OpenRouter is price-gated here; the allowlist names its zero-price catalog entries.
+  const modelApproved = name === "openrouter" ? isApprovedFreeModel(requestedModel) : true;
+  const hasKey = Boolean(String(env[spec.keyEnv] || "").trim());
+  const provider = {
     name,
     label: spec.label,
     baseUrl: trimBaseUrl(env[`AX_${name.toUpperCase()}_BASE_URL`], spec.baseUrl),
-    model: String(env[spec.modelEnv] || spec.defaultModel).trim(),
-    apiKey: String(env[spec.keyEnv] || "").trim(),
-    configured: Boolean(String(env[spec.keyEnv] || "").trim())
-  });
+    model: modelApproved ? requestedModel : null,
+    requestedModel,
+    modelApproved,
+    // A refused model means the provider is not usable at all: a key alone must never enable it.
+    configured: hasKey && modelApproved
+  };
+  // The credential is readable by the planner but NOT enumerable, so JSON.stringify(config),
+  // console.log(config) and any status payload built from this object cannot leak it. A test pins this.
+  Object.defineProperty(provider, "apiKey", { value: String(env[spec.keyEnv] || "").trim(), enumerable: false });
+  return Object.freeze(provider);
 }
 
 /**
@@ -90,7 +133,7 @@ function buildProvider(name, env) {
  * OpenAI, so a typo cannot quietly spend the wrong account's credits.
  */
 export function resolveAxProviderConfig(env = process.env) {
-  const requested = String(env.AX_PROVIDER || "openai").trim().toLowerCase();
+  const requested = String(env.AX_PROVIDER || "openrouter").trim().toLowerCase();
   const gate = String(env.AX_ORCHESTRATOR_ENABLED || "").trim().toLowerCase() === "true";
 
   if (!PROVIDERS[requested]) {
@@ -123,7 +166,32 @@ export function resolveAxProviderConfig(env = process.env) {
   // A missing primary does NOT disable Ax when a configured fallback exists: the failover planner
   // skips providers without a key, so the objective is planned by the first configured one. Ax is
   // disabled only when no provider in the chain has a key, or the gate is off.
-  const enabled = gate && configured.length > 0;
+  const refusedModels = providers.filter(provider => provider.modelApproved === false);
+  const enabled = gate && configured.length > 0 && refusedModels.length === 0;
+  if (refusedModels.length) {
+    return Object.freeze({
+      enabled: false,
+      code: "paid_model_refused",
+      error:
+        "Zero-cost policy: " +
+        refusedModels
+          .map(provider => provider.name + " model \"" + provider.requestedModel + "\" is not on the free allowlist")
+          .join("; ") +
+        ". Choose a model ending in :free from FREE_OPENROUTER_MODELS, or openrouter/free. No request was sent.",
+      primary,
+      fallbacks: Object.freeze(fallbacks),
+      providers,
+      summary: Object.freeze(
+        providers.map(provider => ({
+          name: provider.name,
+          label: provider.label,
+          model: provider.model,
+          modelApproved: provider.modelApproved,
+          configured: provider.configured
+        }))
+      )
+    });
+  }
   const code = configured.length === 0 ? "provider_unconfigured" : "orchestrator_disabled";
   const error = configured.length === 0
     ? "Habitat-native Ax is unavailable: set an API key for at least one configured provider (" +
@@ -143,6 +211,7 @@ export function resolveAxProviderConfig(env = process.env) {
         name: provider.name,
         label: provider.label,
         model: provider.model,
+        modelApproved: provider.modelApproved,
         configured: provider.configured
       }))
     )

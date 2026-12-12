@@ -92,6 +92,16 @@ test("a target equal to production is refused with no request at all", async () 
   assert.equal(sim.calls.length, 0, "production must never receive a request");
 });
 
+test("production isolation compares D1 UUIDs case-insensitively", async () => {
+  const sim = d1Sim();
+  const report = await runD1StagingVerification({
+    env: { ...baseEnv(), STAGING_D1_DATABASE_ID: PRODUCTION.toUpperCase() },
+    fetchImpl: sim.fetchImpl
+  });
+  assert.equal(report.code, "staging_is_production");
+  assert.equal(sim.calls.length, 0);
+});
+
 test("verify mode is read-only and reports the missing P1 tables", async () => {
   const sim = d1Sim({ initial: ["table:habitat_tasks"] });
   const report = await runD1StagingVerification({ env: baseEnv(), fetchImpl: sim.fetchImpl, mode: "verify" });

@@ -1,0 +1,61 @@
+{
+  "batch": "staging-research-batch-2",
+  "collectedAt": "2026-12-05T02:55:00.000Z",
+  "rules": [
+    "Every record cites a public source that was read in this session.",
+    "TikTok Shop referral fee is the official 6% for most US categories, from TikTok's own seller academy page.",
+    "App revenue figures are third-party estimates (Sonar, Airbridge, Appto), never Apple data.",
+    "No listing, contact, purchase or publication was made.",
+    "Where Apple's commission or a subscription ARPU is assumed rather than observed, the evidence entry says so."
+  ],
+  "opportunities": [
+    {
+      "kind": "product",
+      "title": "Phone scrolling remote + stand — 146,421 units, $43.99, official 6% fee",
+      "source": "Nolyn October 2026 dropshipping dataset plus TikTok Shop official referral fee page",
+      "sourceUrl": "https://www.nolyn.ai/case-studies/trending-dropshipping-products/2026-10",
+      "evidence": [
+        { "claim": "146,421 lifetime units at a $43.99 listed price, rating 4.3 from 14,924 reviews", "verified": true, "source": "https://www.nolyn.ai/case-studies/trending-dropshipping-products/2026-10", "checkedAt": "2026-12-05T02:55:00.000Z" },
+        { "claim": "Dataset reports max product + shipping cost of $28.15 direct / $21.56 via creator", "verified": true, "source": "https://www.nolyn.ai/case-studies/trending-dropshipping-products/2026-10", "checkedAt": "2026-12-05T02:55:00.000Z" },
+        { "claim": "Official US referral fee is 6% of (net sales minus seller discount plus customer shipping); most categories list 6%", "verified": true, "source": "https://seller-us.tiktok.com/university/essay?content_id=2786070166210347 and https://marginory.com/tiktok-shop/guides/tiktok-shop-commission-rate", "checkedAt": "2026-12-05T02:55:00.000Z" },
+        { "claim": "Fulfilled by TikTok starts at $4.28 per unit for a single-unit order of 4 oz or less, so fulfilment is NOT included in the $28.15 figure", "verified": true, "source": "https://bemomentiq.com/blog/tiktok-shop-seller-fees-profit-breakdown", "checkedAt": "2026-12-05T02:55:00.000Z" }
+      ],
+      "economics": { "supplierCost": 28.15, "shipping": 0, "fees": 2.64, "price": 43.99, "currency": "USD" },
+      "confidence": 45,
+      "nextAction": "Margin here excludes FBT fulfilment ($4.28+/unit) and affiliate commission, so treat 6% as the platform floor, not the full cost. Get a supplier quote and price FBT before listing.",
+      "dedupeKey": "product|tiktok-us|phone-scrolling-remote"
+    },
+    {
+      "kind": "product",
+      "title": "Sleep sounds / sleep tracker app — 211,604 searches, weak incumbents",
+      "source": "Sonar app-niche demand data, Appto niche revenue estimates, GetAppNiche analysis",
+      "sourceUrl": "https://trysonar.app/blog/app-ideas",
+      "evidence": [
+        { "claim": "Sleep sounds shows 211,604 monthly search volume with 7 competing apps and an average competitor rating of 0 on that dataset", "verified": true, "source": "https://trysonar.app/blog/app-ideas", "checkedAt": "2026-12-05T02:55:00.000Z" },
+        { "claim": "Sleep sounds sits in the $300K to $1M/month band for the largest app in the niche", "verified": true, "source": "https://appto.store/blog/134-app-niches-research", "checkedAt": "2026-12-05T02:55:00.000Z" },
+        { "claim": "More than half of established sleep sound apps are poorly rated or abandoned, and such apps still reach $1,000+/month more often than average", "verified": true, "source": "https://getappniche.com/guides/app-ideas", "checkedAt": "2026-12-05T02:55:00.000Z" },
+        { "claim": "A small sleep app (Bedtime) is estimated at $11K/month from 7K downloads with in-app prices $3.99-$59.99, evidence a small team can earn without ads", "verified": true, "source": "https://www.airbridge.io/en/app-revenue/bedtime", "checkedAt": "2026-12-05T02:55:00.000Z" },
+        { "claim": "ASSUMPTION: a $29.99 annual subscription and Apple's 30% commission are modelled, not observed for any specific app", "verified": false, "source": "modelled by this research cycle", "checkedAt": "2026-12-05T02:55:00.000Z" }
+      ],
+      "economics": { "supplierCost": 0, "shipping": 0, "fees": 9, "price": 29.99, "currency": "USD" },
+      "confidence": 35,
+      "nextAction": "Validate willingness to pay before building: the ARPU is modelled. Check the top three sleep apps' review complaints and confirm a specific gap, then ship a single-purpose app.",
+      "dedupeKey": "product|app-store|sleep-sounds-tracker"
+    },
+    {
+      "kind": "product",
+      "title": "Bird identifier app — 114,045 searches, top app only ~$32K/month",
+      "source": "Sonar app-niche demand data and Appto niche revenue estimates",
+      "sourceUrl": "https://trysonar.app/blog/app-ideas",
+      "evidence": [
+        { "claim": "Bird identifier shows 114,045 monthly search volume, 5 competing apps, average competitor rating 3", "verified": true, "source": "https://trysonar.app/blog/app-ideas", "checkedAt": "2026-12-05T02:55:00.000Z" },
+        { "claim": "Largest app in the niche is estimated at $32K/month, well below the $300K-$1M band most niches reach, which bounds the ceiling", "verified": true, "source": "https://trysonar.app/blog/app-ideas and https://appto.store/blog/134-app-niches-research", "checkedAt": "2026-12-05T02:55:00.000Z" },
+        { "claim": "ASSUMPTION: $24.99 annual subscription and Apple's 30% commission are modelled, not observed", "verified": false, "source": "modelled by this research cycle", "checkedAt": "2026-12-05T02:55:00.000Z" }
+      ],
+      "economics": { "supplierCost": 0, "shipping": 0, "fees": 7.5, "price": 24.99, "currency": "USD" },
+      "confidence": 25,
+      "nextAction": "Low ceiling: a $32K/month leader means this is a side product, not a business. Only pursue if an on-device model makes the build cost near zero.",
+      "dedupeKey": "product|app-store|bird-identifier"
+    }
+  ]
+}

@@ -2,7 +2,6 @@ package com.habitat
 
 import android.content.Context
 import android.os.Build
-import java.util.UUID
 import org.json.JSONArray
 import org.json.JSONObject
 import java.net.HttpURLConnection
@@ -10,31 +9,49 @@ import java.net.URL
 import java.nio.charset.StandardCharsets
 import java.util.concurrent.Executors
 
-class BrainAdapter(private val context: Context) {
+/**
+ * One origin for every request, taken from the build.
+ *
+ * The URLs used to be hardcoded production literals, so a staging build still sent chat, heartbeat,
+ * task and publish traffic to the production service. app/build.gradle.kts now supplies
+ * BuildConfig.HABITAT_BASE_URL (`-PhabitatBaseUrl=https://habitat-staging-e3ie.onrender.com`), and
+ * nothing in the Kotlin sources may name an origin of its own.
+ */
+private val HABITAT_BASE_URL: String = BuildConfig.HABITAT_BASE_URL.trim().trimEnd('/')
+
+private fun habitatUrl(path: String): String = HABITAT_BASE_URL + (if (path.startsWith("/")) path else "/" + path)
+
+class BrainAdapter(private val context: Context, private val deviceBridge: AndroidDeviceBridge) {
     enum class State { CONNECTED, DISCONNECTED, ERROR, CONNECTING }
     data class Result(val state: State, val text: String = "", val detail: String = "")
 
     companion object {
-        private const val LIVE_ENDPOINT = "https://habitat-1-szzd.onrender.com/chat"
-        private const val DROPPILOT_ENDPOINT = "https://habitat-1-szzd.onrender.com/orchestrate/dropilot"
-        private const val VICECITY_ENDPOINT = "https://habitat-1-szzd.onrender.com/orchestrate/vicecity"
-        private const val TASKS_ENDPOINT = "https://habitat-1-szzd.onrender.com/tasks"
-        private const val WORKERS_ENDPOINT = "https://habitat-1-szzd.onrender.com/workers"
-        private const val DEVICE_HEARTBEAT_ENDPOINT = "https://habitat-1-szzd.onrender.com/device/heartbeat"
-        private const val DEVICE_ID_KEY = "android_device_id"
+        // Paths only. The origin is resolved once from the build, never written here.
+        private const val CHAT_PATH = "/chat"
+        private const val DROPPILOT_PATH = "/orchestrate/dropilot"
+        private const val VICECITY_PATH = "/orchestrate/vicecity"
+        private const val TASKS_PATH = "/tasks"
+        private const val WORKERS_PATH = "/workers"
+        private const val DEVICE_HEARTBEAT_PATH = "/device/heartbeat"
         private const val PREFS = "habitat_brain"
         private const val HISTORY_KEY = "conversation_history"
         private const val MAX_HISTORY = 20
     }
 
     private val prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
-    private fun deviceId(): String = prefs.getString(DEVICE_ID_KEY, null) ?: UUID.randomUUID().toString().also { prefs.edit().putString(DEVICE_ID_KEY, it).apply() }
+    private fun deviceId(): String = deviceBridge.deviceId
+
+    private fun applyDeviceAuth(connection: HttpURLConnection?) {
+        val active = connection ?: return
+        deviceBridge.authHeaders().forEach { (name, value) -> active.setRequestProperty(name, value) }
+    }
 
     fun heartbeat(callback: ((Boolean, String) -> Unit)? = null) {
         executor.execute {
             var connection: HttpURLConnection? = null
             try {
-                connection = HabitatNetwork.openConnection(DEVICE_HEARTBEAT_ENDPOINT)
+                connection = HabitatNetwork.openConnection(habitatUrl(DEVICE_HEARTBEAT_PATH))
+            applyDeviceAuth(connection)
                 connection.requestMethod = "POST"
                 connection.connectTimeout = 10000
                 connection.readTimeout = 10000
@@ -71,6 +88,7 @@ class BrainAdapter(private val context: Context) {
 
     private fun postJson(url: String, body: String = "{}"): Pair<Int, String> {
         val connection = HabitatNetwork.openConnection(url)
+        applyDeviceAuth(connection)
         try {
             connection.requestMethod = "POST"
             connection.connectTimeout = 15000
@@ -93,7 +111,8 @@ class BrainAdapter(private val context: Context) {
         executor.execute {
             var connection: HttpURLConnection? = null
             try {
-                connection = HabitatNetwork.openConnection("$WORKERS_ENDPOINT/$workerId")
+                connection = HabitatNetwork.openConnection(habitatUrl("$WORKERS_PATH/$workerId"))
+            applyDeviceAuth(connection)
                 connection.requestMethod = "GET"
                 connection.connectTimeout = 10000
                 connection.readTimeout = 20000
@@ -157,12 +176,12 @@ class BrainAdapter(private val context: Context) {
     fun retryWorkerTask(taskId: String, callback: (Result) -> Unit) {
         executor.execute {
             try {
-                val retry = postJson("$TASKS_ENDPOINT/$taskId/retry")
+                val retry = postJson(habitatUrl("$TASKS_PATH/$taskId/retry"))
                 if (retry.first !in 200..299) {
                     callback(Result(State.ERROR, detail = "Retry refused: HTTP ${retry.first} ${retry.second.take(200)}"))
                     return@execute
                 }
-                val dispatch = postJson("$TASKS_ENDPOINT/$taskId/delegate")
+                val dispatch = postJson(habitatUrl("$TASKS_PATH/$taskId/delegate"))
                 val task = try { JSONObject(dispatch.second).optJSONObject("task") } catch (_: Exception) { null }
                 val status = task?.optString("status", "unknown") ?: "unknown"
                 val error = task?.let { optText(it, "error") }.orEmpty()
@@ -179,7 +198,7 @@ class BrainAdapter(private val context: Context) {
         }
     }
 
-    fun endpoint(): String = LIVE_ENDPOINT
+    fun endpoint(): String = habitatUrl(CHAT_PATH)
 
     private fun loadHistory(): JSONArray {
         val saved = prefs.getString(HISTORY_KEY, "[]") ?: "[]"
@@ -213,7 +232,8 @@ class BrainAdapter(private val context: Context) {
         executor.execute {
             var connection: HttpURLConnection? = null
             try {
-                connection = HabitatNetwork.openConnection(DROPPILOT_ENDPOINT)
+                connection = HabitatNetwork.openConnection(habitatUrl(DROPPILOT_PATH))
+            applyDeviceAuth(connection)
                 connection.requestMethod = "POST"
                 connection.connectTimeout = 15000
                 connection.readTimeout = 90000
@@ -284,7 +304,8 @@ class BrainAdapter(private val context: Context) {
         executor.execute {
             var connection: HttpURLConnection? = null
             try {
-                connection = HabitatNetwork.openConnection(VICECITY_ENDPOINT)
+                connection = HabitatNetwork.openConnection(habitatUrl(VICECITY_PATH))
+            applyDeviceAuth(connection)
                 connection.requestMethod = "POST"
                 connection.connectTimeout = 15000
                 connection.readTimeout = 120000
@@ -351,7 +372,8 @@ class BrainAdapter(private val context: Context) {
         executor.execute {
             var connection: HttpURLConnection? = null
             try {
-                connection = HabitatNetwork.openConnection(LIVE_ENDPOINT)
+                connection = HabitatNetwork.openConnection(habitatUrl(CHAT_PATH))
+            applyDeviceAuth(connection)
                 connection.requestMethod = "POST"
                 connection.connectTimeout = 15000
                 connection.readTimeout = 120000
@@ -439,7 +461,8 @@ class BrainAdapter(private val context: Context) {
         executor.execute {
             var connection: HttpURLConnection? = null
             try {
-                connection = HabitatNetwork.openConnection(TASKS_ENDPOINT)
+                connection = HabitatNetwork.openConnection(habitatUrl(TASKS_PATH))
+            applyDeviceAuth(connection)
                 connection.requestMethod = "POST"
                 connection.connectTimeout = 10000
                 connection.readTimeout = 30000
@@ -505,7 +528,8 @@ class BrainAdapter(private val context: Context) {
         executor.execute {
             var connection: HttpURLConnection? = null
             try {
-                connection = HabitatNetwork.openConnection(TASKS_ENDPOINT)
+                connection = HabitatNetwork.openConnection(habitatUrl(TASKS_PATH))
+            applyDeviceAuth(connection)
                 connection.requestMethod = "GET"
                 connection.connectTimeout = 10000
                 connection.readTimeout = 30000
@@ -593,8 +617,9 @@ class BrainAdapter(private val context: Context) {
 
             try {
                 connection =
-                    URL("$TASKS_ENDPOINT/$taskId/delegate")
+                    URL(habitatUrl("$TASKS_PATH/$taskId/delegate"))
                         .openConnection() as HttpURLConnection
+                applyDeviceAuth(connection)
 
                 connection.requestMethod = "POST"
                 connection.connectTimeout = 10000
@@ -828,7 +853,8 @@ class BrainAdapter(private val context: Context) {
         executor.execute {
             var connection: HttpURLConnection? = null
             try {
-                connection = HabitatNetwork.openConnection("https://habitat-1-szzd.onrender.com/content/publisher/creator-info")
+                connection = HabitatNetwork.openConnection(habitatUrl("/content/publisher/creator-info"))
+            applyDeviceAuth(connection)
                 connection.requestMethod = "POST"; connection.connectTimeout = 10000; connection.readTimeout = 30000
                 connection.doOutput = true; connection.setRequestProperty("Content-Type", "application/json")
                 connection.outputStream.use { it.write("{}".toByteArray(StandardCharsets.UTF_8)) }
@@ -851,9 +877,11 @@ class BrainAdapter(private val context: Context) {
                     put("allowComment", allowComment); put("allowDuet", allowDuet); put("allowStitch", allowStitch)
                     if (title.isNotBlank()) put("title", title)
                 }
-                val approve = postJson("https://habitat-1-szzd.onrender.com/content/jobs/" + jobId + "/approve-publish", payload)
+                val approvalPayload = JSONObject(payload.toString()).put("confirmation", "approve-publish")
+                val publishPayload = JSONObject(payload.toString()).put("confirmation", "publish")
+                val approve = postJson(habitatUrl("/content/jobs/" + jobId + "/approve-publish"), approvalPayload)
                 if (approve.first !in 200..299) { callback(Result(State.ERROR, detail = "Approval HTTP " + approve.first + ": " + approve.second)); return@execute }
-                val publish = postJson("https://habitat-1-szzd.onrender.com/content/jobs/" + jobId + "/publish", payload)
+                val publish = postJson(habitatUrl("/content/jobs/" + jobId + "/publish"), publishPayload)
                 if (publish.first !in 200..299) { callback(Result(State.ERROR, detail = "Publish HTTP " + publish.first + ": " + publish.second)); return@execute }
                 callback(Result(State.CONNECTED, text = publish.second))
             } catch (e: Exception) { callback(Result(State.ERROR, detail = e.message ?: e.javaClass.simpleName)) }
@@ -864,6 +892,7 @@ class BrainAdapter(private val context: Context) {
         var connection: HttpURLConnection? = null
         try {
             connection = HabitatNetwork.openConnection(url)
+            applyDeviceAuth(connection)
             connection.requestMethod = "POST"; connection.connectTimeout = 10000; connection.readTimeout = 120000
             connection.doOutput = true; connection.setRequestProperty("Content-Type", "application/json"); connection.setRequestProperty("Accept", "application/json")
             connection.outputStream.use { it.write(body.toString().toByteArray(StandardCharsets.UTF_8)) }

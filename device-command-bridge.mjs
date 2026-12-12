@@ -1,11 +1,21 @@
 import { createHash, randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
+import { AUTH_LEVELS, markAuth } from "./ax-route-policy.mjs";
 import { createD1DeviceCommandRepository } from "./d1-device-command-repository.mjs";
 import { registerHomeBridgeConsole } from "./home-bridge-console.mjs";
 import { registerDeviceHabitat } from "./device-habitat.mjs";
 import { registerUniversalCommandRoutes } from "./command-routes.mjs";
-import { createD1Query, registerNexusRuntime } from "./nexus-runtime.mjs";
+import { createSupervisorService, signalsFromSystemStatus } from "./ax-supervisor-service.mjs";
+import { createOperationalSignalReader, operationalVerdict } from "./ax-supervisor-operational-reader.mjs";
+import { createQuerySupervisorRepository } from "./ax-supervisor-repository.mjs";
+import { createD1Query, createD1RowQuery, registerNexusRuntime } from "./nexus-runtime.mjs";
+import { createStrictD1RowQuery } from "./d1-strict-row-query.mjs";
+import { createFailureEscalator } from "./ax-failure-escalation.mjs";
+import { createSchedulerCompat } from "./ax-scheduler-compat.mjs";
 import { buildReadOnlyNexusAdapters, READ_ONLY_ADAPTER_NAMES, READ_ONLY_ADAPTER_PREFIXES } from "./nexus-adapter-registration.mjs";
+import { createTaskVerifier } from "./ax-task-verifier.mjs";
+import path from "node:path";
 import { createAxOrchestrator, resolveAxOrchestratorConfig } from "./ax-orchestrator.mjs";
+import { createImprovementMonitor } from "./ax-improvement.mjs";
 import {
   createAxPlannerFromProviderConfig,
   createProviderCircuitBreaker,
@@ -15,6 +25,7 @@ import {
 import { createD1AxRunRepository } from "./d1-ax-run-repository.mjs";
 import { createD1AxMemoryRepository } from "./d1-ax-memory-repository.mjs";
 import { createAxMemoryContext } from "./ax-memory-context.mjs";
+import { createAxIdentity } from "./ax-identity.mjs";
 import { createD1AxNotificationRepository } from "./d1-ax-notification-repository.mjs";
 import { createNotificationService } from "./ax-notifications.mjs";
 import { createAxDiagnostics } from "./ax-diagnostics.mjs";
@@ -28,6 +39,17 @@ import { createSecurityEventService } from "./ax-security-events.mjs";
 import { createD1AxSecurityEventRepository } from "./ax-security-event-repository.mjs";
 import { createSchedulerService } from "./ax-scheduler.mjs";
 import { createD1SchedulerRepository } from "./ax-scheduler-repository.mjs";
+import { createQueryTickRuns } from "./ax-tick-run-repository.mjs";
+import { createExecutionControls, executionRefusal } from "./ax-execution-controls.mjs";
+import { createQueryControlRepository } from "./ax-control-repository.mjs";
+import { createBoundedScheduler, createQuerySchedulerStore } from "./ax-bounded-scheduler.mjs";
+import { buildCockpitPayload } from "./ax-cockpit.mjs";
+import { artifactObservationsFromProviderStatus, autonomyFromSystemStatus } from "./ax-autonomy-status.mjs";
+import { detectExceptions } from "./ax-exceptions.mjs";
+import { buildReadiness } from "./ax-readiness.mjs";
+import { createAcceptanceMode } from "./ax-acceptance-mode.mjs";
+import { deriveAvatarState } from "./ax-avatar.mjs";
+import { describeWorkloads } from "./ax-workloads.mjs";
 import { createProjectRegistry } from "./ax-projects.mjs";
 import { resolveAgentTransports } from "./ax-agent-transports.mjs";
 import { resolveMissionPlanner } from "./ax-mission-planner.mjs";
@@ -52,6 +74,15 @@ import {
   SCREENSHOT_MIME_TYPES
 } from "./d1-device-screenshot-repository.mjs";
 const PAIRING_TTL_MS = 10 * 60 * 1000;
+// A phone that is not in the foreground falls back to a persisted job that runs every 15 minutes
+// (DeviceBridgeScheduler.INTERVAL_MS). A command that expires before that poll can never be claimed:
+// staging queued device.status twice and both windows closed in 2 minutes, thirteen minutes before the
+// phone could check in, while the phone itself was paired and online. A read-only command now stays
+// claimable across one fallback poll; a command that changes the phone keeps a short window so an old
+// approval cannot be replayed much later.
+const FALLBACK_POLL_MS = 15 * 60 * 1000;
+const READ_ONLY_COMMAND_TTL_MS = FALLBACK_POLL_MS + 5 * 60 * 1000;
+const SENSITIVE_COMMAND_TTL_MS = 5 * 60 * 1000;
 // The read-only adapter path allowlist lives in nexus-adapter-registration so the mounted runtime
 // and the one-shot tick cannot drift apart. It resolves symlinks and refuses anything outside these
 // prefixes, so a command objective cannot read the host filesystem.
@@ -86,10 +117,70 @@ function sanitizeDeviceDetails(value) {
   return details;
 }
 
+/** Task counts for the cockpit, computed from the same task rows every other surface reads. */
+function countTaskStates(tasks) {
+  const counts = { total: tasks.length, queued: 0, claimed: 0, running: 0, completed: 0, failed: 0, blocked: 0, other: 0 };
+  for (const task of tasks) {
+    const status = String(task?.status || "").trim();
+    if (status === "queued") counts.queued += 1;
+    else if (status === "claimed") counts.claimed += 1;
+    else if (status === "working") counts.running += 1;
+    else if (status === "done") counts.completed += 1;
+    else if (status === "failed") counts.failed += 1;
+    else if (status === "needs_approval" || status === "blocked") counts.blocked += 1;
+    else counts.other += 1;
+  }
+  return counts;
+}
+
+/**
+ * The cockpit reads `recovery.state` and `recovery.lastSuccessfulRunAt`. Publishing only
+ * `{ok, latestRun}` made the owner's phone show "unknown" and "never" while recovery was healthy.
+ * Derived from the same durable tick-run row /system/status reads, with no new query.
+ */
+export function recoveryFromTickRun(run = null) {
+  const row = run && typeof run === "object" ? run : null;
+  const outcome = row ? row.outcome || null : null;
+  const finished = row ? row.finishedAt || row.startedAt || null : null;
+  return {
+    ok: Boolean(row),
+    latestRun: row,
+    state: !row ? "unavailable" : outcome === "ok" ? "observed" : outcome === "running" ? "running" : "degraded",
+    outcome,
+    lastRunAt: row?.startedAt || null,
+    lastSuccessfulRunAt: outcome === "ok" ? finished : null
+  };
+}
+
 export function registerDeviceCommandBridge(app, {
   env = process.env,
+  // Optional ready execution-control plane. Absent, one is built from the durable row query below.
+  controls: controlsOverride = null,
   fetchImpl = fetch,
   repository = null,
+  // Optional: a function returning the same signals `improvementPass` accepts. When present, the
+  // improvement engine runs inside the existing scheduler tick. When absent, the scheduler behaves
+  // exactly as before and no improvement is claimed.
+  improvementSignals = null,
+  // Workforce coordination, also inside the existing scheduler tick and lease. Both callbacks come
+  // from the runtime, which refuses to do anything unless its own flag is on and its schema exists,
+  // so passing them here never activates the workforce by itself.
+  workforceIntake = null,
+  workforceRunner = null,
+  // Mission pipeline provider: () => { submit, run, get } or null. Absent, the mission routes answer 503.
+  missions = null,
+  // Mission coordination, also invoked under the scheduler lease. The runtime refuses when its flag
+  // is off, so passing it is attachment, not activation.
+  missionTick = null,
+  // The durable provider runtime, when this process attached one. It is read-only here: the bridge
+  // exposes its truthful status through /health, /system/status and one authenticated AX route. No
+  // submit route is mounted, and the gateway itself refuses dispatch while its execution gate is off.
+  providerRuntime = null,
+  // Owner attestation for memory writes. Verification happens here when a key is configured;
+  // enforcement is a separate switch so an existing route-authenticated owner write is not silently
+  // broken by installing a key. Attestations that are supplied are always verified.
+  ownerVerifier = null,
+  ownerAttestationEnforce = false,
   // Optional injection points for tests and embedded use. In a deployment every one of these is
   // derived from the same env object, so /ax/command and the Nexus worker can only ever address
   // one database: the D1 id named by HABITAT_D1_DATABASE_ID.
@@ -104,6 +195,9 @@ export function registerDeviceCommandBridge(app, {
   incidentRepository = null,
   securityRepository = null,
   schedulerRepository = null,
+  // The durable tick-run ledger (migration 0028). Read-only here: the web process inspects the last
+  // recorded tick, it never writes one. Absence makes recovery report `unavailable`, not silence.
+  tickRunRepository = null,
   // Screenshots are private owner data with a 24-hour retention; the store is additive and its
   // absence only makes the screenshot routes report 503.
   screenshotRepository = null,
@@ -133,7 +227,9 @@ export function registerDeviceCommandBridge(app, {
     accountId: env.CLOUDFLARE_ACCOUNT_ID,
     databaseId: env.HABITAT_D1_DATABASE_ID,
     apiToken: env.HABITAT_D1_API_TOKEN,
-    fetchImpl
+    fetchImpl,
+    ownerVerifier,
+    ownerPolicy: ownerVerifier && ownerAttestationEnforce ? "required" : "optional"
   }) : null);
   const notificationStore = notificationRepository || (hasD1 ? createD1AxNotificationRepository({
     accountId: env.CLOUDFLARE_ACCOUNT_ID,
@@ -143,6 +239,8 @@ export function registerDeviceCommandBridge(app, {
   }) : null);
   const notifications = notificationStore ? createNotificationService({ repository: notificationStore, project: memoryProject, log }) : null;
   const memoryContext = memoryStore ? createAxMemoryContext({ repository: memoryStore, project: memoryProject, log }) : null;
+  // Identity lives beside memory, not inside a provider. Without a store it still exists from code.
+  const identity = createAxIdentity({ repository: memoryStore, project: "ax", log });
 
   // Mission 10 additive stores: durable objective lifecycles and incident history. Both live on the
   // same D1 database as everything else and neither replaces a task table.
@@ -175,6 +273,33 @@ export function registerDeviceCommandBridge(app, {
     fetchImpl
   }) : null);
   const securityEvents = securityStore ? createSecurityEventService({ repository: securityStore, log }) : null;
+  const tickRunStore = tickRunRepository || (hasD1 ? createQueryTickRuns({
+    // Strict: the tick ledger must prove it is readable. A malformed D1 envelope may not look empty.
+    query: createStrictD1RowQuery({
+      accountId: env.CLOUDFLARE_ACCOUNT_ID,
+      databaseId: env.HABITAT_D1_DATABASE_ID,
+      apiToken: env.HABITAT_D1_API_TOKEN,
+      fetchImpl
+    })
+  }) : null);
+  // Durable execution control plane (Missions 052-055). Additive idempotent DDL on the same D1
+  // database: the tables are created, not migrated. Without D1 the control plane is absent and every
+  // control surface answers 503 rather than pretending to gate execution.
+  const controlRowQuery = hasD1 ? createD1RowQuery({
+    accountId: env.CLOUDFLARE_ACCOUNT_ID,
+    databaseId: env.HABITAT_D1_DATABASE_ID,
+    apiToken: env.HABITAT_D1_API_TOKEN,
+    fetchImpl
+  }) : null;
+  // An embedding may already own a control plane. It is used as-is, and no second repository is built.
+  const controlStore = !controlsOverride && controlRowQuery ? createQueryControlRepository({ query: controlRowQuery }) : null;
+  const controls = controlsOverride || (controlStore ? createExecutionControls({ repository: controlStore }) : null);
+  const controlsReady = controls && typeof controls.initialize === "function"
+    ? controls.initialize().catch(error => {
+        console.error("EXECUTION_CONTROL_INIT_FAILED", String(error?.message || error));
+        return { ok: false, code: "control_store_unavailable" };
+      })
+    : Promise.resolve({ ok: true, skipped: true });
   const schedulerStore = schedulerRepository || (hasD1 ? createD1SchedulerRepository({
     accountId: env.CLOUDFLARE_ACCOUNT_ID,
     databaseId: env.HABITAT_D1_DATABASE_ID,
@@ -198,11 +323,15 @@ export function registerDeviceCommandBridge(app, {
     log
   }) : null;
   let schedulerRef = null;
+  // Assigned below, before any route or tick can call resolveScheduler(). Declaring it here lets the
+  // legacy scheduler omit its mission callback exactly when the bounded scheduler owns advancement.
+  let boundedScheduler = null;
   function resolveScheduler() {
     if (!schedulerStore) return null;
     if (schedulerRef) return schedulerRef;
     schedulerRef = createSchedulerService({
       ticks: schedulerStore,
+      controls,
       recovery: resolveRecovery(),
       objectives,
       // Only a configured run store can prove a bound reservation is dead. When it is unavailable,
@@ -216,6 +345,17 @@ export function registerDeviceCommandBridge(app, {
       notifications,
       // One bounded autonomy pass per tick, under the same lease as recovery.
       autonomy: () => runAutonomy(),
+      // Continuous improvement rides the same tick and the same lease, and can only read what the
+      // caller can observe. Nothing here notifies directly: the scheduler's existing bounded
+      // notification step carries it, so there is still one alerting path.
+      improvement: improvementSignals ? createImprovementMonitor({ readSignals: improvementSignals }).check : null,
+      workforceIntake,
+      workforceRunner,
+      missionProvider: () => (typeof missions === "function" ? missions() : missions),
+      // When the bounded scheduler is mounted it calls the one advance contract after runOnce, so the
+      // legacy callback must stay off or the same tick would advance missions twice. Without the
+      // bounded scheduler, this remains the single fallback advancement path.
+      mission: boundedScheduler ? null : missionTick,
       // Approval-expiry monitoring rides this same tick and lease. It never decides an approval and
       // never starts work: it sweeps due expiries in the approval ledger and reports them.
       approvalExpiry: ({ withinMs } = {}) => (
@@ -226,6 +366,298 @@ export function registerDeviceCommandBridge(app, {
       log
     });
     return schedulerRef;
+  }
+
+  // Autonomous supervisor (mission 040). One pass per request, no timer, no second task store: it
+  // observes the same command tasks, controls and status collector every other surface uses. The
+  // autonomy level is durable and starts at OBSERVE, so mounting this cannot perform recovery on its
+  // own. A recovery executor is only attached when HABITAT_SUPERVISOR_APPLY_RECOVERY is exactly
+  // "true" AND the action is allowlisted; otherwise the service records what it would have done.
+  let supervisorRef = null;
+  let supervisorUnavailable = null;
+  const operationalQuery = query || controlRowQuery;
+  const operationalReader = operationalQuery ? createOperationalSignalReader({ query: operationalQuery }) : null;
+  const collectOperational = async () => {
+    const collection = operationalReader ? await operationalReader.collect() : null;
+    const refusal = await executionRefusal(controls);
+    return operationalVerdict(collection, refusal);
+  };
+  function resolveSupervisor() {
+    if (supervisorRef) return supervisorRef;
+    if (supervisorUnavailable) return null;
+    // In a deployment `query` is an injection point for tests and embedders and is absent, exactly
+    // as for every other durable store here. The control-plane query above is derived from the same
+    // env and the same D1 database, so reusing it keeps the supervisor on that one database instead
+    // of unmounting itself in a real deployment.
+    const supervisorQuery = query || controlRowQuery;
+    if (!supervisorQuery) { supervisorUnavailable = "d1_query_unavailable"; return null; }
+    const applyEnabled = String(env.HABITAT_SUPERVISOR_APPLY_RECOVERY || "").trim().toLowerCase() === "true";
+    const allowedActions = String(env.HABITAT_SUPERVISOR_RECOVERY_ACTIONS || "")
+      .split(",").map(item => item.trim()).filter(Boolean);
+    supervisorRef = createSupervisorService({
+      repository: createQuerySupervisorRepository({ query: supervisorQuery }),
+      collectOperational,
+      collectSignals: async () => {
+        const signals = typeof improvementSignals === "function" ? await improvementSignals() : null;
+        const status = signals?.systemStatus || null;
+        if (!status) return {};
+        const snapshot = controls && typeof controls.snapshot === "function" ? await controls.snapshot() : null;
+        return signalsFromSystemStatus(status, {
+          controls: { state: snapshot?.state || null },
+          approvals: { pending: 0, oldestAt: null }
+        });
+      },
+      listTasks: async ({ limit } = {}) => {
+        if (!commandApi || typeof commandApi.engine?.list !== "function") return { ok: true, tasks: [] };
+        return commandApi.engine.list({ limit: Math.min(Number(limit) || 50, 100) });
+      },
+      controls,
+      allowedActions,
+      notify: notifications
+        ? async alert => notifications.record({
+          type: "system.recovery",
+          dedupeKey: "supervisor:" + String(alert.fingerprint || "alert"),
+          title: String(alert.title || "Supervisor alert").slice(0, 120),
+          body: String((alert.subsystem || "supervisor") + ": " + (alert.reason || "needs attention")).slice(0, 600)
+        })
+        : null,
+      applyRecovery: applyEnabled
+        ? async ({ action, task }) => {
+          // The engine owns the transition; the supervisor never writes task state itself.
+          if (action === "requeue_expired_lease" && typeof commandApi?.engine?.requeue === "function") {
+            const outcome = await commandApi.engine.requeue({ taskId: task.id, by: "supervisor", reason: "expired_lease" });
+            return { ok: outcome?.ok === true, code: outcome?.code || null };
+          }
+          return { ok: false, code: "recovery_action_unavailable" };
+        }
+        : null,
+      log
+    });
+    return supervisorRef;
+  }
+
+  // The bounded scheduler is the only recurring entry point, and it is disabled by default with no
+  // timer installed. Its run callback is the existing scheduler tick, so maintenance still happens in
+  // exactly one place and is recorded in the one durable tick ledger.
+  boundedScheduler = controls && tickRunStore
+    ? createBoundedScheduler({
+        controls,
+        tickRuns: tickRunStore,
+        store: controlRowQuery ? createQuerySchedulerStore({ query: controlRowQuery }) : undefined,
+        runOnce: async (context = {}) => {
+          const scheduler = resolveScheduler();
+          if (!scheduler) return { ok: false, code: "scheduler_not_configured" };
+          // The tick's own deadline and abort signal travel into the maintenance pass. Dropping them
+          // here let maintenance spend the whole bound with no way to notice it had run out.
+          return scheduler.tick({
+            trigger: context.trigger,
+            signal: context.signal || null,
+            deadlineMs: context.deadlineMs ?? null
+          });
+        },
+        // The only mission advancement call in a bounded tick. `missionTick` is the mission
+        // runtime's advance contract (limit, signal, deadlineMs, runId); it is not a second engine.
+        missions: missionTick ? { advance: (options) => missionTick(options) } : null,
+        log
+      })
+    : null;
+
+  const schedulerCompat = boundedScheduler
+    ? createSchedulerCompat({ bounded: boundedScheduler, legacy: () => resolveScheduler(), log })
+    : null;
+
+  /** The composed cockpit payload. Every field is owned by another module; nothing is re-derived. */
+  async function cockpitProvider() {
+    const snapshot = controls ? await controls.snapshot().catch(() => null) : null;
+    const operational = await collectOperational();
+    const presence = nexusRuntime && typeof nexusRuntime.presence === "function"
+      ? await nexusRuntime.presence().catch(() => null)
+      : null;
+    const listed = taskRepository && typeof taskRepository.list === "function"
+      ? await taskRepository.list({ limit: 200 }).catch(() => null)
+      : null;
+    const tasks = Array.isArray(listed) ? listed : Array.isArray(listed?.tasks) ? listed.tasks : null;
+    const status = {
+      generatedAt: new Date().toISOString(),
+      commit: env.HABITAT_VERSION || null,
+      components: {
+        workers: { execution: presence?.executor || null, heartbeat: presence?.heartbeat || null },
+        tasks: tasks ? countTaskStates(tasks) : null
+      }
+    };
+    const queue = presence?.queue || null;
+    const events = controls ? await controls.events({ limit: 25 }).catch(() => []) : [];
+    // Approvals come from the durable task rows the engine parks; nothing is inferred from a count.
+    const pending = Array.isArray(tasks) ? tasks.filter(task => task && task.status === "needs_approval") : null;
+    // Recovery comes from the tick ledger, the same record /system/status reads. The cockpit reads
+    // `state` and `lastSuccessfulRunAt`, so both are derived here: publishing only {ok, latestRun}
+    // made the owner's phone show "unknown" and "never" while recovery was in fact healthy.
+    const run = await latestTickRun();
+    status.components.recovery = tickRunStore ? recoveryFromTickRun(run) : null;
+    const autonomy = autonomyFromSystemStatus(status, {
+      queue,
+      ...artifactObservationsFromProviderStatus(providerRuntime ? providerRuntime.status() : {}),
+      cockpit: { configured: true, mounted: true, healthy: true, evidence: { route: "/ax/command/cockpit" } }
+    });
+    return buildCockpitPayload({
+      status,
+      autonomy,
+      controls: snapshot,
+      scheduler: boundedScheduler ? await boundedScheduler.status().catch(() => null) : null,
+      operational,
+      queue,
+      approvals: pending
+        ? {
+            count: pending.length,
+            pending: pending.slice(0, 20).map(task => ({
+              id: task.id || null,
+              title: task.title || null,
+              adapter: task.adapter || null,
+              riskClass: task.riskClass || null,
+              createdAt: task.createdAt || null
+            }))
+          }
+        : null,
+      workloads: describeWorkloads().ready,
+      events: Array.isArray(events) ? events : events?.events || [],
+      exceptions: detectExceptions({ status, queue, controls: snapshot })
+    });
+  }
+
+  /** Latest durable tick, or null. A missing table is unknown, never an empty healthy history. */
+  async function latestTickRun() {
+    if (!tickRunStore) return null;
+    try {
+      return await tickRunStore.latest({ lane: "nexus_tick" });
+    } catch {
+      return null;
+    }
+  }
+
+  /**
+   * The owner readiness report. Every fact is copied from a module that already reported it:
+   * control plane, task store health, queue, worker heartbeat, scheduler, notifications, D1.
+   * A missing fact stays "unknown" and can never render the system ready.
+   */
+  async function readinessProvider() {
+    const snapshot = controls ? await controls.snapshot().catch(() => null) : null;
+    const presence = nexusRuntime && typeof nexusRuntime.presence === "function"
+      ? await nexusRuntime.presence().catch(() => null)
+      : null;
+    const storeHealth = taskRepository && typeof taskRepository.healthCheck === "function"
+      ? await taskRepository.healthCheck().catch(() => ({ ok: false, code: "task_store_unavailable" }))
+      : null;
+    const bounded = boundedScheduler ? await boundedScheduler.status().catch(() => null) : null;
+    return buildReadiness({
+      controls: snapshot,
+      presence,
+      queue: presence?.queue || null,
+      scheduler: bounded || (boundedScheduler ? { ok: false, code: "scheduler_status_unavailable" } : { ok: true, enabled: false }),
+      taskStore: storeHealth,
+      checkpoints: null,
+      notifications: notifications ? { ok: true } : null,
+      database: controlRowQuery ? { ok: true, detail: "D1" } : { ok: false, code: "d1_not_configured" }
+    });
+  }
+
+  /**
+   * The AX presence state the phone renders. Derived from the verified heartbeat, the durable control
+   * row, pending approvals, the tick ledger and live task rows. Offline is factual, never decorative.
+   */
+  async function avatarProvider() {
+    const snapshot = controls ? await controls.snapshot().catch(() => null) : null;
+    const presence = nexusRuntime && typeof nexusRuntime.presence === "function"
+      ? await nexusRuntime.presence().catch(() => null)
+      : null;
+    const listed = taskRepository && typeof taskRepository.list === "function"
+      ? await taskRepository.list({ limit: 200 }).catch(() => null)
+      : null;
+    const tasks = Array.isArray(listed) ? listed : Array.isArray(listed?.tasks) ? listed.tasks : [];
+    const pending = tasks.filter(task => task && task.status === "needs_approval").length;
+    const active = tasks.filter(task => task && (task.status === "claimed" || task.status === "working")).length;
+    const run = await latestTickRun();
+    const state = deriveAvatarState({ presence, controls: snapshot, activeRuns: active });
+    const stopped = snapshot?.state === "stopped";
+    const paused = snapshot?.state === "paused";
+    const recovering = Boolean(run && ["interrupted", "incomplete", "failed"].includes(run.outcome));
+    let mode = state.mode;
+    let label = state.label;
+    let reason = state.reason;
+    if (!state.connected) {
+      mode = "offline";
+    } else if (stopped) {
+      mode = "attention";
+      label = "Attention required";
+      reason = "emergency_stop";
+    } else if (paused) {
+      mode = "attention";
+      label = "Attention required";
+      reason = "paused_by_owner";
+    } else if (pending > 0) {
+      mode = "awaiting_approval";
+      label = "Waiting for approval";
+      reason = pending + " approval(s) pending";
+    } else if (recovering) {
+      mode = "recovering";
+      label = "Recovering";
+      reason = "last tick " + run.outcome;
+    } else if (active > 0) {
+      mode = "executing";
+      label = "Executing";
+      reason = active + " task(s) live";
+    } else if (state.connected) {
+      mode = "online";
+      label = "Online";
+    }
+    return {
+      ok: true,
+      avatar: {
+        ...state,
+        mode,
+        label,
+        reason,
+        paused,
+        emergencyStop: stopped,
+        pendingApprovals: pending,
+        activeRuns: active,
+        operational: state.connected && !stopped && !paused
+      }
+    };
+  }
+
+  // Sandboxed acceptance scenarios. The instance is lazy because it needs the engine the command
+  // surface builds; history is kept once created so repeated phone tests stay comparable.
+  let acceptanceInstance = null;
+  function acceptanceMode() {
+    if (!acceptanceInstance && commandApi?.engine) {
+      acceptanceInstance = createAcceptanceMode({ controls, engine: commandApi.engine, taskRepository, checkpoints: null });
+    }
+    return acceptanceInstance || createAcceptanceMode({ controls, engine: commandApi?.engine || null, taskRepository, checkpoints: null });
+  }
+  const acceptanceSurface = {
+    scenarios: () => acceptanceMode().scenarios(),
+    run: args => acceptanceMode().run(args),
+    reset: args => acceptanceMode().reset(args),
+    lastRuns: args => acceptanceMode().lastRuns(args)
+  };
+
+  /** The exception feed reads the same projection the cockpit renders; it owns no state. */
+  async function exceptionProvider() {
+    const snapshot = controls ? await controls.snapshot().catch(() => null) : null;
+    const presence = nexusRuntime && typeof nexusRuntime.presence === "function"
+      ? await nexusRuntime.presence().catch(() => null)
+      : null;
+    const listed = taskRepository && typeof taskRepository.list === "function"
+      ? await taskRepository.list({ limit: 200 }).catch(() => null)
+      : null;
+    const tasks = Array.isArray(listed) ? listed : Array.isArray(listed?.tasks) ? listed.tasks : null;
+    const status = {
+      generatedAt: new Date().toISOString(),
+      components: { tasks: tasks ? countTaskStates(tasks) : null }
+    };
+    return {
+      list: () => detectExceptions({ status, queue: presence?.queue || null, controls: snapshot })
+    };
   }
 
   /**
@@ -347,19 +779,19 @@ export function registerDeviceCommandBridge(app, {
   // planner owns its own cost governor, so every mission shares the same daily ceiling.
   // D1-backed when credentials exist, so the daily ceiling survives a restart and is shared by
   // every instance; the in-memory ledger remains the honest fallback for local runs.
-  const costLedger = createD1CostLedgerStoreFromEnv(env);
+  const costLedger = createD1CostLedgerStoreFromEnv(env, { fetchImpl });
   const missionPlanner = resolveMissionPlanner(env, { costStore: costLedger });
   const circuitBreaker = createProviderCircuitBreaker({
     failureThreshold: Number(env.AX_CIRCUIT_FAILURES) || 3,
     cooldownMs: Number(env.AX_CIRCUIT_COOLDOWN_MS) || 60_000
   });
 
-  function requireAx(req, res, next) {
+  const requireAx = markAuth(function requireAx(req, res, next) {
     if (!axToken || !safeEqual(bearer(req), axToken)) {
       return res.status(401).json({ ok: false, error: "Ax bridge authentication required." });
     }
     next();
-  }
+  }, AUTH_LEVELS.AUTHENTICATED, "requireAx");
   function requireStore(_req, res, next) {
     if (!store || !ready) {
       return res.status(503).json({
@@ -369,11 +801,16 @@ export function registerDeviceCommandBridge(app, {
     }
     next();
   }
-  async function requireDevice(req, res, next) {
+  const requireDevice = markAuth(async function requireDevice(req, res, next) {
     const deviceId = String(req.query?.deviceId || req.body?.deviceId || "").trim();
     const token = bearer(req);
     try {
       if (!validDeviceId(deviceId) || !token || !await store.verifyDeviceToken(token, deviceId)) {
+        // A rejected device credential used to leave no trace at all, which made "the phone stopped
+        // talking" indistinguishable from "the phone is being refused". Log the reason only: never the
+        // device id, the token or anything derived from them.
+        const reason = !validDeviceId(deviceId) ? "invalid_device_id" : !token ? "missing_token" : "token_mismatch";
+        console.warn("DEVICE_COMMAND_AUTH_REJECTED", JSON.stringify({ reason }));
         return res.status(401).json({ ok: false, error: "Paired device authentication required." });
       }
       await store.touchDevice(deviceId, new Date().toISOString());
@@ -383,7 +820,7 @@ export function registerDeviceCommandBridge(app, {
       console.error("DEVICE_COMMAND_AUTH_FAILED", String(error?.message || error));
       return res.status(503).json({ ok: false, error: "Device authentication is temporarily unavailable." });
     }
-  }
+  }, AUTH_LEVELS.AUTHENTICATED, "requireDevice");
 
   let ready = false;
 
@@ -546,10 +983,11 @@ export function registerDeviceCommandBridge(app, {
       if (!await store.isDevicePaired(deviceId)) {
         return res.status(404).json({ ok: false, error: "Device is not paired." });
       }
+      const sensitive = isSensitiveDeviceCommand(type);
       const command = {
         id: "dc_" + randomUUID(), deviceId, type, payload: validation.payload, status: "queued",
         createdAt: new Date().toISOString(),
-        expiresAt: new Date(Date.now() + 5 * 60 * 1000).toISOString()
+        expiresAt: new Date(Date.now() + (sensitive ? SENSITIVE_COMMAND_TTL_MS : READ_ONLY_COMMAND_TTL_MS)).toISOString()
       };
       await store.enqueue(command);
       if (isSensitiveDeviceCommand(type)) {
@@ -797,6 +1235,24 @@ export function registerDeviceCommandBridge(app, {
       deviceRepository: store,
       ownerDeviceId: env.HABITAT_OWNER_DEVICE_ID,
       ownerDeviceIds: env.HABITAT_OWNER_DEVICE_IDS,
+      // Missions 052-055: the owner control surface. Without a control plane the routes are not
+      // mounted; with one they are authenticated exactly like every other command route.
+      controls,
+      scheduler: boundedScheduler,
+      cockpitProvider,
+      exceptionProvider,
+      readiness: { load: readinessProvider },
+      avatar: { load: avatarProvider },
+      acceptance: acceptanceSurface,
+      // Read-only gateway diagnostics. The provider gateway has no submit route here; the runtime's
+      // execution gate remains authoritative even if one is added later.
+      providerGateway: () => (providerRuntime ? providerRuntime.status() : null),
+      // Queue depth for the admission gate, read from the same database and table as the queue.
+      admissionQueueCount: async () => {
+        if (!controlRowQuery) return null;
+        const rows = await controlRowQuery("SELECT COUNT(*) AS queued FROM habitat_command_tasks WHERE status = 'queued'");
+        return Number(rows?.[0]?.queued ?? NaN);
+      },
       // Ax asks whether NEXUS can execute. The answer comes from the mounted runtime; without one
       // it is "not mounted" plus the mount reason, never a guess.
       presenceProvider: async () => {
@@ -824,10 +1280,21 @@ export function registerDeviceCommandBridge(app, {
       agentProvider: () => resolveAgents(),
       workProvider: () => resolveWorkCycle(),
       plannerProvider: () => missionPlanner,
+      // The HTTP mission routes must resolve the same D1-backed service as the scheduler/workforce runtime.
+      missionProvider: () => (typeof missions === "function" ? missions() : missions),
       recoveryProvider: () => resolveRecovery(),
       incidentProvider: () => incidents,
       securityProvider: () => securityEvents,
-      schedulerProvider: () => resolveScheduler(),
+      // Unification is deliberately NOT done by swapping this provider: the bounded scheduler answers
+      // `disabled` until it is configured, and four scheduler-driven integration tests prove the
+      // difference. The switch belongs with its own acceptance test and an explicit configured state,
+      // not in a fragment that turns working behaviour into `disabled`.
+      // Both scheduler routes go through one adapter: the bounded scheduler owns the tick (ledger,
+      // overlap lock, failure threshold) and the adapter preserves the legacy response contract the
+      // existing callers and integration tests depend on. Enabling scheduling never enables the
+      // executor, the Nexus worker or recovery - those remain independent controls.
+      schedulerProvider: () => schedulerCompat || resolveScheduler(),
+      supervisorProvider: () => resolveSupervisor(),
       projectProvider: () => projects,
       deviceStateProvider: () => deviceSnapshot(),
       circuitProvider: () => circuitBreaker,
@@ -940,23 +1407,39 @@ export function registerDeviceCommandBridge(app, {
       nexusMount = { configured: false, reason: "command_store_unavailable" };
       log.warn?.("NEXUS_RUNTIME: disabled — no D1 command task store is configured");
     } else {
+      // The contained artifact directory is opt-in. Without it the worker still runs read-only
+      // adapters, but nothing can produce an output for the independent verifier to establish.
+      const artifactsDir = String(env.HABITAT_ARTIFACTS_DIR || "").trim();
+      const containedDir = path.isAbsolute(artifactsDir) ? artifactsDir : null;
       const adapterMap = adapters || buildReadOnlyNexusAdapters({
         rootDir: process.cwd(),
         allowedPrefixes: READ_ONLY_ADAPTER_PREFIXES,
         taskRepository: commandStore,
-        d1Query: runtimeQuery
+        d1Query: runtimeQuery,
+        ...(containedDir ? { artifactsDir: containedDir } : {})
       });
+      // Completion must be established by a second party, not reported by the worker that ran the
+      // adapter. Verification is only meaningful where there is an output to re-derive, so it is
+      // paired with the contained directory rather than silently claiming to verify everything.
+      const nexusVerifier = containedDir
+        ? createTaskVerifier({ artifactsDir: containedDir, rootDir: process.cwd() })
+        : null;
       nexusRuntime = registerNexusRuntime(app, {
         env,
         fetchImpl,
         repository: commandStore,
         query: runtimeQuery,
+        controls,
+        verifier: nexusVerifier,
         engine: commandApi.engine,
         registry: commandApi.registry,
         adapters: adapterMap,
         deviceRepository: store,
         ownerDeviceId: env.HABITAT_OWNER_DEVICE_ID,
         ownerDeviceIds: env.HABITAT_OWNER_DEVICE_IDS,
+        // A terminal failure is pushed to Ax as one durable message, so triage does not depend on
+        // somebody polling the task list. Delivery failure is logged and never affects the task.
+        escalate: createFailureEscalator({ channel: messages, log }),
         handleSignals,
         exitOnSignal,
         log
@@ -1179,7 +1662,84 @@ export function registerDeviceCommandBridge(app, {
     // Read-only accessor for embedders and tests; the channel itself is only reachable through the
     // authenticated routes.
     messageChannel: () => messages,
+    // Read-only accessors for the execution control plane and the bounded scheduler. Neither starts
+    // anything: both are disabled until the owner explicitly enables them through the cockpit.
+    controls: () => controls,
+    boundedScheduler: () => boundedScheduler,
+    // Read-only identity facts for /system/status: name, digest and persistence, never a provider.
+    identityStatus: () => identity.status(),
+    // Read-only scheduler health for /system/status. The scheduler owns its own freshness verdict;
+    // this exposes it and says "unavailable" when the durable record cannot be read, so an operator
+    // never sees an unreadable store presented as a healthy scheduler.
+    async recoveryStatus() {
+      if (!tickRunStore) return { ok: false, code: "recovery_store_not_configured" };
+      try {
+        // A table that was never migrated is named, not reported as an empty healthy history.
+        await tickRunStore.verify();
+        const run = await tickRunStore.latest({ lane: "nexus_tick" });
+        return { ok: true, run };
+      } catch (error) {
+        return {
+          ok: false,
+          code: /no such table/i.test(String(error?.message || error)) ? "tick_run_schema_missing" : "tick_run_store_unavailable"
+        };
+      }
+    },
+    async schedulerStatus() {
+      let scheduler = null;
+      try {
+        // The compatibility facade owns the bounded scheduler's verdict and preserves legacy
+        // fields for callers that still consume them. Prefer it whenever the bounded scheduler is mounted.
+        scheduler = schedulerCompat || resolveScheduler();
+      } catch (error) {
+        return { ok: false, code: "scheduler_unavailable" };
+      }
+      if (!scheduler) return { ok: false, code: "scheduler_not_configured" };
+      try {
+        const status = await scheduler.status();
+        if (status?.ok === false) {
+          return { ok: false, code: status.code || "scheduler_status_unavailable", runtimeMounted: true };
+        }
+        // Execution control state is reported beside scheduler health, from the one durable row.
+        const control = controls ? await controls.snapshot().catch(() => null) : null;
+        const bounded = status?.bounded || (boundedScheduler ? await boundedScheduler.status().catch(() => null) : null);
+        return {
+          ok: true,
+          // Mounting is a process fact. A policy row can exist without the bounded scheduler being
+          // mounted here, so this is reported separately from enabled-by-policy.
+          runtimeMounted: true,
+          // Pass the full compatibility snapshot when available: it contains the authoritative bounded
+          // state, interval and last-run evidence. The status projector will prefer that over legacy history.
+          scheduler: schedulerCompat ? status : (status?.scheduler || null),
+          bounded: bounded && bounded.ok !== false
+            ? {
+                enabled: bounded.enabled,
+                state: bounded.state,
+                stale: bounded.stale,
+                missedTicks: bounded.missedTicks,
+                intervalMs: bounded.intervalMs,
+                lastRunAgeMs: bounded.lastRunAgeMs,
+                lastRun: bounded.lastRun ? {
+                  startedAt: bounded.lastRun.startedAt || null,
+                  finishedAt: bounded.lastRun.finishedAt || null,
+                  outcome: bounded.lastRun.outcome || null,
+                  code: bounded.lastRun.code || null
+                } : null,
+                consecutiveFailures: bounded.consecutiveFailures
+              }
+            : null,
+          control: control && control.ok !== false
+            ? { state: control.state || null, limits: control.limits || null, scheduler: control.scheduler || null }
+            : null
+        };
+      } catch (error) {
+        return { ok: false, code: "scheduler_status_unavailable" };
+      }
+    },
     async initialize({ startWorker = true } = {}) {
+      // The control row must exist before any claim is gated; an uninitialized row reads as
+      // control_unavailable, which the worker correctly treats as refuse-to-execute.
+      await controlsReady;
       if (initialized) {
         // A deferred or failed Nexus startup is retryable without restarting the process.
         if (nexusRuntime && nexusInit && nexusInit.started !== true) {
@@ -1212,6 +1772,14 @@ export function registerDeviceCommandBridge(app, {
           console.error(label + "_INIT_FAILED", String(error?.message || error));
         }
       }
+      // Persist the identity record once memory exists. A failure here is reported and does not
+      // stop device commands: identity is readable from code even when it cannot be stored.
+      try {
+        const identityEnsured = await identity.ensure();
+        console.log("AX_IDENTITY", JSON.stringify({ ok: identityEnsured.ok, state: identityEnsured.ok ? "persistent" : identityEnsured.code, digest: identity.digest.slice(0, 16) }));
+      } catch (error) {
+        console.error("AX_IDENTITY_INIT_FAILED", String(error?.message || error));
+      }
       const bootstrapHash = String(env.HABITAT_DEVICE_PAIRING_BOOTSTRAP_CODE_HASH || "").trim().toLowerCase();
       const bootstrapExpiresAt = String(env.HABITAT_DEVICE_PAIRING_BOOTSTRAP_EXPIRES_AT || "").trim();
       const bootstrapExpiryMs = Date.parse(bootstrapExpiresAt);
@@ -1243,6 +1811,16 @@ export function registerDeviceCommandBridge(app, {
       initialized = true;
       // Same shape as status().nexus in every case: {configured, ...runtime state} or the mount refusal.
       return { ok: true, durable: true, nexus: nexusRuntime ? { configured: true, ...nexusInit } : nexusMount };
+    },
+    /**
+     * Owner activation of the bounded recurring schedule. This is the only path that turns the policy
+     * on, it requires an affirmatively running control plane, and no tick calls it.
+     */
+    async enableSchedule({ by = "owner" } = {}) {
+      if (!boundedScheduler || typeof boundedScheduler.configure !== "function") {
+        return { ok: false, code: "scheduler_not_configured" };
+      }
+      return boundedScheduler.configure({ enabled: true }, { by });
     },
     async listDevices() {
       if (!store || !ready) return [];
@@ -1281,7 +1859,8 @@ export function registerDeviceCommandBridge(app, {
         payload: {},
         status: "queued",
         createdAt,
-        expiresAt: new Date(now + 2 * 60 * 1000).toISOString()
+        // Outlive one fallback poll, otherwise the phone is still asleep when the command expires.
+        expiresAt: new Date(now + READ_ONLY_COMMAND_TTL_MS).toISOString()
       };
       await store.enqueue(command);
       return { ok: true, deviceId: device.device_id, commandId: command.id, status: command.status };
@@ -1297,7 +1876,7 @@ export function registerDeviceCommandBridge(app, {
      * engine the /ax/command routes use, so approvals, evidence gates and lifecycle rules are
      * identical. A queued task is returned as queued — submission is not execution.
      */
-    async submitCommandObjective({ objective, requestedBy = "bridge-chat", role = "ax", idempotencyKey = null, adapter = null } = {}) {
+    async submitCommandObjective({ objective, requestedBy = "bridge-chat", role = "ax", idempotencyKey = null, adapter = null, input = null } = {}) {
       if (!commandApi) {
         return { ok: false, error: "The AX command router is not available on this process." };
       }
@@ -1315,7 +1894,7 @@ export function registerDeviceCommandBridge(app, {
         return { ok: false, error: "AX command storage is not ready; the objective was not queued." };
       }
       try {
-        return await commandApi.engine.submit({ objective, requestedBy, role, idempotencyKey, adapter });
+        return await commandApi.engine.submit({ objective, requestedBy, role, idempotencyKey, adapter, input });
       } catch (error) {
         console.error("COMMAND_SUBMIT_FAILED", String(error?.message || error));
         return { ok: false, error: "The AX command engine could not store the objective." };
@@ -1326,6 +1905,10 @@ export function registerDeviceCommandBridge(app, {
         return { ok: false, error: "The AX command router is not available on this process." };
       }
       return commandApi.engine.get(String(taskId || ""));
+    },
+    /** The universal-command engine, so an approved objective can be bridged into the same queue. */
+    commandEngine() {
+      return commandApi?.engine || null;
     },
     commandDiagnostics() {
       return diagnosticsRef();
@@ -1338,7 +1921,13 @@ export function registerDeviceCommandBridge(app, {
         perDeviceTokens: true,
         // Read-only: whether the worker is mounted, initialized and started. Never part of the
         // HTTP success condition, so a Render health check stays up while an optional worker is off.
-        nexus: nexusRuntime ? { configured: true, ...nexusRuntime.status() } : nexusMount
+        nexus: nexusRuntime ? { configured: true, ...nexusRuntime.status() } : nexusMount,
+        // Mount facts only: whether the scheduler has workforce callbacks, not whether they will run.
+        workforce: { intakeAttached: typeof workforceIntake === "function", runnerAttached: typeof workforceRunner === "function" },
+        identity: { name: identity.core.name, repository: Boolean(memoryStore) },
+        ownerAuthentication: Boolean(memoryStore?.ownerAuthentication) ? memoryStore.ownerAuthentication() : { verifierConfigured: Boolean(ownerVerifier), policy: ownerAttestationEnforce ? "required" : "optional" },
+        missions: { tickAttached: typeof missionTick === "function" },
+        providerGateway: providerRuntime ? providerRuntime.status() : null
       };
     },
     nexus() {

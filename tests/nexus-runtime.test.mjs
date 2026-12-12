@@ -42,8 +42,8 @@ function miniD1() {
       }
     }
     if (text.startsWith("UPDATE habitat_command_tasks SET status = 'queued'")) {
-      // requeue: [attempts, at, at, id, fence]
-      const [attempts, at, , id, fence] = params;
+      // requeue: [attempts, notBefore, at, at, id, fence]
+      const [attempts, , at, , id, fence] = params;
       const task = state.tasks.get(id);
       const ownsFence = Boolean(task) && task.status === "working" && (task.fence ?? null) === (fence ?? null);
       if (!ownsFence) return [{ results: [] }];
@@ -197,7 +197,20 @@ async function request(app, method, path, { headers = {}, body = {}, query = {},
   const route = findRoute(app, method, path);
   assert.ok(route, "route exists: " + method + " " + path);
   const res = recorder();
-  await route.handlers[route.handlers.length - 1]({ method, headers, body, query, params: { ...route.params, ...params } }, res);
+  const req = { method, headers, body, query, params: { ...route.params, ...params } };
+  // Run the real chain in registration order, as Express does: a credential middleware that answers
+  // stops the chain, and one that calls next() lets the handler run. Ordering is part of the contract
+  // under test, so the harness must not skip middleware.
+  let index = 0;
+  while (index < route.handlers.length) {
+    const handler = route.handlers[index++];
+    let advanced = false;
+    await handler(req, res, (err) => {
+      if (err) throw err;
+      advanced = true;
+    });
+    if (!advanced) return res;
+  }
   return res;
 }
 
