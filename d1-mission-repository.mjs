@@ -100,6 +100,64 @@ export function createMissionRepository({ query, now = () => new Date().toISOStr
       return { created: inserted, record: stored?.record || null, version: stored?.record?.version ?? null };
     },
 
+    /**
+     * Create only while the acceptance claim still belongs to this owner. The INSERT and the claim
+     * check are one statement, so a takeover that commits first makes this select no row, and a
+     * mission that exists first makes the takeover's NOT EXISTS guard refuse. No cross-statement
+     * transaction is needed.
+     */
+    async createWithClaim(record, claim = {}) {
+      const claimKey = String(claim.claimKey || "");
+      const claimToken = String(claim.claimToken || "");
+      const generation = Number(claim.generation);
+      const clientId = String(claim.clientId || "");
+      const idempotencyKey = String(claim.idempotencyKey || "");
+      if (!claimKey || !claimToken || !Number.isInteger(generation) || !clientId || !idempotencyKey) {
+        return { created: false, code: "acceptance_claim_arguments_required" };
+      }
+      if (String(claim.missionId || "") !== String(record.id)) {
+        return { created: false, code: "acceptance_claim_mismatch" };
+      }
+      const at = now();
+      const params = [
+        record.id, record.project, record.status, Number(record.version) || 1, JSON.stringify(record),
+        record.createdAt || at, record.updatedAt || at,
+        claimKey, claimToken, generation, record.id, clientId, idempotencyKey
+      ];
+      let rows;
+      try {
+        rows = await query(
+          "INSERT INTO habitat_ax_missions (id, project, status, version, record_json, created_at, updated_at) " +
+          "SELECT ?, ?, ?, ?, ?, ?, ? WHERE EXISTS (" +
+          "SELECT 1 FROM habitat_ax_acceptance_claims WHERE claim_key = ? AND claim_token = ? AND generation = ? " +
+          "AND mission_id = ? AND client_id = ? AND idempotency_key = ?) RETURNING id",
+          params
+        );
+      } catch (error) {
+        const lost = await this.claimLost(claimKey, claimToken, generation);
+        if (lost) return { created: false, claimLost: true, code: "acceptance_claim_lost" };
+        const stored = await this.get(record.id);
+        if (stored) return { created: false, record: stored.record, version: stored.version };
+        throw error;
+      }
+      if (Array.isArray(rows) && rows.length === 1) return { created: true, record };
+      if (await this.claimLost(claimKey, claimToken, generation)) {
+        return { created: false, claimLost: true, code: "acceptance_claim_lost" };
+      }
+      const stored = await this.get(record.id);
+      if (stored) return { created: false, record: stored.record, version: stored.version };
+      return { created: false, code: "mission_create_failed" };
+    },
+
+    async claimLost(claimKey, claimToken, generation) {
+      const rows = await query(
+        "SELECT claim_token, generation FROM habitat_ax_acceptance_claims WHERE claim_key = ? LIMIT 1",
+        [claimKey]
+      );
+      const row = rows?.[0];
+      return !row || String(row.claim_token) !== String(claimToken) || Number(row.generation) !== Number(generation);
+    },
+
     async get(id) {
       const rows = await query("SELECT version, record_json FROM habitat_ax_missions WHERE id = ?", [String(id)]);
       const row = rows?.[0];

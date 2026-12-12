@@ -23,7 +23,7 @@ function queryFrom(db) {
   };
 }
 
-export async function createMission020Stack({ ciVerifier = null, advanceFailure = null, wrapRuntime = null } = {}) {
+export async function createMission020Stack({ ciVerifier = null, advanceFailure = null, wrapRuntime = null, commit = "a".repeat(40) } = {}) {
   const db = new DatabaseSync(":memory:");
   db.exec(readFileSync(new URL("../../migrations/0025_ax_task_deliveries.sql", import.meta.url), "utf8"));
   const query = queryFrom(db);
@@ -49,6 +49,7 @@ export async function createMission020Stack({ ciVerifier = null, advanceFailure 
   await gatewayRepo.initialize();
   await query("CREATE TABLE IF NOT EXISTS habitat_ax_chatgpt_submissions (client_id TEXT NOT NULL, idempotency_key TEXT NOT NULL, payload_hash TEXT NOT NULL, mission_id TEXT, created_at TEXT NOT NULL, PRIMARY KEY (client_id, idempotency_key))");
   await query("CREATE INDEX IF NOT EXISTS habitat_ax_chatgpt_submissions_mission ON habitat_ax_chatgpt_submissions (mission_id)");
+  await query("CREATE TABLE IF NOT EXISTS habitat_ax_acceptance_claims (claim_key TEXT NOT NULL PRIMARY KEY, mission_id TEXT NOT NULL, client_id TEXT NOT NULL, idempotency_key TEXT NOT NULL, claim_token TEXT NOT NULL, generation INTEGER NOT NULL DEFAULT 1, created_at TEXT NOT NULL)");
   const ownerVerifier = createOwnerAttestation({ secret: SECRET, now: () => NOW });
   const missionRuntime = createMissionRuntime({
     controls: runningControls(),
@@ -84,6 +85,17 @@ export async function createMission020Stack({ ciVerifier = null, advanceFailure 
 
   const app = express();
   app.use(express.json({ limit: "64kb", verify: (req, _res, buffer) => { req.rawBody = buffer.toString("utf8"); } }));
+  // The acceptance script proves the staging marker and the exact deployed commit before it reads
+  // or verifies work. This route mirrors that contract for the real gateway stack.
+  app.get("/system/status", (req, res) => {
+    res.json({
+      ok: true,
+      commit,
+      components: {
+        environment: { name: "staging", marked: true, databaseGuardActive: true, productionDatabaseRefused: false }
+      }
+    });
+  });
   registerAxGateway(app, {
     enabled: true,
     repository: gatewayRepo,

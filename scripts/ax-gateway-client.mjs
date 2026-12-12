@@ -11,6 +11,8 @@
  *   - the default `provision` command is restricted to the six approved read scopes;
  *   - `provision-task-worker` is a separate command that can issue exactly `tasks:write`, never a
  *     broader scope set, and requires its own explicit owner confirmation;
+ *   - `provision-mission` is a separate command that can issue exactly `missions:read` and
+ *     `missions:write`, never a worker or admin scope, and has its own owner confirmation;
  *   - both provisioning commands require an explicit confirmation string that matches the owner approval;
  *   - the plaintext token is written to STDOUT and nowhere else, so it can be piped straight into
  *     `gh secret set` and never lands in a file, a log or shell history. Progress and the client id
@@ -55,6 +57,10 @@ export const REVOKE_CONFIRM = "owner-approved-staging-revoke";
 /** A separate, narrowly scoped credential for the deterministic staging task worker. */
 export const TASK_WORKER_SCOPES = Object.freeze(["tasks:write"]);
 export const TASK_WORKER_PROVISION_CONFIRM = "owner-approved-staging-task-worker";
+
+/** The exact mission scopes: read the accepted mission back, and submit it. No worker scope. */
+export const MISSION_SCOPES = Object.freeze(["missions:read", "missions:write"]);
+export const MISSION_PROVISION_CONFIRM = "owner-approved-staging-mission-client";
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const ACCOUNT = /^[0-9a-f]{32}$/i;
@@ -179,6 +185,51 @@ export async function provisionTaskWorkerClient({
     clientId: issued.clientId,
     method: "ADMIN",
     path: "client:provision-task-worker",
+    status: 201,
+    outcome: "created",
+    detail: { scopes: scopeCheck.scopes, label: safeLabel, database: "staging" }
+  });
+  return { ok: true, clientId: issued.clientId, scopes: scopeCheck.scopes, token: issued.token, tokenShownOnce: true };
+}
+
+/**
+ * The mission client is exactly the two mission scopes. A caller cannot widen it to tasks:write,
+ * workforce:admin or any other scope, and a partial set is refused rather than repaired.
+ */
+export function validateMissionScopes(scopes = MISSION_SCOPES) {
+  const wanted = (Array.isArray(scopes) ? scopes : []).map(scope => String(scope).trim());
+  const exact = wanted.length === MISSION_SCOPES.length && MISSION_SCOPES.every(scope => wanted.includes(scope));
+  if (!exact) return { ok: false, code: "mission_scope_must_be_exactly_missions_read_and_write" };
+  if (!MISSION_SCOPES.every(scope => GATEWAY_SCOPES.includes(scope))) return { ok: false, code: "scope_unknown" };
+  return { ok: true, scopes: MISSION_SCOPES };
+}
+
+/**
+ * Issue the staging acceptance credential. Separate from the worker and read clients: it grants
+ * only the two mission scopes, pins the staging database, and requires the mission confirmation.
+ */
+export async function provisionMissionClient({
+  repository,
+  scopes = MISSION_SCOPES,
+  label = "staging-mission-client",
+  confirm = "",
+  env = {},
+  databaseId
+} = {}) {
+  const target = resolveTarget({ env, databaseId });
+  if (!target.ok) return { ok: false, code: target.code, expected: target.expected };
+  if (String(confirm || "").trim() !== MISSION_PROVISION_CONFIRM) return { ok: false, code: "owner_approval_required" };
+  const scopeCheck = validateMissionScopes(scopes);
+  if (!scopeCheck.ok) return { ok: false, code: scopeCheck.code };
+  if (!repository || typeof repository.createClient !== "function") return { ok: false, code: "gateway_repository_required" };
+
+  const safeLabel = String(label || "staging-mission-client").slice(0, 80);
+  const issued = await issueClientToken({ repository, label: safeLabel, scopes: scopeCheck.scopes });
+  if (!issued.ok) return { ok: false, code: issued.code };
+  await repository.appendAudit?.({
+    clientId: issued.clientId,
+    method: "ADMIN",
+    path: "client:provision-mission",
     status: 201,
     outcome: "created",
     detail: { scopes: scopeCheck.scopes, label: safeLabel, database: "staging" }
@@ -315,6 +366,42 @@ async function main() {
     return;
   }
 
+  if (args.command === "provision-mission") {
+    // CI logs are retained; never print a newly minted credential into a workflow log.
+    if (String(env.CI || "").trim()) {
+      process.stderr.write(JSON.stringify({ ok: false, code: "refusing_to_print_token_in_ci" }) + "\n");
+      process.exitCode = 1;
+      return;
+    }
+    const target = resolveTarget({ env });
+    if (!target.ok) {
+      process.stderr.write(JSON.stringify({ ok: false, code: target.code }) + "\n");
+      process.exitCode = 1;
+      return;
+    }
+    const repository = repositoryFromEnv(target);
+    const result = await provisionMissionClient({
+      repository,
+      confirm: args.confirm,
+      label: args.label || "staging-mission-client",
+      env
+    });
+    if (!result.ok) {
+      process.stderr.write(JSON.stringify({ ok: false, code: result.code }) + "\n");
+      process.exitCode = 1;
+      return;
+    }
+    process.stderr.write(JSON.stringify({
+      ok: true,
+      clientId: result.clientId,
+      scopes: result.scopes,
+      database: STAGING_D1_DATABASE_ID,
+      instruction: "stdout is the one-time token; store it as GitHub Actions secret HABITAT_STAGING_MISSIONS_TOKEN. Never paste it into chat or a commit."
+    }) + "\n");
+    process.stdout.write(result.token + "\n");
+    return;
+  }
+
   if (args.command === "revoke") {
     const target = resolveTarget({ env });
     if (!target.ok) {
@@ -335,6 +422,7 @@ async function main() {
     usage: [
       "node scripts/ax-gateway-client.mjs provision --confirm " + PROVISION_CONFIRM + " | gh secret set AX_GATEWAY_READ_TOKEN",
       "node scripts/ax-gateway-client.mjs provision-task-worker --confirm " + TASK_WORKER_PROVISION_CONFIRM,
+      "node scripts/ax-gateway-client.mjs provision-mission --confirm " + MISSION_PROVISION_CONFIRM,
       "node scripts/ax-gateway-client.mjs revoke --client gw-xxxxxxxxxxxx --confirm " + REVOKE_CONFIRM
     ]
   }) + "\n");

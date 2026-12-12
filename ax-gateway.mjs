@@ -1,7 +1,10 @@
 import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
 import { AUTH_LEVELS, markAuth } from "./ax-route-policy.mjs";
 import { capabilitiesFingerprint, workforceOwnerStatement } from "./ax-worker-auth.mjs";
-import { validateSubmission, reserveSubmission, attachMission, chatgptOpenApi, CHATGPT_SUBMIT_PATH, CHATGPT_SPEC_PATH } from "./ax-chatgpt-contract.mjs";
+import {
+  validateSubmission, reserveSubmission, attachMission, chatgptOpenApi, CHATGPT_SUBMIT_PATH, CHATGPT_SPEC_PATH,
+  acceptanceClaimKey, claimAcceptance, takeoverAcceptanceClaim, ACCEPTANCE_CLAIM_TTL_MS
+} from "./ax-chatgpt-contract.mjs";
 import { admitOnce, admissionKeyFor } from "./ax-admission.mjs";
 import { DELIVERY_EVIDENCE_MAX, blockMissionTask, boundedDeliveryEvidence, claimExpectedTask, claimNextTask, claimTask, completeTask, deliveryFailure, githubIntakeConfig, intakeGithubEvent, listTasks, prepareMissionTask, promoteMissionTask, readTask, recordProgress, renewLease, startTask, verifyGithubSignature } from "./ax-task-deliveries.mjs";
 import { bridgeDeliveryToCommand } from "./ax-command-intake.mjs";
@@ -103,6 +106,7 @@ export const GATEWAY_MIGRATION = "0012_ax_gateway";
 export const GATEWAY_SCOPES = Object.freeze([
   "status:read",
   "missions:read",
+  "missions:create",
   "missions:write",
   "missions:approve",
   "workforce:read",
@@ -127,7 +131,8 @@ export const GATEWAY_SCOPES = Object.freeze([
 export const SCOPE_DESCRIPTIONS = Object.freeze({
   "status:read": "Read system status, worker counts, mission list and the request audit.",
   "missions:read": "Read mission detail, tasks, evidence and approvals.",
-  "missions:write": "Submit missions and run bounded mission advancement/recovery; cannot approve.",
+  "missions:create": "Create a mission through the general intake. Integration clients submit through their own fenced path and must not hold this scope.",
+  "missions:write": "Submit missions through the ChatGPT acceptance path and run bounded mission advancement/recovery; cannot approve.",
   "missions:approve": "Decide a pending approval; still requires a valid owner attestation.",
   "workforce:read": "Read workforce status, workers, leases, health, recovery history and mission-to-worker links.",
   "workforce:admin": "Owner-attested workforce administration: register or revoke a worker, issue, rotate or revoke a credential, and reconcile an uncertain attempt. Every call also needs an owner attestation.",
@@ -515,7 +520,7 @@ export function registerAxGateway(app, {
     });
   });
 
-  route("post", "/ax/v1/missions", "missions:write", async (req, res) => {
+  route("post", "/ax/v1/missions", "missions:create", async (req, res) => {
     if (!missionRuntime) return fail(res, req, 503, "missions_not_attached");
     const body = req.body || {};
     const spec = {
@@ -913,6 +918,67 @@ export function registerAxGateway(app, {
         criteria: (spec.acceptanceCriteria || []).map((_, index) => index)
       }]
     };
+    const missionKey = "chatgpt:" + clientId + ":" + idempotencyKey;
+    // The mission id is deterministic, so the task can name its mission before the mission exists.
+    const predictedMissionId = typeof missionRuntime.predictedMissionId === "function"
+      ? missionRuntime.predictedMissionId(missionSpec, missionKey)
+      : null;
+    if (!predictedMissionId) return fail(res, req, 503, "mission_id_unavailable");
+
+    // One commit, one acceptance, across every client. The client-scoped reservation below cannot
+    // prove this: two clients with different keys derive different mission ids. The claim is
+    // inserted before the mission exists and never discloses another client's mission or task.
+    const claimKey = acceptanceClaimKey(delivery);
+    if (!claimKey) return fail(res, req, 400, "acceptance_claim_key_invalid");
+    let claim;
+    try {
+      claim = await claimAcceptance({
+        query: repository.query,
+        claimKey,
+        missionId: predictedMissionId,
+        clientId,
+        idempotencyKey,
+        now: () => new Date(now()).toISOString()
+      });
+    } catch {
+      return fail(res, req, 503, "acceptance_claim_storage_unavailable");
+    }
+    if (!claim.ok) return fail(res, req, 503, claim.code || "acceptance_claim_unavailable");
+    if (!claim.claimed && !claim.retry) {
+      const existingMission = await missionRuntime.mission(claim.missionId);
+      if (existingMission.ok) return fail(res, req, 409, "acceptance_claim_conflict");
+      const claimedAt = Date.parse(claim.createdAt);
+      const age = Number.isFinite(claimedAt) ? new Date(now()).getTime() - claimedAt : 0;
+      if (age < ACCEPTANCE_CLAIM_TTL_MS) {
+        return fail(res, req, 409, "acceptance_claim_pending", {
+          retryAfterMs: Math.max(0, ACCEPTANCE_CLAIM_TTL_MS - age)
+        });
+      }
+      // A crash left a claim with no mission. One compare-and-set winner may recover it; the
+      // previous owner's later request is refused rather than allowed to create a second mission.
+      let taken;
+      try {
+        taken = await takeoverAcceptanceClaim({
+          query: repository.query,
+          claimKey,
+          previousMissionId: claim.missionId,
+          previousClientId: claim.clientId,
+          previousCreatedAt: claim.createdAt,
+          previousToken: claim.token,
+          previousGeneration: claim.generation,
+          missionId: predictedMissionId,
+          clientId,
+          idempotencyKey,
+          now: () => new Date(now()).toISOString()
+        });
+      } catch {
+        return fail(res, req, 503, "acceptance_claim_storage_unavailable");
+      }
+      if (!taken.ok) return fail(res, req, 409, "acceptance_claim_conflict");
+      // The takeover issued a new fence. Every later write in this request must present it.
+      claim = { ...claim, claimed: true, retry: false, missionId: predictedMissionId, clientId, idempotencyKey, token: taken.token, generation: taken.generation };
+    }
+
     let reservation;
     try {
       reservation = await reserveSubmission({
@@ -929,12 +995,9 @@ export function registerAxGateway(app, {
       const status = reservation.code === "idempotency_conflict" ? 409 : 503;
       return fail(res, req, status, reservation.code || "chatgpt_submission_unavailable");
     }
-
-    const missionKey = "chatgpt:" + clientId + ":" + idempotencyKey;
-    // The mission id is deterministic, so the task can name its mission before the mission exists.
-    const predictedMissionId = typeof missionRuntime.predictedMissionId === "function"
-      ? missionRuntime.predictedMissionId(missionSpec, missionKey)
-      : null;
+    if (reservation.missionId && String(reservation.missionId) !== String(predictedMissionId)) {
+      return fail(res, req, 409, "mission_id_mismatch", { missionId: reservation.missionId });
+    }
     // Durable intent before the mission exists. A prepared row is not claimable, so a crash cannot
     // leave accepted work with no task record, and no worker can run it before promotion.
     let prepared;
@@ -970,11 +1033,20 @@ export function registerAxGateway(app, {
     if (!submitted) {
       submitted = await missionRuntime.intake(missionSpec, {
         submittedBy: "gateway:" + clientId,
-        idempotencyKey: missionKey
+        idempotencyKey: missionKey,
+        claim: {
+          claimKey,
+          claimToken: claim.token,
+          generation: claim.generation,
+          missionId: predictedMissionId,
+          clientId,
+          idempotencyKey
+        }
       });
     }
     if (!submitted?.ok || !submitted.missionId) {
-      return fail(res, req, 503, submitted?.code || "mission_not_accepted");
+      const code = submitted?.code || "mission_not_accepted";
+      return fail(res, req, code === "acceptance_claim_lost" ? 409 : 503, code);
     }
     if (predictedMissionId && String(submitted.missionId) !== String(predictedMissionId)) {
       return fail(res, req, 409, "mission_id_mismatch", { missionId: submitted.missionId });

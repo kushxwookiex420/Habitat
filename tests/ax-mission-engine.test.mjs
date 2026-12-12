@@ -537,6 +537,51 @@ test("advance stops between tasks after an in-flight task finishes verification"
   db.close();
 });
 
+test("a deadline stops between tasks after the in-flight task finishes under a controlled clock", async () => {
+  const { engine, missionStore, workforce, db } = await setup();
+  const intake = await engine.intake(spec({
+    acceptanceCriteria: ["First task is verified.", "Second task is verified."],
+    tasks: [
+      { id: "t1", title: "First task", requires: ["coding", "tests"], criteria: [0] },
+      { id: "t2", title: "Second task", requires: ["coding", "tests"], dependsOn: ["t1"], criteria: [1] }
+    ]
+  }));
+  const executed = [];
+  const realDateNow = Date.now;
+  const clock = { now: realDateNow() };
+  Date.now = () => clock.now;
+  try {
+    const deadlineMs = clock.now + 60_000;
+    const executors = {
+      ...EXECUTORS,
+      "coder-adapter": async ({ task }) => {
+        executed.push(task.id);
+        const outcome = await EXECUTORS["coder-adapter"]({ task });
+        // Move the clock past the deadline only after the first task has finished. The engine must
+        // finish this task and its verification, then stop before the second task.
+        if (task.id === "t1") clock.now = deadlineMs + 1;
+        return outcome;
+      }
+    };
+    const engine2 = createMissionEngine({
+      controls: runningControls(), store: missionStore, workforce, executors, verifierAgentId: "verifier.one", now, log: quiet, maxTasksPerRun: 3 });
+    const result = await engine2.advance({ limit: 1, deadlineMs, runId: "deadline-between-tasks-controlled" });
+    assert.equal(result.ok, false);
+    assert.equal(result.interrupted, true);
+    assert.equal(result.code, "deadline_exceeded");
+    assert.equal(result.runId, "deadline-between-tasks-controlled");
+    assert.deepEqual(executed, ["t1"], "the second task must not start after the deadline");
+    assert.equal(result.results[0].processed, 1);
+    assert.equal(result.results[0].tasks.find(task => task.id === "t1").status, "completed");
+    assert.equal(result.results[0].tasks.find(task => task.id === "t2").status, "pending");
+    const events = await missionStore.events(intake.missionId);
+    assert.ok(events.some(event => event.type === "mission.interrupted" && event.code === "deadline_exceeded" && event.runId === "deadline-between-tasks-controlled"));
+  } finally {
+    Date.now = realDateNow;
+    db.close();
+  }
+});
+
 test("interruption reports when its durable event append fails", async () => {
   const { engine, missionStore, workforce, db } = await setup();
   const intake = await engine.intake(spec({

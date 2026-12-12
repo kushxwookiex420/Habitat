@@ -30,8 +30,8 @@ function proofAt(length) {
 let nonceSeq = 0;
 const nonce = (label) => "mission020_lifecycle_" + label + "_" + (++nonceSeq);
 
-function payload(key, objectiveSuffix = "") {
-  const base = acceptancePayload({ commit: SHA, idempotencyKey: key });
+function payload(key, objectiveSuffix = "", commit = SHA) {
+  const base = acceptancePayload({ commit, idempotencyKey: key });
   return objectiveSuffix ? { ...base, objective: base.objective + " " + objectiveSuffix } : base;
 }
 
@@ -99,10 +99,10 @@ async function completionEvents(stack, missionId) {
   return Number(rows[0].n);
 }
 
-async function preparedMission(stack, key, suffix = "") {
+async function preparedMission(stack, key, suffix = "", commit = SHA) {
   const missions = await stack.issue(["missions:write", "missions:read"]);
   const tasks = await stack.issue(["tasks:write"]);
-  const accepted = await submit(stack, missions.token, payload(key, suffix));
+  const accepted = await submit(stack, missions.token, payload(key, suffix, commit));
   assert.equal(accepted.status, 202, JSON.stringify(accepted.body));
   const claimed = await claimExpected(stack, tasks.token, accepted.body.taskId);
   assert.equal(claimed.status, 200, JSON.stringify(claimed.body));
@@ -402,7 +402,7 @@ test("recovery refuses a stored proof that does not prove the delivery commit", 
 test("recovery never advances a mission that has no external delivery task", async () => {
   const stack = await createMission020Stack();
   try {
-    const missions = await stack.issue(["missions:write", "missions:read"]);
+    const missions = await stack.issue(["missions:create", "missions:write", "missions:read"]);
     const created = await post(stack, missions.token, "/ax/v1/missions", "generic", {
       objective: "A generic agent-planned mission",
       acceptanceCriteria: ["first criterion", "second criterion"],
@@ -434,7 +434,7 @@ test("an unrelated delivery cannot advance the target mission", async () => {
   const stack = await createMission020Stack();
   try {
     const target = await preparedMission(stack, "mission020_life_0008", "target");
-    const other = await preparedMission(stack, "mission020_life_0009", "other");
+    const other = await preparedMission(stack, "mission020_life_0009", "other", "b".repeat(40));
     assert.notEqual(target.missionId, other.missionId);
 
     await post(stack, other.tasks.token, "/ax/v1/tasks/" + other.taskId + "/start", "startOther");
@@ -613,14 +613,14 @@ test("a permanent failure behind deferred failures is reached within a bounded n
   try {
     const deferredRows = [];
     for (let index = 0; index < 4; index += 1) {
-      const prepared = await preparedMission(stack, "mission020_life_0029_" + index, "backlog" + index);
+      const prepared = await preparedMission(stack, "mission020_life_0029_" + index, "backlog" + index, "b".repeat(39) + index);
       await stack.query(
         "UPDATE habitat_ax_task_deliveries SET state = 'failed', attempts = 1, last_error = ?, updated_at = ? WHERE delivery_id = ?",
         ["ci.status: no workflow runs matched the requested commit", "2026-12-11T11:0" + index + ":00.000Z", prepared.taskId]
       );
       deferredRows.push(prepared);
     }
-    const permanent = await preparedMission(stack, "mission020_life_0030", "backlogpermanent");
+    const permanent = await preparedMission(stack, "mission020_life_0030", "backlogpermanent", "c".repeat(40));
     await stack.query(
       "UPDATE habitat_ax_task_deliveries SET state = 'failed', attempts = 1, last_error = ?, updated_at = ? WHERE delivery_id = ?",
       ["ci.status rejected: workflow is not allowed", "2026-12-11T11:04:00.000Z", permanent.taskId]
@@ -668,7 +668,7 @@ test("the mission records the same failure code as the durable document", async 
 test("a maximum-size proof is stored whole and survives a restart", async () => {
   const fullProof = proofAt(500);
   assert.equal(JSON.stringify(fullProof).length, 500);
-  const stack = await createMission020Stack({ ciVerifier: async () => ({ ok: true, evidence: fullProof }) });
+  const stack = await createMission020Stack({ ciVerifier: async ({ commit }) => ({ ok: true, evidence: { ...fullProof, commitSha: commit } }) });
   try {
     const first = await preparedMission(stack, "mission020_life_0016", "maxproof");
     await post(stack, first.tasks.token, "/ax/v1/tasks/" + first.taskId + "/start", "start");
@@ -682,10 +682,12 @@ test("a maximum-size proof is stored whole and survives a restart", async () => 
     assert.equal(JSON.parse(stored.last_error).note.length, 500 - JSON.stringify({ ...fullProof, note: "" }).length);
 
     // The same full proof must survive the crash window: delivery durable, mission still behind.
-    const second = await preparedMission(stack, "mission020_life_0017", "maxproofrestart");
+    const second = await preparedMission(stack, "mission020_life_0017", "maxproofrestart", "b".repeat(40));
+    const secondProof = { ...fullProof, commitSha: "b".repeat(40) };
+    assert.equal(JSON.stringify(secondProof).length, 500);
     await stack.query(
       "UPDATE habitat_ax_task_deliveries SET state = 'completed', attempts = 1, last_error = ?, updated_at = ? WHERE delivery_id = ?",
-      [JSON.stringify(fullProof), ISO, second.taskId]
+      [JSON.stringify(secondProof), ISO, second.taskId]
     );
     const report = await stack.missionRuntime.advance();
     assert.equal(report.deliveryRecovery.advanced, 1);
@@ -748,7 +750,7 @@ test("concurrent reconciliation applies each durable outcome exactly once", asyn
   const stack = await createMission020Stack();
   try {
     const done = await preparedMission(stack, "mission020_life_0020", "concurrentdone");
-    const bad = await preparedMission(stack, "mission020_life_0021", "concurrentbad");
+    const bad = await preparedMission(stack, "mission020_life_0021", "concurrentbad", "b".repeat(40));
     await stack.query(
       "UPDATE habitat_ax_task_deliveries SET state = 'completed', attempts = 1, last_error = ?, updated_at = ? WHERE delivery_id = ?",
       [JSON.stringify({ repository: REPO, commitSha: SHA, conclusion: "success" }), ISO, done.taskId]
@@ -797,8 +799,8 @@ test("a completed delivery is not starved by older deferred failures", async () 
   const stack = await createMission020Stack();
   try {
     const done = await preparedMission(stack, "mission020_life_0023", "prioritydone");
-    const older = await preparedMission(stack, "mission020_life_0024", "priorityfail1");
-    const older2 = await preparedMission(stack, "mission020_life_0025", "priorityfail2");
+    const older = await preparedMission(stack, "mission020_life_0024", "priorityfail1", "b".repeat(40));
+    const older2 = await preparedMission(stack, "mission020_life_0025", "priorityfail2", "c".repeat(40));
     await stack.query(
       "UPDATE habitat_ax_task_deliveries SET state = 'failed', attempts = 1, last_error = ?, updated_at = ? WHERE delivery_id = ?",
       ["ci.status: no workflow runs matched the requested commit", "2026-12-11T11:00:00.000Z", older.taskId]

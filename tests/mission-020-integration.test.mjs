@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { mkdir, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
 
-import { STAGING_BASE, acceptancePayload, verify } from "../scripts/mission-020-one-task-acceptance.mjs";
+import { STAGING_BASE, acceptanceKeyFor, acceptancePayload, reconcile, verify } from "../scripts/mission-020-one-task-acceptance.mjs";
 import { runRemoteWorker, workerExitCode } from "../scripts/habitat-worker.mjs";
 import { createMission020Stack } from "./helpers/mission-020-stack.mjs";
 
@@ -12,7 +12,7 @@ const REPO = "kushxwookiex420/Habitat";
 const NOW = Date.parse("2026-12-11T12:00:00.000Z");
 const REPORT_DIR = ".scratch/mission-020-integration";
 
-function submission(key = "mission020_integration_0001") {
+function submission(key = acceptanceKeyFor(SHA)) {
   return acceptancePayload({ commit: SHA, idempotencyKey: key });
 }
 
@@ -43,7 +43,7 @@ function acceptanceEnv(tasks, mission) {
     HABITAT_EXPECTED_STAGING_COMMIT: SHA,
     HABITAT_STAGING_D1_DATABASE_ID: "staging-db-int",
     HABITAT_D1_DATABASE_ID: "production-db-int",
-    HABITAT_ACCEPTANCE_IDEMPOTENCY_KEY: "mission020_integration_0001",
+    HABITAT_ACCEPTANCE_IDEMPOTENCY_KEY: acceptanceKeyFor(SHA),
     WORKER_ID: "worker-int-020",
     HABITAT_GITHUB_REPO: REPO
   };
@@ -123,6 +123,7 @@ test("the real worker and gateway complete one exact task, keep another queued, 
     assert.equal(unrelated[0].state, "queued");
     assert.equal(unrelated[0].lease_owner, null);
 
+    const missionsBefore = await stack.query("SELECT COUNT(*) AS n FROM habitat_ax_missions");
     const replay = await fetch(stack.base + "/ax/v1/chatgpt/missions", {
       method: "POST",
       headers: { authorization: "Bearer " + mission.token, "content-type": "application/json" },
@@ -135,6 +136,8 @@ test("the real worker and gateway complete one exact task, keep another queued, 
     assert.equal(repeated.taskId, accepted.taskId);
     const afterReplay = await stack.query("SELECT COUNT(*) AS n FROM habitat_ax_task_deliveries WHERE mission_id = ?", [accepted.missionId]);
     assert.equal(Number(afterReplay[0].n), 1);
+    const missionsAfter = await stack.query("SELECT COUNT(*) AS n FROM habitat_ax_missions");
+    assert.equal(Number(missionsAfter[0].n), Number(missionsBefore[0].n), "a replay must not create a second mission");
 
     const githubBefore = calls.filter((call) => call.target === "github").length;
     const callsBeforeSecond = calls.length;
@@ -167,7 +170,7 @@ test("the real worker and gateway complete one exact task, keep another queued, 
     const lifecyclePath = REPORT_DIR + "/lifecycle.json";
     await writeFile(path.join(process.cwd(), submissionPath), JSON.stringify({
       at: new Date(NOW).toISOString(), status: 202, missionId: accepted.missionId, taskId: accepted.taskId,
-      idempotencyKey: "mission020_integration_0001", commit: SHA,
+      idempotencyKey: acceptanceKeyFor(SHA), commit: SHA,
       staging: { name: "staging", marked: true, databaseGuardActive: true },
       preflightTaskIds: ["tsk_unrelated_020"],
       queuedTask: { delivery_id: accepted.taskId, state: "queued" }
@@ -205,6 +208,30 @@ test("the real worker and gateway complete one exact task, keep another queued, 
     assert.equal(verified.lifecycle.queueAfter.newTaskId, accepted.taskId);
     assert.equal(verified.lifecycle.readback.missionStatus, "completed");
     assert.equal(verified.lifecycle.readback.missionVerified, true);
+
+    // A retry sees this completed task in its own preflight, so a queue delta proves nothing. Write the
+    // replay record a retry would leave and reconcile against the real stack: it must pass from the
+    // mission record and the authenticated task row, and it must send only reads.
+    const replayPath = REPORT_DIR + "/submission-replay.json";
+    const reconcilePath = REPORT_DIR + "/reconcile.json";
+    await writeFile(path.join(process.cwd(), replayPath), JSON.stringify({
+      schemaVersion: 2, duplicate: true, missionId: accepted.missionId, taskId: accepted.taskId,
+      idempotencyKey: acceptanceKeyFor(SHA), commit: SHA,
+      original: { preflightTaskIds: [], newTaskCount: 1 },
+      retry: { preflightTaskIds: [accepted.taskId] }
+    }));
+    const callsBeforeReconcile = calls.length;
+    const reconciled = await reconcile({ ...env, WORKER_ID: "" }, { submissionPath: replayPath, lifecyclePath: reconcilePath, fetchImpl });
+    assert.equal(reconciled.ok, true, JSON.stringify(reconciled));
+    assert.equal(reconciled.lifecycle.outcome.state, "PASS");
+    assert.equal(reconciled.lifecycle.proof.retryPreflightUsedAsProof, false);
+    assert.equal(reconciled.lifecycle.proof.missionPlanTasks, 1);
+    assert.equal(reconciled.lifecycle.task.evidence.commitSha, SHA);
+    const reconcileCalls = calls.slice(callsBeforeReconcile).filter((call) => call.target === "gateway");
+    assert.ok(reconcileCalls.length >= 4);
+    assert.equal(reconcileCalls.every((call) => (call.init?.method || "GET") === "GET"), true, "reconciliation must only read");
+    const missionsAfterReconcile = await stack.query("SELECT COUNT(*) AS n FROM habitat_ax_missions");
+    assert.equal(Number(missionsAfterReconcile[0].n), Number(missionsBefore[0].n), "reconciliation must not create a mission");
   } finally {
     await rm(reportDir, { recursive: true, force: true });
     await stack.close();

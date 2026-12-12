@@ -7,10 +7,14 @@
  * atomically in `habitat_ax_chatgpt_submissions`.
  *
  * Rules:
- *   - the claim is (client_id, idempotency_key); a concurrent duplicate cannot insert twice;
+ *   - the client claim is (client_id, idempotency_key); a concurrent duplicate cannot insert twice;
  *   - same key + same payload returns the original mission (replay);
  *   - same key + different payload is a conflict, never a silent dedupe;
  *   - a claim row with no mission id is a crash between claim and creation, so the same client may resume it.
+ *   - a delivery commit also has one cross-client claim in habitat_ax_acceptance_claims. The
+ *     client-scoped key cannot prove this: two clients with different keys derive different mission
+ *     ids. The commit claim is inserted before the mission exists and never discloses the other
+ *     client's mission.
  */
 
 import crypto from "node:crypto";
@@ -25,6 +29,17 @@ export const CHATGPT_VISIBLE_PATHS = Object.freeze([
   CHATGPT_SUBMIT_PATH
 ]);
 export const IDEMPOTENCY_KEY = /^[A-Za-z0-9_-]{16,128}$/;
+export const ACCEPTANCE_CLAIM_MIGRATION = "0034_ax_acceptance_claims";
+// A claim with no mission is a crash, not a lock. After this window one recovery caller may take it
+// over with a compare-and-set. The window is far longer than one submit request.
+export const ACCEPTANCE_CLAIM_TTL_MS = 15 * 60_000;
+
+/** The one durable key for a commit, independent of client and idempotency key. */
+export function acceptanceClaimKey(delivery) {
+  const kind = String(delivery?.kind || "").trim();
+  const commit = String(delivery?.commit || "").trim().toLowerCase();
+  return kind && commit ? kind + ":" + commit : null;
+}
 
 export function hashPayload(value) {
   const stable = (input) => {
@@ -99,6 +114,80 @@ export async function reserveSubmission({ query, clientId, idempotencyKey, paylo
   return { ok: true, replay: false, missionId: null, claimed, resume: !claimed };
 }
 
+/**
+ * Insert the cross-client commit claim, or report who owns it. The INSERT is the atomic step: one
+ * caller creates the row, every other caller reads it. A same client and key is the supported
+ * retry/resume path; any other caller is a conflict. The token and generation go to the gateway,
+ * which uses them to fence the mission write; they are never returned to a client.
+ */
+export async function claimAcceptance({ query, claimKey, missionId, clientId, idempotencyKey, now = () => new Date().toISOString() } = {}) {
+  if (!claimKey || !missionId || !clientId || !idempotencyKey) {
+    return { ok: false, code: "acceptance_claim_arguments_required" };
+  }
+  const at = now();
+  const token = crypto.randomBytes(16).toString("hex");
+  let inserted;
+  try {
+    inserted = await query(
+      "INSERT INTO habitat_ax_acceptance_claims (claim_key, mission_id, client_id, idempotency_key, claim_token, generation, created_at) " +
+      "VALUES (?, ?, ?, ?, ?, 1, ?) ON CONFLICT (claim_key) DO NOTHING RETURNING claim_key",
+      [claimKey, missionId, clientId, idempotencyKey, token, at]
+    );
+  } catch (error) {
+    if (/no such table|does not exist/i.test(String(error?.message || error))) {
+      return { ok: false, code: "acceptance_claim_unavailable" };
+    }
+    throw error;
+  }
+  if (Array.isArray(inserted) && inserted.length === 1) {
+    return { ok: true, claimed: true, retry: false, missionId, token, generation: 1 };
+  }
+  const rows = await query(
+    "SELECT mission_id, client_id, idempotency_key, created_at, claim_token, generation FROM habitat_ax_acceptance_claims WHERE claim_key = ? LIMIT 1",
+    [claimKey]
+  );
+  const row = rows?.[0];
+  if (!row) return { ok: false, code: "acceptance_claim_unavailable" };
+  const retry = String(row.client_id) === String(clientId) && String(row.idempotency_key) === String(idempotencyKey);
+  return {
+    ok: true,
+    claimed: false,
+    retry,
+    missionId: row.mission_id,
+    clientId: row.client_id,
+    createdAt: row.created_at,
+    token: row.claim_token,
+    generation: Number(row.generation)
+  };
+}
+
+/**
+ * One compare-and-set winner takes over a claim whose mission was never created. The UPDATE also
+ * refuses when the old mission id now exists, so a mission created just before the takeover cannot
+ * be followed by a second owner. The new token and incremented generation fence the old writer out.
+ */
+export async function takeoverAcceptanceClaim({
+  query, claimKey, previousMissionId, previousClientId, previousCreatedAt, previousToken, previousGeneration,
+  missionId, clientId, idempotencyKey, now = () => new Date().toISOString()
+} = {}) {
+  if (!claimKey || !previousMissionId || !previousClientId || !previousCreatedAt || !previousToken ||
+      !Number.isInteger(Number(previousGeneration)) || !missionId || !clientId || !idempotencyKey) {
+    return { ok: false, code: "acceptance_claim_arguments_required" };
+  }
+  const token = crypto.randomBytes(16).toString("hex");
+  const updated = await query(
+    "UPDATE habitat_ax_acceptance_claims SET mission_id = ?, client_id = ?, idempotency_key = ?, created_at = ?, claim_token = ?, generation = generation + 1 " +
+    "WHERE claim_key = ? AND claim_token = ? AND generation = ? AND mission_id = ? AND client_id = ? AND created_at = ? " +
+    "AND NOT EXISTS (SELECT 1 FROM habitat_ax_missions WHERE id = ?) RETURNING generation, claim_token",
+    [missionId, clientId, idempotencyKey, now(), token, claimKey, previousToken, Number(previousGeneration),
+      previousMissionId, previousClientId, previousCreatedAt, previousMissionId]
+  );
+  if (!Array.isArray(updated) || updated.length !== 1) {
+    return { ok: false, code: "acceptance_claim_takeover_conflict" };
+  }
+  return { ok: true, missionId, token: updated[0].claim_token, generation: Number(updated[0].generation) };
+}
+
 export async function attachMission({ query, clientId, idempotencyKey, missionId } = {}) {
   const expectedMissionId = String(missionId || "");
   if (!expectedMissionId || !clientId || !idempotencyKey) {
@@ -126,7 +215,12 @@ export async function attachMission({ query, clientId, idempotencyKey, missionId
 export function chatgptOpenApi(source) {
   const paths = {};
   for (const path of CHATGPT_VISIBLE_PATHS) {
-    if (source?.paths?.[path]) paths[path] = source.paths[path];
+    if (!source?.paths?.[path]) continue;
+    const visible = { ...source.paths[path] };
+    // Mission creation belongs to the fenced submit path. The general intake needs a scope this
+    // credential never receives, so advertising it would only invite a guaranteed 403.
+    if (path === "/ax/v1/missions") delete visible.post;
+    paths[path] = visible;
   }
   // The adapted submit route has no gateway equivalent (the gateway's POST requires nonce/timestamp
   // headers a ChatGPT Action cannot produce), so its contract is declared here rather than copied.
@@ -175,7 +269,7 @@ export function chatgptOpenApi(source) {
         401: { description: "Missing or invalid bearer credential" },
         403: { description: "Bearer credential lacks missions:write" },
         400: { description: "Invalid idempotency key or mission specification" },
-        409: { description: "Idempotency key already used with a different payload" },
+        409: { description: "Idempotency key already used with a different payload, or this delivery commit is already claimed by another submission" },
         429: { description: "Integration client rate limit exceeded" },
         500: { description: "Unexpected gateway handler failure" },
         503: { description: "Mission runtime or reservation storage unavailable" }

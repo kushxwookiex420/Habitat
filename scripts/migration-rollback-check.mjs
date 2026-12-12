@@ -421,6 +421,8 @@ export function admissionRollbackStatements() {
 
 export const CHATGPT_TABLES = Object.freeze(["habitat_ax_chatgpt_submissions"]);
 export const CHATGPT_INDEXES = Object.freeze(["habitat_ax_chatgpt_submissions_mission"]);
+export const ACCEPTANCE_CLAIM_TABLES = Object.freeze(["habitat_ax_acceptance_claims"]);
+export const ACCEPTANCE_CLAIM_INDEXES = Object.freeze(["habitat_ax_acceptance_claims_mission"]);
 export const TASK_DELIVERY_TABLES = Object.freeze(["habitat_ax_task_deliveries"]);
 export const TASK_DELIVERY_INDEXES = Object.freeze(["habitat_ax_task_deliveries_due", "habitat_ax_task_deliveries_mission"]);
 export function taskDeliveryRollbackStatements() {
@@ -434,6 +436,14 @@ export function chatgptRollbackStatements() {
   return [
     ...CHATGPT_INDEXES.map(name => "DROP INDEX IF EXISTS " + name),
     ...CHATGPT_TABLES.map(name => "DROP TABLE IF EXISTS " + name)
+  ];
+}
+
+/** 0034 cross-client commit claim: additive, dropped in the 0030+ group. */
+export function acceptanceClaimRollbackStatements() {
+  return [
+    ...ACCEPTANCE_CLAIM_INDEXES.map(name => "DROP INDEX IF EXISTS " + name),
+    ...ACCEPTANCE_CLAIM_TABLES.map(name => "DROP TABLE IF EXISTS " + name)
   ];
 }
 
@@ -597,6 +607,10 @@ export async function runRollbackChecks() {
     check("0031 rollback removes the provider execution ledger and its indexes",
       PROVIDER_EXECUTION_TABLES.every(name => !tables(db).includes(name)) &&
       PROVIDER_EXECUTION_INDEXES.every(name => objects(db).every(item => item !== "index:" + name)));
+    for (const statement of acceptanceClaimRollbackStatements()) db.exec(statement);
+    check("0034 rollback removes the acceptance claim table and its index",
+      ACCEPTANCE_CLAIM_TABLES.every(name => !tables(db).includes(name)) &&
+      ACCEPTANCE_CLAIM_INDEXES.every(name => objects(db).every(item => item !== "index:" + name)));
     for (const statement of schedulerLockRollbackStatements()) db.exec(statement);
     check("0033 rollback removes the scheduler lock table", SCHEDULER_LOCK_TABLES.every(name => !tables(db).includes(name)));
     for (const statement of SUPERVISOR_INDEXES.map(name => "DROP INDEX IF EXISTS " + name)) db.exec(statement);
