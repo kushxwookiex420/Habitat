@@ -174,9 +174,11 @@ export function buildRecoveryStatus(input = null, { nowMs = Date.now() } = {}) {
 
   let state;
   if (source.ok === false) state = "unavailable";
+  // A closed run older than the window is stale before it is anything else. Its capabilities can
+  // still be unavailable, but the dominant fact is that no current evidence exists.
+  else if (runStale) state = "stale";
   else if (runFailed || failing.length || unavailable.length) state = "degraded";
   else if (runOk) state = "observed";
-  else if (runStale) state = "stale";
   else if (runRunning) state = "running";
   else if (!mounted.length) state = "not_mounted";
   else if (observed.length) state = "observed";
