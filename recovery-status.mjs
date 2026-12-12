@@ -36,38 +36,111 @@ function timestamp(value) {
 }
 
 /**
- * Capability evidence from the process that wrote the latest durable run.
+ * Per-capability lifecycle states the tick writes at the point it reaches each capability.
+ * `not_attempted` is a fact, not a missing value: it says the run ended before that step.
+ */
+export const CAPABILITY_LIFECYCLE_STATES = Object.freeze(["not_attempted", "mounted", "unavailable", "failed"]);
+const CAPABILITY_WRITES = new Set(["ok", "failed", "not_attempted"]);
+const CAPABILITY_RUNS_IN = "scripts/nexus-tick.mjs";
+
+/**
+ * One capability's evidence, as the tick recorded it.
  *
- * The web process does not mount handoff reconciliation, admission sweeping or checkpoint
- * persistence; the one-shot tick does. A run owned by `nexus-tick` is therefore positive evidence
- * that the tick entrypoint mounted all three. The checkpoint store field is the only durable
- * per-capability availability fact in the ledger, so a missing store is unavailable, not assumed.
+ * The run row proves that the one-shot entrypoint started. It does not prove that handoff
+ * reconciliation, the admission sweep or the checkpoint store was reached: the tick writes its row
+ * before any of them, and each can fail on its own. So only the recorded per-capability fact is
+ * used, and a capability with no fact is not mounted. A zero counter is never evidence either.
+ */
+function capabilityEvidence(spec, raw, runAt) {
+  const entry = raw && typeof raw === "object" && !Array.isArray(raw) ? raw : null;
+  const state = entry && CAPABILITY_LIFECYCLE_STATES.includes(entry.state) ? entry.state : null;
+  const at = timestamp(entry?.at) || runAt;
+  const code = text(entry?.code, 60);
+  if (!entry || state === null) {
+    return {
+      mounted: false,
+      runsIn: CAPABILITY_RUNS_IN,
+      lastRunAt: at,
+      code: "capability_evidence_missing",
+      detail: "The durable run recorded no lifecycle evidence for this capability, so it is not claimed."
+    };
+  }
+  if (state === "not_attempted") {
+    return {
+      mounted: false,
+      runsIn: CAPABILITY_RUNS_IN,
+      lastRunAt: at,
+      code: code || "capability_not_attempted",
+      detail: "The tick ended before this capability was reached."
+    };
+  }
+  if (state === "unavailable") {
+    return {
+      mounted: true,
+      available: false,
+      runsIn: CAPABILITY_RUNS_IN,
+      lastRunAt: at,
+      code: code || "capability_unavailable",
+      detail: "The capability was invoked but its dependency was not available, so it reports no result."
+    };
+  }
+  if (state === "failed") {
+    return {
+      mounted: true,
+      available: true,
+      lastResult: "failed",
+      runsIn: CAPABILITY_RUNS_IN,
+      lastRunAt: at,
+      code: code || "capability_failed",
+      detail: "The capability was invoked and reported a failure."
+    };
+  }
+  // mounted. For checkpoint persistence the store being mounted is separate from a write that
+  // actually succeeded, so only a recorded write result is a result.
+  const writes = CAPABILITY_WRITES.has(entry.writes) ? entry.writes : null;
+  const store = text(entry.store, 20);
+  const recorded = RESULTS.has(entry.lastResult) ? entry.lastResult : null;
+  const lastResult = writes === "failed" ? "failed" : writes === "ok" ? "ok" : recorded;
+  const detail = spec.id === "checkpointPersistence"
+    ? store
+      ? "Mounted with the " + store + " checkpoint store" +
+        (writes === "ok" ? "; a checkpoint write succeeded."
+          : writes === "failed" ? "; a checkpoint write failed."
+            : "; no checkpoint write was attempted in this run.")
+      : "Mounted without a checkpoint store; persistence is not available."
+    : "Invoked in the one-shot tick that wrote the latest durable run.";
+  return {
+    mounted: true,
+    available: spec.id === "checkpointPersistence" ? Boolean(store) : true,
+    lastResult,
+    runsIn: CAPABILITY_RUNS_IN,
+    lastRunAt: at,
+    code: code || (spec.id === "checkpointPersistence" && !store ? "checkpoint_store_unavailable" : null),
+    detail
+  };
+}
+
+/**
+ * Capability evidence from the durable run record itself.
+ *
+ * Only a `nexus-tick` row in a known outcome is considered, because only that entrypoint mounts these
+ * components. Within such a row, each capability is read from its own recorded lifecycle state. A row
+ * written by an older build has no evidence at all, and every capability is then reported as not
+ * mounted with code `capability_evidence_missing`.
  */
 export function recoveryCapabilitiesFromRun(run = null) {
   const row = run && typeof run === "object" ? run : null;
   if (!row || row.owner !== "nexus-tick" || !RUN_OUTCOMES.has(row.outcome)) return {};
   const at = timestamp(row.finishedAt) || timestamp(row.startedAt);
   if (!at) return {};
-  const common = {
-    mounted: true,
-    runsIn: "scripts/nexus-tick.mjs",
-    detail: "Mounted in the one-shot tick that wrote the latest durable run."
-  };
-  const store = typeof row.checkpointStore === "string" && row.checkpointStore.trim()
-    ? row.checkpointStore.trim().slice(0, 20)
-    : null;
-  return {
-    handoffReconciliation: { ...common },
-    admissionSweep: { ...common },
-    checkpointPersistence: store
-      ? { ...common, available: true, detail: "Mounted with the " + store + " checkpoint store." }
-      : {
-          ...common,
-          available: false,
-          code: "checkpoint_store_unavailable",
-          detail: "The tick ran without a checkpoint store; persistence is not available."
-        }
-  };
+  const evidence = row.capabilities && typeof row.capabilities === "object" && !Array.isArray(row.capabilities)
+    ? row.capabilities
+    : {};
+  const capabilities = {};
+  for (const spec of RECOVERY_CAPABILITIES) {
+    capabilities[spec.id] = capabilityEvidence(spec, evidence[spec.id], at);
+  }
+  return capabilities;
 }
 
 /**
@@ -152,9 +225,16 @@ function runSummary(run, { nowMs, staleAfterMs }) {
 export function buildRecoveryStatus(input = null, { nowMs = Date.now() } = {}) {
   const source = input && typeof input === "object" ? input : {};
   const derived = recoveryCapabilitiesFromRun(source.run);
+  // The durable run record outranks a caller's claim. A caller can observe a component in this
+  // process, but it cannot upgrade a run whose record says otherwise: otherwise a stale projector
+  // in another module could report a mount the durable record never proved.
+  const authoritative = Object.keys(derived).length > 0;
   const capabilities = {};
   for (const spec of RECOVERY_CAPABILITIES) {
-    capabilities[spec.id] = capability(spec, source[spec.id] !== undefined ? source[spec.id] : derived[spec.id]);
+    const observed = authoritative
+      ? derived[spec.id]
+      : (source[spec.id] !== undefined ? source[spec.id] : derived[spec.id]);
+    capabilities[spec.id] = capability(spec, observed);
   }
 
   const mounted = Object.values(capabilities).filter(item => item.mounted);
@@ -169,15 +249,19 @@ export function buildRecoveryStatus(input = null, { nowMs = Date.now() } = {}) {
   const runOk = runOutcome === "ok" && lastRun.fresh === true;
   const runStale = (runOutcome === "ok" || runOutcome === "running") && lastRun.fresh === false;
   const runRunning = runOutcome === "running" && lastRun.fresh === true;
-  const lastSuccessfulRunAt = timestamp(source.lastSuccessfulRunAt)
-    || (runOutcome === "ok" ? lastRun.finishedAt : null);
+  // A successful run that proves no capability was mounted is not recovery health. The entrypoint
+  // ran; nothing says handoff, admission or checkpoint persistence was reached or worked.
+  const unproven = runOk && mounted.length === 0;
+  const lastSuccessfulRunAt = unproven
+    ? null
+    : timestamp(source.lastSuccessfulRunAt) || (runOutcome === "ok" ? lastRun.finishedAt : null);
 
   let state;
   if (source.ok === false) state = "unavailable";
   // A closed run older than the window is stale before it is anything else. Its capabilities can
   // still be unavailable, but the dominant fact is that no current evidence exists.
   else if (runStale) state = "stale";
-  else if (runFailed || failing.length || unavailable.length) state = "degraded";
+  else if (runFailed || failing.length || unavailable.length || unproven) state = "degraded";
   else if (runOk) state = "observed";
   else if (runRunning) state = "running";
   else if (!mounted.length) state = "not_mounted";
@@ -189,7 +273,9 @@ export function buildRecoveryStatus(input = null, { nowMs = Date.now() } = {}) {
     : state === "degraded"
       ? (runFailed
         ? "The last durable recovery run ended " + runOutcome + "; recovery is not treated as healthy."
-        : "A recovery component is unavailable or its last run failed.")
+        : unproven
+          ? "The last durable run completed but recorded no capability lifecycle evidence, so no recovery mount is claimed."
+          : "A recovery component is unavailable or its last run failed.")
       : state === "stale"
         ? "The last recovery run is older than the freshness window; it is history, not current health."
         : state === "running"
@@ -210,15 +296,19 @@ export function buildRecoveryStatus(input = null, { nowMs = Date.now() } = {}) {
     lastSuccessfulRunAt,
     lastRun,
     staleAfterMs,
-    // A run timestamp is only a success record when the last observed result was not a failure.
+    // A run timestamp is only a success record when neither the run nor a mounted capability failed.
     lastResult: runOutcome
-      ? (runOutcome === "ok" ? "ok" : runOutcome === "running" ? null : "failed")
+      ? (runOutcome === "ok"
+        ? (failing.length ? "failed" : unproven ? null : "ok")
+        : runOutcome === "running" ? null : "failed")
       : observed.length ? (failing.length ? "failed" : "ok") : null,
     lastFailure: runFailed
       ? { capabilities: [], code: lastRun.code || "recovery_run_failed", at: lastRun.finishedAt || lastRun.startedAt }
-      : failing.length
-        ? { capabilities: failing.map(item => item.id), code: failing[0].code || "recovery_failed", at: failing[0].lastRunAt }
-        : null,
+      : unproven
+        ? { capabilities: [], code: "capability_evidence_missing", at: lastRun.finishedAt || lastRun.startedAt }
+        : failing.length
+          ? { capabilities: failing.map(item => item.id), code: failing[0].code || "recovery_failed", at: failing[0].lastRunAt }
+          : null,
     capabilities,
     detail
   };
