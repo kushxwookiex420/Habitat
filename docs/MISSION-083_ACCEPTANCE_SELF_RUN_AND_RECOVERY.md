@@ -205,6 +205,29 @@ The completion proof check now fails closed on every part of the proof:
 Missing verification, an unsuccessful verification, an unknown workflow, a bad run id, a
 non-success conclusion, or a different commit, task or mission all refuse the proof.
 
+The before task must also carry its own pinned `mission_id`. The validator does not read the
+mission from `missionAfter` in its place. A missing or mismatched value is refused.
+
+The post-recovery mission plan must be an array with exactly one task. That task must be
+`id = "delivery"`, `external = true` and `status = "completed"`. A missing, empty, multiple,
+wrong-task, non-external or incomplete plan is refused.
+
+The recovery record must bind the exact task, commit and attempt count. No acceptance-recovery
+table or writer exists today. The current `habitat_ax_workforce_recovery` journal is for workforce
+leases and has no commit column, so it cannot prove this record. A one-time recovery action must
+add a dedicated record with at least:
+
+- `task_id` equal to the pinned task;
+- `mission_id` equal to the pinned mission;
+- `commit` equal to the pinned commit;
+- `attempts = 1`;
+- a unique constraint on `task_id` so a replay cannot create a second record.
+
+The validator accepts the in-memory form `{ taskId, commit, attempts }` from that row. A missing
+field, a different task or commit, or any attempt count other than the number `1` is refused. Until
+the dedicated row exists, no recovery can be called successful; this is a required schema change,
+not a value that can be inferred.
+
 ## 8. Not done
 
 No merge, deployment, migration, SQL, task mutation, recovery action, worker activation or new
