@@ -18,6 +18,26 @@ const SCOPE_0034 = {
   // names every file the approval covers, and the scope check compares that list with the directory.
   STAGING_MIGRATE_EXPECT: "0034_ax_acceptance_claims.sql,0035_ax_tick_run_capabilities.sql"
 };
+const SCOPE_0035 = {
+  STAGING_MIGRATE_FROM: "0035",
+  STAGING_MIGRATE_EXPECT: "0035_ax_tick_run_capabilities.sql"
+};
+
+/** Count writes and restore-point reads so a refusal can be shown to send neither. */
+function auditWrites(sim) {
+  const inner = sim.fetchImpl;
+  const audit = { writes: 0, bookmarkGets: 0 };
+  audit.fetchImpl = async (url, options = {}) => {
+    if ((options.method || "GET") === "GET") {
+      if (String(url).includes("time_travel/bookmark")) audit.bookmarkGets += 1;
+      return inner(url, options);
+    }
+    const sql = String(JSON.parse(options.body).sql || "");
+    if (!/^\s*SELECT\s/i.test(sql)) audit.writes += 1;
+    return inner(url, options);
+  };
+  return audit;
+}
 
 const env = () => ({
   CLOUDFLARE_ACCOUNT_ID: ACCOUNT,
@@ -362,6 +382,94 @@ test("an incomplete post-migration schema fails verification", async () => {
   assert.ok(posts > 0, "the scoped 0025 objects are allowed to be created by the run");
   assert.equal(report.ok, false);
   assert.equal(report.code, "readiness_schema_incomplete", "the post-migration readiness check catches the missing schema");
+});
+
+test("a 0035-only run refuses when the tick-run table it references is missing", async () => {
+  const sim = d1Sim({ omit: ["habitat_ax_tick_runs"] });
+  const audit = auditWrites(sim);
+  const report = await runStagingMigration({
+    env: { ...env(), ...SCOPE_0035 },
+    fetchImpl: audit.fetchImpl,
+    rootDir: process.cwd()
+  });
+  assert.equal(report.ok, false);
+  assert.equal(report.code, "preflight_schema_incomplete");
+  assert.ok((report.missing?.tables || []).includes("habitat_ax_tick_runs"), "the 0028 parent table is named");
+  assert.equal(report.writesAttempted, false);
+  assert.equal(audit.writes, 0, "no DDL or write was sent");
+  assert.equal(audit.bookmarkGets, 0, "no restore point was requested");
+});
+
+test("an existing tick-run table lets a 0035-only run apply exactly one file", async () => {
+  const sim = d1Sim();
+  const report = await runStagingMigration({
+    env: { ...env(), ...SCOPE_0035 },
+    fetchImpl: sim.fetchImpl,
+    rootDir: process.cwd()
+  });
+  assert.equal(report.ok, true, JSON.stringify(report));
+  assert.deepEqual(report.applied, ["0035_ax_tick_run_capabilities.sql"]);
+  assert.equal(report.scope.from, "0035");
+  assert.deepEqual(report.scope.selected, ["0035_ax_tick_run_capabilities.sql"]);
+  assert.equal(report.restorePoint.verified, true);
+  const ddl = sim.calls.filter((call) => call.method === "POST" && /CREATE (TABLE|INDEX)/i.test(call.sql || ""));
+  assert.equal(ddl.length, 1, "only the 0035 statement batch is applied");
+  assert.equal(sim.calls.filter((call) => call.method === "GET").length, 1, "the restore point is read once, after preflight");
+  assert.ok(sim.objects.has("table:habitat_ax_tick_run_capabilities"));
+  assert.ok(sim.objects.has("index:habitat_ax_tick_run_capabilities_updated"));
+});
+
+test("the 0035 evidence table and index are not required before migration", async () => {
+  const missingEvidence = ["habitat_ax_tick_run_capabilities", "habitat_ax_tick_run_capabilities_updated"];
+  const sim = d1Sim({ omit: missingEvidence });
+  const before = [...sim.objects];
+  assert.equal(before.includes("table:habitat_ax_tick_run_capabilities"), false);
+  assert.equal(before.includes("index:habitat_ax_tick_run_capabilities_updated"), false);
+  const report = await runStagingMigration({
+    env: { ...env(), ...SCOPE_0034 },
+    fetchImpl: sim.fetchImpl,
+    rootDir: process.cwd()
+  });
+  assert.equal(report.ok, true, JSON.stringify(report));
+  assert.deepEqual(report.applied, ["0034_ax_acceptance_claims.sql", "0035_ax_tick_run_capabilities.sql"]);
+  assert.deepEqual(report.missingTables, []);
+  assert.deepEqual(report.missingIndexes, []);
+  assert.ok(sim.objects.has("table:habitat_ax_tick_run_capabilities"), "0035 creates the evidence table");
+  assert.ok(sim.objects.has("index:habitat_ax_tick_run_capabilities_updated"), "0035 creates the evidence index");
+});
+
+test("0034 and 0035 accept only the exact authorised scope", async () => {
+  const refused = [
+    { from: "0034", expect: "0034_ax_acceptance_claims.sql" },
+    { from: "0034", expect: "0035_ax_tick_run_capabilities.sql,0034_ax_acceptance_claims.sql" },
+    { from: "0034", expect: "" },
+    { from: "0035", expect: "0034_ax_acceptance_claims.sql,0035_ax_tick_run_capabilities.sql" },
+    { from: "0035", expect: "" }
+  ];
+  for (const item of refused) {
+    const sim = d1Sim();
+    const report = await runStagingMigration({
+      env: { ...env(), STAGING_MIGRATE_FROM: item.from, STAGING_MIGRATE_EXPECT: item.expect },
+      fetchImpl: sim.fetchImpl,
+      rootDir: process.cwd()
+    });
+    assert.equal(report.ok, false, item.from + " scope " + JSON.stringify(item.expect));
+    assert.equal(report.code, "scope_violation", item.from + " scope " + JSON.stringify(item.expect));
+    assert.match(report.error, /nothing was written/);
+    assert.equal(sim.calls.length, 0, "no bookmark request and no SQL");
+  }
+});
+
+test("a 0035 scope still refuses the production target before any request", async () => {
+  const sim = d1Sim();
+  const report = await runStagingMigration({
+    env: { ...env(), ...SCOPE_0035, STAGING_D1_DATABASE_ID: PRODUCTION },
+    fetchImpl: sim.fetchImpl,
+    rootDir: process.cwd()
+  });
+  assert.equal(report.ok, false);
+  assert.equal(report.code, "staging_is_production");
+  assert.equal(sim.calls.length, 0);
 });
 
 test("a missing 0022/0023 prerequisite aborts before the bookmark and before any DDL", async () => {
