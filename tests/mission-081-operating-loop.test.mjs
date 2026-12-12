@@ -74,7 +74,7 @@ test("a one-shot tick without a checkpoint store reports checkpoint unavailable"
       }
     })
   }, { nowMs: NOW });
-  assert.equal(status.mountedCount, 3);
+  assert.equal(status.mountedCount, 2, "an unavailable dependency is not a mount");
   assert.equal(status.capabilities.checkpointPersistence.state, "unavailable");
   assert.equal(status.capabilities.checkpointPersistence.code, "checkpoint_store_unavailable");
   assert.equal(status.state, "degraded", "a missing dependency is not observed health");
