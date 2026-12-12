@@ -281,7 +281,7 @@ test("an explicit readiness transition is required before an unavailable worker 
   }
 });
 
-test("a failed restart registration does not overwrite a persisted unavailable state", async () => {
+test("a failed restart registration fails closed and does not overwrite a persisted unavailable state", async () => {
   const tick = clock();
   const first = await harness({ tick });
   const repository = createWorkforceV1Repository({ query: first.query, now: first.tick.iso });
@@ -305,7 +305,12 @@ test("a failed restart registration does not overwrite a persisted unavailable s
   });
   const status = await runtime.initialize();
   try {
-    assert.equal(status.state, "initialized", JSON.stringify(status));
+    // A failed lease write is a required-stage failure. The runtime must not report initialized, and
+    // the persisted unavailable identity must remain unchanged.
+    assert.equal(status.state, "initialization_failed", JSON.stringify(status));
+    assert.equal(status.initialized, false);
+    assert.match(status.lastError, /worker_lease_registration_failed:.*:workforce_storage_unavailable/);
+    assert.equal(runtime.missionService(), null);
     const stored = await repository.getWorker("worker-engineering");
     assert.equal(stored.state, "unavailable");
     assert.equal(stored.accepting, false);

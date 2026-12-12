@@ -54,6 +54,40 @@ async function preparedDatabase() {
   return { db, query };
 }
 
+/** A real lease repository with one deterministic failure injected into registration. */
+function leaseRepositoryWith(query, { throwOnGet = null, failOnSave = null } = {}) {
+  const base = createWorkforceV1Repository({ query, now });
+  let saved = 0;
+  return {
+    repository: {
+      ...base,
+      async getWorker(id) {
+        if (id === throwOnGet) throw new Error("simulated worker read failure");
+        return base.getWorker(id);
+      },
+      async saveWorker(worker) {
+        if (worker.id === failOnSave) throw new Error("simulated worker save failure");
+        const result = await base.saveWorker(worker);
+        saved += 1;
+        return result;
+      }
+    },
+    saved: () => saved
+  };
+}
+
+function captureLog() {
+  const lines = [];
+  return {
+    lines,
+    log: {
+      log: (...args) => lines.push(args.join(" ")),
+      warn: (...args) => lines.push(args.join(" ")),
+      error: (...args) => lines.push(args.join(" "))
+    }
+  };
+}
+
 test("the heartbeat loop can be deferred so the server starts it only after sealing retries", async () => {
   const { query } = await preparedDatabase();
   await createWorkforceV1Repository({ query, now }).initialize();
@@ -156,8 +190,194 @@ test("with the schema present the runtime hydrates, registers its agents and rep
   assert.equal(status.migration.ready, true);
   assert.equal(status.startup.timedOut, false);
   assert.equal(status.startup.timeoutMs, 45_000);
-  assert.equal(status.startup.completedStage, "heartbeat_registration");
+  assert.equal(status.startup.completedStage, "mission_service_creation");
+  assert.equal(runtime.missionStatus().ready, true);
+  assert.ok(runtime.missionService(), "the shared mission service is mounted");
+  assert.equal(runtime.missionService().status().agents, 7);
   assert.ok(Number.isFinite(status.startup.elapsedMs));
+  db.close();
+});
+
+test("boot registers lease workers from the identity row without loading detail views", async () => {
+  const { db, query } = await preparedDatabase();
+  await createWorkforceV1Repository({ query, now }).initialize();
+  let detailReads = 0;
+  const wrapped = async (sql, params = []) => {
+    if (/habitat_ax_workforce_executions/i.test(sql)) detailReads += 1;
+    return query(sql, params);
+  };
+  const runtime = createWorkforceRuntime({
+    controls: runningControls(),
+    env: { HABITAT_WORKFORCE_ENABLED: "true", ...CREDENTIALS },
+    query: wrapped,
+    executors: EXECUTORS,
+    log: quiet
+  });
+  const status = await runtime.initialize();
+  assert.equal(status.state, "initialized");
+  assert.equal(status.initialized, true);
+  assert.equal(status.startup.completedStage, "lease_worker_registration");
+  assert.equal(detailReads, 0, "registration did not load execution history for each worker");
+  const registered = await runtime.workforceV1().workers();
+  assert.equal(registered.length, 9, "all agents have a lease identity");
+  assert.ok(runtime.missionService(), "the shared mission service is mounted only after every worker is ready");
+  runtime.shutdown();
+  db.close();
+});
+
+test("a thrown lease registration error stops startup and exposes no mission service", async () => {
+  const { db, query } = await preparedDatabase();
+  await createWorkforceV1Repository({ query, now }).initialize();
+  const { repository } = leaseRepositoryWith(query, { throwOnGet: "worker-qa" });
+  const { lines, log } = captureLog();
+  const runtime = createWorkforceRuntime({
+    controls: runningControls(),
+    env: { HABITAT_WORKFORCE_ENABLED: "true", ...CREDENTIALS },
+    query,
+    leasesRepository: repository,
+    executors: EXECUTORS,
+    startHeartbeatOnInitialize: true,
+    log
+  });
+  const status = await runtime.initialize();
+  assert.equal(status.state, "initialization_failed");
+  assert.equal(status.initialized, false);
+  assert.equal(status.startup.stage, "lease_worker_registration");
+  assert.equal(status.startup.timedOut, false);
+  assert.match(status.lastError, /worker_lease_registration_failed:worker-qa:worker_registration_threw/);
+  assert.equal(status.leases.liveness.timerRunning, false, "failed startup left no heartbeat loop");
+  assert.equal(runtime.missionService(), null, "the partially initialized mission service is not exposed");
+  assert.equal(runtime.missions(), null);
+  assert.equal((await runtime.intake(finding())).code, "workforce_not_initialized");
+  assert.doesNotMatch(lines.join("\n"), /WORKFORCE_INITIALIZED/);
+  assert.doesNotMatch(lines.join("\n"), /acct|token|Bearer/);
+  runtime.shutdown();
+  db.close();
+});
+
+test("an unsuccessful lease registration result stops startup before initialized", async () => {
+  const { db, query } = await preparedDatabase();
+  await createWorkforceV1Repository({ query, now }).initialize();
+  const { repository } = leaseRepositoryWith(query, { failOnSave: "worker-qa" });
+  const { lines, log } = captureLog();
+  const runtime = createWorkforceRuntime({
+    controls: runningControls(),
+    env: { HABITAT_WORKFORCE_ENABLED: "true", ...CREDENTIALS },
+    query,
+    leasesRepository: repository,
+    executors: EXECUTORS,
+    log
+  });
+  const status = await runtime.initialize();
+  assert.equal(status.state, "initialization_failed");
+  assert.equal(status.initialized, false);
+  assert.match(status.lastError, /worker_lease_registration_failed:worker-qa:workforce_storage_unavailable/);
+  assert.equal(runtime.missionService(), null);
+  assert.doesNotMatch(lines.join("\n"), /WORKFORCE_INITIALIZED/);
+  runtime.shutdown();
+  db.close();
+});
+
+test("a partial lease registration followed by failure still stops startup", async () => {
+  const { db, query } = await preparedDatabase();
+  await createWorkforceV1Repository({ query, now }).initialize();
+  // worker-verifier is last in the registry, so earlier workers are persisted before this failure.
+  const { repository, saved } = leaseRepositoryWith(query, { failOnSave: "worker-verifier" });
+  const { lines, log } = captureLog();
+  const runtime = createWorkforceRuntime({
+    controls: runningControls(),
+    env: { HABITAT_WORKFORCE_ENABLED: "true", ...CREDENTIALS },
+    query,
+    leasesRepository: repository,
+    executors: EXECUTORS,
+    log
+  });
+  const status = await runtime.initialize();
+  assert.equal(status.state, "initialization_failed");
+  assert.equal(status.initialized, false);
+  assert.ok(saved() > 0, "at least one identity was persisted before the required failure");
+  assert.ok(saved() < 9, "the failed worker was not counted as registered");
+  assert.match(status.lastError, /worker_lease_registration_failed:worker-verifier:workforce_storage_unavailable/);
+  assert.equal(runtime.missionService(), null);
+  assert.equal(status.leases.liveness.timerRunning, false);
+  assert.doesNotMatch(lines.join("\n"), /WORKFORCE_INITIALIZED/);
+  runtime.shutdown();
+  db.close();
+});
+
+test("mission startup writes one row per agent and stays inside the startup window under D1 latency", async () => {
+  const db = new DatabaseSync(":memory:");
+  const base = queryFrom(db);
+  await createWorkforceRepository({ query: base, now }).initialize();
+  await createMissionRepository({ query: base, now }).initialize();
+  let agentWrites = 0;
+  // Deterministic D1 latency. Before the fix each registration rewrote the whole registry, so seven
+  // agents produced 42 writes and the mission service exceeded the startup budget.
+  const delayed = async (sql, params = []) => {
+    if (/INSERT INTO habitat_ax_workers/i.test(sql)) agentWrites += 1;
+    await new Promise(resolve => setTimeout(resolve, 20));
+    return base(sql, params);
+  };
+  const workforce = createDurableWorkforce({
+    repository: createWorkforceRepository({ query: delayed, now }),
+    adapters: [],
+    now,
+    log: quiet
+  });
+  await workforce.hydrate();
+  agentWrites = 0;
+  const started = Date.now();
+  const service = await createMissionService({
+    workforce,
+    query: delayed,
+    env: {},
+    probeArtifacts: async () => {},
+    now,
+    log: quiet
+  });
+  const elapsed = Date.now() - started;
+  assert.equal(service.status().agents, 7);
+  assert.equal(agentWrites, 7, "each agent is persisted once, not by rewriting the whole registry");
+  assert.ok(elapsed < 900, "mission startup stayed bounded with 20 ms added to every D1 call: " + elapsed + " ms");
+  service.shutdown();
+  db.close();
+});
+
+test("a required mission-stage timeout stops the workforce instead of reporting initialized", async () => {
+  const { db, query } = await preparedDatabase();
+  await createWorkforceV1Repository({ query, now }).initialize();
+  const lines = [];
+  const log = {
+    log: (...args) => lines.push(args.join(" ")),
+    warn: (...args) => lines.push(args.join(" ")),
+    error: (...args) => lines.push(args.join(" "))
+  };
+  const hanging = async (sql, params = []) => {
+    if (Array.isArray(params) && params.includes("habitat_ax_missions")) return new Promise(() => {});
+    return query(sql, params);
+  };
+  const runtime = createWorkforceRuntime({
+    controls: runningControls(),
+    env: { HABITAT_WORKFORCE_ENABLED: "true", ...CREDENTIALS },
+    query: hanging,
+    startupTimeoutMs: 1_200,
+    log
+  });
+  const started = Date.now();
+  const status = await runtime.initialize();
+  assert.ok(Date.now() - started < 3_000, "initialization returned at its bound");
+  assert.equal(status.state, "initialization_failed");
+  assert.equal(status.initialized, false);
+  assert.equal(runtime.missionStatus().ready, false);
+  assert.equal(status.startup.stage, "mission_service_creation");
+  assert.equal(status.startup.timedOut, true);
+  assert.match(status.lastError, /startup_stage_timeout:mission_service_creation/);
+  assert.match(runtime.missionStatus().error, /startup_stage_timeout:mission_service_creation/);
+  assert.equal(runtime.missions(), null);
+  assert.equal((await runtime.intake(finding())).code, "workforce_not_initialized");
+  assert.doesNotMatch(lines.join("\n"), /WORKFORCE_INITIALIZED/);
+  assert.doesNotMatch(lines.join("\n"), /acct|token|Bearer/);
+  runtime.shutdown();
   db.close();
 });
 

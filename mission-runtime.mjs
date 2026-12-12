@@ -90,10 +90,45 @@ export async function createMissionService({
   if (!workforce || typeof workforce.assign !== "function") throw new Error("createMissionService needs the durable workforce.");
   if (typeof query !== "function") throw new Error("createMissionService needs the D1 query function.");
 
+  /** Run independent registrations with a bounded fan-out. */
+  async function eachLimited(items, limit, operation) {
+    let next = 0;
+    const runners = Array.from({ length: Math.min(limit, items.length) }, async () => {
+      while (next < items.length) {
+        const item = items[next++];
+        await operation(item);
+      }
+    });
+    await Promise.all(runners);
+  }
+
+  /**
+   * Time each awaited mission-startup group. A timeout in the outer stage then names the last group
+   * that started. Details are counts and classifications only: never SQL, credentials or payloads.
+   */
+  async function runMissionStage(stage, operation, details = {}) {
+    const startedAt = Date.now();
+    log.log?.("MISSION_SERVICE_STAGE", JSON.stringify({ stage, status: "started", ...details }));
+    try {
+      const value = await operation();
+      log.log?.("MISSION_SERVICE_STAGE", JSON.stringify({ stage, status: "ok", elapsedMs: Date.now() - startedAt, ...details }));
+      return value;
+    } catch (error) {
+      log.warn?.("MISSION_SERVICE_STAGE", JSON.stringify({
+        stage,
+        status: error?.code === "artifacts_probe_timeout" ? "unavailable" : "failed",
+        elapsedMs: Date.now() - startedAt,
+        classification: error?.code === "artifacts_probe_timeout" ? error.code : "mission_stage_error",
+        ...details
+      }));
+      throw error;
+    }
+  }
+
   const store = createMissionRepository({ query, now });
   // Runtime startup is verification-only. Migration 0011 is applied by the guarded operator workflow;
   // never create mission tables as a side effect of enabling the workforce.
-  const schema = await store.verifySchema();
+  const schema = await runMissionStage("mission_schema_inspection", () => store.verifySchema());
   if (!schema.ok) throw new Error("The mission store schema is incomplete: " + schema.missing.join(", "));
 
   const directory = artifactsDir || resolveArtifactsDir(env);
@@ -109,7 +144,7 @@ export async function createMissionService({
     await rm(probe, { force: true });
   };
   try {
-    await boundedProbe(() => (probeArtifacts || defaultProbe)(directory), probeTimeoutMs);
+    await runMissionStage("artifact_probe", () => boundedProbe(() => (probeArtifacts || defaultProbe)(directory), probeTimeoutMs));
     artifactsWritable = true;
   } catch (error) {
     if (error?.code === "artifacts_probe_timeout") {
@@ -133,7 +168,7 @@ export async function createMissionService({
       throw new Error("production_database_target_refused");
     }
     artifactBackend = createD1ArtifactBackend({ query, now });
-    artifactSchema = await artifactBackend.verifySchema();
+    artifactSchema = await runMissionStage("artifact_schema_inspection", () => artifactBackend.verifySchema());
     if (artifactSchema.ok) {
       artifactStore = createArtifactStore({ backend: artifactBackend });
       artifactVerifier = createDurableArtifactVerifier({ store: artifactStore, backend: artifactBackend, now });
@@ -158,31 +193,37 @@ export async function createMissionService({
   });
 
   const registered = { adapters: [], agents: [] };
-  for (const adapter of EXECUTOR_ADAPTERS) {
-    const outcome = await workforce.registerAdapter({
-      id: adapter.id,
-      kind: WORKER_ADAPTER_KINDS[adapter.id],
-      description: "in-process real executor",
-      execute: async () => ({ ok: true }),
-      health: async () => ({ status: "healthy" })
+  await runMissionStage("adapter_registration", async () => {
+    for (const adapter of EXECUTOR_ADAPTERS) {
+      const outcome = await workforce.registerAdapter({
+        id: adapter.id,
+        kind: WORKER_ADAPTER_KINDS[adapter.id],
+        description: "in-process real executor",
+        execute: async () => ({ ok: true }),
+        health: async () => ({ status: "healthy" })
+      });
+      registered.adapters.push({ id: adapter.id, ok: outcome.ok, code: outcome.code || null });
+    }
+  }, { count: EXECUTOR_ADAPTERS.length });
+  await runMissionStage("agent_registration", async () => {
+    // Each specialist owns a different row. Four at a time keeps the D1 writes independent and
+    // cuts the serial chain that pushed this stage past the remaining startup budget.
+    await eachLimited(WORKER_SPECS, 4, async (spec) => {
+      const outcome = await workforce.registerAgent({
+        id: spec.agentId,
+        name: spec.specialty,
+        specialty: spec.specialty,
+        adapterId: spec.adapterId,
+        capabilities: spec.capabilities,
+        permissions: { allowed: spec.capabilities, denied: ["deploy", "purchase", "publish", "credential"] },
+        availability: { maxConcurrent: 2 },
+        // This loop runs on every boot. It must not turn a deliberately unavailable or non-accepting
+        // existing agent back into a ready one; explicit readiness remains a separate transition.
+        preserveExistingState: true
+      });
+      registered.agents.push({ id: spec.agentId, ok: outcome.ok, code: outcome.code || null });
     });
-    registered.adapters.push({ id: adapter.id, ok: outcome.ok, code: outcome.code || null });
-  }
-  for (const spec of WORKER_SPECS) {
-    const outcome = await workforce.registerAgent({
-      id: spec.agentId,
-      name: spec.specialty,
-      specialty: spec.specialty,
-      adapterId: spec.adapterId,
-      capabilities: spec.capabilities,
-      permissions: { allowed: spec.capabilities, denied: ["deploy", "purchase", "publish", "credential"] },
-      availability: { maxConcurrent: 2 },
-      // This loop runs on every boot. It must not turn a deliberately unavailable or non-accepting
-      // existing agent back into a ready one; explicit readiness remains a separate transition.
-      preserveExistingState: true
-    });
-    registered.agents.push({ id: spec.agentId, ok: outcome.ok, code: outcome.code || null });
-  }
+  }, { count: WORKER_SPECS.length });
 
   const missions = createMissionEngine({
     store,
@@ -206,7 +247,7 @@ export async function createMissionService({
   let operations = null;
   let workOrderSupervisor = null;
   try {
-    workOrderSchema = await orders.verifySchema();
+    workOrderSchema = await runMissionStage("work_order_schema_inspection", () => orders.verifySchema());
     if (workOrderSchema.ok) {
       operations = createOperationsCoordinator({ missions, orders, now });
       workOrderSupervisor = createWorkOrderSupervisor({ orders, now });

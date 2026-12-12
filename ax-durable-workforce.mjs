@@ -36,6 +36,16 @@ export function createDurableWorkforce({ repository, adapters = [], now = () => 
     for (const agent of engine.agents()) await repository.saveAgent(agent);
   }
 
+  /**
+   * Persist only the agent a mutation changed. Boot registers specialists one at a time; rewriting the
+   * whole registry on each call turns N registrations into O(N^2) D1 writes and can exhaust the startup
+   * budget before the mission service is mounted.
+   */
+  async function saveAgent(id) {
+    const agent = engine.agents().find(item => item.id === id);
+    if (agent) await repository.saveAgent(agent);
+  }
+
   async function saveAssignments() {
     for (const assignment of engine.assignments()) await repository.saveAssignment(assignment);
   }
@@ -79,7 +89,7 @@ export function createDurableWorkforce({ repository, adapters = [], now = () => 
   async function registerAgent(input) {
     await hydrate();
     const outcome = engine.registerAgent(input);
-    if (outcome.ok) await saveAgents();
+    if (outcome.ok) await saveAgent(outcome.agentId);
     await flushAudit();
     return outcome;
   }
@@ -87,7 +97,7 @@ export function createDurableWorkforce({ repository, adapters = [], now = () => 
   async function replaceAgent(id, patch) {
     await hydrate();
     const outcome = engine.replaceAgent(id, patch);
-    if (outcome.ok) await saveAgents();
+    if (outcome.ok) await saveAgent(id);
     await flushAudit();
     return outcome;
   }

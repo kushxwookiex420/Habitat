@@ -217,6 +217,8 @@ export function createWorkforceRuntime({
   let durable = null;
   let workforceV1 = null;
   let missionProvider = missions;
+  // Only a provider created by this startup is ours to shut down on failure.
+  let ownsMissionProvider = false;
   let intake = null;
   let runner = null;
   let initializing = null;
@@ -354,10 +356,9 @@ export function createWorkforceRuntime({
         // "unknown" and make the runner try a provider that was already marked down.
         const hydrated = await runStartupStage("durable_hydration", () => durable.hydrate({ force: true }));
         await runStartupStage("default_agent_registration", () => registerDefaultAgents(durable));
-        if (workforceV1) await runStartupStage("lease_worker_registration", () => registerWorkers(workforceV1, durable));
-        // Registration only proves this process was alive at boot. Refresh every registered worker on a
-        // bounded interval so the lease guard sees current liveness, not a boot-time snapshot.
-        if (startHeartbeatOnInitialize) startHeartbeatLoop();
+        // Lease registration runs once, after the mission service has added its specialists. The earlier
+        // order registered the same workers twice and spent most of the startup budget on duplicate D1
+        // round trips before mission creation had a chance to run.
         const recovered = durable.assignments().filter(item => item.state === "active");
         state.recoveredAssignments = recovered.length;
         intake = createWorkforceIntake({ workforce: durable, now, budgetCents, costPerTaskCents });
@@ -385,13 +386,7 @@ export function createWorkforceRuntime({
               now,
               log
             }));
-            // The mission service registers its own workers on the workforce. Lease registration ran
-            // before that, so re-seed it now: otherwise a mission worker has an agent record but no
-            // lease identity, and every acquisition is refused as `worker_unknown`.
-            if (workforceV1) await runStartupStage("mission_worker_registration", () => registerWorkers(workforceV1, durable));
-            // The mission service can take longer than the stale window to register its specialists.
-            // Beat immediately after re-seeding so the timer's first tick is not the first liveness proof.
-            await runStartupStage("heartbeat_registration", () => heartbeatWorkers());
+            ownsMissionProvider = true;
           }
           state.missionReady = true;
           log.log?.("MISSION_RUNTIME_READY", JSON.stringify({ ...(missionProvider.status?.() || {}), leases: workforceV1 !== null }));
@@ -399,7 +394,19 @@ export function createWorkforceRuntime({
           state.missionReady = false;
           state.missionError = safeMessage(missionError);
           log.warn?.("MISSION_RUNTIME_FAILED", state.missionError);
+          // A required stage that exhausted the budget leaves startup incomplete. Continuing here would
+          // report `initialized` while the shared mission service is absent, which is a false healthy
+          // state. A fast, classified mission error stays isolated so the workforce can still run and
+          // its mission routes answer 503.
+          if (missionError?.code === "startup_stage_timeout") throw missionError;
         }
+        // The mission service registered its specialists on the durable workforce. Mirror all nine
+        // agents into the lease layer exactly once, now that the registry is complete.
+        if (workforceV1) await runStartupStage("lease_worker_registration", () => registerWorkers(workforceV1, durable));
+        // Registration stamps a fresh heartbeat. An immediate heartbeat pass repeats the same writes and
+        // pushes startup past its budget, so liveness starts with the bounded interval (or the server's
+        // post-seal start) instead.
+        if (startHeartbeatOnInitialize) startHeartbeatLoop();
         state.initialized = true;
         state.status = "initialized";
         state.startup.elapsedMs = Date.now() - startupStartedAt;
@@ -412,6 +419,14 @@ export function createWorkforceRuntime({
         }));
       } catch (error) {
         stopHeartbeatLoop();
+        state.missionReady = false;
+        // A service created during this startup must not stay reachable after a later required stage
+        // failed. Its leases are not registered, so serving missions from it would be unsafe.
+        if (ownsMissionProvider) {
+          try { missionProvider?.shutdown?.(); } catch { /* best-effort cleanup */ }
+          missionProvider = null;
+          ownsMissionProvider = false;
+        }
         state.status = "initialization_failed";
         state.lastError = safeMessage(error);
         state.startup.timedOut = error?.code === "startup_stage_timeout";
@@ -447,23 +462,54 @@ export function createWorkforceRuntime({
     });
   }
 
+  /** Run independent items with a fixed fan-out. Each worker owns a different row, so the writes
+   * are independent; the cap keeps D1 request pressure bounded. The first failure stops new work and
+   * is rethrown only after in-flight operations settle, so startup cannot return while writes continue. */
+  async function eachLimited(items, limit, operation) {
+    let next = 0;
+    let failure = null;
+    const runners = Array.from({ length: Math.min(limit, items.length) }, async () => {
+      while (next < items.length && !failure) {
+        const item = items[next++];
+        try {
+          await operation(item);
+        } catch (error) {
+          if (!failure) failure = error;
+          return;
+        }
+      }
+    });
+    await Promise.all(runners);
+    if (failure) throw failure;
+  }
+
   /**
    * Mirror the registered agents into the lease layer. Boot is an identity refresh, not a readiness
    * decision: a worker that was unavailable, draining, busy or non-accepting stays that way. Only a new
    * worker gets the default state. A deregistered worker is never revived, and a failed state read is
    * skipped rather than overwritten with a default.
    */
+  function workerRegistrationFailure(workerId, reason) {
+    const error = new Error("worker_lease_registration_failed:" + workerId + ":" + reason);
+    error.code = "worker_lease_registration_failed";
+    error.workerId = workerId;
+    error.reason = reason;
+    return error;
+  }
+
   async function registerWorkers(leases, workforce) {
-    for (const agent of workforce.agents()) {
+    // `leases.worker()` is the full detail view: one row plus leases, executions, counts and
+    // credentials per agent. Boot needs only the stored identity, so read the registry once. This is
+    // also the durable identity read that must succeed before any worker is announced as registered.
+    const known = await leases.workers();
+    const existingById = new Map(known.map(worker => [worker.id, worker]));
+    await eachLimited(workforce.agents(), 4, async (agent) => {
+      const preserved = existingById.get(agent.id) || null;
+      // A deregistered identity stays deregistered. It is an intentional state, not a failed write.
+      if (preserved?.state === "deregistered") return;
+      let registered;
       try {
-        const existing = await leases.worker(agent.id);
-        if (existing.ok && existing.worker.state === "deregistered") continue;
-        if (!existing.ok && existing.code !== "worker_unknown") {
-          log.warn?.("WORKFORCE_V1_REGISTRATION_READ_FAILED", JSON.stringify({ workerId: agent.id, code: existing.code || "worker_read_failed" }));
-          continue;
-        }
-        const preserved = existing.ok ? existing.worker : null;
-        const registered = await leases.registerWorker({
+        registered = await leases.registerWorker({
           id: agent.id,
           label: agent.name,
           specialty: agent.specialty,
@@ -474,11 +520,16 @@ export function createWorkforceRuntime({
           state: preserved ? preserved.state : "online",
           trusted: true
         });
-        if (!registered.ok) log.warn?.("WORKFORCE_V1_REGISTRATION_FAILED", JSON.stringify({ workerId: agent.id, code: registered.code }));
       } catch (error) {
-        log.warn?.("WORKFORCE_V1_REGISTRATION_FAILED", JSON.stringify({ workerId: agent.id, error: safeMessage(error) }));
+        log.warn?.("WORKFORCE_V1_REGISTRATION_FAILED", JSON.stringify({ workerId: agent.id, classification: "worker_registration_threw", error: safeMessage(error) }));
+        throw workerRegistrationFailure(agent.id, "worker_registration_threw");
       }
-    }
+      if (!registered?.ok) {
+        const reason = registered?.code || "worker_registration_failed";
+        log.warn?.("WORKFORCE_V1_REGISTRATION_FAILED", JSON.stringify({ workerId: agent.id, code: reason }));
+        throw workerRegistrationFailure(agent.id, reason);
+      }
+    });
   }
 
   /**
@@ -645,11 +696,13 @@ export function createWorkforceRuntime({
     configuration: () => ({ ...configuration }),
     hasIntake: () => typeof intake === "function",
     hasRunner: () => typeof runner === "function",
-    missions: () => missionProvider,
+    // A provider created before a later startup stage failed is not ready to serve. Gate both accessors
+    // on full initialisation so the mission runtime cannot attach a half-started service.
+    missions: () => (state.initialized && state.missionReady ? missionProvider : null),
     // Shared durable workforce state and the already-initialised mission service are exposed read-only
     // for the Ax mission HTTP/runtime adapter; callers must initialise this runtime first.
     workforce: () => durable,
-    missionService: () => missionProvider,
+    missionService: () => (state.initialized && state.missionReady ? missionProvider : null),
     workforceV1: () => workforceV1,
     heartbeatWorkers,
     // Idempotent: starts the loop only when a durable lease store exists and no timer is running.
@@ -660,7 +713,7 @@ export function createWorkforceRuntime({
     },
     missionStatus: () => ({
       ready: state.missionReady,
-      error: state.missionError,
+      error: state.missionError || (state.status === "initialization_failed" ? state.lastError : null),
       detail: missionProvider && typeof missionProvider.status === "function" ? missionProvider.status() : null
     })
   });
