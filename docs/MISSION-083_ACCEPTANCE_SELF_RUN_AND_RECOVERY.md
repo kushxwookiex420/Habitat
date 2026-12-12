@@ -182,6 +182,29 @@ Both choices change staging data and are outside this PR.
 attempt checks, the lease and queue gates, the mission plan gates, the one-recovery rule and the
 completion evidence checks.
 
+### 7.6 Validator hardening
+
+The assessment is pinned to exactly one known failure:
+
+- task `tsk_54cdfeb5-3bba-4f9a-ac52-0f971578c810`;
+- mission `msn_18f69f41d544628896237746`;
+- commit `2b032217b2ee876413ba904813112746567339a8`.
+
+Any other task, mission or commit is refused, even with the correct owner phrase. The function
+still makes no request and performs no write.
+
+The completion proof check now fails closed on every part of the proof:
+
+- `verification` must exist and have `ok === true`;
+- the stored proof commit must equal the original task directive and the pinned commit;
+- the workflow path must be one of the approved independent CI workflows;
+- the run id must be a positive safe integer;
+- the conclusion must be exactly `success`;
+- the task id and the mission read-back must be the pinned pair.
+
+Missing verification, an unsuccessful verification, an unknown workflow, a bad run id, a
+non-success conclusion, or a different commit, task or mission all refuse the proof.
+
 ## 8. Not done
 
 No merge, deployment, migration, SQL, task mutation, recovery action, worker activation or new
