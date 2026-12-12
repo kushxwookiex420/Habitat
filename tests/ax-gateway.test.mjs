@@ -36,7 +36,7 @@ const executors = {
   "verifier-adapter": async () => ({ ok: true, evidence: ["independent 1/1"], tests: { ran: 1, passed: 1, failed: 0 } })
 };
 
-async function harness({ gatewayEnabled = true, rateLimit = { windowMs: 60_000, max: 60 }, executors: executorOverride = null, ciVerifier = null } = {}) {
+async function harness({ gatewayEnabled = true, rateLimit = { windowMs: 60_000, max: 60 }, executors: executorOverride = null, ciVerifier = null, wrapRuntime = null } = {}) {
   const db = new DatabaseSync(":memory:");
   db.exec(readFileSync(new URL("../migrations/0025_ax_task_deliveries.sql", import.meta.url), "utf8"));
   const query = queryFrom(db);
@@ -60,7 +60,7 @@ async function harness({ gatewayEnabled = true, rateLimit = { windowMs: 60_000, 
   await gatewayRepo.initialize();
   await query("CREATE TABLE IF NOT EXISTS habitat_ax_chatgpt_submissions (client_id TEXT NOT NULL, idempotency_key TEXT NOT NULL, payload_hash TEXT NOT NULL, mission_id TEXT, created_at TEXT NOT NULL, PRIMARY KEY (client_id, idempotency_key))");
   await query("CREATE INDEX IF NOT EXISTS habitat_ax_chatgpt_submissions_mission ON habitat_ax_chatgpt_submissions (mission_id)");
-  await query("CREATE TABLE IF NOT EXISTS habitat_ax_acceptance_claims (claim_key TEXT NOT NULL PRIMARY KEY, mission_id TEXT NOT NULL, client_id TEXT NOT NULL, idempotency_key TEXT NOT NULL, created_at TEXT NOT NULL)");
+  await query("CREATE TABLE IF NOT EXISTS habitat_ax_acceptance_claims (claim_key TEXT NOT NULL PRIMARY KEY, mission_id TEXT NOT NULL, client_id TEXT NOT NULL, idempotency_key TEXT NOT NULL, claim_token TEXT NOT NULL, generation INTEGER NOT NULL DEFAULT 1, created_at TEXT NOT NULL)");
   const ownerVerifier = createOwnerAttestation({ secret: SECRET, now: () => NOW });
   const heartbeatRepository = createHeartbeatRepository({ query, now });
   await heartbeatRepository.initialize();
@@ -84,13 +84,14 @@ async function harness({ gatewayEnabled = true, rateLimit = { windowMs: 60_000, 
     log: quiet
   });
   await missionRuntime.initialize();
+  const exposedRuntime = wrapRuntime ? wrapRuntime(missionRuntime) : missionRuntime;
 
   const app = express();
   app.use(express.json({ limit: "64kb", verify: (req, _res, buffer) => { req.rawBody = buffer.toString("utf8"); } }));
   registerAxGateway(app, {
     enabled: gatewayEnabled,
     repository: gatewayRepo,
-    missionRuntime,
+    missionRuntime: exposedRuntime,
     heartbeat,
     ownerVerifier,
     ciVerifier,
@@ -116,7 +117,7 @@ async function harness({ gatewayEnabled = true, rateLimit = { windowMs: 60_000, 
   // A failed assertion must not keep the runner alive waiting for a socket that is never closed.
   server.unref();
   const base = "http://127.0.0.1:" + server.address().port;
-  return { db, query, missionStore, gatewayRepo, missionRuntime, heartbeat, heartbeatRepository, ownerVerifier, server, base };
+  return { db, query, missionStore, gatewayRepo, missionRuntime: exposedRuntime, heartbeat, heartbeatRepository, ownerVerifier, server, base };
 }
 
 async function client(harness, scopes = ["status:read", "missions:read", "missions:write", "missions:approve", "recovery:write", "events:write"], expiresAt = null) {
@@ -1066,8 +1067,8 @@ test("an interrupted claim is pending, then recoverable by one takeover", async 
     const body = chatgptSubmission("mission020_claim_recovery_01", "Recover an interrupted acceptance", commit);
     const claimKey = "ci.status:" + commit;
     await h.query(
-      "INSERT INTO habitat_ax_acceptance_claims (claim_key, mission_id, client_id, idempotency_key, created_at) VALUES (?, ?, ?, ?, ?)",
-      [claimKey, "msn_interrupted_claim", "gw_disconnected", "interrupted_key_0001", new Date(NOW).toISOString()]
+      "INSERT INTO habitat_ax_acceptance_claims (claim_key, mission_id, client_id, idempotency_key, claim_token, generation, created_at) VALUES (?, ?, ?, ?, ?, 1, ?)",
+      [claimKey, "msn_interrupted_claim", "gw_disconnected", "interrupted_key_0001", "interrupted_token_0001", new Date(NOW).toISOString()]
     );
 
     const pending = await postChatgpt(h, issued.token, body);
@@ -1083,9 +1084,43 @@ test("an interrupted claim is pending, then recoverable by one takeover", async 
     assert.equal(recovered.status, 202, JSON.stringify(await recovered.clone().json()));
     const result = await recovered.json();
     assert.equal(Number((await h.query("SELECT COUNT(*) AS n FROM habitat_ax_missions"))[0].n), 1);
-    const claim = (await h.query("SELECT client_id, mission_id FROM habitat_ax_acceptance_claims WHERE claim_key = ?", [claimKey]))[0];
+    const claim = (await h.query("SELECT client_id, mission_id, claim_token, generation FROM habitat_ax_acceptance_claims WHERE claim_key = ?", [claimKey]))[0];
     assert.equal(claim.client_id, issued.clientId, "the new owner holds the claim");
     assert.equal(claim.mission_id, result.missionId);
+    assert.equal(Number(claim.generation), 2, "takeover increments the fence generation");
+    assert.notEqual(claim.claim_token, "interrupted_token_0001", "takeover replaces the fence token");
+  } finally {
+    h.server.close();
+    h.db.close();
+  }
+});
+
+test("a stale claim owner cannot create a mission after a takeover", async () => {
+  let mutate = null;
+  const h = await harness({
+    wrapRuntime: (runtime) => ({
+      ...runtime,
+      async intake(spec, options) {
+        if (mutate) {
+          const run = mutate;
+          mutate = null;
+          await run();
+        }
+        return runtime.intake(spec, options);
+      }
+    })
+  });
+  try {
+    const issued = await client(h);
+    const body = chatgptSubmission("mission020_stale_claim_01");
+    mutate = () => h.query(
+      "UPDATE habitat_ax_acceptance_claims SET claim_token = 'stale_replaced_token', generation = generation + 1"
+    );
+    const response = await postChatgpt(h, issued.token, body);
+    assert.equal(response.status, 409);
+    assert.equal((await response.json()).code, "acceptance_claim_lost");
+    const missions = await h.query("SELECT COUNT(*) AS n FROM habitat_ax_missions");
+    assert.equal(Number(missions[0].n), 0, "the stale owner did not create a mission");
   } finally {
     h.server.close();
     h.db.close();

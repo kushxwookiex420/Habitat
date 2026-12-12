@@ -962,6 +962,8 @@ export function registerAxGateway(app, {
           previousMissionId: claim.missionId,
           previousClientId: claim.clientId,
           previousCreatedAt: claim.createdAt,
+          previousToken: claim.token,
+          previousGeneration: claim.generation,
           missionId: predictedMissionId,
           clientId,
           idempotencyKey,
@@ -971,6 +973,8 @@ export function registerAxGateway(app, {
         return fail(res, req, 503, "acceptance_claim_storage_unavailable");
       }
       if (!taken.ok) return fail(res, req, 409, "acceptance_claim_conflict");
+      // The takeover issued a new fence. Every later write in this request must present it.
+      claim = { ...claim, claimed: true, retry: false, missionId: predictedMissionId, clientId, idempotencyKey, token: taken.token, generation: taken.generation };
     }
 
     let reservation;
@@ -1027,11 +1031,20 @@ export function registerAxGateway(app, {
     if (!submitted) {
       submitted = await missionRuntime.intake(missionSpec, {
         submittedBy: "gateway:" + clientId,
-        idempotencyKey: missionKey
+        idempotencyKey: missionKey,
+        claim: {
+          claimKey,
+          claimToken: claim.token,
+          generation: claim.generation,
+          missionId: predictedMissionId,
+          clientId,
+          idempotencyKey
+        }
       });
     }
     if (!submitted?.ok || !submitted.missionId) {
-      return fail(res, req, 503, submitted?.code || "mission_not_accepted");
+      const code = submitted?.code || "mission_not_accepted";
+      return fail(res, req, code === "acceptance_claim_lost" ? 409 : 503, code);
     }
     if (predictedMissionId && String(submitted.missionId) !== String(predictedMissionId)) {
       return fail(res, req, 409, "mission_id_mismatch", { missionId: submitted.missionId });

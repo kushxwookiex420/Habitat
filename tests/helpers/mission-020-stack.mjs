@@ -49,7 +49,7 @@ export async function createMission020Stack({ ciVerifier = null, advanceFailure 
   await gatewayRepo.initialize();
   await query("CREATE TABLE IF NOT EXISTS habitat_ax_chatgpt_submissions (client_id TEXT NOT NULL, idempotency_key TEXT NOT NULL, payload_hash TEXT NOT NULL, mission_id TEXT, created_at TEXT NOT NULL, PRIMARY KEY (client_id, idempotency_key))");
   await query("CREATE INDEX IF NOT EXISTS habitat_ax_chatgpt_submissions_mission ON habitat_ax_chatgpt_submissions (mission_id)");
-  await query("CREATE TABLE IF NOT EXISTS habitat_ax_acceptance_claims (claim_key TEXT NOT NULL PRIMARY KEY, mission_id TEXT NOT NULL, client_id TEXT NOT NULL, idempotency_key TEXT NOT NULL, created_at TEXT NOT NULL)");
+  await query("CREATE TABLE IF NOT EXISTS habitat_ax_acceptance_claims (claim_key TEXT NOT NULL PRIMARY KEY, mission_id TEXT NOT NULL, client_id TEXT NOT NULL, idempotency_key TEXT NOT NULL, claim_token TEXT NOT NULL, generation INTEGER NOT NULL DEFAULT 1, created_at TEXT NOT NULL)");
   const ownerVerifier = createOwnerAttestation({ secret: SECRET, now: () => NOW });
   const missionRuntime = createMissionRuntime({
     controls: runningControls(),

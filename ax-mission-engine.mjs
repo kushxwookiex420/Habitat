@@ -457,7 +457,12 @@ export function createMissionEngine({
     return result;
   }
 
-  async function intake(spec = {}, { submittedBy = "owner", idempotencyKey = null } = {}) {
+  async function intake(spec = {}, { submittedBy = "owner", idempotencyKey = null, claim = null } = {}) {
+    // A caller that passes a claim requires a store that can create the mission under that claim in
+    // one statement. Falling back to an unguarded create would silently reopen the takeover race.
+    if (claim && typeof store.createWithClaim !== "function") {
+      return { ok: false, code: "acceptance_claim_unsupported" };
+    }
     const project = clean(spec.project, 64).toLowerCase() || "habitat";
     const objective = clean(spec.objective, 2000);
     if (!objective) return { ok: false, code: "objective_required" };
@@ -532,7 +537,8 @@ export function createMissionEngine({
       updatedAt: at
     };
 
-    const created = await store.create(record);
+    const created = claim ? await store.createWithClaim(record, claim) : await store.create(record);
+    if (created.claimLost) return { ok: false, code: "acceptance_claim_lost" };
     if (!created.created) {
       return { ok: true, replay: true, missionId: created.record?.id || id, mission: created.record, approvals: created.record?.approvals || [] };
     }

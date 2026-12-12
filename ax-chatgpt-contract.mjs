@@ -117,20 +117,21 @@ export async function reserveSubmission({ query, clientId, idempotencyKey, paylo
 /**
  * Insert the cross-client commit claim, or report who owns it. The INSERT is the atomic step: one
  * caller creates the row, every other caller reads it. A same client and key is the supported
- * retry/resume path; any other caller is a conflict, and this function never leaks a mission id to
- * that caller beyond returning it to the gateway, which decides what is safe to say.
+ * retry/resume path; any other caller is a conflict. The token and generation go to the gateway,
+ * which uses them to fence the mission write; they are never returned to a client.
  */
 export async function claimAcceptance({ query, claimKey, missionId, clientId, idempotencyKey, now = () => new Date().toISOString() } = {}) {
   if (!claimKey || !missionId || !clientId || !idempotencyKey) {
     return { ok: false, code: "acceptance_claim_arguments_required" };
   }
   const at = now();
+  const token = crypto.randomBytes(16).toString("hex");
   let inserted;
   try {
     inserted = await query(
-      "INSERT INTO habitat_ax_acceptance_claims (claim_key, mission_id, client_id, idempotency_key, created_at) " +
-      "VALUES (?, ?, ?, ?, ?) ON CONFLICT (claim_key) DO NOTHING RETURNING claim_key",
-      [claimKey, missionId, clientId, idempotencyKey, at]
+      "INSERT INTO habitat_ax_acceptance_claims (claim_key, mission_id, client_id, idempotency_key, claim_token, generation, created_at) " +
+      "VALUES (?, ?, ?, ?, ?, 1, ?) ON CONFLICT (claim_key) DO NOTHING RETURNING claim_key",
+      [claimKey, missionId, clientId, idempotencyKey, token, at]
     );
   } catch (error) {
     if (/no such table|does not exist/i.test(String(error?.message || error))) {
@@ -139,10 +140,10 @@ export async function claimAcceptance({ query, claimKey, missionId, clientId, id
     throw error;
   }
   if (Array.isArray(inserted) && inserted.length === 1) {
-    return { ok: true, claimed: true, retry: false, missionId };
+    return { ok: true, claimed: true, retry: false, missionId, token, generation: 1 };
   }
   const rows = await query(
-    "SELECT mission_id, client_id, idempotency_key, created_at FROM habitat_ax_acceptance_claims WHERE claim_key = ? LIMIT 1",
+    "SELECT mission_id, client_id, idempotency_key, created_at, claim_token, generation FROM habitat_ax_acceptance_claims WHERE claim_key = ? LIMIT 1",
     [claimKey]
   );
   const row = rows?.[0];
@@ -154,27 +155,37 @@ export async function claimAcceptance({ query, claimKey, missionId, clientId, id
     retry,
     missionId: row.mission_id,
     clientId: row.client_id,
-    createdAt: row.created_at
+    createdAt: row.created_at,
+    token: row.claim_token,
+    generation: Number(row.generation)
   };
 }
 
-/** One compare-and-set winner takes over a claim whose mission was never created. */
+/**
+ * One compare-and-set winner takes over a claim whose mission was never created. The UPDATE also
+ * refuses when the old mission id now exists, so a mission created just before the takeover cannot
+ * be followed by a second owner. The new token and incremented generation fence the old writer out.
+ */
 export async function takeoverAcceptanceClaim({
-  query, claimKey, previousMissionId, previousClientId, previousCreatedAt,
+  query, claimKey, previousMissionId, previousClientId, previousCreatedAt, previousToken, previousGeneration,
   missionId, clientId, idempotencyKey, now = () => new Date().toISOString()
 } = {}) {
-  if (!claimKey || !previousMissionId || !previousClientId || !previousCreatedAt || !missionId || !clientId || !idempotencyKey) {
+  if (!claimKey || !previousMissionId || !previousClientId || !previousCreatedAt || !previousToken ||
+      !Number.isInteger(Number(previousGeneration)) || !missionId || !clientId || !idempotencyKey) {
     return { ok: false, code: "acceptance_claim_arguments_required" };
   }
+  const token = crypto.randomBytes(16).toString("hex");
   const updated = await query(
-    "UPDATE habitat_ax_acceptance_claims SET mission_id = ?, client_id = ?, idempotency_key = ?, created_at = ? " +
-    "WHERE claim_key = ? AND mission_id = ? AND client_id = ? AND created_at = ? RETURNING claim_key",
-    [missionId, clientId, idempotencyKey, now(), claimKey, previousMissionId, previousClientId, previousCreatedAt]
+    "UPDATE habitat_ax_acceptance_claims SET mission_id = ?, client_id = ?, idempotency_key = ?, created_at = ?, claim_token = ?, generation = generation + 1 " +
+    "WHERE claim_key = ? AND claim_token = ? AND generation = ? AND mission_id = ? AND client_id = ? AND created_at = ? " +
+    "AND NOT EXISTS (SELECT 1 FROM habitat_ax_missions WHERE id = ?) RETURNING generation, claim_token",
+    [missionId, clientId, idempotencyKey, now(), token, claimKey, previousToken, Number(previousGeneration),
+      previousMissionId, previousClientId, previousCreatedAt, previousMissionId]
   );
   if (!Array.isArray(updated) || updated.length !== 1) {
     return { ok: false, code: "acceptance_claim_takeover_conflict" };
   }
-  return { ok: true, missionId };
+  return { ok: true, missionId, token: updated[0].claim_token, generation: Number(updated[0].generation) };
 }
 
 export async function attachMission({ query, clientId, idempotencyKey, missionId } = {}) {
