@@ -116,6 +116,11 @@ export function validateRecoveryEvidence({
   if (!before || !after) return refuse("recovery_evidence_missing");
   if (text(before.delivery_id) !== text(after.delivery_id)) return refuse("recovery_task_identity_changed");
   if (text(after.delivery_id) !== RECOVERY_TASK_ID) return refuse("recovery_task_not_pinned", { taskId: after.delivery_id ?? null });
+  // The before record must name its own mission. It may not borrow the mission from `missionAfter`.
+  if (!text(before.mission_id)) return refuse("recovery_before_mission_missing");
+  if (text(before.mission_id) !== RECOVERY_MISSION_ID) {
+    return refuse("recovery_before_mission_mismatch", { missionId: before.mission_id });
+  }
   if (text(before.state) !== "blocked") return refuse("recovery_before_not_blocked");
   if (text(after.state) !== "completed") return refuse("recovery_after_not_completed");
   if (Number(before.attempts) !== Number(after.attempts)) return refuse("recovery_attempts_changed");
@@ -143,10 +148,28 @@ export function validateRecoveryEvidence({
   if (text(mission?.missionId || mission?.id) !== RECOVERY_MISSION_ID) {
     return refuse("recovery_mission_not_pinned", { missionId: mission?.missionId ?? mission?.id ?? null });
   }
-  const planTask = Array.isArray(mission?.tasks) ? mission.tasks[0] : null;
-  if (!planTask || planTask.id !== "delivery" || planTask.status !== "completed") {
-    return refuse("recovery_mission_not_completed");
+  const plan = mission?.tasks;
+  if (!Array.isArray(plan)) return refuse("recovery_mission_plan_missing");
+  if (plan.length !== 1) return refuse("recovery_mission_plan_count_invalid", { count: plan.length });
+  const planTask = plan[0];
+  if (!planTask || text(planTask.id) !== "delivery") {
+    return refuse("recovery_mission_task_not_delivery", { planTaskId: planTask?.id ?? null });
   }
-  if (!recoveryRecord || Number(recoveryRecord.attempts) !== 1) return refuse("recovery_record_missing");
+  if (planTask.external !== true) return refuse("recovery_mission_task_not_external");
+  if (text(planTask.status) !== "completed") {
+    return refuse("recovery_mission_task_not_completed", { status: planTask.status ?? null });
+  }
+  // No acceptance-recovery table or writer exists today. The one-time action must persist this exact
+  // record; a record that cannot name its task and commit is not evidence and is refused.
+  if (!recoveryRecord || typeof recoveryRecord !== "object") return refuse("recovery_record_missing");
+  if (text(recoveryRecord.taskId) !== RECOVERY_TASK_ID) {
+    return refuse("recovery_record_task_mismatch", { taskId: recoveryRecord.taskId ?? null });
+  }
+  if (text(recoveryRecord.commit).toLowerCase() !== RECOVERY_COMMIT) {
+    return refuse("recovery_record_commit_mismatch", { commit: recoveryRecord.commit ?? null });
+  }
+  if (recoveryRecord.attempts !== 1) {
+    return refuse("recovery_record_attempts_invalid", { attempts: recoveryRecord.attempts ?? null });
+  }
   return { ok: true, code: "recovery_evidence_complete" };
 }
