@@ -62,11 +62,24 @@ in `report.tickRun`.
 | `not_mounted` | No durable run exists and this process mounts no recovery component. |
 
 `components.scheduler` continues to report the scheduler's own verdict with the same freshness rule.
-Scheduler enabled, scheduler running and executor enabled are three separate facts:
+A durable policy, a mounted process, an active tick and an available executor are separate facts:
 
-- `scheduler.enabled` — a scheduler record exists;
-- `scheduler.state` — `healthy` only when the last success is current;
-- `execution.canExecute` / `activation.blockers` — the `NEXUS_RUNTIME_ENABLED` gate.
+- `scheduler.enabled` / `scheduler.enabledByPolicy` — the persisted policy is on. This is not proof
+  that a process is mounted or that a tick is running.
+- `scheduler.configured` — a scheduler record exists.
+- `scheduler.runtimeMounted` — this process mounted a scheduler.
+- `scheduler.activelyTicking` — a tick is in progress. A closed or interrupted run is not active.
+- `scheduler.lastTickHealthy` — the last completed tick succeeded and is inside the freshness window.
+- `scheduler.stale` / `scheduler.failed` — independent freshness and failure verdicts.
+- `scheduler.operational` — true only for a mounted, healthy, fresh scheduler with no failure.
+- `scheduler.executorEnabled` — the `NEXUS_RUNTIME_ENABLED` gate.
+- `scheduler.executorAvailable` — the observed executor can claim work. A gate that is on over an
+  unmounted executor is reported as unavailable.
+
+GitHub Actions cron state is external. `/system/status` does not invent it: the recurring workflow
+stays disabled while `HABITAT_STAGING_SCHEDULER_ENABLED` is not `true`, and a manual run needs its
+own confirmation. The internal scheduler can therefore be policy-enabled while no external run is
+delivering ticks.
 
 `components.tasks` reports ledger counts by status from the task list the caller supplies.
 

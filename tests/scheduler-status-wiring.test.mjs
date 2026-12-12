@@ -1,5 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { readFile } from "node:fs/promises";
 import { registerDeviceCommandBridge } from "../device-command-bridge.mjs";
 import { createMemorySchedulerRepository } from "../ax-scheduler-repository.mjs";
 import { buildSystemStatus } from "../system-status.mjs";
@@ -38,6 +39,7 @@ test("the bridge exposes the scheduler's own durable verdict", async () => {
 
   const observed = await bridge.schedulerStatus();
   assert.equal(observed.ok, true);
+  assert.equal(observed.runtimeMounted, true, "the bridge reports the process mount fact");
   assert.equal(observed.scheduler.status, "healthy");
   assert.equal(observed.scheduler.lastSuccessAt, new Date(NOW - 20_000).toISOString());
   assert.equal(observed.scheduler.tickCount, 3);
@@ -66,6 +68,11 @@ test("a historical success in the durable record is stale once the window has pa
   const status = buildSystemStatus({ env: {}, now: Date.now(), scheduler: observed });
   assert.equal(status.components.scheduler.state, "stale");
   assert.equal(status.components.scheduler.fresh, false);
+  assert.equal(status.components.scheduler.enabledByPolicy, status.components.scheduler.enabled);
+  assert.equal(status.components.scheduler.runtimeMounted, true);
+  assert.equal(status.components.scheduler.activelyTicking, false);
+  assert.equal(status.components.scheduler.lastTickHealthy, false);
+  assert.equal(status.components.scheduler.operational, false);
   assert.ok(status.components.scheduler.ageMs >= 3 * 60 * 60_000, "the reported age is the real one");
 });
 
@@ -104,4 +111,19 @@ test("a scheduler that has never ticked reports never_run, not health", async ()
   const status = buildSystemStatus({ env: {}, now: NOW, scheduler: observed });
   assert.equal(status.components.scheduler.state, "never_run");
   assert.equal(status.components.scheduler.fresh, null);
+});
+
+test("the GitHub scheduler triggers remain manually disabled", async () => {
+  const recurring = await readFile(new URL("../.github/workflows/staging-scheduler-recurring.yml", import.meta.url), "utf8");
+  const nexus = await readFile(new URL("../.github/workflows/nexus-free-d1-scheduler.yml", import.meta.url), "utf8");
+  const health = await readFile(new URL("../.github/workflows/staging-scheduler-health.yml", import.meta.url), "utf8");
+
+  assert.match(recurring, /schedule:\s*\n\s*- cron:/);
+  assert.match(recurring, /HABITAT_STAGING_SCHEDULER_ENABLED/);
+  assert.match(recurring, /EVENT_NAME.*schedule/);
+  assert.match(recurring, /SCHEDULER_ENABLED.*!=.*true/);
+  assert.match(recurring, /exit 0/);
+  assert.match(nexus, /NEXUS_SCHEDULER_ENABLED/);
+  assert.match(nexus, /SCHEDULER_ENABLED.*!=.*true/);
+  assert.match(health, /if: vars\.HABITAT_STAGING_SCHEDULER_ENABLED == 'true'/);
 });

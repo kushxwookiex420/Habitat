@@ -222,9 +222,14 @@ function schedulerObservation(input) {
       ok: input.ok !== false && bounded.ok !== false,
       configured: true,
       enabled: bounded.enabled === true,
+      // Mounting is a process fact, not a policy fact. The bridge supplies it separately.
+      runtimeMounted: input.runtimeMounted === true,
       tickIntervalMs: positiveNumber(bounded.intervalMs) || DEFAULT_TICK_INTERVAL_MS,
       lastRunAt: timestamp(lastRun?.finishedAt || lastRun?.startedAt),
       lastStatus: outcome === "ok" ? "ok" : ["failed", "interrupted", "incomplete"].includes(outcome) ? "failed" : null,
+      // Preserve the closed outcome so an interrupted or incomplete run is not mistaken for activity.
+      lastTickOutcome: outcome || null,
+      lastTickFinishedAt: timestamp(lastRun?.finishedAt),
       missedTicks: countOrNull(bounded.missedTicks),
       // The bounded ledger exposes the latest run, not a lifetime count.
       tickCount: null,
@@ -236,6 +241,9 @@ function schedulerObservation(input) {
   return {
     ...inner,
     ok: input.ok !== false,
+    runtimeMounted: input.runtimeMounted === true,
+    lastTickOutcome: ["ok", "failed"].includes(inner.lastStatus) ? inner.lastStatus : null,
+    lastTickFinishedAt: timestamp(inner.lastSuccessAt),
     reportedState: SCHEDULER_STATES.has(inner.status) ? inner.status : null
   };
 }
@@ -250,18 +258,36 @@ function schedulerObservation(input) {
  * `stale`, never `healthy`, whatever an older record carries. A run that never happened is
  * `never_run`; a store that cannot be read is `unavailable`; neither is reported as health.
  */
-export function buildSchedulerStatus({ env = {}, observed = null, nowMs = Date.now() } = {}) {
+export function buildSchedulerStatus({ env = {}, observed = null, execution = null, nowMs = Date.now() } = {}) {
   const executorEnabled = flagEnabled(env.NEXUS_RUNTIME_ENABLED);
   const source = schedulerObservation(observed);
-  const executorDetail = executorEnabled
-    ? "The executor gate is on; queued command objectives can claim and run."
-    : "The executor gate is off; the scheduler may tick but no queued task will execute.";
+  // `executorEnabled` is the environment gate. `executorAvailable` is the observed ability to
+  // execute, so a gate that is on over an unmounted executor is not reported as available.
+  const executorAvailable = execution && typeof execution === "object"
+    ? execution.canExecute === true
+    : null;
+  const executorDetail = executorAvailable === true
+    ? "The executor is mounted and can claim queued command tasks."
+    : executorAvailable === false
+      ? "The executor is not available; queued command tasks will not run."
+      : executorEnabled
+        ? "The executor gate is on, but this process did not report executor availability."
+        : "The executor gate is off; the scheduler may tick but no queued task will execute.";
 
   if (!source) {
     return {
       state: "not_configured",
       configured: false,
       enabled: false,
+      enabledByPolicy: false,
+      runtimeMounted: false,
+      activelyTicking: false,
+      lastTickHealthy: false,
+      lastTickOutcome: null,
+      lastTickFinishedAt: null,
+      stale: false,
+      failed: false,
+      operational: false,
       schedule: null,
       lastRunAt: null,
       lastStatus: null,
@@ -277,6 +303,7 @@ export function buildSchedulerStatus({ env = {}, observed = null, nowMs = Date.n
       serviceState: null,
       code: null,
       executorEnabled,
+      executorAvailable,
       executorDetail,
       detail: "No scheduler is configured for this process, so no tick result is claimed."
     };
@@ -288,6 +315,15 @@ export function buildSchedulerStatus({ env = {}, observed = null, nowMs = Date.n
       state: "not_configured",
       configured: false,
       enabled: false,
+      enabledByPolicy: false,
+      runtimeMounted: false,
+      activelyTicking: false,
+      lastTickHealthy: false,
+      lastTickOutcome: null,
+      lastTickFinishedAt: null,
+      stale: false,
+      failed: false,
+      operational: false,
       schedule: null,
       lastRunAt: null,
       lastStatus: null,
@@ -303,6 +339,7 @@ export function buildSchedulerStatus({ env = {}, observed = null, nowMs = Date.n
       serviceState: null,
       code: null,
       executorEnabled,
+      executorAvailable,
       executorDetail,
       detail: "No scheduler is configured for this process, so no tick result is claimed."
     };
@@ -314,7 +351,16 @@ export function buildSchedulerStatus({ env = {}, observed = null, nowMs = Date.n
     return {
       state: "unavailable",
       configured: source.configured !== false,
-      enabled: source.enabled === undefined ? true : source.enabled === true,
+      enabled: source.enabled === true,
+      enabledByPolicy: source.enabled === true,
+      runtimeMounted: source.runtimeMounted === true,
+      activelyTicking: false,
+      lastTickHealthy: false,
+      lastTickOutcome: source.lastTickOutcome || null,
+      lastTickFinishedAt: source.lastTickFinishedAt || null,
+      stale: false,
+      failed: true,
+      operational: false,
       schedule: text(source.schedule, 60),
       lastRunAt: null,
       lastStatus: null,
@@ -330,6 +376,7 @@ export function buildSchedulerStatus({ env = {}, observed = null, nowMs = Date.n
       serviceState: null,
       code: text(source.code, 60) || "scheduler_status_unavailable",
       executorEnabled,
+      executorAvailable,
       executorDetail,
       detail: "The scheduler store could not be read, so no tick result is claimed."
     };
@@ -340,11 +387,14 @@ export function buildSchedulerStatus({ env = {}, observed = null, nowMs = Date.n
   // cron job or workflow), not by a flag this process owns.
   const configured = source.configured !== false;
   const enabled = source.enabled === undefined ? true : source.enabled === true;
+  const runtimeMounted = source.runtimeMounted === true;
   const intervalMs = positiveNumber(source.tickIntervalMs) || DEFAULT_TICK_INTERVAL_MS;
   const staleAfterMs = Math.round(intervalMs * FRESHNESS_MULTIPLIER);
   const lastRunAt = timestamp(source.lastRunAt ?? source.lastSuccessAt);
   const lastStartAt = timestamp(source.lastStartAt);
   const lastStatus = ["ok", "failed", "skipped"].includes(source.lastStatus) ? source.lastStatus : null;
+  const lastTickOutcome = source.lastTickOutcome || null;
+  const lastTickFinishedAt = timestamp(source.lastTickFinishedAt);
   const ageMs = lastRunAt === null ? null : Math.max(0, nowMs - Date.parse(lastRunAt));
   const fresh = ageMs !== null && ageMs <= staleAfterMs;
   const missedTicks = countOrNull(source.missedTicks);
@@ -366,10 +416,27 @@ export function buildSchedulerStatus({ env = {}, observed = null, nowMs = Date.n
   else if ((missedTicks !== null && missedTicks > 1) || source.reportedState === "degraded") state = "degraded";
   else state = "healthy";
 
+  // Freshness and failure are independent facts. A failed old tick is stale as well as failed, and an
+  // intentionally disabled scheduler with old history is neither a current tick nor a stale alarm.
+  const stale = everRan && fresh === false && !["disabled", "paused", "stopped"].includes(state);
+  const failed = state === "failed" || state === "unavailable" || ["interrupted", "incomplete"].includes(lastTickOutcome);
+  const lastTickHealthy = lastStatus === "ok" && fresh === true;
+  const activelyTicking = source.activelyTicking === true || (lastTickOutcome === "running" && fresh === true);
+  const operational = state === "healthy" && runtimeMounted && !stale && !failed;
+
   return {
     state,
     configured,
     enabled,
+    enabledByPolicy: enabled,
+    runtimeMounted,
+    activelyTicking,
+    lastTickHealthy,
+    lastTickOutcome,
+    lastTickFinishedAt,
+    stale,
+    failed,
+    operational,
     schedule: text(source.schedule, 60),
     // Only a success timestamp is a run record. An in-flight start is reflected in the state, never
     // presented as a completed run.
@@ -388,6 +455,7 @@ export function buildSchedulerStatus({ env = {}, observed = null, nowMs = Date.n
     code: state === "failed" ? text(source.code, 60) : null,
     // Executor state is reported next to, never instead of, scheduler state.
     executorEnabled,
+    executorAvailable,
     executorDetail,
     detail: state === "not_configured"
       ? "No scheduler is configured for this process, so no tick result is claimed."

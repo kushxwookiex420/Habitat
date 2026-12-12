@@ -180,7 +180,7 @@ test("system status translation does not promote configuration or mounting", () 
     commit: "abc123",
     components: {
       storage: { state: "ready", durable: true, taskRepositoryReady: true, adapter: "cloudflare-d1" },
-      scheduler: { state: "disabled", enabled: false, configured: true },
+      scheduler: { state: "disabled", enabled: false, configured: true, runtimeMounted: false, activelyTicking: false, operational: false },
       workers: { execution: { configured: true, started: false, canExecute: false } },
       tasks: { total: 0, queued: 0, claimed: 0, running: 0, completed: 0, failed: 0, blocked: 0 },
       missions: { state: "disabled", enabled: false, configured: false, initialized: false, running: false, counts: { total: 0, byStatus: {} } },
@@ -197,9 +197,37 @@ test("system status translation does not promote configuration or mounting", () 
   assert.notEqual(observations.nexus_worker.healthy, true);
   assert.equal(observations.provider_gateway.running, false);
   assert.equal(model.operational, false);
-  assert.equal(model.subsystems.find(item => item.id === "scheduler").state, "MOUNTED");
+  assert.equal(model.subsystems.find(item => item.id === "scheduler").state, "CONFIGURED", "a policy record alone is not a mount");
   assert.equal(model.subsystems.find(item => item.id === "provider_gateway").state, "MOUNTED");
   assert.equal(model.subsystems.find(item => item.id === "artifact_store").state, "UNKNOWN");
+});
+
+test("a stale policy is not mapped as running, healthy or mounted", () => {
+  const status = {
+    components: {
+      scheduler: {
+        state: "stale",
+        configured: true,
+        enabled: true,
+        enabledByPolicy: true,
+        runtimeMounted: true,
+        activelyTicking: false,
+        lastTickHealthy: false,
+        stale: true,
+        failed: false,
+        operational: false,
+        lastRunAt: "2026-12-10T00:22:52.222Z"
+      }
+    }
+  };
+  const observations = observationsFromSystemStatus(status);
+  assert.equal(observations.scheduler.mounted, true);
+  assert.equal(observations.scheduler.running, false, "an old tick is not actively ticking");
+  assert.equal(observations.scheduler.stale, true);
+  assert.notEqual(observations.scheduler.healthy, true);
+  assert.equal(observations.scheduler.operational, false);
+  assert.equal(evaluateSubsystem("scheduler", observations.scheduler).state, "STALE");
+  assert.equal(evaluateSubsystem("scheduler", observations.scheduler).operational, false);
 });
 
 test("a fully observed system can be operational without claiming verified artifacts", () => {
@@ -209,7 +237,7 @@ test("a fully observed system can be operational without claiming verified artif
     commit: "abc123",
     components: {
       storage: { state: "ready", durable: true, taskRepositoryReady: true, adapter: "cloudflare-d1" },
-      scheduler: { state: "healthy", enabled: true, configured: true, lastRunAt: NOW, missedTicks: 0, fresh: true },
+      scheduler: { state: "healthy", enabled: true, enabledByPolicy: true, configured: true, runtimeMounted: true, activelyTicking: false, lastTickHealthy: true, operational: true, lastRunAt: NOW, missedTicks: 0, fresh: true },
       workers: { execution: { configured: true, started: true, canExecute: true, heartbeat: { verified: true, lastHeartbeatAgeSeconds: 2 } } },
       tasks: { total: 1, queued: 0, completed: 1, failed: 0 },
       missions: { state: "ready", enabled: true, configured: true, initialized: true, running: false, counts: { total: 1, byStatus: { completed: 1 } } },
