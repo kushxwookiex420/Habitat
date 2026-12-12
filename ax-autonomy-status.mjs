@@ -347,13 +347,14 @@ export function observationsFromSystemStatus(status = {}, extras = {}) {
     } : {},
     scheduler: scheduler && scheduler.state !== "not_configured" ? (() => {
       // `configured` is a policy record. It is not proof that this process mounted the scheduler.
-      // Older payloads did not carry `runtimeMounted`; only then is configuration used as the
-      // legacy fallback. A live payload always states the mount fact explicitly.
-      const runtimeMounted = scheduler.runtimeMounted === true ||
-        (scheduler.runtimeMounted === undefined && scheduler.configured === true);
+      // Missing mount evidence is not confirmed. Only an explicit true from the live bridge is a
+      // mount claim; a legacy payload that omits the field stays unmounted in this projection.
+      const runtimeMounted = scheduler.runtimeMounted === true;
       const activelyTicking = scheduler.activelyTicking === true;
-      const operational = scheduler.operational === true ||
-        (scheduler.operational === undefined && scheduler.state === "healthy");
+      // Health also needs mount evidence. A legacy "healthy" state without the explicit field is
+      // not promoted to operational.
+      const operational = runtimeMounted && (scheduler.operational === true ||
+        (scheduler.operational === undefined && scheduler.state === "healthy"));
       return {
         configured: scheduler.configured === true,
         mounted: runtimeMounted,

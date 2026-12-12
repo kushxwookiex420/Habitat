@@ -202,6 +202,34 @@ test("system status translation does not promote configuration or mounting", () 
   assert.equal(model.subsystems.find(item => item.id === "artifact_store").state, "UNKNOWN");
 });
 
+test("a legacy payload without runtimeMounted is not confirmed as mounted", () => {
+  const disabled = observationsFromSystemStatus({
+    components: { scheduler: { state: "disabled", enabled: false, configured: true } }
+  });
+  assert.equal(disabled.scheduler.configured, true);
+  assert.equal(disabled.scheduler.mounted, false, "configuration is not mount evidence");
+  assert.equal(disabled.scheduler.running, false);
+  assert.notEqual(disabled.scheduler.healthy, true);
+  assert.equal(disabled.scheduler.operational, false);
+  assert.equal(evaluateSubsystem("scheduler", disabled.scheduler).state, "CONFIGURED");
+
+  const legacyHealthy = observationsFromSystemStatus({
+    components: {
+      scheduler: {
+        state: "healthy",
+        enabled: true,
+        configured: true,
+        lastRunAt: "2026-12-07T11:59:00.000Z",
+        fresh: true
+      }
+    }
+  });
+  assert.equal(legacyHealthy.scheduler.mounted, false);
+  assert.equal(legacyHealthy.scheduler.operational, false);
+  assert.notEqual(legacyHealthy.scheduler.healthy, true, "health without mount evidence is not claimed");
+  assert.equal(evaluateSubsystem("scheduler", legacyHealthy.scheduler).state, "CONFIGURED");
+});
+
 test("a stale policy is not mapped as running, healthy or mounted", () => {
   const status = {
     components: {
