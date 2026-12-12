@@ -251,7 +251,6 @@ export function createWorkforceRuntime({
         work,
         new Promise((_, reject) => {
           timer = setTimeout(() => reject(startupTimeout(stage)), Math.max(0, startupDeadline - Date.now()));
-          timer.unref?.();
         })
       ]);
       state.startup.completedStage = stage;
