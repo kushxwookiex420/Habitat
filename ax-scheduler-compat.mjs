@@ -175,16 +175,51 @@ export function createSchedulerCompat({ bounded, legacy = null, autoEnable = fal
     // The legacy status surface reports at most MISSED_TICK_WINDOW missed ticks; the excess is the
     // operator's real signal that a window was lost, so it is reported, not folded into the count.
     const missedTicks = missedRaw === null ? 0 : Math.min(MISSED_TICK_WINDOW, missedRaw);
+
+    // The bounded scheduler's older status projection can label a fresh running row "healthy" and
+    // an incomplete row healthy. The compatibility surface is what callers actually read, so it
+    // preserves the durable outcome and the blocking overrun instead of repeating that verdict.
+    const lastRun = boundedStatus?.lastRun || null;
+    const outcome = String(lastRun?.outcome || "").toLowerCase();
+    const reportedState = boundedStatus?.state || "unknown";
+    const startedMs = lastRun?.startedAt ? Date.parse(lastRun.startedAt) : NaN;
+    const finishedMs = lastRun?.finishedAt ? Date.parse(lastRun.finishedAt) : NaN;
+    const lastRunDurationMs = Number.isFinite(startedMs) && Number.isFinite(finishedMs)
+      ? Math.max(0, finishedMs - startedMs)
+      : null;
+    const maxTickDurationMs = Number(
+      boundedStatus?.maxTickDurationMs ?? boundedStatus?.limits?.maxTickDurationMs
+    ) || null;
+    const overrunBlocked = lastRunDurationMs !== null && maxTickDurationMs !== null &&
+      lastRunDurationMs > maxTickDurationMs;
+    let state = reportedState;
+    if (!["disabled", "paused", "stopped"].includes(reportedState)) {
+      if (outcome === "running") state = "running";
+      else if (["failed", "interrupted", "incomplete"].includes(outcome) || overrunBlocked) state = "failed";
+    }
+    const boundedView = {
+      ...(isObject(boundedStatus) ? boundedStatus : {}),
+      state,
+      lastRun,
+      lastRunDurationMs,
+      maxTickDurationMs,
+      overrunBlocked,
+      acknowledgementRequired: overrunBlocked
+    };
     return {
       ...(isObject(legacyStatus) ? legacyStatus : {}),
       ok: boundedStatus?.ok !== false,
       enabled: boundedStatus?.enabled === true,
-      state: boundedStatus?.state || "unknown",
+      state,
       intervalMs: interval,
       missedTicks,
       missedBeyondWindow: missedRaw === null ? null : Math.max(0, missedRaw - MISSED_TICK_WINDOW),
-      lastRun: boundedStatus?.lastRun || null,
-      bounded: boundedStatus
+      lastRun,
+      lastRunDurationMs,
+      maxTickDurationMs,
+      overrunBlocked,
+      acknowledgementRequired: overrunBlocked,
+      bounded: boundedView
     };
   }
 
