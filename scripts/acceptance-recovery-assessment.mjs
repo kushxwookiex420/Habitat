@@ -11,7 +11,14 @@
  * count. A second attempt must find the recovery record and refuse.
  */
 
+import { DEFAULT_WORKFLOW_ALLOWLIST } from "../ax-ci-verifier.mjs";
+
 export const RECOVERY_APPROVAL = "recover-one-blocked-acceptance";
+// The assessment exists for one known failed acceptance. Any other task, mission or commit is not
+// covered by the owner decision and must be refused.
+export const RECOVERY_TASK_ID = "tsk_54cdfeb5-3bba-4f9a-ac52-0f971578c810";
+export const RECOVERY_MISSION_ID = "msn_18f69f41d544628896237746";
+export const RECOVERY_COMMIT = "2b032217b2ee876413ba904813112746567339a8";
 export const BLOCKED_REASON = /^ci\.status waiting: [1-9][0-9]* workflow run\(s\) are not complete$/;
 export const ACTIVE_TASK_STATES = Object.freeze(["prepared", "queued", "acknowledged", "dispatched", "running", "blocked"]);
 export const OPEN_MISSION_STATES = Object.freeze(["planned", "queued", "working", "awaiting_approval", "blocked"]);
@@ -31,6 +38,7 @@ export function assessBlockedAcceptanceRecovery({
 } = {}) {
   const sha = text(commit).toLowerCase();
   if (!/^[0-9a-f]{40}$/.test(sha)) return refuse("commit_not_full");
+  if (sha !== RECOVERY_COMMIT) return refuse("recovery_commit_not_pinned", { commit: sha });
   if (ownerApproval !== RECOVERY_APPROVAL) return refuse("owner_approval_required");
   if (!task || typeof task !== "object" || !mission || typeof mission !== "object") {
     return refuse("recovery_read_missing");
@@ -39,6 +47,8 @@ export function assessBlockedAcceptanceRecovery({
   const taskId = text(task.delivery_id);
   const missionId = text(task.mission_id);
   if (!taskId || !missionId) return refuse("task_identity_missing");
+  if (taskId !== RECOVERY_TASK_ID) return refuse("recovery_task_not_pinned", { taskId });
+  if (missionId !== RECOVERY_MISSION_ID) return refuse("recovery_mission_not_pinned", { missionId });
   if (text(task.kind) !== "ci.status") return refuse("task_kind_not_ci_status");
   if (text(task.directive) !== "/habitat-task ci.status " + sha) return refuse("task_commit_mismatch");
   if (text(task.state) !== "blocked") return refuse("task_not_blocked", { state: task.state ?? null });
@@ -105,17 +115,34 @@ export function validateRecoveryEvidence({
 } = {}) {
   if (!before || !after) return refuse("recovery_evidence_missing");
   if (text(before.delivery_id) !== text(after.delivery_id)) return refuse("recovery_task_identity_changed");
+  if (text(after.delivery_id) !== RECOVERY_TASK_ID) return refuse("recovery_task_not_pinned", { taskId: after.delivery_id ?? null });
   if (text(before.state) !== "blocked") return refuse("recovery_before_not_blocked");
   if (text(after.state) !== "completed") return refuse("recovery_after_not_completed");
   if (Number(before.attempts) !== Number(after.attempts)) return refuse("recovery_attempts_changed");
   if (after.lease_expires_at) return refuse("recovery_lease_not_released");
+  if (!verification || typeof verification !== "object") return refuse("recovery_verification_missing");
+  if (verification.ok !== true) return refuse("recovery_verification_not_ok", { verification });
   const proof = after.evidence && typeof after.evidence === "object" ? after.evidence : null;
   if (!proof) return refuse("recovery_proof_missing");
-  if (text(proof.commitSha) !== text(before.directive).replace(/^\/habitat-task ci\.status\s+/i, "").toLowerCase()) {
-    return refuse("recovery_proof_commit_mismatch");
+  const expectedCommit = text(before.directive).replace(/^\/habitat-task ci\.status\s+/i, "").toLowerCase();
+  if (text(proof.commitSha).toLowerCase() !== expectedCommit) {
+    return refuse("recovery_proof_commit_mismatch", { commitSha: proof.commitSha ?? null });
   }
-  if (verification && verification.ok !== true) return refuse("recovery_verification_not_ok");
+  if (expectedCommit !== RECOVERY_COMMIT) return refuse("recovery_proof_commit_not_pinned", { commit: expectedCommit });
+  if (!DEFAULT_WORKFLOW_ALLOWLIST.includes(text(proof.workflow))) {
+    return refuse("recovery_workflow_not_allowed", { workflow: proof.workflow ?? null });
+  }
+  const runId = typeof proof.runId === "number" ? String(proof.runId) : text(proof.runId);
+  if (!/^[1-9][0-9]*$/.test(runId) || !Number.isSafeInteger(Number(runId))) {
+    return refuse("recovery_run_id_invalid", { runId: proof.runId ?? null });
+  }
+  if (text(proof.conclusion) !== "success") {
+    return refuse("recovery_conclusion_not_success", { conclusion: proof.conclusion ?? null });
+  }
   const mission = missionAfter?.mission;
+  if (text(mission?.missionId || mission?.id) !== RECOVERY_MISSION_ID) {
+    return refuse("recovery_mission_not_pinned", { missionId: mission?.missionId ?? mission?.id ?? null });
+  }
   const planTask = Array.isArray(mission?.tasks) ? mission.tasks[0] : null;
   if (!planTask || planTask.id !== "delivery" || planTask.status !== "completed") {
     return refuse("recovery_mission_not_completed");
