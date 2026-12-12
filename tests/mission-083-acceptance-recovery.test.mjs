@@ -66,6 +66,10 @@ function completedMission() {
   };
 }
 
+function recoveryRecord(overrides = {}) {
+  return { taskId: TASK_ID, commit: SHA, attempts: 1, at: NOW, ...overrides };
+}
+
 test("the observed blocked acceptance task is eligible for an owner-gated assessment only", () => {
   const result = assess();
   assert.equal(result.ok, true, JSON.stringify(result));
@@ -151,7 +155,7 @@ test("a recovery proof must show one terminal completion with no changed attempt
     }
   };
   const missionAfter = { mission: mission({ status: "verified", tasks: [{ id: "delivery", external: true, status: "completed" }] }) };
-  const record = { at: NOW, attempts: 1 };
+  const record = recoveryRecord();
   const good = validateRecoveryEvidence({ before, after, missionAfter, verification: { ok: true }, recoveryRecord: record });
   assert.equal(good.ok, true, JSON.stringify(good));
 
@@ -168,7 +172,7 @@ test("the recovery proof requires a present and successful independent verificat
   const before = task();
   const after = completedTask();
   const missionAfter = completedMission();
-  const record = { at: NOW, attempts: 1 };
+  const record = recoveryRecord();
 
   assert.equal(validateRecoveryEvidence({ before, after, missionAfter, recoveryRecord: record }).code, "recovery_verification_missing");
   assert.equal(validateRecoveryEvidence({ before, after, missionAfter, verification: null, recoveryRecord: record }).code, "recovery_verification_missing");
@@ -179,7 +183,7 @@ test("the recovery proof requires a present and successful independent verificat
 test("the stored proof must name an allowed workflow, a positive run id and success", () => {
   const before = task();
   const missionAfter = completedMission();
-  const record = { at: NOW, attempts: 1 };
+  const record = recoveryRecord();
   const verification = { ok: true };
   const withProof = (patch) => ({ ...completedTask(), evidence: { ...completedTask().evidence, ...patch } });
 
@@ -206,7 +210,7 @@ test("the stored proof must name an allowed workflow, a positive run id and succ
 });
 
 test("the validator refuses a proof for a different commit, task or mission", () => {
-  const record = { at: NOW, attempts: 1 };
+  const record = recoveryRecord();
   const verification = { ok: true };
   const before = task();
   const missionAfter = completedMission();
@@ -240,4 +244,61 @@ test("the validator refuses a proof for a different commit, task or mission", ()
     validateRecoveryEvidence({ before, after: completedTask(), missionAfter: { mission: { ...missionAfter.mission, missionId: "msn_other" } }, verification, recoveryRecord: record }).code,
     "recovery_mission_not_pinned"
   );
+});
+
+test("the before task must carry the pinned mission itself", () => {
+  const verification = { ok: true };
+  const recovery = recoveryRecord();
+  assert.equal(
+    validateRecoveryEvidence({ before: task({ mission_id: undefined }), after: completedTask(), missionAfter: completedMission(), verification, recoveryRecord: recovery }).code,
+    "recovery_before_mission_missing"
+  );
+  assert.equal(
+    validateRecoveryEvidence({ before: task({ mission_id: null }), after: completedTask(), missionAfter: completedMission(), verification, recoveryRecord: recovery }).code,
+    "recovery_before_mission_missing"
+  );
+  assert.equal(
+    validateRecoveryEvidence({ before: task({ mission_id: "msn_other" }), after: completedTask(), missionAfter: completedMission(), verification, recoveryRecord: recovery }).code,
+    "recovery_before_mission_mismatch"
+  );
+});
+
+test("the post-recovery mission plan must be exactly one completed external delivery task", () => {
+  const verification = { ok: true };
+  const recovery = recoveryRecord();
+  const check = (missionAfter) => validateRecoveryEvidence({
+    before: task(), after: completedTask(), missionAfter, verification, recoveryRecord: recovery
+  }).code;
+  const plan = (tasks) => ({ mission: mission({ status: "verified", tasks }) });
+  const done = { id: "delivery", external: true, status: "completed" };
+
+  assert.equal(check({ mission: { missionId: MISSION_ID, status: "verified" } }), "recovery_mission_plan_missing");
+  assert.equal(check(plan([])), "recovery_mission_plan_count_invalid");
+  assert.equal(check(plan([done, { ...done }])), "recovery_mission_plan_count_invalid");
+  assert.equal(check(plan([{ ...done, id: "other" }])), "recovery_mission_task_not_delivery");
+  assert.equal(check(plan([{ ...done, external: false }])), "recovery_mission_task_not_external");
+  assert.equal(check(plan([{ ...done, status: "blocked" }])), "recovery_mission_task_not_completed");
+  assert.equal(check(plan([{ id: "delivery", external: true }])), "recovery_mission_task_not_completed");
+  assert.equal(validateRecoveryEvidence({
+    before: task(), after: completedTask(), missionAfter: completedMission(), verification, recoveryRecord: recovery
+  }).ok, true);
+});
+
+test("the recovery record must bind the pinned task, commit and one attempt", () => {
+  const verification = { ok: true };
+  const check = (recoveryRecord) => validateRecoveryEvidence({
+    before: task(), after: completedTask(), missionAfter: completedMission(), verification, recoveryRecord
+  }).code;
+
+  assert.equal(check(null), "recovery_record_missing");
+  assert.equal(check({}), "recovery_record_task_mismatch");
+  assert.equal(check(recoveryRecord({ taskId: "tsk_other" })), "recovery_record_task_mismatch");
+  assert.equal(check(recoveryRecord({ taskId: undefined })), "recovery_record_task_mismatch");
+  assert.equal(check(recoveryRecord({ commit: undefined })), "recovery_record_commit_mismatch");
+  assert.equal(check(recoveryRecord({ commit: "f".repeat(40) })), "recovery_record_commit_mismatch");
+  assert.equal(check(recoveryRecord({ commit: SHA.toUpperCase() })), "recovery_evidence_complete");
+  for (const attempts of [0, 2, -1, "1", 1.5, null, undefined]) {
+    assert.equal(check(recoveryRecord({ attempts })), "recovery_record_attempts_invalid", String(attempts));
+  }
+  assert.equal(check(recoveryRecord()), "recovery_evidence_complete");
 });
