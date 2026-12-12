@@ -37,6 +37,8 @@ export const EXPECTED_TABLES = Object.freeze([
   "habitat_ax_chatgpt_submissions",
   // 0034 cross-client commit acceptance claim
   "habitat_ax_acceptance_claims",
+  // 0035 per-run capability evidence
+  "habitat_ax_tick_run_capabilities",
   // 0025 GitHub task delivery ledger
   "habitat_ax_task_deliveries",
   // 0026 durable run checkpoints
@@ -69,6 +71,7 @@ export const EXPECTED_INDEXES = Object.freeze([
   "habitat_ax_supervisor_incidents_severity",
   "habitat_ax_chatgpt_submissions_mission",
   "habitat_ax_acceptance_claims_mission",
+  "habitat_ax_tick_run_capabilities_updated",
   "habitat_ax_task_deliveries_due", "habitat_ax_task_deliveries_mission",
   "habitat_ax_run_checkpoints_thread",
   "habitat_ax_wake_admissions_agent", "habitat_ax_wake_admissions_task",
@@ -81,13 +84,20 @@ export const EXPECTED_INDEXES = Object.freeze([
 
 // The runner's postcondition requires the complete pre-existing AX schema plus the P1
 // finance tables. Verify every one before any write, excluding only the objects the chain's own
-// migrations create (0024/0025 and now 0028) — a table this run is about to create cannot also be
-// a prerequisite of the run.
+// migrations create (0024/0025/0028/0034/0035) — a table this run is about to create cannot also
+// be a prerequisite of the run. In particular the 0035 evidence table and index are not required
+// before 0035 is applied.
 export const REQUIRED_PREMIGRATION_TABLES = Object.freeze(
-  EXPECTED_TABLES.filter((name) => !["habitat_ax_chatgpt_submissions", "habitat_ax_acceptance_claims", "habitat_ax_task_deliveries", "habitat_ax_tick_runs"].includes(name))
+  EXPECTED_TABLES.filter((name) => ![
+    "habitat_ax_chatgpt_submissions",
+    "habitat_ax_acceptance_claims",
+    "habitat_ax_task_deliveries",
+    "habitat_ax_tick_runs",
+    "habitat_ax_tick_run_capabilities"
+  ].includes(name))
 );
 export const REQUIRED_PREMIGRATION_INDEXES = Object.freeze(
-  EXPECTED_INDEXES.filter((name) => name !== "habitat_ax_chatgpt_submissions_mission" && name !== "habitat_ax_acceptance_claims_mission" && !name.startsWith("habitat_ax_task_deliveries_") && !name.startsWith("habitat_ax_tick_runs_"))
+  EXPECTED_INDEXES.filter((name) => name !== "habitat_ax_chatgpt_submissions_mission" && name !== "habitat_ax_acceptance_claims_mission" && name !== "habitat_ax_tick_run_capabilities_updated" && !name.startsWith("habitat_ax_task_deliveries_") && !name.startsWith("habitat_ax_tick_runs_"))
 );
 
 // Migrations 0022, 0023 and 0024 form a dependency chain. A run scoped to 0024 skips the
@@ -110,6 +120,10 @@ export const MIGRATION_CREATES = Object.freeze({
   "0034_ax_acceptance_claims.sql": Object.freeze({
     tables: Object.freeze(["habitat_ax_acceptance_claims"]),
     indexes: Object.freeze(["habitat_ax_acceptance_claims_mission"])
+  }),
+  "0035_ax_tick_run_capabilities.sql": Object.freeze({
+    tables: Object.freeze(["habitat_ax_tick_run_capabilities"]),
+    indexes: Object.freeze(["habitat_ax_tick_run_capabilities_updated"])
   }),
   "0025_ax_task_deliveries.sql": Object.freeze({
     tables: Object.freeze(["habitat_ax_task_deliveries"]),
@@ -160,6 +174,16 @@ export const MIGRATION_CREATES = Object.freeze({
     indexes: Object.freeze([])
   })
 });
+// Additive migrations outside the 0022–0028 chain declare their direct prerequisites here. 0035
+// stores one evidence row per 0028 run, so the parent tick-run table must already exist. The table
+// and index 0035 creates are deliberately absent: a migration is never its own prerequisite.
+export const MIGRATION_REQUIRES = Object.freeze({
+  "0035_ax_tick_run_capabilities.sql": Object.freeze({
+    tables: Object.freeze(["habitat_ax_tick_runs"]),
+    indexes: Object.freeze([])
+  })
+});
+
 // 0022's own prerequisites (the 0021 cockpit objects) are part of the global pre-migration list,
 // so the chain only has to add what the migrations between the scope start and 0024 create.
 const CHAIN = Object.freeze([
@@ -173,6 +197,11 @@ export function transitivePrerequisites(scoped) {
   const tables = new Set();
   const indexes = new Set();
   for (const name of scoped) {
+    const direct = MIGRATION_REQUIRES[name];
+    if (direct) {
+      for (const table of direct.tables) tables.add(table);
+      for (const key of direct.indexes) indexes.add(key);
+    }
     const position = CHAIN.indexOf(name);
     if (position <= 0) continue;
     for (let index = 0; index < position; index += 1) {
@@ -259,13 +288,16 @@ export async function runStagingMigration({ env = process.env, fetchImpl = fetch
   const expected = trimmed(env.STAGING_MIGRATE_EXPECT)
     ? trimmed(env.STAGING_MIGRATE_EXPECT).split(",").map((name) => name.trim()).filter(Boolean)
     : null;
-  // The 0034 approval is a one-file approval. Refuse an unstated scope rather than applying every
-  // later file that happens to exist.
-  if (from === "0034" && !expected) {
+  // 0034 and 0035 are exact-scope approvals: the operator must state every file the approval
+  // covers. Refuse an unstated scope rather than applying every later file that happens to exist.
+  if ((from === "0034" || from === "0035") && !expected) {
+    const required = from === "0034"
+      ? "0034_ax_acceptance_claims.sql,0035_ax_tick_run_capabilities.sql"
+      : "0035_ax_tick_run_capabilities.sql";
     return {
       ok: false,
       code: "scope_violation",
-      error: "STAGING_MIGRATE_FROM=0034 requires STAGING_MIGRATE_EXPECT=0034_ax_acceptance_claims.sql; nothing was written.",
+      error: "STAGING_MIGRATE_FROM=" + from + " requires STAGING_MIGRATE_EXPECT=" + required + "; nothing was written.",
       mode: "migrate",
       target: targetIdentity,
       scope: { from, expected: null, selected: [] }
