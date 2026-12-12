@@ -117,6 +117,22 @@ test("D: running the authorized sequence twice is idempotent", async () => {
   for (const table of EXPECTED_TABLES) assert.ok(target.objects.has("table:" + table));
 });
 
+test("the staging migration workflow is fixed to 0034 only", () => {
+  const workflow = readFileSync(new URL("../.github/workflows/staging-migrate.yml", import.meta.url), "utf8");
+  assert.match(workflow, /name: Staging migration 0034 only/);
+  assert.match(workflow, /SCOPE_FROM: "0034"/);
+  assert.match(workflow, /SCOPE_EXPECT: "0034_ax_acceptance_claims.sql"/);
+  assert.match(workflow, /STAGING_MIGRATE_FROM: "0034"/);
+  assert.match(workflow, /STAGING_MIGRATE_EXPECT: "0034_ax_acceptance_claims.sql"/);
+  assert.equal(workflow.includes("0010-latest"), false, "the old unbounded scope is gone");
+  assert.equal(workflow.includes("push:"), false, "a commit cannot trigger a migration");
+  assert.equal(workflow.includes("schedule:"), false);
+  assert.equal(workflow.includes("pull_request:"), false);
+  assert.match(workflow, /only the repository owner may apply staging migrations/);
+  assert.match(workflow, /staging target is missing or equals production/);
+  assert.match(workflow, /must be a D1 UUID/);
+});
+
 test("0027's partial unique index allows one claimed admission per agent but a queued backlog", () => {
   const db = new DatabaseSync(":memory:");
   db.exec(readFileSync(new URL("../migrations/0027_ax_wake_admissions.sql", import.meta.url), "utf8"));

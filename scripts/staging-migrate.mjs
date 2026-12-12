@@ -11,6 +11,7 @@
  * The token is read from the environment and never printed. Output is JSON; progress goes to stderr.
  */
 
+import crypto from "node:crypto";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
 import { migrationFiles, runD1StagingVerification } from "./d1-staging-verify.mjs";
@@ -197,6 +198,20 @@ function trimmed(value) {
   return String(value ?? "").trim();
 }
 
+/** A stable, non-reversible target marker for evidence; the raw database id is never written. */
+function targetEvidence(databaseId) {
+  return {
+    environment: "staging",
+    databaseFingerprint: crypto.createHash("sha256").update(String(databaseId).toLowerCase()).digest("hex").slice(0, 16)
+  };
+}
+
+/** Remove the raw database id from a lower-level report before it can reach the evidence file. */
+function withoutDatabaseId(report) {
+  const { databaseId, ...safe } = report || {};
+  return safe;
+}
+
 function validate(env) {
   const accountId = trimmed(env.CLOUDFLARE_ACCOUNT_ID);
   const token = trimmed(env.HABITAT_D1_API_TOKEN) || trimmed(env.CLOUDFLARE_API_TOKEN);
@@ -236,24 +251,39 @@ export async function runStagingMigration({ env = process.env, fetchImpl = fetch
 
   // An explicit scope keeps a targeted apply from ever reaching a migration the operator did not
   // authorise: the file list is resolved and checked before the restore-point lookup and any SQL is sent.
+  const targetIdentity = targetEvidence(target.databaseId);
   const from = trimmed(env.STAGING_MIGRATE_FROM) || FROM_MIGRATION;
   if (!/^\d{4}$/.test(from)) {
-    return { ok: false, code: "invalid_migration_scope", error: "STAGING_MIGRATE_FROM must be a four-digit migration prefix.", mode: "migrate" };
+    return { ok: false, code: "invalid_migration_scope", error: "STAGING_MIGRATE_FROM must be a four-digit migration prefix.", mode: "migrate", target: targetIdentity };
   }
   const expected = trimmed(env.STAGING_MIGRATE_EXPECT)
     ? trimmed(env.STAGING_MIGRATE_EXPECT).split(",").map((name) => name.trim()).filter(Boolean)
     : null;
+  // The 0034 approval is a one-file approval. Refuse an unstated scope rather than applying every
+  // later file that happens to exist.
+  if (from === "0034" && !expected) {
+    return {
+      ok: false,
+      code: "scope_violation",
+      error: "STAGING_MIGRATE_FROM=0034 requires STAGING_MIGRATE_EXPECT=0034_ax_acceptance_claims.sql; nothing was written.",
+      mode: "migrate",
+      target: targetIdentity,
+      scope: { from, expected: null, selected: [] }
+    };
+  }
   const scoped = migrationFiles(rootDir).filter((name) => Number(name.slice(0, 4)) >= Number(from));
+  const scope = { from, expected: expected || null, selected: scoped };
   if (expected && (scoped.length !== expected.length || scoped.some((name, index) => name !== expected[index]))) {
     return {
       ok: false,
       code: "scope_violation",
       error: "the scoped list is " + (scoped.join(",") || "empty") + ", not the authorised " + expected.join(",") + "; nothing was written.",
       mode: "migrate",
-      databaseId: target.databaseId
+      target: targetIdentity,
+      scope,
+      result: { ok: false, code: "scope_violation", applied: [] }
     };
   }
-
   // Read-only schema preflight must pass before taking a restore point or issuing any DDL.
   // The D1 query API uses HTTP POST even for SELECT; this call is strictly read-only SQL.
   const preflight = await runD1StagingVerification({ env, mode: "verify", fetchImpl, rootDir });
@@ -263,8 +293,10 @@ export async function runStagingMigration({ env = process.env, fetchImpl = fetch
       code: "preflight_unavailable",
       error: preflight.error || "Could not inspect the staging schema.",
       mode: "migrate",
-      databaseId: target.databaseId,
-      writesAttempted: false
+      target: targetIdentity,
+      scope,
+      writesAttempted: false,
+      result: { ok: false, code: "preflight_unavailable", applied: [] }
     };
   }
   const existingTables = new Set(preflight.after.tables || []);
@@ -290,9 +322,11 @@ export async function runStagingMigration({ env = process.env, fetchImpl = fetch
       ok: false,
       code: "preflight_schema_incomplete",
       mode: "migrate",
-      databaseId: target.databaseId,
+      target: targetIdentity,
+      scope,
       missing: { tables: missingTablesBeforeWrite, indexes: missingIndexesBeforeWrite },
       writesAttempted: false,
+      result: { ok: false, code: "preflight_schema_incomplete", applied: [] },
       note: "Read-only preflight failed. No bookmark request or migration DDL was sent."
     };
   }
@@ -302,7 +336,16 @@ export async function runStagingMigration({ env = process.env, fetchImpl = fetch
   const recoveryTimestamp = new Date().toISOString();
   const restorePoint = await verifyTimestampRestorePoint({ ...target, fetchImpl, timestamp: recoveryTimestamp });
   if (!restorePoint.ok) {
-    return { ...restorePoint, mode: "migrate", databaseId: target.databaseId, writesAttempted: false, note: "Refused to migrate without a resolvable Time Travel restore point; nothing was written." };
+    return {
+      ...restorePoint,
+      mode: "migrate",
+      target: targetIdentity,
+      scope,
+      restorePoint: { verified: false, timestamp: null },
+      writesAttempted: false,
+      result: { ok: false, code: restorePoint.code || "backup_unavailable", applied: [] },
+      note: "Refused to migrate without a resolvable Time Travel restore point; nothing was written."
+    };
   }
   log("Time Travel restore point verified at " + recoveryTimestamp + " (timestamp only; bookmark withheld)");
   const recovery = {
@@ -312,7 +355,16 @@ export async function runStagingMigration({ env = process.env, fetchImpl = fetch
   };
 
   const report = await runD1StagingVerification({ env, mode: "migrate", fromMigration: from, fetchImpl, rootDir, log });
-  if (!report.ok) return { ...report, recovery };
+  if (!report.ok) {
+    return {
+      ...withoutDatabaseId(report),
+      target: targetIdentity,
+      scope,
+      recovery,
+      restorePoint: { verified: true, timestamp: recoveryTimestamp },
+      result: { ok: false, code: report.code || "migration_failed", applied: report.applied || [] }
+    };
+  }
 
   const tables = new Set(report.after?.tables || []);
   const indexes = new Set(report.after?.indexes || []);
@@ -336,7 +388,8 @@ export async function runStagingMigration({ env = process.env, fetchImpl = fetch
     ok,
     code: ok ? null : "readiness_schema_incomplete",
     mode: "migrate",
-    databaseId: target.databaseId,
+    target: targetIdentity,
+    scope,
     productionIdDiffers: true,
     fromMigration: from,
     applied: report.applied,
@@ -345,6 +398,8 @@ export async function runStagingMigration({ env = process.env, fetchImpl = fetch
     missingTables,
     missingIndexes,
     recovery,
+    restorePoint: { verified: true, timestamp: recoveryTimestamp },
+    result: { ok, code: ok ? null : "readiness_schema_incomplete", applied: report.applied },
     note: "No token, header, encryption key or credential value appears in this report. Production was never targeted."
   };
 }

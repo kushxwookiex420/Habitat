@@ -15,6 +15,7 @@ second decision. It now has **no push, schedule, request-file or pull_request tr
 - the job runs only for `refs/heads/staging/integration`;
 - the dispatching actor must equal the repository owner;
 - the phrase must be exactly `apply-staging-migrations`;
+- the migration scope is fixed to `0034_ax_acceptance_claims.sql`; no other file can be selected;
 - the staging target must exist and must differ from `HABITAT_D1_DATABASE_ID` (production).
 
 `.github/workflows/staging-scheduler-health.yml` now runs only when
