@@ -156,8 +156,111 @@ test("with the schema present the runtime hydrates, registers its agents and rep
   assert.equal(status.migration.ready, true);
   assert.equal(status.startup.timedOut, false);
   assert.equal(status.startup.timeoutMs, 45_000);
-  assert.equal(status.startup.completedStage, "heartbeat_registration");
+  assert.equal(status.startup.completedStage, "mission_service_creation");
+  assert.equal(runtime.missionStatus().ready, true);
+  assert.ok(runtime.missionService(), "the shared mission service is mounted");
+  assert.equal(runtime.missionService().status().agents, 7);
   assert.ok(Number.isFinite(status.startup.elapsedMs));
+  db.close();
+});
+
+test("boot registers lease workers from the identity row without loading detail views", async () => {
+  const { db, query } = await preparedDatabase();
+  await createWorkforceV1Repository({ query, now }).initialize();
+  let detailReads = 0;
+  const wrapped = async (sql, params = []) => {
+    if (/habitat_ax_workforce_executions/i.test(sql)) detailReads += 1;
+    return query(sql, params);
+  };
+  const runtime = createWorkforceRuntime({
+    controls: runningControls(),
+    env: { HABITAT_WORKFORCE_ENABLED: "true", ...CREDENTIALS },
+    query: wrapped,
+    executors: EXECUTORS,
+    log: quiet
+  });
+  const status = await runtime.initialize();
+  assert.equal(status.state, "initialized");
+  assert.equal(detailReads, 0, "registration did not load execution history for each worker");
+  const registered = await runtime.workforceV1().workers();
+  assert.equal(registered.length, 9, "all agents have a lease identity");
+  runtime.shutdown();
+  db.close();
+});
+
+test("mission startup writes one row per agent and stays inside the startup window under D1 latency", async () => {
+  const db = new DatabaseSync(":memory:");
+  const base = queryFrom(db);
+  await createWorkforceRepository({ query: base, now }).initialize();
+  await createMissionRepository({ query: base, now }).initialize();
+  let agentWrites = 0;
+  // Deterministic D1 latency. Before the fix each registration rewrote the whole registry, so seven
+  // agents produced 42 writes and the mission service exceeded the startup budget.
+  const delayed = async (sql, params = []) => {
+    if (/INSERT INTO habitat_ax_workers/i.test(sql)) agentWrites += 1;
+    await new Promise(resolve => setTimeout(resolve, 20));
+    return base(sql, params);
+  };
+  const workforce = createDurableWorkforce({
+    repository: createWorkforceRepository({ query: delayed, now }),
+    adapters: [],
+    now,
+    log: quiet
+  });
+  await workforce.hydrate();
+  agentWrites = 0;
+  const started = Date.now();
+  const service = await createMissionService({
+    workforce,
+    query: delayed,
+    env: {},
+    probeArtifacts: async () => {},
+    now,
+    log: quiet
+  });
+  const elapsed = Date.now() - started;
+  assert.equal(service.status().agents, 7);
+  assert.equal(agentWrites, 7, "each agent is persisted once, not by rewriting the whole registry");
+  assert.ok(elapsed < 900, "mission startup stayed bounded with 20 ms added to every D1 call: " + elapsed + " ms");
+  service.shutdown();
+  db.close();
+});
+
+test("a required mission-stage timeout stops the workforce instead of reporting initialized", async () => {
+  const { db, query } = await preparedDatabase();
+  await createWorkforceV1Repository({ query, now }).initialize();
+  const lines = [];
+  const log = {
+    log: (...args) => lines.push(args.join(" ")),
+    warn: (...args) => lines.push(args.join(" ")),
+    error: (...args) => lines.push(args.join(" "))
+  };
+  const hanging = async (sql, params = []) => {
+    if (Array.isArray(params) && params.includes("habitat_ax_missions")) return new Promise(() => {});
+    return query(sql, params);
+  };
+  const runtime = createWorkforceRuntime({
+    controls: runningControls(),
+    env: { HABITAT_WORKFORCE_ENABLED: "true", ...CREDENTIALS },
+    query: hanging,
+    startupTimeoutMs: 1_200,
+    log
+  });
+  const started = Date.now();
+  const status = await runtime.initialize();
+  assert.ok(Date.now() - started < 3_000, "initialization returned at its bound");
+  assert.equal(status.state, "initialization_failed");
+  assert.equal(status.initialized, false);
+  assert.equal(runtime.missionStatus().ready, false);
+  assert.equal(status.startup.stage, "mission_service_creation");
+  assert.equal(status.startup.timedOut, true);
+  assert.match(status.lastError, /startup_stage_timeout:mission_service_creation/);
+  assert.match(runtime.missionStatus().error, /startup_stage_timeout:mission_service_creation/);
+  assert.equal(runtime.missions(), null);
+  assert.equal((await runtime.intake(finding())).code, "workforce_not_initialized");
+  assert.doesNotMatch(lines.join("\n"), /WORKFORCE_INITIALIZED/);
+  assert.doesNotMatch(lines.join("\n"), /acct|token|Bearer/);
+  runtime.shutdown();
   db.close();
 });
 
