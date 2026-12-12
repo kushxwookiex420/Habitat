@@ -30,6 +30,8 @@ import { createMissionService } from "./mission-runtime.mjs";
 
 export const WORKFORCE_FLAG = "HABITAT_WORKFORCE_ENABLED";
 export const WORKFORCE_MIGRATION = "0010_ax_workforce";
+/** Startup is allowed one bounded budget, not an unbounded sequence of awaited stores. */
+export const WORKFORCE_STARTUP_TIMEOUT_MS = 45_000;
 
 export const WORKFORCE_STATUS_KEYS = Object.freeze([
   "HABITAT_WORKFORCE_ENABLED",
@@ -177,8 +179,12 @@ export function createWorkforceRuntime({
   workerHeartbeatIntervalMs = WORKFORCE_V1_LIMITS.heartbeatIntervalMs,
   // The server defers the heartbeat loop until after its startup D1 retry wrapper is sealed, so a
   // timer can never run retry-enabled work. Tests and embedders keep the original default.
-  startHeartbeatOnInitialize = true
+  startHeartbeatOnInitialize = true,
+  // One deadline for the whole awaited startup path. A single D1 request is already bounded, but a
+  // sequence of requests and a stalled filesystem probe are not. Startup fails closed at this bound.
+  startupTimeoutMs = WORKFORCE_STARTUP_TIMEOUT_MS
 } = {}) {
+  const startupBudgetMs = Math.max(10, Math.min(300_000, Number(startupTimeoutMs) || WORKFORCE_STARTUP_TIMEOUT_MS));
   const configuration = workforceConfiguration({ env });
   const state = {
     status: configuration.enabled ? (configuration.configured ? "configured" : "unconfigured") : "disabled",
@@ -198,7 +204,15 @@ export function createWorkforceRuntime({
     heartbeatTimer: null,
     heartbeatBeats: 0,
     heartbeatAt: null,
-    heartbeatError: null
+    heartbeatError: null,
+    startup: {
+      stage: null,
+      completedStage: null,
+      startedAt: null,
+      elapsedMs: null,
+      timeoutMs: startupBudgetMs,
+      timedOut: false
+    }
   };
   let durable = null;
   let workforceV1 = null;
@@ -207,6 +221,55 @@ export function createWorkforceRuntime({
   let runner = null;
   let initializing = null;
   let heartbeatInFlight = false;
+  let startupDeadline = 0;
+
+  function startupTimeout(stage) {
+    const error = new Error("startup_stage_timeout:" + stage);
+    error.code = "startup_stage_timeout";
+    error.stage = stage;
+    return error;
+  }
+
+  /**
+   * Run one awaited startup stage against the single startup deadline. Diagnostics contain only the
+   * stage name, status, elapsed time and a classification: never SQL, credentials or payloads.
+   */
+  async function runStartupStage(stage, operation) {
+    const startedAt = Date.now();
+    state.startup.stage = stage;
+    log.log?.("WORKFORCE_STARTUP_STAGE", JSON.stringify({ stage, status: "started" }));
+    if (startedAt >= startupDeadline) {
+      log.warn?.("WORKFORCE_STARTUP_STAGE", JSON.stringify({ stage, status: "timeout", elapsedMs: 0, classification: "startup_stage_timeout" }));
+      throw startupTimeout(stage);
+    }
+    const work = Promise.resolve().then(operation);
+    // The deadline may win. Keep a late rejection handled so it cannot abort the process.
+    work.catch(() => {});
+    let timer = null;
+    try {
+      const value = await Promise.race([
+        work,
+        new Promise((_, reject) => {
+          timer = setTimeout(() => reject(startupTimeout(stage)), Math.max(0, startupDeadline - Date.now()));
+          timer.unref?.();
+        })
+      ]);
+      state.startup.completedStage = stage;
+      log.log?.("WORKFORCE_STARTUP_STAGE", JSON.stringify({ stage, status: "ok", elapsedMs: Date.now() - startedAt }));
+      return value;
+    } catch (error) {
+      const timeout = error?.code === "startup_stage_timeout";
+      log.warn?.("WORKFORCE_STARTUP_STAGE", JSON.stringify({
+        stage,
+        status: timeout ? "timeout" : "failed",
+        elapsedMs: Date.now() - startedAt,
+        classification: timeout ? "startup_stage_timeout" : "startup_stage_error"
+      }));
+      throw error;
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
+  }
 
   function resolveQuery() {
     if (typeof query === "function") return query;
@@ -233,10 +296,18 @@ export function createWorkforceRuntime({
     if (state.initialized) return status();
     if (initializing) { await initializing; return status(); }
 
+    const startupStartedAt = Date.now();
+    startupDeadline = startupStartedAt + startupBudgetMs;
+    state.startup.stage = null;
+    state.startup.completedStage = null;
+    state.startup.startedAt = new Date(startupStartedAt).toISOString();
+    state.startup.elapsedMs = 0;
+    state.startup.timedOut = false;
+
     initializing = (async () => {
       try {
         const store = buildRepository();
-        const schema = await inspectWorkforceSchema({ query: resolveQuery() });
+        const schema = await runStartupStage("schema_inspection", () => inspectWorkforceSchema({ query: resolveQuery() }));
         state.schemaCheckedAt = now();
         state.schemaReady = schema.ok;
         state.schemaMissing = schema.missing;
@@ -249,7 +320,7 @@ export function createWorkforceRuntime({
         // Durable leases are their own migration: a database that has 0010 but not 0018 still runs the
         // workforce, and reports that execution safety is not yet enforced rather than failing startup.
         try {
-          const leaseSchema = await inspectWorkforceV1Schema({ query: resolveQuery() });
+          const leaseSchema = await runStartupStage("lease_schema_inspection", () => inspectWorkforceV1Schema({ query: resolveQuery() }));
           state.leasesReady = leaseSchema.ok;
           state.leasesMissing = leaseSchema.missing;
           if (leaseSchema.ok) {
@@ -282,9 +353,9 @@ export function createWorkforceRuntime({
         // Hydrate before registering defaults: a stored worker's health and revision are observed
         // state, and re-registering it on every boot would reset a known-unavailable worker to
         // "unknown" and make the runner try a provider that was already marked down.
-        const hydrated = await durable.hydrate({ force: true });
-        await registerDefaultAgents(durable);
-        if (workforceV1) await registerWorkers(workforceV1, durable);
+        const hydrated = await runStartupStage("durable_hydration", () => durable.hydrate({ force: true }));
+        await runStartupStage("default_agent_registration", () => registerDefaultAgents(durable));
+        if (workforceV1) await runStartupStage("lease_worker_registration", () => registerWorkers(workforceV1, durable));
         // Registration only proves this process was alive at boot. Refresh every registered worker on a
         // bounded interval so the lease guard sees current liveness, not a boot-time snapshot.
         if (startHeartbeatOnInitialize) startHeartbeatLoop();
@@ -303,7 +374,7 @@ export function createWorkforceRuntime({
         // not take the workforce down with it, so it is reported separately and its routes answer 503.
         try {
           if (!missionProvider) {
-            missionProvider = await createMissionService({
+            missionProvider = await runStartupStage("mission_service_creation", () => createMissionService({
               workforce: durable,
               leases: workforceV1,
               controls,
@@ -314,14 +385,14 @@ export function createWorkforceRuntime({
               ...(artifactsDir ? { artifactsDir } : {}),
               now,
               log
-            });
+            }));
             // The mission service registers its own workers on the workforce. Lease registration ran
             // before that, so re-seed it now: otherwise a mission worker has an agent record but no
             // lease identity, and every acquisition is refused as `worker_unknown`.
-            if (workforceV1) await registerWorkers(workforceV1, durable);
+            if (workforceV1) await runStartupStage("mission_worker_registration", () => registerWorkers(workforceV1, durable));
             // The mission service can take longer than the stale window to register its specialists.
             // Beat immediately after re-seeding so the timer's first tick is not the first liveness proof.
-            await heartbeatWorkers();
+            await runStartupStage("heartbeat_registration", () => heartbeatWorkers());
           }
           state.missionReady = true;
           log.log?.("MISSION_RUNTIME_READY", JSON.stringify({ ...(missionProvider.status?.() || {}), leases: workforceV1 !== null }));
@@ -332,6 +403,7 @@ export function createWorkforceRuntime({
         }
         state.initialized = true;
         state.status = "initialized";
+        state.startup.elapsedMs = Date.now() - startupStartedAt;
         log.log?.("WORKFORCE_INITIALIZED", JSON.stringify({
           agents: hydrated.agents,
           assignments: hydrated.assignments,
@@ -343,6 +415,8 @@ export function createWorkforceRuntime({
         stopHeartbeatLoop();
         state.status = "initialization_failed";
         state.lastError = safeMessage(error);
+        state.startup.timedOut = error?.code === "startup_stage_timeout";
+        state.startup.elapsedMs = Date.now() - startupStartedAt;
         log.error?.("WORKFORCE_INITIALIZATION_FAILED", state.lastError);
       }
     })();
@@ -551,6 +625,14 @@ export function createWorkforceRuntime({
       steps: state.steps,
       lastStepAt: state.lastStepAt,
       lastError: state.lastError,
+      startup: {
+        stage: state.startup.stage,
+        completedStage: state.startup.completedStage,
+        startedAt: state.startup.startedAt,
+        elapsedMs: state.startup.elapsedMs,
+        timeoutMs: state.startup.timeoutMs,
+        timedOut: state.startup.timedOut
+      },
       nexusRuntimeEnabled: configuration.nexusRuntimeEnabled,
       detail: describe(state, configuration, verified)
     };
