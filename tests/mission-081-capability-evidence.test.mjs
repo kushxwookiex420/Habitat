@@ -31,18 +31,20 @@ const ALL_MIGRATIONS = [
   "0025_ax_task_deliveries.sql",
   "0026_ax_run_checkpoints.sql",
   "0027_ax_wake_admissions.sql",
-  "0028_ax_tick_runs.sql"
+  "0028_ax_tick_runs.sql",
+  "0035_ax_tick_run_capabilities.sql"
 ];
 
 const ADAPTERS = {
   "runtime.health": async () => ({ ok: true, summary: "runtime healthy", evidence: ["runtime: ok"] })
 };
 
-function sqlite({ checkpoints = true, admissions = true } = {}) {
+function sqlite({ checkpoints = true, admissions = true, evidence = true } = {}) {
   const db = new DatabaseSync(":memory:");
   for (const file of ALL_MIGRATIONS) {
     if (!checkpoints && file.includes("0026")) continue;
     if (!admissions && file.includes("0027")) continue;
+    if (!evidence && file.includes("0035")) continue;
     db.exec(readFileSync(new URL("../migrations/" + file, import.meta.url), "utf8"));
   }
   const fetchImpl = async (_url, init = {}) => {
@@ -166,6 +168,7 @@ test("a handoff reconciliation failure is recorded as failed, not mounted", asyn
   const status = buildRecoveryStatus({ ok: true, run: latest }, { nowMs: Date.now() });
   assert.equal(status.state, "degraded");
   assert.equal(status.capabilities.handoffReconciliation.lastResult, "failed");
+  assert.equal(status.capabilities.handoffReconciliation.mounted, false);
   assert.equal(status.lastResult, "failed");
 });
 
@@ -184,6 +187,7 @@ test("a missing admission ledger is unavailable, not a successful sweep", async 
   assert.equal(status.state, "degraded");
   assert.equal(status.capabilities.admissionSweep.state, "unavailable");
   assert.equal(status.capabilities.admissionSweep.available, false);
+  assert.equal(status.capabilities.admissionSweep.mounted, false);
   // Zero swept admissions is not proof of success.
   assert.equal(latest.counters.admissionsSwept, 0);
 });
@@ -204,6 +208,8 @@ test("an admission query error is recorded as failed", async () => {
   assert.equal(report.capabilities.admissionSweep.code, "admission_sweep_failed");
   const latest = await durableRun(d1);
   assert.equal(latest.capabilities.admissionSweep.state, "failed");
+  const status = buildRecoveryStatus({ ok: true, run: latest }, { nowMs: Date.now() });
+  assert.equal(status.capabilities.admissionSweep.mounted, false);
 });
 
 test("a missing checkpoint schema is unavailable and no write is claimed", async () => {
@@ -222,6 +228,7 @@ test("a missing checkpoint schema is unavailable and no write is claimed", async
   assert.equal(status.state, "degraded");
   assert.equal(status.capabilities.checkpointPersistence.state, "unavailable");
   assert.equal(status.capabilities.checkpointPersistence.available, false);
+  assert.equal(status.capabilities.checkpointPersistence.mounted, false);
 });
 
 test("a mounted checkpoint store with no work is unverified, not a persistence success", async () => {
@@ -242,7 +249,10 @@ test("a mounted checkpoint store with no work is unverified, not a persistence s
   assert.equal(latest.capabilities.checkpointPersistence.writes, "not_attempted");
   const status = buildRecoveryStatus({ ok: true, run: latest }, { nowMs: Date.now() });
   assert.equal(status.capabilities.checkpointPersistence.state, "mounted_unverified");
-  assert.equal(status.capabilities.handoffReconciliation.state, "observed");
+  // The call succeeded but found no handoff: that is an invocation, not completed recovery work.
+  assert.equal(status.capabilities.handoffReconciliation.state, "invoked_no_work");
+  assert.equal(status.capabilities.handoffReconciliation.work, 0);
+  assert.equal(status.observedCount, 0);
 });
 
 test("a tick that fails after mounting recovery keeps that partial evidence", async () => {
@@ -332,4 +342,113 @@ test("a run row with no capability evidence is never promoted to mounted", async
   assert.equal(status.lastSuccessfulRunAt, null);
   assert.equal(status.capabilities.handoffReconciliation.code, "capability_evidence_missing");
   assert.equal(status.lastFailure.code, "capability_evidence_missing");
+});
+
+test("zero handoffs and zero admissions are recorded as no work, not as recovery work", async () => {
+  const d1 = sqlite();
+  await d1.repository.initialize();
+  await enableTestExecutionControls({ query: d1.rowQuery });
+
+  const { exitCode, report } = await runTick({ env: { ...CREDS }, fetchImpl: d1.fetchImpl, adapters: ADAPTERS, log: quiet });
+  assert.equal(exitCode, 0, JSON.stringify(report));
+  assert.equal(report.capabilities.handoffReconciliation.state, "mounted");
+  assert.equal(report.capabilities.handoffReconciliation.work, 0);
+  assert.equal(report.capabilities.admissionSweep.work, 0);
+
+  const latest = await durableRun(d1);
+  assert.equal(latest.capabilities.handoffReconciliation.work, 0);
+  assert.equal(latest.capabilities.admissionSweep.work, 0);
+
+  const status = buildRecoveryStatus({ ok: true, run: latest }, { nowMs: Date.now() });
+  assert.equal(status.capabilities.handoffReconciliation.state, "invoked_no_work");
+  assert.equal(status.capabilities.admissionSweep.state, "invoked_no_work");
+  assert.equal(status.observedCount, 0, "zero work is not an observed recovery result");
+  assert.equal(status.mountedCount, 3, "the mounts are still proven");
+  assert.equal(status.workPerformed.handoffReconciliation, 0);
+  assert.equal(status.workPerformed.admissionSweep, 0);
+});
+
+test("handoff and admission work that happened is recorded as work", async () => {
+  const d1 = sqlite();
+  await d1.repository.initialize();
+  await enableTestExecutionControls({ query: d1.rowQuery });
+  const old = new Date(Date.now() - 60 * 60_000).toISOString();
+  const insertDelivery = d1.db.prepare(
+    "INSERT INTO habitat_ax_task_deliveries (delivery_id, source, github_delivery_id, actor_id, issue_number, " +
+    "kind, directive, state, attempts, lease_owner, lease_expires_at, mission_id, last_error, created_at, updated_at) " +
+    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, ?, ?)"
+  );
+  insertDelivery.run("dlv_handoff", "github", "gh_handoff", "github:owner", 11, "command",
+    "command adapter=runtime.health -- check runtime", "dispatched", 1, "lane:command", "2000-01-01T00:00:00.000Z", old, old);
+  insertDelivery.run("dlv_done", "github", "gh_done", "github:owner", 12, "task",
+    "done already", "completed", 1, null, null, old, old);
+  d1.db.prepare(
+    "INSERT INTO habitat_ax_wake_admissions (admission_id, agent_id, admission_key, task_id, state, attempts, created_at, updated_at) " +
+    "VALUES (?, ?, ?, ?, ?, 0, ?, ?)"
+  ).run("adm_1", "ax", "key_1", "dlv_done", "admitted", old, old);
+
+  const { exitCode, report } = await runTick({ env: { ...CREDS }, fetchImpl: d1.fetchImpl, adapters: ADAPTERS, log: quiet });
+  assert.equal(exitCode, 0, JSON.stringify(report));
+  assert.equal(report.handoffs.attempted, 1, "the stranded handoff was reached");
+  assert.equal(report.capabilities.handoffReconciliation.work, 1);
+  assert.equal(report.admissions.completed, 1);
+  assert.equal(report.capabilities.admissionSweep.work, 1);
+
+  const latest = await durableRun(d1);
+  const status = buildRecoveryStatus({ ok: true, run: latest }, { nowMs: Date.now() });
+  assert.equal(status.capabilities.handoffReconciliation.state, "observed");
+  assert.equal(status.capabilities.admissionSweep.state, "observed");
+  assert.equal(status.workPerformed.handoffReconciliation, 1);
+  assert.equal(status.workPerformed.admissionSweep, 1);
+});
+
+test("an unapplied evidence migration leaves capability storage unavailable, never mounted", async () => {
+  const d1 = sqlite({ evidence: false });
+  await d1.repository.initialize();
+  await enableTestExecutionControls({ query: d1.rowQuery });
+
+  const { exitCode, report } = await runTick({ env: { ...CREDS }, fetchImpl: d1.fetchImpl, adapters: ADAPTERS, log: quiet });
+  assert.equal(exitCode, 0, JSON.stringify(report));
+  assert.equal(report.tickRun.evidenceRecorded, false, "the evidence write is reported, not faked");
+  assert.equal(
+    d1.db.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'habitat_ax_tick_run_capabilities'").all().length,
+    0,
+    "the tick creates no schema"
+  );
+
+  const statements = [];
+  const runs = createQueryTickRuns({
+    query: async (sql, params = []) => {
+      statements.push(sql);
+      if (/capabilit/i.test(sql)) throw new Error("no such table: habitat_ax_tick_run_capabilities");
+      return d1.rowQuery(sql, params);
+    }
+  });
+  const latest = await runs.latest();
+  assert.equal(latest.capabilities, null);
+  assert.equal(latest.capabilityEvidence, "unavailable");
+
+  const status = buildRecoveryStatus({ ok: true, run: latest }, { nowMs: Date.now() });
+  assert.equal(status.mountedCount, 0, "an unreadable store proves nothing mounted");
+  assert.equal(status.state, "degraded");
+  assert.equal(status.capabilities.handoffReconciliation.code, "capability_evidence_unavailable");
+  assert.equal(status.lastFailure.code, "capability_evidence_unavailable");
+  assert.equal(statements.some(sql => /CREATE\s+TABLE/i.test(sql)), false, "no DDL runs from the repository");
+});
+
+test("pruning a run removes its evidence and keeps the retained run's evidence", async () => {
+  const d1 = sqlite();
+  const runs = createQueryTickRuns({ query: d1.rowQuery });
+  await runs.begin({ runId: "tick_old", startedAt: "2026-01-01T00:00:00.000Z" });
+  await runs.finish({ runId: "tick_old", outcome: "ok" });
+  await runs.recordCapabilities({ runId: "tick_old", capabilities: { admissionSweep: { state: "mounted", work: 5 } } });
+  await runs.begin({ runId: "tick_new", startedAt: new Date().toISOString() });
+  await runs.finish({ runId: "tick_new", outcome: "ok" });
+  await runs.recordCapabilities({ runId: "tick_new", capabilities: { admissionSweep: { state: "mounted", work: 7 } } });
+
+  const pruned = await runs.prune({ keepDays: 30, nowIso: new Date().toISOString() });
+  assert.equal(pruned.pruned, 1);
+  assert.equal(pruned.prunedEvidence, 1);
+  const rows = d1.db.prepare("SELECT run_id FROM habitat_ax_tick_run_capabilities").all();
+  assert.deepEqual(rows.map(row => row.run_id), ["tick_new"], "the retained run keeps its evidence");
 });
