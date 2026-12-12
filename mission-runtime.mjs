@@ -51,7 +51,6 @@ async function boundedProbe(operation, timeoutMs) {
       work,
       new Promise((_, reject) => {
         timer = setTimeout(() => reject(probeTimeout()), timeoutMs);
-        timer.unref?.();
       })
     ]);
   } finally {
