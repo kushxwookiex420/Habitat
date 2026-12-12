@@ -217,6 +217,8 @@ export function createWorkforceRuntime({
   let durable = null;
   let workforceV1 = null;
   let missionProvider = missions;
+  // Only a provider created by this startup is ours to shut down on failure.
+  let ownsMissionProvider = false;
   let intake = null;
   let runner = null;
   let initializing = null;
@@ -384,6 +386,7 @@ export function createWorkforceRuntime({
               now,
               log
             }));
+            ownsMissionProvider = true;
           }
           state.missionReady = true;
           log.log?.("MISSION_RUNTIME_READY", JSON.stringify({ ...(missionProvider.status?.() || {}), leases: workforceV1 !== null }));
@@ -417,6 +420,13 @@ export function createWorkforceRuntime({
       } catch (error) {
         stopHeartbeatLoop();
         state.missionReady = false;
+        // A service created during this startup must not stay reachable after a later required stage
+        // failed. Its leases are not registered, so serving missions from it would be unsafe.
+        if (ownsMissionProvider) {
+          try { missionProvider?.shutdown?.(); } catch { /* best-effort cleanup */ }
+          missionProvider = null;
+          ownsMissionProvider = false;
+        }
         state.status = "initialization_failed";
         state.lastError = safeMessage(error);
         state.startup.timedOut = error?.code === "startup_stage_timeout";
@@ -453,16 +463,24 @@ export function createWorkforceRuntime({
   }
 
   /** Run independent items with a fixed fan-out. Each worker owns a different row, so the writes
-   * are independent; the cap keeps D1 request pressure bounded. */
+   * are independent; the cap keeps D1 request pressure bounded. The first failure stops new work and
+   * is rethrown only after in-flight operations settle, so startup cannot return while writes continue. */
   async function eachLimited(items, limit, operation) {
     let next = 0;
+    let failure = null;
     const runners = Array.from({ length: Math.min(limit, items.length) }, async () => {
-      while (next < items.length) {
+      while (next < items.length && !failure) {
         const item = items[next++];
-        await operation(item);
+        try {
+          await operation(item);
+        } catch (error) {
+          if (!failure) failure = error;
+          return;
+        }
       }
     });
     await Promise.all(runners);
+    if (failure) throw failure;
   }
 
   /**
@@ -471,6 +489,14 @@ export function createWorkforceRuntime({
    * worker gets the default state. A deregistered worker is never revived, and a failed state read is
    * skipped rather than overwritten with a default.
    */
+  function workerRegistrationFailure(workerId, reason) {
+    const error = new Error("worker_lease_registration_failed:" + workerId + ":" + reason);
+    error.code = "worker_lease_registration_failed";
+    error.workerId = workerId;
+    error.reason = reason;
+    return error;
+  }
+
   async function registerWorkers(leases, workforce) {
     // `leases.worker()` is the full detail view: one row plus leases, executions, counts and
     // credentials per agent. Boot needs only the stored identity, so read the registry once. This is
@@ -478,10 +504,12 @@ export function createWorkforceRuntime({
     const known = await leases.workers();
     const existingById = new Map(known.map(worker => [worker.id, worker]));
     await eachLimited(workforce.agents(), 4, async (agent) => {
+      const preserved = existingById.get(agent.id) || null;
+      // A deregistered identity stays deregistered. It is an intentional state, not a failed write.
+      if (preserved?.state === "deregistered") return;
+      let registered;
       try {
-        const preserved = existingById.get(agent.id) || null;
-        if (preserved?.state === "deregistered") return;
-        const registered = await leases.registerWorker({
+        registered = await leases.registerWorker({
           id: agent.id,
           label: agent.name,
           specialty: agent.specialty,
@@ -492,9 +520,14 @@ export function createWorkforceRuntime({
           state: preserved ? preserved.state : "online",
           trusted: true
         });
-        if (!registered.ok) log.warn?.("WORKFORCE_V1_REGISTRATION_FAILED", JSON.stringify({ workerId: agent.id, code: registered.code }));
       } catch (error) {
-        log.warn?.("WORKFORCE_V1_REGISTRATION_FAILED", JSON.stringify({ workerId: agent.id, error: safeMessage(error) }));
+        log.warn?.("WORKFORCE_V1_REGISTRATION_FAILED", JSON.stringify({ workerId: agent.id, classification: "worker_registration_threw", error: safeMessage(error) }));
+        throw workerRegistrationFailure(agent.id, "worker_registration_threw");
+      }
+      if (!registered?.ok) {
+        const reason = registered?.code || "worker_registration_failed";
+        log.warn?.("WORKFORCE_V1_REGISTRATION_FAILED", JSON.stringify({ workerId: agent.id, code: reason }));
+        throw workerRegistrationFailure(agent.id, reason);
       }
     });
   }
