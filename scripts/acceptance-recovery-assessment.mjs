@@ -121,6 +121,12 @@ export function validateRecoveryEvidence({
   if (text(before.mission_id) !== RECOVERY_MISSION_ID) {
     return refuse("recovery_before_mission_mismatch", { missionId: before.mission_id });
   }
+  // The after record must also name its own mission. A completion read-back that lost or changed
+  // the mission is not evidence for this recovery.
+  if (!text(after.mission_id)) return refuse("recovery_after_mission_missing");
+  if (text(after.mission_id) !== RECOVERY_MISSION_ID) {
+    return refuse("recovery_after_mission_mismatch", { missionId: after.mission_id });
+  }
   if (text(before.state) !== "blocked") return refuse("recovery_before_not_blocked");
   if (text(after.state) !== "completed") return refuse("recovery_after_not_completed");
   if (Number(before.attempts) !== Number(after.attempts)) return refuse("recovery_attempts_changed");
@@ -164,6 +170,10 @@ export function validateRecoveryEvidence({
   if (!recoveryRecord || typeof recoveryRecord !== "object") return refuse("recovery_record_missing");
   if (text(recoveryRecord.taskId) !== RECOVERY_TASK_ID) {
     return refuse("recovery_record_task_mismatch", { taskId: recoveryRecord.taskId ?? null });
+  }
+  if (!text(recoveryRecord.missionId)) return refuse("recovery_record_mission_missing");
+  if (text(recoveryRecord.missionId) !== RECOVERY_MISSION_ID) {
+    return refuse("recovery_record_mission_mismatch", { missionId: recoveryRecord.missionId });
   }
   if (text(recoveryRecord.commit).toLowerCase() !== RECOVERY_COMMIT) {
     return refuse("recovery_record_commit_mismatch", { commit: recoveryRecord.commit ?? null });
