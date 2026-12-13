@@ -68,6 +68,70 @@ test("M111-PARITY-02 every SQL literal and predicate fragment matches between pr
   assert.ok(production.some((text) => /status = 'failed'/i.test(text)), "fail transition is missing");
 });
 
+// ── Service logic parity ────────────────────────────────────────────────────────────────────────
+// Focused tests need a fixed clock, a fake storage and a pre-built owner identity; production
+// refuses all three. Those seams are the only permitted difference. Everything from the shared
+// clock helper to the exported service object must match byte for byte after the seam is
+// normalized, so a change to reconciliation, authorization or evidence validation in one copy can
+// never pass alone.
+const FIXTURE_SERVICE = readFileSync(new URL("./support/recovery-service.mjs", import.meta.url), "utf8");
+const SERVICE_START = "  const iso = (ms) => new Date(ms).toISOString();";
+const SERVICE_END = "  return Object.freeze({ approve, apply });";
+
+function serviceRegion(source, label) {
+  const start = source.indexOf(SERVICE_START);
+  assert.notEqual(start, -1, label + " service region start is missing");
+  const end = source.indexOf(SERVICE_END, start);
+  assert.notEqual(end, -1, label + " service region end is missing");
+  const region = source.slice(start, end + SERVICE_END.length);
+  assert.ok(region.length > 12_000, label + " service region is unexpectedly small");
+  return region;
+}
+
+const productionService = serviceRegion(PRODUCTION, "production");
+const rawFixtureService = serviceRegion(FIXTURE_SERVICE, "fixture");
+const ownerApprovalSeam = "    if (production) {\n" +
+  "      const owner = await verifiedOwner({ operation: \"approve\", taskId, missionId, commit, attestation });\n" +
+  "      if (!owner.ok) return owner;\n" +
+  "      keyId = owner.keyId;\n" +
+  "      nonce = owner.nonce;\n" +
+  "    }\n";
+const ownerApprovalCanonical = "    const owner = await verifiedOwner({ operation: \"approve\", taskId, missionId, commit, attestation });\n" +
+  "    if (!owner.ok) return owner;\n" +
+  "    const { keyId, nonce } = owner;\n";
+const ownerApplySeam = "    if (production) {\n" +
+  "      const owner = await verifiedOwner({ operation: \"apply\", taskId, missionId, commit, approvalId, attestation });\n" +
+  "      if (!owner.ok) return owner;\n" +
+  "      keyId = owner.keyId;\n" +
+  "      nonce = owner.nonce;\n" +
+  "    }\n";
+const ownerApplyCanonical = "    const owner = await verifiedOwner({ operation: \"apply\", taskId, missionId, commit, approvalId, attestation });\n" +
+  "    if (!owner.ok) return owner;\n" +
+  "    const { keyId, nonce } = owner;\n";
+const fixtureService = rawFixtureService
+  .replaceAll("attestation, keyId, nonce, clientId = null } = {}) {", "attestation, clientId = null } = {}) {")
+  .replace(ownerApprovalSeam, ownerApprovalCanonical)
+  .replace(ownerApplySeam, ownerApplyCanonical)
+  .replaceAll("approvalTtlMs", "RECOVERY_APPROVAL_TTL_MS");
+
+test("M124-PARITY-01 the test service body matches production outside the test-only seams", () => {
+  // The fixture may accept a clock, a fake storage and a pre-built owner identity. Nothing else.
+  // Each seam is asserted, so a silent shape change cannot make the comparison pass by accident.
+  assert.equal((rawFixtureService.match(/if \(production\)/g) || []).length, 2, "the owner seam changed shape");
+  assert.equal(fixtureService.includes("if (production)"), false, "the owner seam replacement did not apply");
+  assert.equal(fixtureService.includes("attestation, keyId, nonce, clientId"), false, "the identity seam replacement did not apply");
+  assert.equal(fixtureService.includes("approvalTtlMs"), false, "the TTL seam replacement did not apply");
+  assert.equal(digest(fixtureService), digest(productionService));
+});
+
+test("M124-PARITY-02 the normalized service logic hash and the reconciliation contract match", () => {
+  assert.equal(digest(normalize(fixtureService)), digest(normalize(productionService)));
+  for (const name of ["claimExecution", "completeTask", "finalizeReconciled", "reconciledOutcome", "validatePersistedRecoveryEvidence", "appliedOutcome"]) {
+    assert.ok(productionService.includes(name), name + " is missing from production");
+    assert.ok(fixtureService.includes(name), name + " is missing from the fixture");
+  }
+});
+
 test("M111-PARITY-03 the normalized storage logic hash is stable for the current contract", () => {
   // Kept separately from the exact byte check so a reviewer can see whether a drift was only
   // formatting (same normalized hash) or semantic (different normalized hash).

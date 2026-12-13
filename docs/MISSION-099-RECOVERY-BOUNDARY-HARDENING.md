@@ -21,7 +21,10 @@ Every expiry decision uses this one helper:
 
 - `approve` refuses to replace an approved row whose expiry is unreadable. It never repairs or
   extends it. A readable past ISO value is still replaceable, as before.
-- The approved execution path, `reconcilePending`, and the CAS-zero path all use `expired(row)`.
+- The approved execution path and the CAS-zero path ask whether this approval's completion already
+  committed before they apply `expired(row)`. A committed completion is finalized by
+  `finalizeReconciled`, which has no expiry predicate; every other path still fails closed on
+  `expired(row)`. Expiry never authorizes a task write.
 - The CAS-zero path re-reads the ledger row before deciding, so the decision uses the value the
   conditional updates actually saw.
 - If `claimExecution` refuses, the service re-reads the row and reports

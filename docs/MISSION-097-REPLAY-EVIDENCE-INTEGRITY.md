@@ -28,12 +28,17 @@ All three are now refused.
 
   There is no second CI validator.
 
-- `reconcilePending` checks approval expiry first, before it looks at the task marker. An expired
-  approval is marked `failed` and never becomes `applied`, even when the task already carries a
-  complete and valid marker.
+- `reconcilePending` reads the task before it decides anything. When the task is `completed` and its
+  durable marker names this exact approval, it validates the full evidence snapshot and finalizes
+  the ledger through `finalizeReconciled`. That statement keeps every identity and evidence binding
+  and drops only the expiry predicate: the task compare-and-set already committed while the approval
+  was live, so this records a fact and cannot authorize a completion.
 
-- The CAS-zero path applies the same expiry check and the same evidence validation. A task
-  completion marker alone no longer finalizes the ledger.
+- Without such a completion, an expired approval is marked `failed` and never becomes `applied`.
+  A marker that names another approval, or that is incomplete, is not a completion for this row.
+
+- The CAS-zero path uses the same order: a completion that committed for this approval reconciles
+  first, and only when no completion exists does the expiry check fail closed.
 
 - Invalid evidence marks the ledger row `failed` with the exact refusal code. The ledger is never
   marked `applied`, the task row is never rewritten, and the task's existing evidence stays

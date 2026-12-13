@@ -577,6 +577,21 @@ export function createTaskRecoveryService(options = {}) {
     };
   }
 
+  // A concurrent reconciliation can finalize the same ledger row between this call's read and its
+  // conditional update. The row is the authority then: when it is applied for this exact approval
+  // and carries the identical evidence this call validated, report the applied replay instead of a
+  // write failure. Any other state stays a refusal.
+  async function reconciledOutcome({ row, evidenceJson, code }) {
+    const current = await storage.getRecovery(row.delivery_id);
+    if (current
+      && String(current.approval_id) === String(row.approval_id)
+      && String(current.status) === "applied"
+      && String(current.ci_evidence_json ?? "") === String(evidenceJson)) {
+      return appliedOutcome(current);
+    }
+    return refuse(code || "recovery_ledger_update_failed", { approvalId: row.approval_id });
+  }
+
   async function load(taskId) {
     const task = await storage.getTask(taskId);
     const mission = await storage.getMission(RECOVERY_MISSION_ID);
@@ -724,7 +739,7 @@ export function createTaskRecoveryService(options = {}) {
         return refuse(proof.code, { approvalId: row.approval_id, reconciliationRequired: true });
       }
       const finalized = await storage.finalizeReconciled({ deliveryId: row.delivery_id, approvalId: row.approval_id, evidenceJson: proof.evidenceJson, at: iso(now()) });
-      if (!finalized.ok) return refuse(finalized.code || "recovery_ledger_update_failed", { approvalId: row.approval_id });
+      if (!finalized.ok) return reconciledOutcome({ row, evidenceJson: proof.evidenceJson, code: finalized.code });
       return {
         ok: true,
         replay: true,
@@ -870,7 +885,8 @@ export function createTaskRecoveryService(options = {}) {
           }
           const finalized = await storage.finalizeReconciled({ deliveryId: row.delivery_id, approvalId: currentRow.approval_id, evidenceJson: proof.evidenceJson, at: iso(now()) });
           if (!finalized.ok) {
-            return refuse(finalized.code || "recovery_ledger_update_failed", { taskChanged: true, approvalId: row.approval_id });
+            // Another caller may have finalized this exact row first; report its applied replay.
+            return reconciledOutcome({ row: currentRow, evidenceJson: proof.evidenceJson, code: finalized.code });
           }
           return { ok: true, replay: true, status: "applied", approvalId: row.approval_id, taskId: RECOVERY_TASK_ID, missionId: RECOVERY_MISSION_ID, commit: RECOVERY_COMMIT_SHA, evidence: proof.evidence, attemptsChanged: 0, leaseChanged: false, requeued: false, missionAdvanced: false, reconciledAfterExpiry: expired(currentRow) };
         }

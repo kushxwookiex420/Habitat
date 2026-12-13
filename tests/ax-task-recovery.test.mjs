@@ -2729,6 +2729,91 @@ test("M122-06 a reconciliation write failure stays pending and a retry applies",
   db.close();
 });
 
+test("M124-01 a reconciliation loser reports the applied replay, not a write failure", async () => {
+  const db = migratedDb();
+  seedRecoveryTask(db, { lastError: null });
+  markTaskCompleted(db, JSON.stringify(replayEvidence()));
+  seedPendingRecovery(db, { expiresAt: new Date(NOW - 60_000).toISOString() });
+  const base = createD1TaskRecoveryStorage({ query: migratedQuery(db), now: () => NOW });
+  const first = await base.finalizeReconciled({ deliveryId: RECOVERY_TASK_ID, approvalId: REPLAY_APPROVAL_ID, evidenceJson: taskRow(db).last_error });
+  assert.equal(first.ok, true);
+  // This caller read the row before the other caller finished. Its own conditional update then
+  // fails, so the loser must re-read the row and report applied instead of a write error.
+  let stale = true;
+  const storage = {
+    ...base,
+    getRecovery: async (id) => {
+      const row = await base.getRecovery(id);
+      if (stale && row && row.status === "applied") { stale = false; return { ...row, status: "pending" }; }
+      return row;
+    }
+  };
+  const { service } = replayService(db, { storage });
+  const result = await service.apply({ approvalId: REPLAY_APPROVAL_ID, keyId: "owner-1", nonce: "n1" });
+  assert.equal(result.ok, true, JSON.stringify(result));
+  assert.equal(result.replay, true);
+  assert.equal(result.status, "applied");
+  assert.equal(String(result.approvalId), REPLAY_APPROVAL_ID);
+  assert.equal(ledgerRow(db).status, "applied");
+  assert.equal(taskRow(db).state, "completed");
+  assert.equal(taskRow(db).attempts, 1);
+  db.close();
+});
+
+test("M124-02 a reconciliation loser never reports applied for different stored evidence", async () => {
+  const db = migratedDb();
+  seedRecoveryTask(db, { lastError: null });
+  markTaskCompleted(db, JSON.stringify(replayEvidence()));
+  seedPendingRecovery(db, { expiresAt: new Date(NOW - 60_000).toISOString() });
+  const base = createD1TaskRecoveryStorage({ query: migratedQuery(db), now: () => NOW });
+  await base.finalizeReconciled({ deliveryId: RECOVERY_TASK_ID, approvalId: REPLAY_APPROVAL_ID, evidenceJson: taskRow(db).last_error });
+  // The applied row now holds different, still valid, evidence from the task. The loser must refuse
+  // rather than describe the task's evidence as applied.
+  const other = replayEvidence();
+  other.runs[1] = { ...other.runs[1], updatedAt: "2026-12-12T20:07:00Z" };
+  db.prepare("UPDATE habitat_ax_task_recoveries SET ci_evidence_json = ? WHERE delivery_id = ?").run(JSON.stringify(other), RECOVERY_TASK_ID);
+  let stale = true;
+  const storage = {
+    ...base,
+    getRecovery: async (id) => {
+      const row = await base.getRecovery(id);
+      if (stale && row && row.status === "applied") { stale = false; return { ...row, status: "pending" }; }
+      return row;
+    }
+  };
+  const { service } = replayService(db, { storage });
+  const result = await service.apply({ approvalId: REPLAY_APPROVAL_ID, keyId: "owner-1", nonce: "n1" });
+  assert.equal(result.ok, false);
+  assert.notEqual(result.status, "applied");
+  assert.equal(result.code, "recovery_ledger_update_failed");
+  assert.equal(ledgerRow(db).status, "applied", "the applied row is never rewritten by the loser");
+  assert.equal(taskRow(db).attempts, 1);
+  db.close();
+});
+
+test("M124-03 concurrent reconciliations both report applied and complete nothing", async () => {
+  const db = migratedDb();
+  seedRecoveryTask(db, { lastError: null });
+  markTaskCompleted(db, JSON.stringify(replayEvidence()));
+  seedPendingRecovery(db, { expiresAt: new Date(NOW - 60_000).toISOString() });
+  const base = createD1TaskRecoveryStorage({ query: migratedQuery(db), now: () => NOW });
+  const one = replayService(db, { storage: base });
+  const two = replayService(db, { storage: base });
+  const [a, b] = await Promise.all([
+    one.service.apply({ approvalId: REPLAY_APPROVAL_ID, keyId: "owner-1", nonce: "n1" }),
+    two.service.apply({ approvalId: REPLAY_APPROVAL_ID, keyId: "owner-1", nonce: "n2" })
+  ]);
+  for (const [label, result] of [["first", a], ["second", b]]) {
+    assert.equal(result.ok, true, label + ": " + JSON.stringify(result));
+    assert.equal(result.status, "applied", label);
+  }
+  assert.equal(a.evidence.recovery.approvalId, REPLAY_APPROVAL_ID);
+  assert.equal(ledgerRow(db).status, "applied");
+  assert.equal(taskRow(db).state, "completed");
+  assert.equal(taskRow(db).attempts, 1);
+  db.close();
+});
+
 test("M122-07 a duplicate request after reconciliation returns replay and writes nothing", async () => {
   const db = migratedDb();
   seedRecoveryTask(db, { lastError: null });
