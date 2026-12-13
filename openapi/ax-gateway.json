@@ -940,9 +940,6 @@
             }
           },
           {
-            "$ref": "#/components/parameters/missionId"
-          },
-          {
             "$ref": "#/components/parameters/nonce"
           },
           {
@@ -1232,9 +1229,6 @@
             "schema": {
               "type": "string"
             }
-          },
-          {
-            "$ref": "#/components/parameters/missionId"
           },
           {
             "$ref": "#/components/parameters/nonce"
@@ -1549,9 +1543,6 @@
             "schema": {
               "type": "string"
             }
-          },
-          {
-            "$ref": "#/components/parameters/missionId"
           },
           {
             "$ref": "#/components/parameters/nonce"
@@ -2016,9 +2007,6 @@
             "schema": {
               "type": "string"
             }
-          },
-          {
-            "$ref": "#/components/parameters/missionId"
           },
           {
             "$ref": "#/components/parameters/nonce"
@@ -10021,7 +10009,7 @@
         ],
         "operationId": "approveTaskRecovery",
         "summary": "Record a durable owner approval for one exact blocked ci.status task",
-        "description": "Requires the tasks:recover scope and a fresh owner HMAC attestation over task-recovery:v1:approve:<task>:<mission>:<commit>. The task must be pinned, blocked, attempts=1, without a live lease. An empty mission approvals list is never authorization.",
+        "description": "Requires the tasks:recover scope and a fresh owner HMAC attestation over task-recovery:v1:approve:<task>:<mission>:<commit>. The task must be pinned, blocked, attempts=1, without a live lease. An empty mission approvals list is never authorization. missionId and commit are optional and default to the pinned recovery mission and commit.",
         "parameters": [
           {
             "name": "id",
@@ -10030,9 +10018,6 @@
             "schema": {
               "type": "string"
             }
-          },
-          {
-            "$ref": "#/components/parameters/missionId"
           },
           {
             "$ref": "#/components/parameters/nonce"
@@ -10048,8 +10033,6 @@
               "schema": {
                 "type": "object",
                 "required": [
-                  "missionId",
-                  "commit",
                   "attestation"
                 ],
                 "properties": {
@@ -10093,8 +10076,30 @@
           }
         },
         "responses": {
+          "200": {
+            "description": "Existing durable approval replayed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "ok"
+                  ],
+                  "properties": {
+                    "ok": {
+                      "type": "boolean"
+                    },
+                    "requestId": {
+                      "type": "string"
+                    }
+                  },
+                  "additionalProperties": true
+                }
+              }
+            }
+          },
           "201": {
-            "description": "Durable approval",
+            "description": "Durable approval recorded",
             "content": {
               "application/json": {
                 "schema": {
@@ -10293,7 +10298,7 @@
         ],
         "operationId": "applyTaskRecovery",
         "summary": "Apply one owner-approved, CI-verified recovery to the exact blocked task",
-        "description": "Requires tasks:recover, a fresh owner attestation over task-recovery:v1:apply:<task>:<mission>:<commit>:<approvalId>, an unexpired durable approval, and two matching server-side CI snapshots. The final task CAS also requires eligible mission status, a pending unexpired ledger row, and no other active delivery. It never claims, leases, requeues, changes attempts, or advances the mission.",
+        "description": "Requires tasks:recover, a fresh owner attestation over task-recovery:v1:apply:<task>:<mission>:<commit>:<approvalId>, an unexpired durable approval, and two matching server-side CI snapshots. The final task CAS also requires the exact task, mission, kind and directive, eligible mission status, a pending unexpired ledger row, and no other active delivery. It never claims, leases, requeues, changes attempts, or advances the mission. missionId and commit are optional and default to the pinned recovery mission and commit.",
         "parameters": [
           {
             "name": "id",
@@ -10302,9 +10307,6 @@
             "schema": {
               "type": "string"
             }
-          },
-          {
-            "$ref": "#/components/parameters/missionId"
           },
           {
             "$ref": "#/components/parameters/nonce"
@@ -10320,8 +10322,6 @@
               "schema": {
                 "type": "object",
                 "required": [
-                  "missionId",
-                  "commit",
                   "approvalId",
                   "attestation"
                 ],

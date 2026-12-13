@@ -16,14 +16,10 @@ const NOW = Date.parse("2026-12-13T01:00:00Z");
 const DIR = "/habitat-task ci.status " + RECOVERY_COMMIT_SHA;
 const OWNER_SECRET = "z".repeat(48);
 
-const SCHEMA = [
-  "CREATE TABLE habitat_ax_task_deliveries (delivery_id TEXT PRIMARY KEY, actor_id TEXT, issue_number INTEGER, kind TEXT, directive TEXT, state TEXT, attempts INTEGER, lease_owner TEXT, lease_expires_at TEXT, mission_id TEXT, last_error TEXT, evidence TEXT, created_at TEXT, updated_at TEXT)",
-  "CREATE TABLE habitat_ax_missions (id TEXT PRIMARY KEY, status TEXT, record_json TEXT, updated_at TEXT)",
-  "CREATE TABLE habitat_ax_gateway_clients (id TEXT PRIMARY KEY, label TEXT, token_hash TEXT, scopes TEXT, created_at TEXT, expires_at TEXT, revoked_at TEXT, last_used_at TEXT)",
-  "CREATE TABLE habitat_ax_gateway_nonces (client_id TEXT, nonce TEXT, expires_at TEXT, PRIMARY KEY (client_id, nonce))",
-  "CREATE TABLE habitat_ax_gateway_audit (seq INTEGER PRIMARY KEY AUTOINCREMENT, client_id TEXT, at TEXT, method TEXT, path TEXT, status INTEGER, outcome TEXT, detail_json TEXT)",
-  "CREATE TABLE habitat_ax_gateway_rate_limits (client_id TEXT, window_start INTEGER, count INTEGER, PRIMARY KEY (client_id, window_start))"
-];
+// The route tests run on the real migration-defined schema. Migration 0025 has no `evidence`
+// column: the completion proof lives in `last_error`. Never add a fake column to make a test pass.
+const MIGRATIONS = ["0011_ax_missions.sql", "0012_ax_gateway.sql", "0014_ax_gateway_rate_limits.sql", "0025_ax_task_deliveries.sql"];
+const RECOVERY_MIGRATION = "0036_ax_task_recoveries.sql";
 
 function queryFor(db) {
   return async function query(sql, params = []) {
@@ -51,11 +47,13 @@ function ciVerifier() {
 
 async function setup({ migrate = true, ci = null } = {}) {
   const db = new DatabaseSync(":memory:");
-  for (const sql of SCHEMA) db.exec(sql);
-  if (migrate) db.exec(readFileSync(new URL("../migrations/0036_ax_task_recoveries.sql", import.meta.url), "utf8"));
-  db.prepare("INSERT INTO habitat_ax_task_deliveries (delivery_id, kind, directive, state, attempts, lease_owner, lease_expires_at, mission_id, evidence, updated_at) VALUES (?, ?, ?, 'blocked', 1, 'gw-eb767b2460c3', '2026-12-12T20:17:20.706Z', ?, NULL, '2026-12-12T20:15:30.192Z')")
-    .run(RECOVERY_TASK_ID, "ci.status", DIR, RECOVERY_MISSION_ID);
-  db.prepare("INSERT INTO habitat_ax_missions (id, status, record_json, updated_at) VALUES (?, 'planned', ?, '2026-12-12T20:15:02.778Z')")
+  for (const name of MIGRATIONS) db.exec(readFileSync(new URL("../migrations/" + name, import.meta.url), "utf8"));
+  if (migrate) db.exec(readFileSync(new URL("../migrations/" + RECOVERY_MIGRATION, import.meta.url), "utf8"));
+  const columns = db.prepare("PRAGMA table_info(habitat_ax_task_deliveries)").all().map((row) => row.name);
+  assert.equal(columns.includes("evidence"), false, "migration 0025 must not define an evidence column");
+  db.prepare("INSERT INTO habitat_ax_task_deliveries (delivery_id, source, github_delivery_id, actor_id, issue_number, kind, directive, state, attempts, lease_owner, lease_expires_at, mission_id, last_error, created_at, updated_at) VALUES (?, 'github', 'gh-route-1', '1', NULL, 'ci.status', ?, 'blocked', 1, 'gw-eb767b2460c3', '2026-12-12T20:17:20.706Z', ?, NULL, '2026-12-12T20:15:30.192Z', '2026-12-12T20:15:30.192Z')")
+    .run(RECOVERY_TASK_ID, DIR, RECOVERY_MISSION_ID);
+  db.prepare("INSERT INTO habitat_ax_missions (id, project, status, version, record_json, created_at, updated_at) VALUES (?, 'habitat', 'planned', 1, ?, '2026-12-12T20:15:02.778Z', '2026-12-12T20:15:02.778Z')")
     .run(RECOVERY_MISSION_ID, JSON.stringify({ tasks: [{ id: "delivery", external: true, status: "pending" }], approvals: [] }));
 
   const recoverySecret = randomBytes(24).toString("base64url");
@@ -168,12 +166,12 @@ test("ROUTE-04 approve then apply completes the task, records identities and rep
     assert.equal(applied.body.status, "applied");
     assert.equal(applied.body.missionAdvanced, false);
 
-    const task = h.db.prepare("SELECT state, attempts, lease_owner, lease_expires_at, evidence FROM habitat_ax_task_deliveries WHERE delivery_id = ?").get(RECOVERY_TASK_ID);
+    const task = h.db.prepare("SELECT state, attempts, lease_owner, lease_expires_at, last_error FROM habitat_ax_task_deliveries WHERE delivery_id = ?").get(RECOVERY_TASK_ID);
     assert.equal(task.state, "completed");
     assert.equal(task.attempts, 1);
     assert.equal(task.lease_owner, "gw-eb767b2460c3");
     assert.equal(task.lease_expires_at, "2026-12-12T20:17:20.706Z");
-    const marker = JSON.parse(task.evidence);
+    const marker = JSON.parse(task.last_error);
     assert.equal(marker.recovery.approvalId, approvalId);
     assert.deepEqual(marker.recovery.runIds, ["501", "502"]);
 

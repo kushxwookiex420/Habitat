@@ -152,8 +152,23 @@ unexpired. Expiry is also enforced in the final task predicate, so an approval t
 CI cannot authorize completion. The task marker makes replay deterministic.
 
 The ledger is finalized only from `pending`. A failed finalization is reported as a pending ledger,
-never as `applied`. Existing task evidence is preserved under `priorEvidence` instead of being
-destroyed.
+never as `applied`.
+
+## Evidence contract
+
+The task table from migration 0025 has no `evidence` column. Its one free-text field is `last_error`,
+and `readTask` exposes a completed task's JSON value there as `task.evidence`. Recovery writes its
+proof to `last_error` in the same compare-and-set that moves the task to `completed`.
+
+The proof keeps any prior value, exactly:
+
+- `priorEvidenceText` is the byte-for-byte prior `last_error` string, or `null`;
+- `priorEvidence` is that value parsed when it was a JSON object, or `null`;
+- `runs` and `recovery` hold the verified CI snapshot and the approval identity.
+
+Recovery never writes to a nonexistent column and never drops another writer's proof or diagnostic.
+Tests `SCHEMA-01` and `SCHEMA-02` build the database from the real migration files and read the
+result through the production `readTask`.
 
 ## OpenAPI
 
