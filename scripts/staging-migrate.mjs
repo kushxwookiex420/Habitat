@@ -39,6 +39,8 @@ export const EXPECTED_TABLES = Object.freeze([
   "habitat_ax_acceptance_claims",
   // 0035 per-run capability evidence
   "habitat_ax_tick_run_capabilities",
+  // 0036 owner-authorized task recovery ledger
+  "habitat_ax_task_recoveries",
   // 0025 GitHub task delivery ledger
   "habitat_ax_task_deliveries",
   // 0026 durable run checkpoints
@@ -72,6 +74,7 @@ export const EXPECTED_INDEXES = Object.freeze([
   "habitat_ax_chatgpt_submissions_mission",
   "habitat_ax_acceptance_claims_mission",
   "habitat_ax_tick_run_capabilities_updated",
+  "habitat_ax_task_recoveries_status",
   "habitat_ax_task_deliveries_due", "habitat_ax_task_deliveries_mission",
   "habitat_ax_run_checkpoints_thread",
   "habitat_ax_wake_admissions_agent", "habitat_ax_wake_admissions_task",
@@ -93,11 +96,12 @@ export const REQUIRED_PREMIGRATION_TABLES = Object.freeze(
     "habitat_ax_acceptance_claims",
     "habitat_ax_task_deliveries",
     "habitat_ax_tick_runs",
-    "habitat_ax_tick_run_capabilities"
+    "habitat_ax_tick_run_capabilities",
+    "habitat_ax_task_recoveries"
   ].includes(name))
 );
 export const REQUIRED_PREMIGRATION_INDEXES = Object.freeze(
-  EXPECTED_INDEXES.filter((name) => name !== "habitat_ax_chatgpt_submissions_mission" && name !== "habitat_ax_acceptance_claims_mission" && name !== "habitat_ax_tick_run_capabilities_updated" && !name.startsWith("habitat_ax_task_deliveries_") && !name.startsWith("habitat_ax_tick_runs_"))
+  EXPECTED_INDEXES.filter((name) => name !== "habitat_ax_chatgpt_submissions_mission" && name !== "habitat_ax_acceptance_claims_mission" && name !== "habitat_ax_tick_run_capabilities_updated" && name !== "habitat_ax_task_recoveries_status" && !name.startsWith("habitat_ax_task_deliveries_") && !name.startsWith("habitat_ax_tick_runs_"))
 );
 
 // Migrations 0022, 0023 and 0024 form a dependency chain. A run scoped to 0024 skips the
@@ -124,6 +128,10 @@ export const MIGRATION_CREATES = Object.freeze({
   "0035_ax_tick_run_capabilities.sql": Object.freeze({
     tables: Object.freeze(["habitat_ax_tick_run_capabilities"]),
     indexes: Object.freeze(["habitat_ax_tick_run_capabilities_updated"])
+  }),
+  "0036_ax_task_recoveries.sql": Object.freeze({
+    tables: Object.freeze(["habitat_ax_task_recoveries"]),
+    indexes: Object.freeze(["habitat_ax_task_recoveries_status"])
   }),
   "0025_ax_task_deliveries.sql": Object.freeze({
     tables: Object.freeze(["habitat_ax_task_deliveries"]),
@@ -180,6 +188,13 @@ export const MIGRATION_CREATES = Object.freeze({
 export const MIGRATION_REQUIRES = Object.freeze({
   "0035_ax_tick_run_capabilities.sql": Object.freeze({
     tables: Object.freeze(["habitat_ax_tick_runs"]),
+    indexes: Object.freeze([])
+  }),
+  // 0036 records one recovery against one delivery row in the 0025 ledger. The migration has no
+  // foreign key, so this declaration is the only enforcement that a recovery cannot exist without
+  // the ledger it names.
+  "0036_ax_task_recoveries.sql": Object.freeze({
+    tables: Object.freeze(["habitat_ax_task_deliveries"]),
     indexes: Object.freeze([])
   })
 });
@@ -288,12 +303,14 @@ export async function runStagingMigration({ env = process.env, fetchImpl = fetch
   const expected = trimmed(env.STAGING_MIGRATE_EXPECT)
     ? trimmed(env.STAGING_MIGRATE_EXPECT).split(",").map((name) => name.trim()).filter(Boolean)
     : null;
-  // 0034 and 0035 are exact-scope approvals: the operator must state every file the approval
+  // 0034, 0035 and 0036 are exact-scope approvals: the operator must state every file the approval
   // covers. Refuse an unstated scope rather than applying every later file that happens to exist.
-  if ((from === "0034" || from === "0035") && !expected) {
+  if ((from === "0034" || from === "0035" || from === "0036") && !expected) {
     const required = from === "0034"
-      ? "0034_ax_acceptance_claims.sql,0035_ax_tick_run_capabilities.sql"
-      : "0035_ax_tick_run_capabilities.sql";
+      ? "0034_ax_acceptance_claims.sql,0035_ax_tick_run_capabilities.sql,0036_ax_task_recoveries.sql"
+      : from === "0035"
+        ? "0035_ax_tick_run_capabilities.sql,0036_ax_task_recoveries.sql"
+        : "0036_ax_task_recoveries.sql";
     return {
       ok: false,
       code: "scope_violation",

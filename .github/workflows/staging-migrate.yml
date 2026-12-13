@@ -1,7 +1,9 @@
-name: Staging migration 0034 and 0035 (owner dispatch)
+name: Staging migration 0034, 0035 and 0036 (owner dispatch)
 
-# Manual dispatch only. This workflow is fixed to the exact ordered scope 0034_ax_acceptance_claims.sql
-# then 0035_ax_tick_run_capabilities.sql; it cannot apply any earlier, later or different migration.
+# Manual dispatch only. This workflow is fixed to the exact ordered scope 0034_ax_acceptance_claims.sql,
+# 0035_ax_tick_run_capabilities.sql then 0036_ax_task_recoveries.sql; it cannot apply any earlier,
+# later or different migration. 0036 is additive: one recovery table and one index, no existing
+# object is changed. Re-applying 0034 and 0035 is safe because every statement is IF NOT EXISTS.
 # It has no push, schedule, pull_request or request-file trigger: nothing in a commit can reach the
 # database.
 #
@@ -15,7 +17,7 @@ on:
   workflow_dispatch:
     inputs:
       confirm:
-        description: "Type apply-staging-migrations to apply only 0034 and 0035 to staging"
+        description: "Type apply-staging-migrations to apply only 0034, 0035 and 0036 to staging"
         required: true
         type: string
 
@@ -38,7 +40,7 @@ jobs:
         with:
           node-version: "22"
 
-      - name: Require owner, exact phrase, 0034 and 0035 scope and a non-production target
+      - name: Require owner, exact phrase, 0034 to 0036 scope and a non-production target
         env:
           CONFIRM: ${{ inputs.confirm }}
           ACTOR: ${{ github.actor }}
@@ -46,7 +48,7 @@ jobs:
           TARGET: ${{ vars.HABITAT_STAGING_D1_DATABASE_ID }}
           PRODUCTION: ${{ vars.HABITAT_D1_DATABASE_ID }}
           SCOPE_FROM: "0034"
-          SCOPE_EXPECT: "0034_ax_acceptance_claims.sql,0035_ax_tick_run_capabilities.sql"
+          SCOPE_EXPECT: "0034_ax_acceptance_claims.sql,0035_ax_tick_run_capabilities.sql,0036_ax_task_recoveries.sql"
         shell: bash
         run: |
           set -euo pipefail
@@ -58,7 +60,7 @@ jobs:
             echo "::error::confirmation phrase must be exactly apply-staging-migrations; nothing was sent"
             exit 1
           fi
-          SCOPE_EXPECT_FIXED="0034_ax_acceptance_claims.sql,0035_ax_tick_run_capabilities.sql"
+          SCOPE_EXPECT_FIXED="0034_ax_acceptance_claims.sql,0035_ax_tick_run_capabilities.sql,0036_ax_task_recoveries.sql"
           if [ "${SCOPE_FROM}" != "0034" ] || [ "${SCOPE_EXPECT}" != "${SCOPE_EXPECT_FIXED}" ]; then
             echo "::error::this workflow is fixed to ${SCOPE_EXPECT_FIXED}; nothing was sent"
             exit 1
@@ -80,16 +82,16 @@ jobs:
             echo "::error::staging target is missing or equals production; nothing was sent"
             exit 1
           fi
-          echo "guard ok: owner dispatch, exact phrase, 0034 and 0035 scope, staging differs from production"
+          echo "guard ok: owner dispatch, exact phrase, 0034 to 0036 scope, staging differs from production"
 
-      - name: Bookmark, migrate 0034 and 0035 and verify
+      - name: Bookmark, migrate 0034 to 0036 and verify
         env:
           CLOUDFLARE_ACCOUNT_ID: ${{ vars.CLOUDFLARE_ACCOUNT_ID }}
           HABITAT_D1_API_TOKEN: ${{ secrets.HABITAT_D1_API_TOKEN }}
           STAGING_D1_DATABASE_ID: ${{ vars.HABITAT_STAGING_D1_DATABASE_ID }}
           PRODUCTION_D1_DATABASE_ID: ${{ vars.HABITAT_D1_DATABASE_ID }}
           STAGING_MIGRATE_FROM: "0034"
-          STAGING_MIGRATE_EXPECT: "0034_ax_acceptance_claims.sql,0035_ax_tick_run_capabilities.sql"
+          STAGING_MIGRATE_EXPECT: "0034_ax_acceptance_claims.sql,0035_ax_tick_run_capabilities.sql,0036_ax_task_recoveries.sql"
         run: node scripts/staging-migrate.mjs > staging-migration-evidence.json
 
       - name: Upload evidence and restore point
