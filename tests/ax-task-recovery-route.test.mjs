@@ -12,9 +12,20 @@ import {
   RECOVERY_TASK_ID, RECOVERY_MISSION_ID, RECOVERY_COMMIT_SHA
 } from "../ax-task-recovery.mjs";
 
-const NOW = Date.parse("2026-12-13T01:00:00Z");
+// The production recovery service uses the real system clock. A fixed past instant would make every
+// fresh owner attestation look expired, so the route fixtures use the same clock as production.
+const NOW = Date.now();
+// The local HTTP fixture must keep the real fetch. The production CI verifier reads
+// `globalThis.fetch` at construction, so each setup replaces it with a deterministic GitHub
+// response and restores it on close.
+const REAL_FETCH = globalThis.fetch;
 const DIR = "/habitat-task ci.status " + RECOVERY_COMMIT_SHA;
 const OWNER_SECRET = "z".repeat(48);
+// The production constructor builds its owner verifier from the process environment. These route
+// fixtures must configure the same trusted source the deployment uses; they do not inject one.
+process.env.HABITAT_OWNER_ATTESTATION_KEY = OWNER_SECRET;
+delete process.env.HABITAT_OWNER_ATTESTATION_KEYS;
+delete process.env.HABITAT_OWNER_ATTESTATION_REVOKED_KEYS;
 
 // The route tests run on the real migration-defined schema. Migration 0025 has no `evidence`
 // column: the completion proof lives in `last_error`. Never add a fake column to make a test pass.
@@ -33,19 +44,18 @@ function queryFor(db) {
 
 function runs() {
   return [
-    { id: 501, path: ".github/workflows/ax-pr-checks.yml", name: "AX PR checks", headSha: RECOVERY_COMMIT_SHA, status: "completed", conclusion: "success", updatedAt: "2026-12-12T20:05:00Z" },
-    { id: 502, path: ".github/workflows/test_runner.yml", name: "Habitat Build Test", headSha: RECOVERY_COMMIT_SHA, status: "completed", conclusion: "success", updatedAt: "2026-12-12T20:06:00Z" }
+    { id: 501, path: ".github/workflows/ax-pr-checks.yml", name: "AX PR checks", head_sha: RECOVERY_COMMIT_SHA, headSha: RECOVERY_COMMIT_SHA, status: "completed", conclusion: "success", updated_at: "2026-12-12T20:05:00Z", updatedAt: "2026-12-12T20:05:00Z" },
+    { id: 502, path: ".github/workflows/test_runner.yml", name: "Habitat Build Test", head_sha: RECOVERY_COMMIT_SHA, headSha: RECOVERY_COMMIT_SHA, status: "completed", conclusion: "success", updated_at: "2026-12-12T20:06:00Z", updatedAt: "2026-12-12T20:06:00Z" }
   ];
 }
 
-function ciVerifier() {
-  return async () => ({
-    ok: true,
-    evidence: { repository: "kushxwookiex420/Habitat", commitSha: RECOVERY_COMMIT_SHA, runId: 501, workflow: ".github/workflows/ax-pr-checks.yml", conclusion: "success", verifiedAt: new Date(NOW).toISOString(), runs: runs() }
-  });
+function githubResponse(workflowRuns = runs()) {
+  return { ok: true, status: 200, json: async () => ({ total_count: workflowRuns.length, workflow_runs: workflowRuns }) };
 }
 
-async function setup({ migrate = true, ci = null } = {}) {
+async function setup({ migrate = true, fetch: fetchHandler = null } = {}) {
+  const previousFetch = globalThis.fetch;
+  globalThis.fetch = fetchHandler || (async () => githubResponse());
   const db = new DatabaseSync(":memory:");
   for (const name of MIGRATIONS) db.exec(readFileSync(new URL("../migrations/" + name, import.meta.url), "utf8"));
   if (migrate) db.exec(readFileSync(new URL("../migrations/" + RECOVERY_MIGRATION, import.meta.url), "utf8"));
@@ -70,7 +80,7 @@ async function setup({ migrate = true, ci = null } = {}) {
   const owner = createOwnerAttestation({ secret: OWNER_SECRET, now: () => NOW });
   const app = express();
   app.use(express.json());
-  registerAxGateway(app, { enabled: true, repository, ownerVerifier: owner, ciVerifier: ci || ciVerifier(), now: () => NOW });
+  registerAxGateway(app, { enabled: true, repository, ownerVerifier: owner, now: () => NOW });
   const server = app.listen(0);
   await new Promise((resolve) => server.once("listening", resolve));
   const port = server.address().port;
@@ -78,7 +88,7 @@ async function setup({ migrate = true, ci = null } = {}) {
   let requestCounter = 0;
   const post = async (path, token, body) => {
     requestCounter += 1;
-    const response = await fetch(`http://127.0.0.1:${port}${path}`, {
+    const response = await REAL_FETCH(`http://127.0.0.1:${port}${path}`, {
       method: "POST",
       headers: {
         authorization: "Bearer " + token,
@@ -93,7 +103,11 @@ async function setup({ migrate = true, ci = null } = {}) {
 
   return {
     db, post, owner, recoveryToken, writeToken,
-    close: async () => { await new Promise((resolve) => server.close(resolve)); db.close(); }
+    close: async () => {
+      await new Promise((resolve) => server.close(resolve));
+      globalThis.fetch = previousFetch;
+      db.close();
+    }
   };
 }
 
@@ -247,11 +261,11 @@ test("ROUTE-09 a task of the wrong kind is refused", async () => {
 
 test("ROUTE-10 a mission cancelled during CI verification fails closed at the CAS", async () => {
   let h;
-  const racingCi = async () => {
+  const racingFetch = async () => {
     h.db.prepare("UPDATE habitat_ax_missions SET status = 'cancelled' WHERE id = ?").run(RECOVERY_MISSION_ID);
-    return { ok: true, evidence: { commitSha: RECOVERY_COMMIT_SHA, verifiedAt: new Date(NOW).toISOString(), runs: runs() } };
+    return githubResponse();
   };
-  h = await setup({ ci: racingCi });
+  h = await setup({ fetch: racingFetch });
   try {
     const approved = await h.post(`/ax/v1/tasks/${RECOVERY_TASK_ID}/recovery/approval`, h.recoveryToken, {
       missionId: RECOVERY_MISSION_ID, commit: RECOVERY_COMMIT_SHA, attestation: approveAttestation(h.owner)
@@ -270,8 +284,8 @@ test("ROUTE-10 a mission cancelled during CI verification fails closed at the CA
 });
 
 test("ROUTE-11 an empty CI snapshot cannot authorize recovery", async () => {
-  const emptyCi = async () => ({ ok: true, evidence: { commitSha: RECOVERY_COMMIT_SHA, verifiedAt: new Date(NOW).toISOString(), runs: [] } });
-  const h = await setup({ ci: emptyCi });
+  const emptyFetch = async () => githubResponse([]);
+  const h = await setup({ fetch: emptyFetch });
   try {
     const approved = await h.post(`/ax/v1/tasks/${RECOVERY_TASK_ID}/recovery/approval`, h.recoveryToken, {
       missionId: RECOVERY_MISSION_ID, commit: RECOVERY_COMMIT_SHA, attestation: approveAttestation(h.owner)
@@ -281,7 +295,7 @@ test("ROUTE-11 an empty CI snapshot cannot authorize recovery", async () => {
       missionId: RECOVERY_MISSION_ID, commit: RECOVERY_COMMIT_SHA, approvalId, attestation: applyAttestation(h.owner, approvalId)
     });
     assert.equal(refused.status, 409);
-    assert.equal(refused.body.code, "ci_evidence_empty");
+    assert.equal(refused.body.code, "ci_run_missing");
     const task = h.db.prepare("SELECT state FROM habitat_ax_task_deliveries WHERE delivery_id = ?").get(RECOVERY_TASK_ID);
     assert.equal(task.state, "blocked");
   } finally { await h.close(); }

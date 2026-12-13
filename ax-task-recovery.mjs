@@ -26,6 +26,14 @@ import { createHash, randomBytes } from "node:crypto";
 import { ownerVerifierFromEnv } from "./ax-owner-attestation.mjs";
 import { createGithubCiVerifier } from "./ax-ci-verifier.mjs";
 
+// Capture time primitives once. Replacing Date.now or Date.parse after this module loads cannot
+// move production expiry or reinterpret a stored instant. The remaining assumption is in-process
+// code that replaces them before import, the same class as replacing globalThis.fetch.
+const systemDateNow = Date.now;
+const systemDateParse = Date.parse;
+/** The only production clock. It is module-private and is never accepted from a caller. */
+const trustedNow = () => systemDateNow();
+
 export const RECOVERY_TASK_ID = "tsk_54cdfeb5-3bba-4f9a-ac52-0f971578c810";
 export const RECOVERY_MISSION_ID = "msn_18f69f41d544628896237746";
 export const RECOVERY_COMMIT_SHA = "2b032217b2ee876413ba904813112746567339a8";
@@ -73,7 +81,7 @@ export const RECOVERY_TIMESTAMP_PATTERN = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\
 export function recoveryTimestampMs(value) {
   if (typeof value !== "string") return null;
   if (!RECOVERY_TIMESTAMP_PATTERN.test(value)) return null;
-  const ms = Date.parse(value);
+  const ms = systemDateParse(value);
   if (!Number.isFinite(ms)) return null;
   let roundTrip;
   try { roundTrip = new Date(ms).toISOString(); } catch { return null; }
@@ -89,7 +97,7 @@ export function approvalExpiryMs(value) {
 }
 
 /** Fail closed: a missing, empty or unparseable expiry is expired. */
-export function approvalExpired(value, nowMs = Date.now()) {
+export function approvalExpired(value, nowMs = systemDateNow()) {
   const ms = approvalExpiryMs(value);
   if (ms === null) return true;
   return ms <= Number(nowMs);
@@ -129,7 +137,7 @@ export async function verifyRecoveryAttestation({ ownerVerifier, nonceStore, att
   if (!nonceStore || typeof nonceStore.useNonce !== "function") return refuse("owner_attestation_replay_unavailable");
   const verified = ownerVerifier.verify(fields, attestation, { consumeReplay: false });
   if (!verified.ok) return refuse(verified.code || "owner_attestation_invalid");
-  const issuedMs = Date.parse(String(attestation?.issuedAt || ""));
+  const issuedMs = systemDateParse(String(attestation?.issuedAt || ""));
   if (!Number.isFinite(issuedMs)) return refuse("owner_attestation_invalid_time");
   const expiresAt = new Date(issuedMs + Number(ttlMs)).toISOString();
   let consumed;
@@ -164,7 +172,7 @@ export function parseMission(record) {
  * Every precondition that does not depend on CI. Approval and application both use it, so an
  * approval can never be issued for a task that could not be recovered.
  */
-export function checkPreconditions({ task, mission, activeDeliveries, taskId = RECOVERY_TASK_ID, missionId = RECOVERY_MISSION_ID, commit = RECOVERY_COMMIT_SHA, nowMs = Date.now() }) {
+export function checkPreconditions({ task, mission, activeDeliveries, taskId = RECOVERY_TASK_ID, missionId = RECOVERY_MISSION_ID, commit = RECOVERY_COMMIT_SHA, nowMs = systemDateNow() }) {
   const sha = String(commit || "").toLowerCase();
   if (taskId !== RECOVERY_TASK_ID) return refuse("recovery_task_not_pinned");
   if (missionId !== RECOVERY_MISSION_ID) return refuse("recovery_mission_not_pinned");
@@ -223,7 +231,7 @@ export function strictSnapshot(evidence, commit = RECOVERY_COMMIT_SHA) {
     if (headSha !== String(commit).toLowerCase()) return refuse("ci_run_commit_mismatch");
     if (String(run?.status || "") !== "completed") return refuse("ci_run_not_terminal");
     if (String(run?.conclusion || "") !== "success") return refuse("ci_run_not_successful");
-    if (!run?.updatedAt || !Number.isFinite(Date.parse(String(run.updatedAt)))) return refuse("ci_run_time_missing");
+    if (!run?.updatedAt || !Number.isFinite(systemDateParse(String(run.updatedAt)))) return refuse("ci_run_time_missing");
     if (ids.has(id) || paths.has(path)) return refuse("ci_run_duplicate");
     ids.add(id);
     paths.add(path);
@@ -442,7 +450,7 @@ export function validateApprovalIdentity(record) {
 }
 
 /** A new or replacement approval must also be live and eligible for this exact task and mission. */
-export function validateCanonicalApproval({ record, task, mission, activeDeliveries, nowMs = Date.now() }) {
+export function validateCanonicalApproval({ record, task, mission, activeDeliveries, nowMs = systemDateNow() }) {
   const identity = validateApprovalIdentity(record);
   if (!identity.ok) return identity;
   if (!(recoveryTimestampMs(record.approval_expires_at) > nowMs)) return refuse("recovery_approval_expired");
@@ -475,12 +483,12 @@ function validateAppliedRow(row) {
 }
 
 /**
- * The one production constructor. It accepts only a D1-shaped query function and clocks. The owner
- * verifier, nonce store and CI verifier are built here from trusted process configuration. A caller
- * cannot supply storage, a verifier implementation or an authorization claim.
+ * The one production constructor. It accepts only a D1-shaped query function. The clock, approval
+ * lifetime, owner verifier, nonce store and CI verifier are built here from trusted process
+ * configuration. A caller cannot supply storage, a verifier implementation, an authorization claim
+ * or a clock.
  *
  * @param query      D1-shaped query function. The repository is constructed here and never returned.
- * @param now        milliseconds clock
  */
 export function createTaskRecoveryService(options = {}) {
   if (!options || typeof options !== "object") throw new Error("task recovery needs an options object");
@@ -493,9 +501,15 @@ export function createTaskRecoveryService(options = {}) {
   if (Object.prototype.hasOwnProperty.call(options, "ownerVerifier") || Object.prototype.hasOwnProperty.call(options, "nonceStore")) {
     throw new Error("task recovery does not accept caller-provided authorization components");
   }
-  const { query, now = () => Date.now(), approvalTtlMs = RECOVERY_APPROVAL_TTL_MS } = options;
+  // Time is authorization here: a moved clock can revive an expired attestation and an extended
+  // lifetime can keep it live. Neither value is a production input.
+  if (Object.prototype.hasOwnProperty.call(options, "now") || Object.prototype.hasOwnProperty.call(options, "approvalTtlMs")) {
+    throw new Error("task recovery does not accept caller-provided time");
+  }
+  const { query } = options;
   if (typeof query !== "function") throw new Error("task recovery needs a query function");
-  const storage = createD1TaskRecoveryStorage({ query, now });
+  const now = trustedNow;
+  const storage = createD1TaskRecoveryStorage({ query });
   const ownerVerifier = ownerVerifierFromEnv({ now });
   const workflows = String(process.env.HABITAT_CI_WORKFLOWS || "").trim()
     ? String(process.env.HABITAT_CI_WORKFLOWS).split(",").map(item => item.trim()).filter(Boolean)
@@ -533,7 +547,7 @@ export function createTaskRecoveryService(options = {}) {
       nonceStore,
       attestation,
       fields: attestationFields({ operation, taskId, missionId, commit, statement }),
-      ttlMs: approvalTtlMs
+      ttlMs: RECOVERY_APPROVAL_TTL_MS
     });
   }
 
@@ -627,7 +641,7 @@ export function createTaskRecoveryService(options = {}) {
       approved_key_id: String(keyId),
       approved_nonce: String(nonce),
       approved_at: iso(at),
-      approval_expires_at: iso(at + approvalTtlMs),
+      approval_expires_at: iso(at + RECOVERY_APPROVAL_TTL_MS),
       requested_by_client_id: clientId ? String(clientId) : null,
       created_at: iso(at),
       updated_at: iso(at)
@@ -893,9 +907,9 @@ export function createTaskRecoveryService(options = {}) {
  *
  * All statements are parameterized. No token, token hash or secret is selected or stored.
  *
- * Expiry is decided from this storage's own clock, never from a caller-supplied `at` value. The
- * `at` arguments remain in the signatures for callers that still pass them, but they are ignored.
- * Tests inject a fixed `now`; production uses the system clock.
+ * Expiry is decided from the module-private production clock, never from a caller-supplied `at`
+ * value. The `at` arguments remain in the signatures for callers that still pass them, but they are
+ * ignored. No production caller can inject a clock.
  */
 
 
@@ -920,13 +934,12 @@ const unexpiredTimestamp = (column, atParam = "?") =>
 const staleTimestamp = (column, atParam = "?") =>
   canonicalTimestamp(column) + " AND julianday(" + column + ") <= julianday(" + atParam + ")";
 
-function createD1TaskRecoveryStorage({ query, now = () => Date.now() } = {}) {
+function createD1TaskRecoveryStorage({ query } = {}) {
   if (typeof query !== "function") throw new Error("task recovery storage needs a query function");
-  if (typeof now !== "function") throw new Error("task recovery storage needs a clock");
 
   // One authoritative clock for every expiry decision and every persisted timestamp.
   const trustedAt = () => {
-    const ms = Number(now());
+    const ms = Number(trustedNow());
     if (!Number.isFinite(ms)) throw new Error("task recovery storage clock is invalid");
     return new Date(ms).toISOString();
   };
@@ -1003,7 +1016,7 @@ function createD1TaskRecoveryStorage({ query, now = () => Date.now() } = {}) {
       if (!record || typeof record !== "object") return { ok: false, code: "recovery_approval_record_invalid" };
       if (!validRecordTimes(record)) return { ok: false, code: "recovery_approval_timestamp_invalid" };
       const context = await approvalContext(record);
-      const canonical = validateCanonicalApproval({ record, ...context, nowMs: Number(now()) });
+      const canonical = validateCanonicalApproval({ record, ...context, nowMs: Number(trustedNow()) });
       if (!canonical.ok) return canonical;
       try {
         await query(
@@ -1091,7 +1104,7 @@ function createD1TaskRecoveryStorage({ query, now = () => Date.now() } = {}) {
       if (!record || typeof record !== "object") return { ok: false, code: "recovery_approval_record_invalid" };
       if (!validRecordTimes(record)) return { ok: false, code: "recovery_approval_timestamp_invalid" };
       const context = await approvalContext(record);
-      const canonical = validateCanonicalApproval({ record, ...context, nowMs: Number(now()) });
+      const canonical = validateCanonicalApproval({ record, ...context, nowMs: Number(trustedNow()) });
       if (!canonical.ok) return canonical;
       const at = trustedAt();
       const rows = await query(

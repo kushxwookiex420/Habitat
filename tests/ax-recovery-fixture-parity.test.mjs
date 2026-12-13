@@ -23,6 +23,13 @@ function bodyOf(source, name) {
 
 const productionBody = bodyOf(PRODUCTION, "createD1TaskRecoveryStorage");
 const fixtureBody = bodyOf(FIXTURE, "createD1TaskRecoveryStorage");
+// The only permitted difference is the clock source. Production has no clock input at all; the test
+// fixture keeps its clock so focused tests can fix and move time. Replace that one seam, then the
+// whole storage body must match byte for byte. Any other edit still fails parity.
+const parityBody = fixtureBody
+  .replace("({ query, now = () => Date.now() } = {})", "({ query } = {})")
+  .replace('  if (typeof now !== "function") throw new Error("task recovery storage needs a clock");\n', "")
+  .replaceAll("Number(now())", "Number(trustedNow())");
 const digest = (value) => createHash("sha256").update(value).digest("hex");
 const normalize = (value) => value
   .replace(/\/\*[\s\S]*?\*\//g, "")
@@ -41,10 +48,12 @@ function sqlLiterals(body) {
   return found.sort();
 }
 
-test("M111-PARITY-01 the test storage body and production storage body are byte-identical", () => {
+test("M111-PARITY-01 the test storage body matches production byte for byte outside the clock seam", () => {
   // This is deliberately exact: the fixture exists only to mirror this one private function. Any
   // edit, including a predicate or a return-shape edit, fails here until both sides are updated.
-  assert.equal(digest(fixtureBody), digest(productionBody));
+  // The single allowed difference is the test-only clock source.
+  assert.notEqual(parityBody, fixtureBody, "the clock seam replacement did not apply");
+  assert.equal(digest(parityBody), digest(productionBody));
 });
 
 test("M111-PARITY-02 every SQL literal and predicate fragment matches between production and fixture", () => {
@@ -62,5 +71,5 @@ test("M111-PARITY-02 every SQL literal and predicate fragment matches between pr
 test("M111-PARITY-03 the normalized storage logic hash is stable for the current contract", () => {
   // Kept separately from the exact byte check so a reviewer can see whether a drift was only
   // formatting (same normalized hash) or semantic (different normalized hash).
-  assert.equal(digest(normalize(fixtureBody)), digest(normalize(productionBody)));
+  assert.equal(digest(normalize(parityBody)), digest(normalize(productionBody)));
 });

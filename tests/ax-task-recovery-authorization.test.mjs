@@ -9,7 +9,8 @@ import {
 import { createOwnerAttestation } from "../ax-owner-attestation.mjs";
 
 const SECRET = "z".repeat(48);
-const NOW = Date.parse("2026-12-13T01:00:00Z");
+// Production now has one trusted system clock. Tests read the same clock; they never move it.
+const NOW = Date.now();
 const AT = new Date(NOW).toISOString();
 const MIGRATIONS = ["0011_ax_missions.sql", "0012_ax_gateway.sql", "0014_ax_gateway_rate_limits.sql", "0025_ax_task_deliveries.sql", "0036_ax_task_recoveries.sql"];
 process.env.HABITAT_OWNER_ATTESTATION_KEY = SECRET;
@@ -68,7 +69,7 @@ function task(value) {
 test("M111-01 direct service call with a fabricated owner id is refused before mutation", async () => {
   const value = db();
   seed(value);
-  const service = createTaskRecoveryService({ query: queryFor(value), now: () => NOW });
+  const service = createTaskRecoveryService({ query: queryFor(value) });
   const result = await service.approve({ keyId: "attacker", nonce: "fixed-nonce" });
   assert.equal(result.ok, false);
   assert.equal(result.code, "owner_attestation_required");
@@ -81,7 +82,7 @@ test("M111-01 direct service call with a fabricated owner id is refused before m
 test("M111-01b a fabricated approval id cannot apply without owner authorization", async () => {
   const value = db();
   seed(value);
-  const service = createTaskRecoveryService({ query: queryFor(value), now: () => NOW });
+  const service = createTaskRecoveryService({ query: queryFor(value) });
   const result = await service.apply({ approvalId: "rcv_fabricated", keyId: "attacker", nonce: "fixed-nonce" });
   assert.equal(result.ok, false);
   assert.equal(result.code, "owner_attestation_required");
@@ -93,7 +94,7 @@ test("M111-01b a fabricated approval id cannot apply without owner authorization
 test("M111-02 missing, malformed and unregistered owner attestations are refused without mutation", async () => {
   const value = db();
   seed(value);
-  const service = createTaskRecoveryService({ query: queryFor(value), now: () => NOW });
+  const service = createTaskRecoveryService({ query: queryFor(value) });
   const missing = await service.approve({});
   assert.equal(missing.code, "owner_attestation_required");
   const malformed = await service.approve({ attestation: { v: 1, keyId: "owner-1", issuedAt: AT, nonce: "a".repeat(24), mac: "bad" } });
@@ -113,7 +114,7 @@ test("M111-02 missing, malformed and unregistered owner attestations are refused
 test("M111-03 expired and wrongly bound attestations are refused before mutation", async () => {
   const value = db();
   seed(value);
-  const service = createTaskRecoveryService({ query: queryFor(value), now: () => NOW });
+  const service = createTaskRecoveryService({ query: queryFor(value) });
   const old = signer({ now: () => NOW - 10 * 60 * 1000 }).sign(attestationFields({
     operation: "approve", taskId: RECOVERY_TASK_ID, missionId: RECOVERY_MISSION_ID, commit: RECOVERY_COMMIT_SHA,
     statement: approveStatement({ taskId: RECOVERY_TASK_ID, missionId: RECOVERY_MISSION_ID, commit: RECOVERY_COMMIT_SHA })
@@ -138,7 +139,7 @@ test("M111-03b a valid owner attestation cannot turn forged CI evidence into an 
   seed(value);
   const failedRuns = runs().map((run) => ({ ...run, conclusion: "failure" }));
   const restore = installFetch({ workflowRuns: failedRuns });
-  const service = createTaskRecoveryService({ query: queryFor(value), now: () => NOW });
+  const service = createTaskRecoveryService({ query: queryFor(value) });
   const approved = await service.approve({ attestation: signed(signer(), { operation: "approve" }).attestation });
   assert.equal(approved.ok, true);
   const applied = await service.apply({
@@ -157,7 +158,7 @@ test("M111-03c a CI verifier exception is fail-closed", async () => {
   const value = db();
   seed(value);
   const restore = installBrokenFetch();
-  const service = createTaskRecoveryService({ query: queryFor(value), now: () => NOW });
+  const service = createTaskRecoveryService({ query: queryFor(value) });
   const approved = await service.approve({ attestation: signed(signer(), { operation: "approve" }).attestation });
   assert.equal(approved.ok, true);
   const applied = await service.apply({
@@ -176,7 +177,7 @@ test("M111-04 a replayed owner nonce is refused across requests", async () => {
   const value = db();
   seed(value);
   const restore = installFetch();
-  const service = createTaskRecoveryService({ query: queryFor(value), now: () => NOW });
+  const service = createTaskRecoveryService({ query: queryFor(value) });
   const attestation = signed(signer(), { operation: "approve" }).attestation;
   const first = await service.approve({ attestation });
   assert.equal(first.ok, true);
@@ -196,9 +197,9 @@ test("M111-04b a nonce remains consumed after the service restarts", async () =>
   seed(value);
   const restore = installFetch();
   const attestation = signed(signer(), { operation: "approve" }).attestation;
-  const first = createTaskRecoveryService({ query: queryFor(value), now: () => NOW });
+  const first = createTaskRecoveryService({ query: queryFor(value) });
   assert.equal((await first.approve({ attestation })).ok, true);
-  const restarted = createTaskRecoveryService({ query: queryFor(value), now: () => NOW });
+  const restarted = createTaskRecoveryService({ query: queryFor(value) });
   const replay = await restarted.approve({ attestation });
   assert.equal(replay.ok, false);
   assert.equal(replay.code, "owner_attestation_replayed");
@@ -214,7 +215,7 @@ test("M111-04c a nonce persistence failure prevents approval", async () => {
     if (/INSERT INTO habitat_ax_gateway_nonces/.test(String(sql))) throw new Error("nonce store unavailable");
     return base(sql, params);
   };
-  const service = createTaskRecoveryService({ query: failing, now: () => NOW });
+  const service = createTaskRecoveryService({ query: failing });
   const result = await service.approve({ attestation: signed(signer(), { operation: "approve" }).attestation });
   assert.equal(result.ok, false);
   assert.equal(result.code, "owner_attestation_replay_unavailable");
@@ -227,7 +228,7 @@ test("M111-05 concurrent use of one nonce allows exactly one approval", async ()
   const value = db();
   seed(value);
   const restore = installFetch();
-  const service = createTaskRecoveryService({ query: queryFor(value), now: () => NOW });
+  const service = createTaskRecoveryService({ query: queryFor(value) });
   const attestation = signed(signer(), { operation: "approve" }).attestation;
   const results = await Promise.all([service.approve({ attestation }), service.approve({ attestation })]);
   assert.equal(results.filter((item) => item.ok).length, 1);
@@ -244,8 +245,7 @@ test("M111-06 a caller-supplied CI verifier is rejected by the production constr
   assert.throws(
     () => createTaskRecoveryService({
       query: queryFor(value),
-      ciVerifier: async () => { forgedCalls += 1; return { ok: true, evidence: {} }; },
-      now: () => NOW
+      ciVerifier: async () => { forgedCalls += 1; return { ok: true, evidence: {} }; }
     }),
     /does not accept a caller-provided CI verifier/
   );
@@ -266,7 +266,7 @@ test("M111-07 the valid owner-authorized recovery applies and a fresh approval r
   const value = db();
   seed(value);
   const restore = installFetch();
-  const service = createTaskRecoveryService({ query: queryFor(value), now: () => NOW });
+  const service = createTaskRecoveryService({ query: queryFor(value) });
   const approved = await service.approve({ attestation: signed(signer(), { operation: "approve" }).attestation });
   assert.equal(approved.ok, true);
   const applied = await service.apply({
@@ -292,7 +292,7 @@ test("M111-08 missing trusted owner configuration is fail-closed", async () => {
   seed(value);
   const prior = process.env.HABITAT_OWNER_ATTESTATION_KEY;
   delete process.env.HABITAT_OWNER_ATTESTATION_KEY;
-  const service = createTaskRecoveryService({ query: queryFor(value), now: () => NOW });
+  const service = createTaskRecoveryService({ query: queryFor(value) });
   const result = await service.approve({ attestation: signed(signer(), { operation: "approve" }).attestation });
   assert.equal(result.ok, false);
   assert.equal(result.code, "owner_attestation_unavailable");
