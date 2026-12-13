@@ -98,6 +98,23 @@ function createStorage({ task = baseTask(), mission = missionRecord(), others = 
       row.failure_code = null;
       return { ok: true };
     },
+    // Reconciliation of a completion that already committed. Same evidence binding as `finalize`,
+    // but no expiry predicate: the task CAS already required a live approval.
+    async finalizeReconciled({ deliveryId, approvalId, evidenceJson, at }) {
+      if (state.failFinalizeOnce) { state.failFinalizeOnce = false; return { ok: false, code: "recovery_ledger_update_failed" }; }
+      const row = state.recoveries.get(deliveryId);
+      if (!row || String(row.approval_id) !== String(approvalId) || row.status !== "pending") return { ok: false, code: "recovery_ledger_update_failed" };
+      const bytes = recoveryEvidenceBytes(evidenceJson);
+      if (!Number.isFinite(bytes)) return { ok: false, code: "recovery_evidence_unserializable" };
+      if (bytes > RECOVERY_EVIDENCE_MAX_BYTES) return { ok: false, code: "recovery_evidence_too_large" };
+      row.status = "applied";
+      row.ci_evidence_json = evidenceJson;
+      row.ci_verified_at = at;
+      row.applied_at = at;
+      row.updated_at = at;
+      row.failure_code = null;
+      return { ok: true };
+    },
     async release({ deliveryId, code, at }) {
       const row = state.recoveries.get(deliveryId);
       if (row && row.status === "pending") { row.status = "approved"; row.failure_code = code; row.updated_at = at; }
@@ -1019,23 +1036,26 @@ test("RPL-15 valid evidence with a valid approval finalizes once and stays idemp
   db.close();
 });
 
-test("RPL-16 valid evidence with an expired approval never becomes applied (Mission 096 counterexample 3)", async () => {
+test("RPL-16 a completed task with an expired approval reconciles the ledger, never a failed record", async () => {
   const db = migratedDb();
   seedRecoveryTask(db, { lastError: null });
   markTaskCompleted(db, JSON.stringify(replayEvidence()));
   seedPendingRecovery(db, { expiresAt: new Date(NOW - 60_000).toISOString() });
   const { result, ledger, task } = await replayCase(db);
-  assert.equal(result.ok, false);
-  assert.equal(result.code, "recovery_approval_expired");
-  assert.notEqual(result.status, "applied");
-  assert.equal(ledger.status, "failed");
-  assert.equal(ledger.failure_code, "recovery_approval_expired");
-  assert.equal(ledger.ci_evidence_json, null);
+  assert.equal(result.ok, true, JSON.stringify(result));
+  assert.equal(result.replay, true);
+  assert.equal(result.status, "applied");
+  assert.equal(result.reconciledAfterExpiry, true);
+  assert.equal(ledger.status, "applied");
+  assert.equal(ledger.failure_code, null);
+  assert.equal(String(ledger.ci_evidence_json).includes(REPLAY_APPROVAL_ID), true);
   assert.equal(task.state, "completed");
   assert.equal(task.attempts, 1);
   const again = await replayCase(db);
-  assert.equal(again.result.ok, false);
-  assert.notEqual(again.ledger.status, "applied");
+  assert.equal(again.result.ok, true);
+  assert.equal(again.result.replay, true);
+  assert.equal(again.ledger.status, "applied");
+  assert.equal(again.task.attempts, 1);
   db.close();
 });
 
@@ -1103,13 +1123,14 @@ test("RPL-19 the CAS-zero path never finalizes after the approval expired during
   const approved = await service.approve({ keyId: "owner-1", nonce: "n1" });
   proof = JSON.stringify(replayEvidence({ recovery: { approvalId: approved.approvalId } }));
   const result = await service.apply({ approvalId: approved.approvalId, keyId: "owner-1", nonce: "n2" });
-  assert.equal(result.ok, false);
-  assert.equal(result.code, "recovery_approval_expired");
-  assert.notEqual(result.status, "applied");
+  // The task CAS committed before the approval expired. The ledger records that fact.
+  assert.equal(result.ok, true, JSON.stringify(result));
+  assert.equal(result.status, "applied");
+  assert.equal(result.reconciledAfterExpiry, true);
   const ledger = db.prepare("SELECT status, failure_code, ci_evidence_json FROM habitat_ax_task_recoveries WHERE delivery_id = ?").get(RECOVERY_TASK_ID);
-  assert.equal(ledger.status, "failed");
-  assert.equal(ledger.failure_code, "recovery_approval_expired");
-  assert.equal(ledger.ci_evidence_json, null);
+  assert.equal(ledger.status, "applied");
+  assert.equal(ledger.failure_code, null);
+  assert.equal(String(ledger.ci_evidence_json), proof);
   const task = db.prepare("SELECT state, attempts, last_error FROM habitat_ax_task_deliveries WHERE delivery_id = ?").get(RECOVERY_TASK_ID);
   assert.equal(task.state, "completed");
   assert.equal(task.attempts, 1);
@@ -1129,6 +1150,10 @@ test("RPL-20 repeated finalization failures stay detectable and a later replay f
     finalize: async (args) => {
       if (failures > 0) { failures -= 1; return { ok: false, code: "recovery_ledger_update_failed" }; }
       return base.finalize(args);
+    },
+    finalizeReconciled: async (args) => {
+      if (failures > 0) { failures -= 1; return { ok: false, code: "recovery_ledger_update_failed" }; }
+      return base.finalizeReconciled(args);
     }
   };
   const { service } = replayService(db, { storage });
@@ -1250,7 +1275,7 @@ test("EXP-03 a null or undefined expiry is expired and never applied", async () 
   }
 });
 
-test("EXP-04 an approval exactly at expiry cannot execute or reconcile", async () => {
+test("EXP-04 an approval exactly at expiry cannot authorize, but a committed completion reconciles", async () => {
   const db = migratedDb();
   seedRecoveryTask(db, { lastError: null });
   seedPendingRecovery(db, { status: "approved", expiresAt: new Date(NOW).toISOString() });
@@ -1262,13 +1287,17 @@ test("EXP-04 an approval exactly at expiry cannot execute or reconcile", async (
   assert.notEqual(ledgerRow(db).status, "applied");
   db.close();
 
+  // A completed task is different: reconciliation records the committed completion and is not a
+  // new authorization, so it is allowed after expiry. The task is never rewritten.
   const replayDb = migratedDb();
   const result = await completedReplay(replayDb, JSON.stringify(replayEvidence()), { expiresAt: new Date(NOW).toISOString() });
-  assert.equal(result.ok, false);
-  assert.equal(result.code, "recovery_approval_expired");
-  assert.equal(ledgerRow(replayDb).status, "failed");
-  assert.equal(ledgerRow(replayDb).ci_evidence_json, null);
+  assert.equal(result.ok, true, JSON.stringify(result));
+  assert.equal(result.status, "applied");
+  assert.equal(result.reconciledAfterExpiry, true);
+  assert.equal(ledgerRow(replayDb).status, "applied");
+  assert.equal(String(ledgerRow(replayDb).ci_evidence_json).includes(REPLAY_APPROVAL_ID), true);
   assert.equal(taskRow(replayDb).state, "completed");
+  assert.equal(taskRow(replayDb).attempts, 1);
   replayDb.close();
 });
 
@@ -1333,15 +1362,19 @@ test("EXP-07 an expiry corrupted during the task CAS is refused in the CAS-zero 
   db.close();
 });
 
-test("EXP-08 a malformed expiry on a pending row is refused before marker reconciliation", async () => {
+test("EXP-08 a malformed stored timestamp is refused as a corrupt record, not as an expired one", async () => {
   const db = migratedDb();
   const evidence = JSON.stringify(replayEvidence());
   const result = await completedReplay(db, evidence, { expiresAt: "not-a-date" });
-  assert.equal(result.ok, false);
-  assert.equal(result.code, "recovery_approval_expired");
-  assert.equal(ledgerRow(db).status, "failed");
-  assert.equal(ledgerRow(db).failure_code, "recovery_approval_expired");
+  // A corrupt stored timestamp is not the expiry case. Reconciliation fails closed because the
+  // ledger row cannot be validated, and it must not invent a completed record: the row stays
+  // pending for an operator, and the task is never rewritten or marked failed.
+  assert.equal(result.ok, false, JSON.stringify(result));
+  assert.equal(result.code, "recovery_approval_record_invalid");
+  assert.equal(ledgerRow(db).status, "pending");
+  assert.equal(ledgerRow(db).failure_code, null);
   assert.equal(ledgerRow(db).ci_evidence_json, null);
+  assert.equal(taskRow(db).state, "completed");
   assert.equal(taskRow(db).last_error, evidence, "task evidence is never rewritten");
   assert.equal(taskRow(db).attempts, 1);
   db.close();
@@ -1368,10 +1401,12 @@ test("EXP-09 an expiry that changes before ledger finalization is never applied"
   assert.equal(taskRow(db).state, "completed");
   assert.equal(taskRow(db).attempts, 1);
   const replay = await service.apply({ approvalId: REPLAY_APPROVAL_ID, keyId: "owner-1", nonce: "n4" });
-  assert.equal(replay.ok, false);
-  assert.equal(replay.code, "recovery_approval_expired");
-  assert.notEqual(ledgerRow(db).status, "applied");
-  assert.equal(ledgerRow(db).ci_evidence_json, null);
+  assert.equal(replay.ok, true, JSON.stringify(replay));
+  assert.equal(replay.reconciledAfterExpiry, true);
+  assert.equal(ledgerRow(db).status, "applied");
+  assert.equal(String(ledgerRow(db).ci_evidence_json).includes(REPLAY_APPROVAL_ID), true);
+  assert.equal(taskRow(db).state, "completed");
+  assert.equal(taskRow(db).attempts, 1);
   db.close();
 });
 
@@ -1944,12 +1979,12 @@ test("M101-FINAL-02 expiry between the task CAS and finalization never reports s
   const evidence = taskRow(db).last_error;
   assert.equal(JSON.parse(evidence).recovery.approvalId, approved.approvalId);
   const replay = await service.apply({ approvalId: approved.approvalId, keyId: "owner-1", nonce: "n3" });
-  assert.equal(replay.ok, false);
-  assert.equal(replay.code, "recovery_approval_expired");
-  assert.equal(ledgerApproval(db).status, "failed");
-  assert.equal(ledgerApproval(db).ci_evidence_json, null);
+  assert.equal(replay.ok, true, JSON.stringify(replay));
+  assert.equal(replay.reconciledAfterExpiry, true);
+  assert.equal(ledgerApproval(db).status, "applied");
+  assert.equal(String(ledgerApproval(db).ci_evidence_json), evidence);
   assert.equal(taskRow(db).last_error, evidence);
-  assert.equal(completeCalls, 1);
+  assert.equal(completeCalls, 1, "the task is completed exactly once");
   db.close();
 });
 
@@ -2553,5 +2588,160 @@ test("M105-BIND-02 fail requires the exact approval id", async () => {
   const correct = await storage.fail({ deliveryId: RECOVERY_TASK_ID, approvalId: REPLAY_APPROVAL_ID, code: "right" });
   assert.equal(correct.ok, true);
   assert.equal(ledgerApproval(db).status, "failed");
+  db.close();
+});
+
+// ── Mission 122: crash/expiry reconciliation ────────────────────────────────────────────────────
+
+test("M122-01 a crash after completion reconciles after the 15-minute approval window", async () => {
+  const db = migratedDb();
+  const prior = JSON.stringify({ reason: "ci.status waiting", class: "blocked" });
+  seedRecoveryTask(db, { lastError: prior });
+  const clock = { ms: NOW };
+  const base = createD1TaskRecoveryStorage({ query: migratedQuery(db), now: () => clock.ms });
+  let completeCalls = 0;
+  let failFinalize = true;
+  const storage = {
+    ...base,
+    completeTask: async (args) => { const result = await base.completeTask(args); if (result.ok) completeCalls += 1; return result; },
+    finalize: async () => (failFinalize ? { ok: false, code: "recovery_ledger_update_failed" } : base.finalize())
+  };
+  const { service } = replayService(db, { storage, clock });
+  const approved = await service.approve({ keyId: "owner-1", nonce: "n1" });
+  const first = await service.apply({ approvalId: approved.approvalId, keyId: "owner-1", nonce: "n2" });
+  assert.equal(first.ok, false);
+  assert.equal(first.code, "recovery_applied_ledger_pending");
+  assert.equal(completeCalls, 1);
+  const durableEvidence = taskRow(db).last_error;
+  assert.equal(ledgerRow(db).status, "pending");
+
+  // The worker never retries. The approval expires. A later reconciliation must still record the
+  // completion that already committed, and must never write the task again.
+  clock.ms = NOW + 16 * 60_000;
+  failFinalize = false;
+  const replay = await service.apply({ approvalId: approved.approvalId, keyId: "owner-1", nonce: "n3" });
+  assert.equal(replay.ok, true, JSON.stringify(replay));
+  assert.equal(replay.replay, true);
+  assert.equal(replay.reconciledAfterExpiry, true);
+  assert.equal(ledgerRow(db).status, "applied");
+  assert.equal(String(ledgerRow(db).ci_evidence_json), durableEvidence);
+  assert.equal(taskRow(db).state, "completed");
+  assert.equal(taskRow(db).attempts, 1);
+  assert.equal(completeCalls, 1, "the task is completed exactly once");
+  assert.equal(taskRow(db).last_error, durableEvidence, "the task evidence is not rewritten");
+  db.close();
+});
+
+test("M122-02 an expired approval with a blocked task still writes nothing", async () => {
+  const db = migratedDb();
+  seedRecoveryTask(db, { lastError: "ci.status waiting: 1 workflow run(s) are not complete" });
+  seedPendingRecovery(db, { expiresAt: new Date(NOW - 60_000).toISOString() });
+  const { result, ledger, task } = await replayCase(db);
+  assert.equal(result.ok, false);
+  assert.equal(result.code, "recovery_approval_expired");
+  assert.notEqual(result.status, "applied");
+  assert.equal(ledger.status, "failed");
+  assert.equal(ledger.ci_evidence_json, null);
+  assert.equal(task.state, "blocked");
+  assert.equal(task.attempts, 1);
+  assert.equal(task.last_error, "ci.status waiting: 1 workflow run(s) are not complete");
+  db.close();
+});
+
+test("M122-03 altered completion evidence is never reconciled as applied", async () => {
+  const db = migratedDb();
+  seedRecoveryTask(db, { lastError: null });
+  const tampered = replayEvidence();
+  tampered.runs[0] = { ...tampered.runs[0], conclusion: "failure" };
+  const raw = JSON.stringify(tampered);
+  markTaskCompleted(db, raw);
+  seedPendingRecovery(db, { expiresAt: new Date(NOW - 60_000).toISOString() });
+  const { result, ledger, task } = await replayCase(db);
+  assert.equal(result.ok, false);
+  assert.notEqual(result.status, "applied");
+  assert.equal(ledger.status, "failed");
+  assert.equal(ledger.ci_evidence_json, null);
+  assert.equal(task.state, "completed");
+  assert.equal(task.last_error, raw, "the tampered evidence is preserved as found");
+  db.close();
+});
+
+test("M122-04 a completed marker for another approval is never reconciled", async () => {
+  const db = migratedDb();
+  seedRecoveryTask(db, { lastError: null });
+  markTaskCompleted(db, JSON.stringify(replayEvidence({ recovery: { approvalId: "rcv_other000000001" } })));
+  seedPendingRecovery(db, { expiresAt: new Date(NOW - 60_000).toISOString() });
+  const { result, ledger, task } = await replayCase(db);
+  assert.equal(result.ok, false);
+  assert.equal(result.code, "recovery_approval_expired");
+  assert.equal(ledger.status, "failed");
+  assert.equal(ledger.ci_evidence_json, null);
+  assert.equal(task.state, "completed");
+  assert.equal(task.attempts, 1);
+  db.close();
+});
+
+test("M122-05 concurrent reconciliation applies once and never re-completes the task", async () => {
+  const db = migratedDb();
+  seedRecoveryTask(db, { lastError: null });
+  seedPendingRecovery(db, { status: "approved", expiresAt: new Date(NOW + 600_000).toISOString() });
+  const base = createD1TaskRecoveryStorage({ query: migratedQuery(db), now: () => NOW });
+  let completeCalls = 0;
+  const storage = { ...base, completeTask: async (args) => { completeCalls += 1; return base.completeTask(args); } };
+  const one = replayService(db, { storage });
+  const two = replayService(db, { storage });
+  const [a, b] = await Promise.all([
+    one.service.apply({ approvalId: REPLAY_APPROVAL_ID, keyId: "owner-1", nonce: "n1" }),
+    two.service.apply({ approvalId: REPLAY_APPROVAL_ID, keyId: "owner-1", nonce: "n2" })
+  ]);
+  assert.equal(ledgerRow(db).status, "applied");
+  assert.equal(completeCalls, 1, "the task is completed exactly once");
+  assert.equal(taskRow(db).state, "completed");
+  assert.equal(taskRow(db).attempts, 1);
+  for (const [label, result] of [["first", a], ["second", b]]) {
+    assert.equal(result.status === "applied" || result.code === "recovery_in_progress" || result.code === "recovery_already_in_progress", true, label + ": " + JSON.stringify(result));
+  }
+  db.close();
+});
+
+test("M122-06 a reconciliation write failure stays pending and a retry applies", async () => {
+  const db = migratedDb();
+  seedRecoveryTask(db, { lastError: null });
+  markTaskCompleted(db, JSON.stringify(replayEvidence()));
+  seedPendingRecovery(db, { expiresAt: new Date(NOW - 60_000).toISOString() });
+  const base = createD1TaskRecoveryStorage({ query: migratedQuery(db), now: () => NOW });
+  let fail = true;
+  const storage = {
+    ...base,
+    finalizeReconciled: async (args) => (fail ? { ok: false, code: "d1_write_failed" } : base.finalizeReconciled(args))
+  };
+  const { service } = replayService(db, { storage });
+  const first = await service.apply({ approvalId: REPLAY_APPROVAL_ID, keyId: "owner-1", nonce: "n1" });
+  assert.equal(first.ok, false);
+  assert.equal(first.code, "d1_write_failed");
+  assert.equal(ledgerRow(db).status, "pending");
+  assert.notEqual(ledgerRow(db).status, "failed", "a failed write is not a failed recovery");
+  fail = false;
+  const retry = await service.apply({ approvalId: REPLAY_APPROVAL_ID, keyId: "owner-1", nonce: "n2" });
+  assert.equal(retry.ok, true, JSON.stringify(retry));
+  assert.equal(ledgerRow(db).status, "applied");
+  assert.equal(taskRow(db).state, "completed");
+  db.close();
+});
+
+test("M122-07 a duplicate request after reconciliation returns replay and writes nothing", async () => {
+  const db = migratedDb();
+  seedRecoveryTask(db, { lastError: null });
+  markTaskCompleted(db, JSON.stringify(replayEvidence()));
+  seedPendingRecovery(db, { expiresAt: new Date(NOW - 60_000).toISOString() });
+  const { service } = replayService(db);
+  const first = await service.apply({ approvalId: REPLAY_APPROVAL_ID, keyId: "owner-1", nonce: "n1" });
+  assert.equal(first.ok, true, JSON.stringify(first));
+  const appliedEvidence = ledgerRow(db).ci_evidence_json;
+  const second = await service.apply({ approvalId: REPLAY_APPROVAL_ID, keyId: "owner-1", nonce: "n2" });
+  assert.equal(second.ok, true);
+  assert.equal(second.replay, true);
+  assert.equal(ledgerRow(db).ci_evidence_json, appliedEvidence, "the stored evidence is unchanged");
+  assert.equal(taskRow(db).attempts, 1);
   db.close();
 });

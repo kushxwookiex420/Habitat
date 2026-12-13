@@ -193,6 +193,42 @@ export function createD1TaskRecoveryStorage({ query, now = () => Date.now() } = 
       return { ok: true };
     },
 
+    /**
+     * Reconciliation only. Same evidence and identity binding as `finalize`, but it does not require
+     * a live approval: the task compare-and-set already committed while the approval was unexpired,
+     * and this statement only records that fact. It still requires the identical durable proof on
+     * the completed task, so it can never authorize or manufacture a completion.
+     */
+    async finalizeReconciled({ deliveryId, approvalId, evidenceJson }) {
+      const refused = evidenceRefusal(evidenceJson);
+      if (refused) return { ok: false, code: refused };
+      if (!approvalId) return { ok: false, code: "recovery_approval_id_required" };
+      const rows = await query(
+        "SELECT delivery_id, approval_id, mission_id, commit_sha, task_kind, directive, approval_statement, " +
+        "approved_key_id, approved_nonce, approved_at, approval_expires_at, created_at, updated_at, status " +
+        "FROM habitat_ax_task_recoveries WHERE delivery_id = ? AND approval_id = ? LIMIT 1",
+        [String(deliveryId), String(approvalId)]
+      );
+      const row = rows?.[0];
+      if (!row || String(row.status) !== "pending") return { ok: false, code: "recovery_ledger_update_failed" };
+      const identity = validateApprovalIdentity(row);
+      if (!identity.ok) return { ok: false, code: "recovery_approval_record_invalid" };
+      const proof = validatePersistedRecoveryEvidence(evidenceJson, { row });
+      if (!proof.ok) return { ok: false, code: proof.code };
+      const at = trustedAt();
+      const updated = await query(
+        "UPDATE habitat_ax_task_recoveries SET status = 'applied', ci_evidence_json = ?, ci_verified_at = ?, applied_at = ?, updated_at = ?, failure_code = NULL " +
+        "WHERE delivery_id = ? AND approval_id = ? AND status = 'pending' " +
+        "AND mission_id = ? AND commit_sha = ? AND approved_key_id = ? " +
+        "AND EXISTS (SELECT 1 FROM habitat_ax_task_deliveries WHERE delivery_id = ? AND state = 'completed' AND last_error = ?) " +
+        "RETURNING delivery_id",
+        [evidenceJson, at, at, at, String(deliveryId), String(approvalId), row.mission_id, row.commit_sha,
+          row.approved_key_id, String(deliveryId), evidenceJson]
+      );
+      if (!Array.isArray(updated) || updated.length !== 1) return { ok: false, code: "recovery_ledger_update_failed" };
+      return { ok: true };
+    },
+
     async release({ deliveryId, approvalId, code }) {
       if (!approvalId) return { ok: false, code: "recovery_approval_id_required" };
       const at = trustedAt();

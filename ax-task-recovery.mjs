@@ -707,12 +707,10 @@ export function createTaskRecoveryService(options = {}) {
   }
 
   async function reconcilePending({ row, keyId, nonce, clientId }) {
-    // Expiry is checked before any marker reconciliation. An expired approval never becomes
-    // applied, even when the task already carries a complete and valid marker.
-    if (expired(row)) {
-      await storage.fail({ deliveryId: row.delivery_id, approvalId: row.approval_id, code: "recovery_approval_expired", at: iso(now()) });
-      return refuse("recovery_approval_expired");
-    }
+    // A completed task is the authority. Read it before any expiry decision: an approval that
+    // expires after the task compare-and-set must still finalize the ledger, because that writes
+    // down a fact that already committed and authorizes nothing new. Expiry still forbids every
+    // path that could write the task; see the checks below and in execute().
     const task = await storage.getTask(RECOVERY_TASK_ID);
     const marker = recoveryMarker(task?.last_error);
     if (String(task?.state) === "completed" && marker && String(marker.approvalId) === String(row.approval_id)) {
@@ -725,7 +723,7 @@ export function createTaskRecoveryService(options = {}) {
         await storage.fail({ deliveryId: row.delivery_id, approvalId: row.approval_id, code: proof.code, at: iso(now()) });
         return refuse(proof.code, { approvalId: row.approval_id, reconciliationRequired: true });
       }
-      const finalized = await storage.finalize({ deliveryId: row.delivery_id, approvalId: row.approval_id, evidenceJson: proof.evidenceJson, at: iso(now()) });
+      const finalized = await storage.finalizeReconciled({ deliveryId: row.delivery_id, approvalId: row.approval_id, evidenceJson: proof.evidenceJson, at: iso(now()) });
       if (!finalized.ok) return refuse(finalized.code || "recovery_ledger_update_failed", { approvalId: row.approval_id });
       return {
         ok: true,
@@ -739,8 +737,15 @@ export function createTaskRecoveryService(options = {}) {
         attemptsChanged: 0,
         leaseChanged: false,
         requeued: false,
-        missionAdvanced: false
+        missionAdvanced: false,
+        reconciledAfterExpiry: expired(row)
       };
+    }
+    // No committed completion for this approval: the approval is the authorization again, so an
+    // expired approval fails closed here and can never reach a task write.
+    if (expired(row)) {
+      await storage.fail({ deliveryId: row.delivery_id, approvalId: row.approval_id, code: "recovery_approval_expired", at: iso(now()) });
+      return refuse("recovery_approval_expired");
     }
     if (String(task?.state) !== "blocked") {
       await storage.fail({ deliveryId: row.delivery_id, approvalId: row.approval_id, code: "recovery_state_changed_during_pending", at: iso(now()) });
@@ -853,13 +858,9 @@ export function createTaskRecoveryService(options = {}) {
         if (String(currentRow.approval_id) !== String(row.approval_id)) {
           return refuse("recovery_approval_changed", { approvalId: currentRow.approval_id, status: currentRow.status ?? null });
         }
-        // The same two rules apply here: expiry before any finalization, and full evidence
-        // validation before a marker may finalize the ledger. A task completion marker alone is
-        // not sufficient.
-        if (expired(currentRow)) {
-          await storage.fail({ deliveryId: row.delivery_id, approvalId: row.approval_id, code: "recovery_approval_expired", at: iso(now()) });
-          return refuse("recovery_approval_expired", { taskChanged: completed, approvalId: row.approval_id });
-        }
+        // A committed completion reconciles first, even after expiry: the task CAS is the fact.
+        // Full evidence validation is still required, so a marker that names only the approval id
+        // is never enough. Only when no completion exists does an expired approval fail closed.
         const marker = recoveryMarker(current?.last_error);
         if (completed && marker && String(marker.approvalId) === String(currentRow.approval_id)) {
           const proof = validatePersistedRecoveryEvidence(current?.last_error, { row: currentRow });
@@ -867,11 +868,15 @@ export function createTaskRecoveryService(options = {}) {
             await storage.fail({ deliveryId: row.delivery_id, approvalId: row.approval_id, code: proof.code, at: iso(now()) });
             return refuse(proof.code, { taskChanged: true, approvalId: currentRow.approval_id, reconciliationRequired: true });
           }
-          const finalized = await storage.finalize({ deliveryId: row.delivery_id, approvalId: currentRow.approval_id, evidenceJson: proof.evidenceJson, at: iso(now()) });
+          const finalized = await storage.finalizeReconciled({ deliveryId: row.delivery_id, approvalId: currentRow.approval_id, evidenceJson: proof.evidenceJson, at: iso(now()) });
           if (!finalized.ok) {
             return refuse(finalized.code || "recovery_ledger_update_failed", { taskChanged: true, approvalId: row.approval_id });
           }
-          return { ok: true, replay: true, status: "applied", approvalId: row.approval_id, taskId: RECOVERY_TASK_ID, missionId: RECOVERY_MISSION_ID, commit: RECOVERY_COMMIT_SHA, evidence: proof.evidence, attemptsChanged: 0, leaseChanged: false, requeued: false, missionAdvanced: false };
+          return { ok: true, replay: true, status: "applied", approvalId: row.approval_id, taskId: RECOVERY_TASK_ID, missionId: RECOVERY_MISSION_ID, commit: RECOVERY_COMMIT_SHA, evidence: proof.evidence, attemptsChanged: 0, leaseChanged: false, requeued: false, missionAdvanced: false, reconciledAfterExpiry: expired(currentRow) };
+        }
+        if (expired(currentRow)) {
+          await storage.fail({ deliveryId: row.delivery_id, approvalId: row.approval_id, code: "recovery_approval_expired", at: iso(now()) });
+          return refuse("recovery_approval_expired", { taskChanged: completed, approvalId: row.approval_id });
         }
         await storage.release({ deliveryId: row.delivery_id, approvalId: row.approval_id, code: "recovery_cas_zero_rows", at: iso(now()) });
         return refuse("recovery_cas_zero_rows", { state: current?.state ?? null });
@@ -1082,6 +1087,42 @@ function createD1TaskRecoveryStorage({ query } = {}) {
         "RETURNING delivery_id",
         [evidenceJson, at, at, at, String(deliveryId), String(approvalId), row.mission_id, row.commit_sha,
           row.approved_key_id, at, String(deliveryId), evidenceJson]
+      );
+      if (!Array.isArray(updated) || updated.length !== 1) return { ok: false, code: "recovery_ledger_update_failed" };
+      return { ok: true };
+    },
+
+    /**
+     * Reconciliation only. Same evidence and identity binding as `finalize`, but it does not require
+     * a live approval: the task compare-and-set already committed while the approval was unexpired,
+     * and this statement only records that fact. It still requires the identical durable proof on
+     * the completed task, so it can never authorize or manufacture a completion.
+     */
+    async finalizeReconciled({ deliveryId, approvalId, evidenceJson }) {
+      const refused = evidenceRefusal(evidenceJson);
+      if (refused) return { ok: false, code: refused };
+      if (!approvalId) return { ok: false, code: "recovery_approval_id_required" };
+      const rows = await query(
+        "SELECT delivery_id, approval_id, mission_id, commit_sha, task_kind, directive, approval_statement, " +
+        "approved_key_id, approved_nonce, approved_at, approval_expires_at, created_at, updated_at, status " +
+        "FROM habitat_ax_task_recoveries WHERE delivery_id = ? AND approval_id = ? LIMIT 1",
+        [String(deliveryId), String(approvalId)]
+      );
+      const row = rows?.[0];
+      if (!row || String(row.status) !== "pending") return { ok: false, code: "recovery_ledger_update_failed" };
+      const identity = validateApprovalIdentity(row);
+      if (!identity.ok) return { ok: false, code: "recovery_approval_record_invalid" };
+      const proof = validatePersistedRecoveryEvidence(evidenceJson, { row });
+      if (!proof.ok) return { ok: false, code: proof.code };
+      const at = trustedAt();
+      const updated = await query(
+        "UPDATE habitat_ax_task_recoveries SET status = 'applied', ci_evidence_json = ?, ci_verified_at = ?, applied_at = ?, updated_at = ?, failure_code = NULL " +
+        "WHERE delivery_id = ? AND approval_id = ? AND status = 'pending' " +
+        "AND mission_id = ? AND commit_sha = ? AND approved_key_id = ? " +
+        "AND EXISTS (SELECT 1 FROM habitat_ax_task_deliveries WHERE delivery_id = ? AND state = 'completed' AND last_error = ?) " +
+        "RETURNING delivery_id",
+        [evidenceJson, at, at, at, String(deliveryId), String(approvalId), row.mission_id, row.commit_sha,
+          row.approved_key_id, String(deliveryId), evidenceJson]
       );
       if (!Array.isArray(updated) || updated.length !== 1) return { ok: false, code: "recovery_ledger_update_failed" };
       return { ok: true };
