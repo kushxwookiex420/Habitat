@@ -37,8 +37,8 @@ function queryFor(db) {
 
 function runs() {
   return [
-    { id: 501, path: ".github/workflows/ax-pr-checks.yml", name: "AX PR checks", head_sha: RECOVERY_COMMIT_SHA, status: "completed", conclusion: "success", updated_at: "2026-12-12T20:05:00Z" },
-    { id: 502, path: ".github/workflows/test_runner.yml", name: "Habitat Build Test", head_sha: RECOVERY_COMMIT_SHA, status: "completed", conclusion: "success", updated_at: "2026-12-12T20:06:00Z" }
+    { id: 501, path: ".github/workflows/ax-pr-checks.yml", name: "AX PR checks", headSha: RECOVERY_COMMIT_SHA, status: "completed", conclusion: "success", updatedAt: "2026-12-12T20:05:00Z" },
+    { id: 502, path: ".github/workflows/test_runner.yml", name: "Habitat Build Test", headSha: RECOVERY_COMMIT_SHA, status: "completed", conclusion: "success", updatedAt: "2026-12-12T20:06:00Z" }
   ];
 }
 
@@ -49,7 +49,7 @@ function ciVerifier() {
   });
 }
 
-async function setup({ migrate = true } = {}) {
+async function setup({ migrate = true, ci = null } = {}) {
   const db = new DatabaseSync(":memory:");
   for (const sql of SCHEMA) db.exec(sql);
   if (migrate) db.exec(readFileSync(new URL("../migrations/0036_ax_task_recoveries.sql", import.meta.url), "utf8"));
@@ -72,7 +72,7 @@ async function setup({ migrate = true } = {}) {
   const owner = createOwnerAttestation({ secret: OWNER_SECRET, now: () => NOW });
   const app = express();
   app.use(express.json());
-  registerAxGateway(app, { enabled: true, repository, ownerVerifier: owner, ciVerifier: ciVerifier(), now: () => NOW });
+  registerAxGateway(app, { enabled: true, repository, ownerVerifier: owner, ciVerifier: ci || ciVerifier(), now: () => NOW });
   const server = app.listen(0);
   await new Promise((resolve) => server.once("listening", resolve));
   const port = server.address().port;
@@ -175,7 +175,7 @@ test("ROUTE-04 approve then apply completes the task, records identities and rep
     assert.equal(task.lease_expires_at, "2026-12-12T20:17:20.706Z");
     const marker = JSON.parse(task.evidence);
     assert.equal(marker.recovery.approvalId, approvalId);
-    assert.deepEqual(marker.recovery.runIds, [501, 502]);
+    assert.deepEqual(marker.recovery.runIds, ["501", "502"]);
 
     const ledger = h.db.prepare("SELECT status, applied_key_id, requested_by_client_id FROM habitat_ax_task_recoveries WHERE delivery_id = ?").get(RECOVERY_TASK_ID);
     assert.equal(ledger.status, "applied");
@@ -204,6 +204,88 @@ test("ROUTE-05 apply before approval is refused and the task is unchanged", asyn
     const task = h.db.prepare("SELECT state, attempts FROM habitat_ax_task_deliveries WHERE delivery_id = ?").get(RECOVERY_TASK_ID);
     assert.equal(task.state, "blocked");
     assert.equal(task.attempts, 1);
+  } finally { await h.close(); }
+});
+
+test("ROUTE-07 a different task id is refused before any write", async () => {
+  const h = await setup();
+  try {
+    const otherTask = "tsk_other-0000-0000-0000-000000000000";
+    const statement = approveStatement({ taskId: otherTask, missionId: RECOVERY_MISSION_ID, commit: RECOVERY_COMMIT_SHA });
+    const fields = attestationFields({ operation: "approve", taskId: otherTask, missionId: RECOVERY_MISSION_ID, commit: RECOVERY_COMMIT_SHA, statement });
+    const refused = await h.post(`/ax/v1/tasks/${otherTask}/recovery/approval`, h.recoveryToken, {
+      missionId: RECOVERY_MISSION_ID, commit: RECOVERY_COMMIT_SHA, attestation: h.owner.sign(fields).attestation
+    });
+    assert.equal(refused.status, 409);
+    assert.equal(refused.body.code, "recovery_task_not_pinned");
+  } finally { await h.close(); }
+});
+
+test("ROUTE-08 a different mission id is refused before any write", async () => {
+  const h = await setup();
+  try {
+    const otherMission = "msn_other";
+    const statement = approveStatement({ taskId: RECOVERY_TASK_ID, missionId: otherMission, commit: RECOVERY_COMMIT_SHA });
+    const fields = attestationFields({ operation: "approve", taskId: RECOVERY_TASK_ID, missionId: otherMission, commit: RECOVERY_COMMIT_SHA, statement });
+    const refused = await h.post(`/ax/v1/tasks/${RECOVERY_TASK_ID}/recovery/approval`, h.recoveryToken, {
+      missionId: otherMission, commit: RECOVERY_COMMIT_SHA, attestation: h.owner.sign(fields).attestation
+    });
+    assert.equal(refused.status, 409);
+    assert.equal(refused.body.code, "recovery_mission_not_pinned");
+  } finally { await h.close(); }
+});
+
+test("ROUTE-09 a task of the wrong kind is refused", async () => {
+  const h = await setup();
+  try {
+    h.db.prepare("UPDATE habitat_ax_task_deliveries SET kind = 'deploy' WHERE delivery_id = ?").run(RECOVERY_TASK_ID);
+    const refused = await h.post(`/ax/v1/tasks/${RECOVERY_TASK_ID}/recovery/approval`, h.recoveryToken, {
+      missionId: RECOVERY_MISSION_ID, commit: RECOVERY_COMMIT_SHA, attestation: approveAttestation(h.owner)
+    });
+    assert.equal(refused.status, 409);
+    assert.equal(refused.body.code, "recovery_kind_mismatch");
+  } finally { await h.close(); }
+});
+
+test("ROUTE-10 a mission cancelled during CI verification fails closed at the CAS", async () => {
+  let h;
+  const racingCi = async () => {
+    h.db.prepare("UPDATE habitat_ax_missions SET status = 'cancelled' WHERE id = ?").run(RECOVERY_MISSION_ID);
+    return { ok: true, evidence: { commitSha: RECOVERY_COMMIT_SHA, verifiedAt: new Date(NOW).toISOString(), runs: runs() } };
+  };
+  h = await setup({ ci: racingCi });
+  try {
+    const approved = await h.post(`/ax/v1/tasks/${RECOVERY_TASK_ID}/recovery/approval`, h.recoveryToken, {
+      missionId: RECOVERY_MISSION_ID, commit: RECOVERY_COMMIT_SHA, attestation: approveAttestation(h.owner)
+    });
+    assert.equal(approved.status, 201, JSON.stringify(approved.body));
+    const approvalId = approved.body.approvalId;
+    const refused = await h.post(`/ax/v1/tasks/${RECOVERY_TASK_ID}/recovery`, h.recoveryToken, {
+      missionId: RECOVERY_MISSION_ID, commit: RECOVERY_COMMIT_SHA, approvalId, attestation: applyAttestation(h.owner, approvalId)
+    });
+    assert.equal(refused.status, 409);
+    assert.equal(refused.body.code, "recovery_cas_zero_rows");
+    const task = h.db.prepare("SELECT state, attempts FROM habitat_ax_task_deliveries WHERE delivery_id = ?").get(RECOVERY_TASK_ID);
+    assert.equal(task.state, "blocked");
+    assert.equal(task.attempts, 1);
+  } finally { await h.close(); }
+});
+
+test("ROUTE-11 an empty CI snapshot cannot authorize recovery", async () => {
+  const emptyCi = async () => ({ ok: true, evidence: { commitSha: RECOVERY_COMMIT_SHA, verifiedAt: new Date(NOW).toISOString(), runs: [] } });
+  const h = await setup({ ci: emptyCi });
+  try {
+    const approved = await h.post(`/ax/v1/tasks/${RECOVERY_TASK_ID}/recovery/approval`, h.recoveryToken, {
+      missionId: RECOVERY_MISSION_ID, commit: RECOVERY_COMMIT_SHA, attestation: approveAttestation(h.owner)
+    });
+    const approvalId = approved.body.approvalId;
+    const refused = await h.post(`/ax/v1/tasks/${RECOVERY_TASK_ID}/recovery`, h.recoveryToken, {
+      missionId: RECOVERY_MISSION_ID, commit: RECOVERY_COMMIT_SHA, approvalId, attestation: applyAttestation(h.owner, approvalId)
+    });
+    assert.equal(refused.status, 409);
+    assert.equal(refused.body.code, "ci_evidence_empty");
+    const task = h.db.prepare("SELECT state FROM habitat_ax_task_deliveries WHERE delivery_id = ?").get(RECOVERY_TASK_ID);
+    assert.equal(task.state, "blocked");
   } finally { await h.close(); }
 });
 

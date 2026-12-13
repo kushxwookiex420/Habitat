@@ -2,6 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { DatabaseSync } from "node:sqlite";
+import { createD1TaskRecoveryStorage } from "../d1-task-recovery-repository.mjs";
 import { createOwnerAttestation } from "../ax-owner-attestation.mjs";
 import {
   approveStatement, applyStatement, attestationFields, createTaskRecoveryService, checkPreconditions,
@@ -43,6 +44,7 @@ function createStorage({ task = baseTask(), mission = missionRecord(), others = 
   const state = {
     task: { ...task },
     mission,
+    others,
     recoveries: new Map(),
     completeCalls: 0,
     missionWrites: 0,
@@ -102,11 +104,22 @@ function createStorage({ task = baseTask(), mission = missionRecord(), others = 
       if (row) { row.status = "failed"; row.failure_code = code; row.updated_at = at; }
       return { ok: true };
     },
-    async completeTask({ deliveryId, evidenceJson, at }) {
+    async completeTask({ deliveryId, commit, evidenceJson, at }) {
       state.completeCalls += 1;
       if (state.failTaskUpdate) return { ok: false, code: "d1_write_failed" };
       if (state.casZero) return { ok: false, code: "cas_zero_rows" };
+      if (state.casZeroConflictMarker) {
+        state.task.state = "completed";
+        state.task.evidence = JSON.stringify({ source: "task-recovery", recovery: { approvalId: state.recoveries.get(deliveryId)?.approval_id } });
+        return { ok: false, code: "cas_zero_rows" };
+      }
       if (state.task.state !== "blocked" || Number(state.task.attempts) !== 1) return { ok: false, code: "cas_zero_rows" };
+      if (String(commit || "").toLowerCase() !== RECOVERY_COMMIT_SHA) return { ok: false, code: "cas_zero_rows" };
+      if (!["planned", "approved", "running"].includes(String(state.mission?.status || ""))) return { ok: false, code: "cas_zero_rows" };
+      const row = state.recoveries.get(deliveryId);
+      if (!row || row.status !== "pending" || row.approval_expires_at <= at) return { ok: false, code: "cas_zero_rows" };
+      const active = (state.others || []).filter((item) => ["prepared", "queued", "acknowledged", "dispatched", "running", "blocked"].includes(String(item?.state || "")));
+      if (active.length) return { ok: false, code: "cas_zero_rows" };
       state.task.state = "completed";
       state.task.evidence = evidenceJson;
       state.task.updated_at = at;
@@ -128,7 +141,7 @@ function makeCi({ runs = ciRuns(), code = null } = {}) {
   ci.verify = async () => {
     ci.calls += 1;
     if (ci.code) return { ok: false, code: ci.code };
-    return { ok: true, evidence: { repository: "kushxwookiex420/Habitat", commitSha: RECOVERY_COMMIT_SHA, runId: ci.runs[0].id, workflow: ci.runs[0].path, conclusion: "success", verifiedAt: new Date(NOW).toISOString(), runs: ci.runs } };
+    return { ok: true, evidence: { repository: "kushxwookiex420/Habitat", commitSha: RECOVERY_COMMIT_SHA, runId: ci.runs[0]?.id ?? null, workflow: ci.runs[0]?.path ?? null, conclusion: "success", verifiedAt: new Date(NOW).toISOString(), runs: ci.runs } };
   };
   return ci;
 }
@@ -137,7 +150,8 @@ function makeService(options = {}) {
   const storage = options.storage || createStorage(options);
   const ci = options.ci || makeCi(options.ciOptions || {});
   let clock = NOW;
-  const service = createTaskRecoveryService({ storage, ciVerifier: ci.verify, now: () => clock });
+  // Wrap the fake so a test can change its behavior after the service is built.
+  const service = createTaskRecoveryService({ storage, ciVerifier: (args) => ci.verify(args), now: () => clock });
   return { storage, ci, service, advance: (ms) => { clock += ms; } };
 }
 
@@ -287,7 +301,7 @@ test("RCV-12 a CI snapshot that changes between the two checks is refused", asyn
   ci.verify = async (args) => {
     call += 1;
     const result = await original(args);
-    if (call === 2) result.evidence = { ...result.evidence, runs: result.evidence.runs.map((run) => ({ ...run, conclusion: "failure", id: 999 })) };
+    if (call === 2) result.evidence = { ...result.evidence, runs: result.evidence.runs.map((run) => ({ ...run, updatedAt: "2026-12-12T23:59:00Z" })) };
     return result;
   };
   const h = await approvedRecovery({ ci });
@@ -394,11 +408,12 @@ test("RCV-21 approval and application statements bind the exact task, mission, c
   assert.notEqual(apply, applyStatement({ taskId: RECOVERY_TASK_ID, missionId: RECOVERY_MISSION_ID, commit: RECOVERY_COMMIT_SHA, approvalId: "rcv_other" }));
 });
 
-test("RCV-22 recovery never calls mission advancement and reports it explicitly", async () => {
+test("RCV-22 recovery leaves the mission record byte-identical and reports no mission advance", async () => {
   const h = await approvedRecovery();
+  const before = JSON.stringify(h.storage.state.mission);
   const applied = await h.service.apply({ approvalId: h.approvalId, keyId: "owner-1", nonce: "n2" });
   assert.equal(applied.missionAdvanced, false);
-  assert.equal(h.storage.state.missionWrites, 0);
+  assert.equal(JSON.stringify(h.storage.state.mission), before);
 });
 
 test("RCV-26 a failed approval can be replaced by a fresh owner approval", async () => {
@@ -433,6 +448,129 @@ test("RCV-27 the applying owner key id and nonce are recorded in the ledger", as
   assert.equal(row.requested_by_client_id, "gw-recovery");
 });
 
+test("RCV-29 a mission cancelled during CI verification fails closed at the task CAS", async () => {
+  const h = makeService();
+  h.ci.verify = async () => {
+    h.storage.state.mission = { ...h.storage.state.mission, status: "cancelled" };
+    return { ok: true, evidence: { verifiedAt: new Date(NOW).toISOString(), runs: ciRuns() } };
+  };
+  const approved = await h.service.approve({ keyId: "owner-1", nonce: "n1" });
+  assert.equal(approved.ok, true);
+  const refused = await h.service.apply({ approvalId: approved.approvalId, keyId: "owner-1", nonce: "n2" });
+  assert.equal(refused.ok, false);
+  assert.equal(refused.code, "recovery_cas_zero_rows");
+  assert.equal(h.storage.state.task.state, "blocked");
+});
+
+test("RCV-30 an approval that expires during CI cannot authorize completion", async () => {
+  const h = makeService();
+  h.ci.verify = async () => {
+    h.advance(16 * 60_000);
+    return { ok: true, evidence: { verifiedAt: new Date(NOW).toISOString(), runs: ciRuns() } };
+  };
+  const approved = await h.service.approve({ keyId: "owner-1", nonce: "n1" });
+  const refused = await h.service.apply({ approvalId: approved.approvalId, keyId: "owner-1", nonce: "n2" });
+  assert.equal(refused.ok, false);
+  assert.equal(refused.code, "recovery_cas_zero_rows");
+  assert.equal(h.storage.state.task.state, "blocked");
+});
+
+test("RCV-31 a crash-left pending row cannot execute after the approval expired", async () => {
+  const h = await approvedRecovery();
+  const row = h.storage.state.recoveries.get(RECOVERY_TASK_ID);
+  row.status = "pending";
+  row.updated_at = new Date(NOW).toISOString();
+  h.advance(16 * 60_000);
+  const refused = await h.service.apply({ approvalId: h.approvalId, keyId: "owner-1", nonce: "n2" });
+  assert.equal(refused.ok, false);
+  assert.equal(refused.code, "recovery_approval_expired");
+  assert.equal(h.storage.state.task.state, "blocked");
+});
+
+test("RCV-32 an empty CI run snapshot is refused", async () => {
+  const h = await approvedRecovery({ ciOptions: {} });
+  h.ci.runs = [];
+  const refused = await h.service.apply({ approvalId: h.approvalId, keyId: "owner-1", nonce: "n2" });
+  assert.equal(refused.ok, false);
+  assert.equal(refused.code, "ci_evidence_empty");
+  assert.equal(h.storage.state.task.state, "blocked");
+});
+
+test("RCV-33 an incomplete CI snapshot is refused", async () => {
+  const h = await approvedRecovery();
+  h.ci.runs = [ciRuns()[0]];
+  const refused = await h.service.apply({ approvalId: h.approvalId, keyId: "owner-1", nonce: "n2" });
+  assert.equal(refused.ok, false);
+  assert.equal(refused.code, "ci_evidence_incomplete");
+  assert.equal(h.storage.state.task.state, "blocked");
+});
+
+test("RCV-34 a CAS-zero reconciliation never reports applied when ledger finalization fails", async () => {
+  const h = await approvedRecovery();
+  // The CAS loses to an identical recovery that already wrote the marker; finalizing then fails.
+  h.storage.state.casZeroConflictMarker = true;
+  h.storage.state.failFinalizeOnce = true;
+  const result = await h.service.apply({ approvalId: h.approvalId, keyId: "owner-1", nonce: "n2" });
+  assert.equal(result.ok, false);
+  assert.equal(result.code, "recovery_ledger_update_failed");
+  assert.equal(h.storage.state.recoveries.get(RECOVERY_TASK_ID).status, "pending");
+});
+
+test("RCV-35 recovery preserves existing task evidence", async () => {
+  const prior = JSON.stringify({ source: "ci", proof: "keep-me" });
+  const h = await approvedRecovery({ task: baseTask({ evidence: prior }) });
+  const applied = await h.service.apply({ approvalId: h.approvalId, keyId: "owner-1", nonce: "n2" });
+  assert.equal(applied.ok, true);
+  const stored = JSON.parse(h.storage.state.task.evidence);
+  assert.equal(stored.priorEvidence, prior);
+  assert.equal(stored.recovery.approvalId, h.approvalId);
+});
+
+test("RCV-36 a replay from a different owner key is refused before any detail is returned", async () => {
+  const h = await approvedRecovery();
+  await h.service.apply({ approvalId: h.approvalId, keyId: "owner-1", nonce: "n2" });
+  const refused = await h.service.apply({ approvalId: h.approvalId, keyId: "owner-2", nonce: "n3" });
+  assert.equal(refused.ok, false);
+  assert.equal(refused.code, "recovery_approval_key_mismatch");
+});
+
+test("RCV-37 a nonce-store failure is a clean unavailable refusal, not a crash", async () => {
+  const owner = createOwnerAttestation({ secret: "q".repeat(48), now: () => NOW });
+  const statement = approveStatement({ taskId: RECOVERY_TASK_ID, missionId: RECOVERY_MISSION_ID, commit: RECOVERY_COMMIT_SHA });
+  const fields = attestationFields({ operation: "approve", taskId: RECOVERY_TASK_ID, missionId: RECOVERY_MISSION_ID, commit: RECOVERY_COMMIT_SHA, statement });
+  const signed = owner.sign(fields);
+  const result = await verifyRecoveryAttestation({
+    ownerVerifier: owner,
+    nonceStore: { async useNonce() { throw new Error("d1 unavailable"); } },
+    attestation: signed.attestation,
+    fields
+  });
+  assert.equal(result.ok, false);
+  assert.equal(result.code, "owner_attestation_replay_unavailable");
+});
+
+test("RCV-38 ledger finalization only accepts a pending row", async () => {
+  const db = new DatabaseSync(":memory:");
+  db.exec(readFileSync(new URL("../migrations/0036_ax_task_recoveries.sql", import.meta.url), "utf8"));
+  const storage = createD1TaskRecoveryStorage({
+    query: async (sql, params = []) => {
+      const statement = db.prepare(String(sql));
+      const text = String(sql).trim().toUpperCase();
+      if (text.startsWith("SELECT") || text.includes("RETURNING")) return statement.all(...params);
+      statement.run(...params);
+      return [];
+    }
+  });
+  const insert = db.prepare("INSERT INTO habitat_ax_task_recoveries (delivery_id, approval_id, mission_id, commit_sha, task_kind, directive, status, approval_statement, approved_key_id, approved_nonce, approved_at, approval_expires_at, created_at, updated_at) VALUES (?, ?, ?, ?, 'ci.status', ?, 'approved', 's', 'owner-1', 'n', 't', 't2', 't', 't')");
+  insert.run(RECOVERY_TASK_ID, "rcv_a", RECOVERY_MISSION_ID, RECOVERY_COMMIT_SHA, DIR);
+  const fromApproved = await storage.finalize({ deliveryId: RECOVERY_TASK_ID, evidenceJson: "{}", at: "2026-12-13T01:00:00Z" });
+  assert.equal(fromApproved.ok, false);
+  db.prepare("UPDATE habitat_ax_task_recoveries SET status = 'pending' WHERE delivery_id = ?").run(RECOVERY_TASK_ID);
+  const fromPending = await storage.finalize({ deliveryId: RECOVERY_TASK_ID, evidenceJson: "{}", at: "2026-12-13T01:00:00Z" });
+  assert.equal(fromPending.ok, true);
+  db.close();
+});
+
 test("RCV-25 migration 0036 is additive, enforces one recovery per delivery and rolls back cleanly", () => {
   const sql = readFileSync(new URL("../migrations/0036_ax_task_recoveries.sql", import.meta.url), "utf8");
   const db = new DatabaseSync(":memory:");
@@ -456,7 +594,8 @@ test("RCV-23 the completed task carries a recovery marker with the approval id a
   await h.service.apply({ approvalId: h.approvalId, keyId: "owner-1", nonce: "n2" });
   const evidence = JSON.parse(h.storage.state.task.evidence);
   assert.equal(evidence.source, "task-recovery");
+  assert.equal(evidence.priorEvidence, null);
   assert.equal(evidence.recovery.approvalId, h.approvalId);
-  assert.deepEqual(evidence.recovery.runIds, [501, 502]);
+  assert.deepEqual(evidence.recovery.runIds, ["501", "502"]);
   assert.equal(h.storage.state.task.attempts, 1);
 });

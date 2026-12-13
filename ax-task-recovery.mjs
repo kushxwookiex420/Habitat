@@ -32,6 +32,16 @@ export const RECOVERY_APPROVAL_TTL_MS = 15 * 60_000;
 // is refused: pending is not an invitation to execute.
 export const RECOVERY_PENDING_STALE_MS = 5 * 60_000;
 export const RECOVERY_ALLOWED_MISSION_STATES = Object.freeze(["planned", "approved", "running"]);
+// This task's run set: both workflows ran for the pinned commit and both are allowlisted.
+// build.yml is optional; if present it is also checked by the verifier.
+export const RECOVERY_REQUIRED_WORKFLOWS = Object.freeze([
+  ".github/workflows/ax-pr-checks.yml",
+  ".github/workflows/test_runner.yml"
+]);
+export const RECOVERY_ALLOWED_WORKFLOWS = Object.freeze([
+  ...RECOVERY_REQUIRED_WORKFLOWS,
+  ".github/workflows/build.yml"
+]);
 export const RECOVERY_ACTIVE_STATES = Object.freeze(["prepared", "queued", "acknowledged", "dispatched", "running", "blocked"]);
 
 export function approveStatement({ taskId, missionId, commit }) {
@@ -71,7 +81,13 @@ export async function verifyRecoveryAttestation({ ownerVerifier, nonceStore, att
   const issuedMs = Date.parse(String(attestation?.issuedAt || ""));
   if (!Number.isFinite(issuedMs)) return refuse("owner_attestation_invalid_time");
   const expiresAt = new Date(issuedMs + Number(ttlMs)).toISOString();
-  const consumed = await nonceStore.useNonce("owner:" + String(verified.keyId || attestation?.keyId || "owner-1"), String(attestation?.nonce || ""), expiresAt);
+  let consumed;
+  try {
+    consumed = await nonceStore.useNonce("owner:" + String(verified.keyId || attestation?.keyId || "owner-1"), String(attestation?.nonce || ""), expiresAt);
+  } catch {
+    // A database failure is not a replay and not a successful consume. Fail closed as unavailable.
+    return refuse("owner_attestation_replay_unavailable");
+  }
   if (!consumed?.ok) {
     // The shared nonce store reports `nonce_replayed`; normalize it so every caller sees the
     // owner-attestation vocabulary and the route maps it to 403, not a 503 wiring error.
@@ -131,15 +147,35 @@ export function checkPreconditions({ task, mission, activeDeliveries, taskId = R
   return { ok: true, commit: sha };
 }
 
-function evidenceRuns(evidence) {
-  return JSON.stringify((Array.isArray(evidence?.runs) ? evidence.runs : []).map((run) => ({
-    id: run.id ?? null,
-    path: run.path ?? null,
-    headSha: run.headSha ?? null,
-    status: run.status ?? null,
-    conclusion: run.conclusion ?? null,
-    updatedAt: run.updatedAt ?? null
-  })));
+/**
+ * Strict snapshot: recovery refuses unless the verifier named real, successful runs for this exact
+ * commit. An empty array is not evidence, and a missing required workflow is not a pass.
+ */
+export function strictSnapshot(evidence, commit = RECOVERY_COMMIT_SHA) {
+  const runs = Array.isArray(evidence?.runs) ? evidence.runs : [];
+  if (runs.length === 0) return refuse("ci_evidence_empty");
+  const ids = new Set();
+  const paths = new Set();
+  const clean = [];
+  for (const run of runs) {
+    const id = String(run?.id ?? "").trim();
+    const path = String(run?.path || "");
+    const headSha = String(run?.headSha || "").toLowerCase();
+    if (!id) return refuse("ci_run_identity_missing");
+    if (!RECOVERY_ALLOWED_WORKFLOWS.includes(path)) return refuse("ci_workflow_not_allowed");
+    if (headSha !== String(commit).toLowerCase()) return refuse("ci_run_commit_mismatch");
+    if (String(run?.status || "") !== "completed") return refuse("ci_run_not_terminal");
+    if (String(run?.conclusion || "") !== "success") return refuse("ci_run_not_successful");
+    if (!run?.updatedAt || !Number.isFinite(Date.parse(String(run.updatedAt)))) return refuse("ci_run_time_missing");
+    if (ids.has(id) || paths.has(path)) return refuse("ci_run_duplicate");
+    ids.add(id);
+    paths.add(path);
+    clean.push({ id, path, name: run?.name ?? null, headSha, status: "completed", conclusion: "success", updatedAt: String(run.updatedAt) });
+  }
+  const missing = RECOVERY_REQUIRED_WORKFLOWS.filter((path) => !paths.has(path));
+  if (missing.length) return refuse("ci_evidence_incomplete", { missing });
+  clean.sort((a, b) => a.path.localeCompare(b.path));
+  return { ok: true, runs: clean, canonical: JSON.stringify(clean) };
 }
 
 function recoveryMarker(value) {
@@ -228,6 +264,9 @@ export function createTaskRecoveryService({ storage, ciVerifier, now = () => Dat
     if (String(row.approval_statement) !== approveStatement({ taskId, missionId, commit })) {
       return refuse("recovery_approval_statement_mismatch");
     }
+    // Identity comes before any applied detail. A different owner key must not read the stored result.
+    const boundKey = String(row.applied_key_id || row.approved_key_id || "");
+    if (boundKey && boundKey !== String(keyId)) return refuse("recovery_approval_key_mismatch");
     if (String(row.status) === "applied") {
       return {
         ok: true,
@@ -248,7 +287,6 @@ export function createTaskRecoveryService({ storage, ciVerifier, now = () => Dat
     if (String(row.status) === "failed") return refuse(row.failure_code || "recovery_failed", { approvalId: row.approval_id });
     if (String(row.status) === "pending") return reconcilePending({ row, taskId, missionId, commit, approvalId, keyId, nonce, clientId });
     if (String(row.approval_expires_at) && Date.parse(row.approval_expires_at) <= now()) return refuse("recovery_approval_expired");
-    if (String(row.approved_key_id) !== String(keyId)) return refuse("recovery_approval_key_mismatch");
 
     const pre = await load(taskId);
     const check = checkPreconditions({ ...pre, taskId, missionId, commit, nowMs: now() });
@@ -292,6 +330,11 @@ export function createTaskRecoveryService({ storage, ciVerifier, now = () => Dat
       await storage.fail({ deliveryId: row.delivery_id, code: "recovery_state_changed_during_pending", at: iso(now()) });
       return refuse("recovery_state_changed", { state: task?.state ?? null });
     }
+    // Expiry applies on every path, including a crash-left pending row.
+    if (String(row.approval_expires_at) && Date.parse(row.approval_expires_at) <= now()) {
+      await storage.fail({ deliveryId: row.delivery_id, code: "recovery_approval_expired", at: iso(now()) });
+      return refuse("recovery_approval_expired");
+    }
     // Pending is a fence, not an invitation. A live pending row refuses; only a stale one, left by
     // a crash, may be retried, and only through the same durable approval.
     const pendingAt = Date.parse(String(row.updated_at || row.approved_at || ""));
@@ -325,35 +368,52 @@ export function createTaskRecoveryService({ storage, ciVerifier, now = () => Dat
       await storage.release({ deliveryId: row.delivery_id, code: second?.code || "ci_verification_failed", at: iso(now()) });
       return refuse(second?.code || "ci_verification_failed");
     }
-    if (evidenceRuns(first.evidence) !== evidenceRuns(second.evidence)) {
+    const strictFirst = strictSnapshot(first.evidence);
+    if (!strictFirst.ok) {
+      await storage.release({ deliveryId: row.delivery_id, code: strictFirst.code, at: iso(now()) });
+      return refuse(strictFirst.code);
+    }
+    const strictSecond = strictSnapshot(second.evidence);
+    if (!strictSecond.ok) {
+      await storage.release({ deliveryId: row.delivery_id, code: strictSecond.code, at: iso(now()) });
+      return refuse(strictSecond.code);
+    }
+    if (strictFirst.canonical !== strictSecond.canonical) {
       await storage.release({ deliveryId: row.delivery_id, code: "ci_snapshot_changed", at: iso(now()) });
       return refuse("ci_snapshot_changed");
     }
     const evidence = {
       source: "task-recovery",
+      // Keep whatever was on the task before this recovery. This task was null, but another writer's
+      // proof must never be silently destroyed by a recovery.
+      priorEvidence: pre.task?.evidence ?? null,
       // The exact runs stay with the task, so a crash before the ledger update still leaves the
       // durable proof that reconciliation can copy into the ledger.
-      runs: Array.isArray(second.evidence?.runs) ? second.evidence.runs : [],
+      runs: strictSecond.runs,
       recovery: {
         approvalId: row.approval_id,
         taskId: RECOVERY_TASK_ID,
         missionId: RECOVERY_MISSION_ID,
         commit: RECOVERY_COMMIT_SHA,
         approvedBy: String(keyId),
-        runIds: (Array.isArray(second.evidence?.runs) ? second.evidence.runs : []).map((run) => run.id ?? null),
+        runIds: strictSecond.runs.map((run) => run.id),
         verifiedAt: second.evidence?.verifiedAt || iso(now()),
         workflow: second.evidence?.workflow || null,
         conclusion: second.evidence?.conclusion || null
       }
     };
-    const updated = await storage.completeTask({ deliveryId: RECOVERY_TASK_ID, evidenceJson: JSON.stringify(evidence), at: iso(now()) });
+    const updated = await storage.completeTask({ deliveryId: RECOVERY_TASK_ID, commit: RECOVERY_COMMIT_SHA, evidenceJson: JSON.stringify(evidence), at: iso(now()) });
     if (!updated.ok) {
       if (updated.code === "cas_zero_rows") {
         const current = await storage.getTask(RECOVERY_TASK_ID);
         const marker = recoveryMarker(current?.evidence);
         if (String(current?.state) === "completed" && marker && String(marker.approvalId) === String(row.approval_id)) {
-          await storage.finalize({ deliveryId: row.delivery_id, evidenceJson: JSON.stringify(second.evidence), at: iso(now()) });
-          return { ok: true, replay: true, status: "applied", approvalId: row.approval_id, taskId: RECOVERY_TASK_ID, missionId: RECOVERY_MISSION_ID, commit: RECOVERY_COMMIT_SHA, evidence: second.evidence, attemptsChanged: 0, leaseChanged: false, requeued: false, missionAdvanced: false };
+          const reconciled = typeof current.evidence === "string" ? current.evidence : JSON.stringify(evidence);
+          const finalized = await storage.finalize({ deliveryId: row.delivery_id, evidenceJson: reconciled, at: iso(now()) });
+          if (!finalized.ok) {
+            return refuse(finalized.code || "recovery_ledger_update_failed", { taskChanged: true, approvalId: row.approval_id });
+          }
+          return { ok: true, replay: true, status: "applied", approvalId: row.approval_id, taskId: RECOVERY_TASK_ID, missionId: RECOVERY_MISSION_ID, commit: RECOVERY_COMMIT_SHA, evidence: safeJson(reconciled), attemptsChanged: 0, leaseChanged: false, requeued: false, missionAdvanced: false };
         }
         await storage.release({ deliveryId: row.delivery_id, code: "recovery_cas_zero_rows", at: iso(now()) });
         return refuse("recovery_cas_zero_rows", { state: current?.state ?? null });
@@ -361,7 +421,7 @@ export function createTaskRecoveryService({ storage, ciVerifier, now = () => Dat
       await storage.release({ deliveryId: row.delivery_id, code: updated.code || "recovery_task_update_failed", at: iso(now()) });
       return refuse(updated.code || "recovery_task_update_failed");
     }
-    const finalized = await storage.finalize({ deliveryId: row.delivery_id, evidenceJson: JSON.stringify(second.evidence), at: iso(now()) });
+    const finalized = await storage.finalize({ deliveryId: row.delivery_id, evidenceJson: JSON.stringify(evidence), at: iso(now()) });
     if (!finalized.ok) {
       // The task is completed and carries the marker; a replay reconciles the ledger safely.
       return { ok: false, code: "recovery_applied_ledger_pending", taskChanged: true, approvalId: row.approval_id };
@@ -373,7 +433,7 @@ export function createTaskRecoveryService({ storage, ciVerifier, now = () => Dat
       taskId: RECOVERY_TASK_ID,
       missionId: RECOVERY_MISSION_ID,
       commit: RECOVERY_COMMIT_SHA,
-      evidence: second.evidence,
+      evidence,
       attemptsChanged: 0,
       leaseChanged: false,
       requeued: false,

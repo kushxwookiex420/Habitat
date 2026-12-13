@@ -4,6 +4,8 @@
  * All statements are parameterized. No token, token hash or secret is selected or stored.
  */
 
+import { RECOVERY_MISSION_ID } from "./ax-task-recovery.mjs";
+
 export function createD1TaskRecoveryStorage({ query } = {}) {
   if (typeof query !== "function") throw new Error("task recovery storage needs a query function");
 
@@ -79,7 +81,7 @@ export function createD1TaskRecoveryStorage({ query } = {}) {
     async finalize({ deliveryId, evidenceJson, at }) {
       const rows = await query(
         "UPDATE habitat_ax_task_recoveries SET status = 'applied', ci_evidence_json = ?, ci_verified_at = ?, applied_at = ?, updated_at = ? " +
-        "WHERE delivery_id = ? AND status IN ('pending','approved') RETURNING delivery_id",
+        "WHERE delivery_id = ? AND status = 'pending' RETURNING delivery_id",
         [evidenceJson || null, String(at), String(at), String(at), String(deliveryId)]
       );
       if (!Array.isArray(rows) || rows.length !== 1) return { ok: false, code: "recovery_ledger_update_failed" };
@@ -118,11 +120,20 @@ export function createD1TaskRecoveryStorage({ query } = {}) {
       return { ok: true };
     },
 
+    /**
+     * One final statement. The task move, mission eligibility, approval validity and single-active-work
+     * checks are evaluated in the same UPDATE, so a mission cancelled during CI cannot be completed on
+     * a stale read. D1 serializes writes; this is not a multi-statement transaction.
+     */
     async completeTask({ deliveryId, evidenceJson, at }) {
       const rows = await query(
         "UPDATE habitat_ax_task_deliveries SET state = 'completed', evidence = ?, updated_at = ? " +
-        "WHERE delivery_id = ? AND state = 'blocked' AND attempts = 1 RETURNING delivery_id, state, attempts",
-        [evidenceJson, String(at), String(deliveryId)]
+        "WHERE delivery_id = ? AND state = 'blocked' AND attempts = 1 " +
+        "AND EXISTS (SELECT 1 FROM habitat_ax_missions WHERE id = ? AND status IN ('planned','approved','running')) " +
+        "AND EXISTS (SELECT 1 FROM habitat_ax_task_recoveries WHERE delivery_id = ? AND status = 'pending' AND approval_expires_at > ?) " +
+        "AND NOT EXISTS (SELECT 1 FROM habitat_ax_task_deliveries WHERE delivery_id <> ? AND state IN ('prepared','queued','acknowledged','dispatched','running','blocked')) " +
+        "RETURNING delivery_id, state, attempts",
+        [evidenceJson, String(at), String(deliveryId), String(RECOVERY_MISSION_ID), String(deliveryId), String(at), String(deliveryId)]
       );
       if (!Array.isArray(rows) || rows.length !== 1) return { ok: false, code: "cas_zero_rows" };
       return { ok: true, task: rows[0] };

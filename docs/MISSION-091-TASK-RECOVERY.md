@@ -25,9 +25,18 @@ lease, and increments attempts. Recovery must not do any of that. This path neve
 UPDATE habitat_ax_task_deliveries
 SET state = 'completed', evidence = ?, updated_at = ?
 WHERE delivery_id = ? AND state = 'blocked' AND attempts = 1
+  AND EXISTS (SELECT 1 FROM habitat_ax_missions
+              WHERE id = ? AND status IN ('planned','approved','running'))
+  AND EXISTS (SELECT 1 FROM habitat_ax_task_recoveries
+              WHERE delivery_id = ? AND status = 'pending' AND approval_expires_at > ?)
+  AND NOT EXISTS (SELECT 1 FROM habitat_ax_task_deliveries
+                  WHERE delivery_id <> ? AND state IN ('prepared','queued','acknowledged','dispatched','running','blocked'))
 ```
 
-Attempts, lease owner, lease expiry, and queue state stay unchanged. A zero-row update refuses.
+Mission eligibility, approval validity and single-active-work are checked in the same statement as
+the task move. A mission cancelled during CI, an approval that expires during CI, or a new active
+delivery causes a zero-row refusal. Attempts, lease owner, lease expiry, and queue state stay
+unchanged.
 
 ## Owner authorization
 
@@ -117,14 +126,17 @@ All must hold before any write:
 ## CI evidence
 
 The existing server-side `ciVerifier` is called twice with `captureRuns: true`. Both snapshots must
-match. Only newest runs per allowlisted workflow count; every one must be completed and successful.
-The stored evidence holds run ids, workflow paths, head SHA, conclusions and timestamps. Caller
-input is never accepted as proof.
+pass the same strict check and match exactly. The check refuses an empty array, a missing run id, a
+workflow outside the allowlist, a head SHA other than the pinned commit, a non-terminal run, a
+non-success conclusion, a missing timestamp, a duplicate id or path, and a snapshot missing either
+required workflow (`ax-pr-checks.yml`, `test_runner.yml`). `build.yml` is optional, but if present
+it must also pass. The stored evidence holds run ids, workflow paths, head SHA, conclusions and
+timestamps. Caller input is never accepted as proof.
 
 Policy: the second snapshot is authoritative for this decision. A run that appears after it does
 not retroactively authorize recovery; a later failure is a separate incident. This narrows, but
-does not eliminate, the verification-to-write window. The write is still guarded by the state and
-attempts compare-and-set.
+does not eliminate, the verification-to-write window. The write is still guarded by the task state,
+attempts, mission status, ledger state and approval expiry in one final compare-and-set.
 
 ## Atomicity
 
@@ -135,8 +147,26 @@ There is no multi-statement D1 transaction. Safety comes from two database facts
 - the task update is a compare-and-set on `blocked` and `attempts = 1`.
 
 A zero-row update is not treated as success. A pending row is refused for 5 minutes; after that a
-crash-left pending row may be retried with the same approval. The task marker makes replay
-deterministic.
+crash-left pending row may be retried with the same approval, and only while that approval is
+unexpired. Expiry is also enforced in the final task predicate, so an approval that expires during
+CI cannot authorize completion. The task marker makes replay deterministic.
+
+The ledger is finalized only from `pending`. A failed finalization is reported as a pending ledger,
+never as `applied`. Existing task evidence is preserved under `priorEvidence` instead of being
+destroyed.
+
+## OpenAPI
+
+Both routes are documented in `OPENAPI` and in the committed `openapi/ax-gateway.json`, including
+the `tasks:recover` scope, request fields, attestation requirements, success and refusal responses.
+
+## Owner decisions still open
+
+- **Device identity:** the HMAC scheme has an owner key id, not a device id. The ledger records the
+  key id and does not claim device-level separation. Dual control and a device binding need an
+  owner decision.
+- **Recovery client expiry:** `provision-recovery` does not set an expiry. Revocation is the only
+  stop. A mandatory expiry needs an owner policy decision.
 
 ## Mission advancement
 
