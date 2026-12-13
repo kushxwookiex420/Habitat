@@ -8,6 +8,8 @@ import {
 import { admitOnce, admissionKeyFor } from "./ax-admission.mjs";
 import { DELIVERY_EVIDENCE_MAX, blockMissionTask, boundedDeliveryEvidence, claimExpectedTask, claimNextTask, claimTask, completeTask, deliveryFailure, githubIntakeConfig, intakeGithubEvent, listTasks, prepareMissionTask, promoteMissionTask, readTask, recordProgress, renewLease, startTask, verifyGithubSignature } from "./ax-task-deliveries.mjs";
 import { bridgeDeliveryToCommand } from "./ax-command-intake.mjs";
+import { approveStatement, applyStatement, attestationFields, createTaskRecoveryService, RECOVERY_APPROVAL_TTL_MS, RECOVERY_COMMIT_SHA, RECOVERY_MISSION_ID, RECOVERY_TASK_ID, verifyRecoveryAttestation as verifyOwnerAttestation } from "./ax-task-recovery.mjs";
+import { createD1TaskRecoveryStorage } from "./d1-task-recovery-repository.mjs";
 import { isProviderAgentDirective } from "./ax-agent-task-worker.mjs";
 
 /**
@@ -125,7 +127,8 @@ export const GATEWAY_SCOPES = Object.freeze([
   "pipeline:read",
   "pipeline:write",
   "pipeline:approve",
-  "tasks:write"
+  "tasks:write",
+  "tasks:recover"
 ]);
 
 export const SCOPE_DESCRIPTIONS = Object.freeze({
@@ -141,6 +144,7 @@ export const SCOPE_DESCRIPTIONS = Object.freeze({
   "events:write": "Acknowledge delivered heartbeat events; cannot submit or approve work.",
   "mcp:events": "Use the MCP Events endpoint: list events, subscribe and unsubscribe.",
   "tasks:write": "Claim, progress, renew, complete and read durable GitHub task deliveries.",
+  "tasks:recover": "Apply one owner-approved, CI-verified recovery to one exact blocked task. Never claims, requeues or changes attempts.",
   "vision:read": "Read the Shared Vision projections: demo screenshots and page snapshots, browser console and network failures, staging health, and (when the owner configures a private data directory) the lead registry and proposals. Read-only.",
   "browser:read": "Read Ax Browser status, sessions, navigation history and stored screenshots.",
   "browser:operate": "Open, navigate, inspect and close Ax Browser sessions. Read-only by default: consequential actions are parked, not executed.",
@@ -621,6 +625,45 @@ export function registerAxGateway(app, {
 
   const taskOwner = (req) => String(req.axClient?.id || "");
 
+  // Dedicated task recovery. It is mounted only when the gateway repository and the independent CI
+  // verifier are present; a missing migration 0036 makes every call refuse, never half-work.
+  const recoveryStorage = repository ? createD1TaskRecoveryStorage({ query: repository.query }) : null;
+  const recoveryService = recoveryStorage && typeof ciVerifier === "function"
+    ? createTaskRecoveryService({ storage: recoveryStorage, ciVerifier })
+    : null;
+
+  /**
+   * Verify a fresh owner attestation and consume its nonce in the shared database. Signature replay
+   * is checked by the database row, not by process memory, so two instances cannot both accept it.
+   */
+  async function verifyRecoveryAttestation(req, { operation, taskId, missionId, commit, statement }) {
+    if (!ownerVerifier) return { ok: false, status: 503, code: "owner_attestation_unavailable" };
+    if (!repository || typeof repository.useNonce !== "function") {
+      return { ok: false, status: 503, code: "owner_attestation_replay_unavailable" };
+    }
+    const fields = attestationFields({ operation, taskId, missionId, commit, statement });
+    const verified = await verifyOwnerAttestation({
+      ownerVerifier,
+      nonceStore: repository,
+      attestation: req.body?.attestation,
+      fields,
+      ttlMs: ownerVerifier.ttlMs || RECOVERY_APPROVAL_TTL_MS
+    });
+    if (!verified.ok) {
+      const authCodes = [
+        "owner_attestation_invalid", "owner_attestation_required", "owner_attestation_expired",
+        "owner_attestation_replayed", "owner_attestation_key_revoked", "owner_attestation_invalid_time",
+        "owner_attestation_unknown_key", "owner_attestation_version_unsupported"
+      ];
+      return { ok: false, status: authCodes.includes(verified.code) ? 403 : 503, code: verified.code };
+    }
+    return { ok: true, keyId: verified.keyId, nonce: verified.nonce };
+  }
+
+  const recoveryFailStatus = (code) => (
+    ["owner_attestation_invalid", "owner_attestation_required", "owner_attestation_expired", "owner_attestation_replayed", "owner_attestation_key_revoked", "recovery_lease_active"].includes(String(code)) ? 403 : 409
+  );
+
   // The one mission task a delivery outcome may close. The gateway plans it at intake and records its
   // verified outcome here; no other task id is accepted.
   const DELIVERY_MISSION_TASK_ID = "delivery";
@@ -727,6 +770,52 @@ export function registerAxGateway(app, {
     const claimed = await claimTask({ query: repository.query, taskId: req.params.id, owner: taskOwner(req), now });
     if (!claimed.ok) return fail(res, req, claimed.code === "task_not_found" ? 404 : 409, claimed.code || "task_not_claimable");
     return ok(res, req, claimed, 200, "claimed");
+  });
+
+  // Dedicated recovery: owner approval first, then one CI-verified compare-and-set. Never a claim.
+  route("post", "/ax/v1/tasks/:id/recovery/approval", "tasks:recover", async (req, res) => {
+    if (!recoveryService) return fail(res, req, 503, "recovery_not_configured");
+    const body = req.body || {};
+    const taskId = String(req.params.id || "");
+    const missionId = String(body.missionId || RECOVERY_MISSION_ID);
+    const commit = String(body.commit || RECOVERY_COMMIT_SHA).toLowerCase();
+    const statement = approveStatement({ taskId, missionId, commit });
+    const owner = await verifyRecoveryAttestation(req, { operation: "approve", taskId, missionId, commit, statement });
+    if (!owner.ok) return fail(res, req, owner.status, owner.code);
+    let approved;
+    try {
+      approved = await recoveryService.approve({ taskId, missionId, commit, keyId: owner.keyId, nonce: owner.nonce, clientId: taskOwner(req) });
+    } catch (error) {
+      // A missing 0036 table is a deployment state, not a generic handler crash.
+      if (/no such table/i.test(String(error?.message || error))) return fail(res, req, 503, "recovery_ledger_unavailable");
+      throw error;
+    }
+    if (!approved.ok) return fail(res, req, recoveryFailStatus(approved.code), approved.code, { approvalId: approved.approvalId || null, status: approved.status || null });
+    audit(req, { clientId: req.axClient?.id || null, status: approved.replay ? 200 : 201, outcome: approved.replay ? "task_recovery_approval_replay" : "task_recovery_approved", detail: { taskId, missionId, commit, approvalId: approved.approvalId } });
+    return ok(res, req, approved, approved.replay ? 200 : 201, approved.replay ? "task_recovery_approval_replay" : "task_recovery_approved");
+  });
+
+  route("post", "/ax/v1/tasks/:id/recovery", "tasks:recover", async (req, res) => {
+    if (!recoveryService) return fail(res, req, 503, "recovery_not_configured");
+    const body = req.body || {};
+    const taskId = String(req.params.id || "");
+    const missionId = String(body.missionId || RECOVERY_MISSION_ID);
+    const commit = String(body.commit || RECOVERY_COMMIT_SHA).toLowerCase();
+    const approvalId = String(body.approvalId || "");
+    if (!approvalId) return fail(res, req, 400, "recovery_approval_id_required");
+    const statement = applyStatement({ taskId, missionId, commit, approvalId });
+    const owner = await verifyRecoveryAttestation(req, { operation: "apply", taskId, missionId, commit, statement });
+    if (!owner.ok) return fail(res, req, owner.status, owner.code);
+    let applied;
+    try {
+      applied = await recoveryService.apply({ taskId, missionId, commit, approvalId, keyId: owner.keyId, nonce: owner.nonce, clientId: taskOwner(req) });
+    } catch (error) {
+      if (/no such table/i.test(String(error?.message || error))) return fail(res, req, 503, "recovery_ledger_unavailable");
+      throw error;
+    }
+    if (!applied.ok) return fail(res, req, recoveryFailStatus(applied.code), applied.code, { approvalId, taskChanged: applied.taskChanged === true });
+    audit(req, { clientId: req.axClient?.id || null, status: 200, outcome: applied.replay ? "task_recovery_replay" : "task_recovery_applied", detail: { taskId, missionId, commit, approvalId, runIds: (applied.evidence?.runs || []).map((run) => run.id ?? null) } });
+    return ok(res, req, applied, 200, applied.replay ? "task_recovery_replay" : "task_recovery_applied");
   });
 
   route("post", "/ax/v1/tasks/:id/progress", "tasks:write", async (req, res) => {
