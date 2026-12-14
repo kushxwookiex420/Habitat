@@ -22,9 +22,10 @@
  * different decisions. The owner must advance the mission through its own authorized path.
  */
 
+// Mission 128: this adapter receives its storage and its CI verifier from the caller. It never
+// composes either from process configuration, so it imports neither composition module. The
+// production constructor owns that work; see `ax-recovery-constructor-contract.test.mjs`.
 import { createHash, randomBytes } from "node:crypto";
-import { ownerVerifierFromEnv } from "../../ax-owner-attestation.mjs";
-import { createGithubCiVerifier } from "../../ax-ci-verifier.mjs";
 
 export const RECOVERY_TASK_ID = "tsk_54cdfeb5-3bba-4f9a-ac52-0f971578c810";
 export const RECOVERY_MISSION_ID = "msn_18f69f41d544628896237746";
@@ -475,50 +476,30 @@ function validateAppliedRow(row) {
 }
 
 /**
- * @param query      D1-shaped query function. The repository is constructed here and never returned.
- * @param storage    optional pre-built storage for focused tests; production uses `query`.
- * @param ciVerifier existing server-side CI verifier
- * @param now        milliseconds clock
+ * Test-only adapter. There is exactly one construction path: the caller supplies a pre-built
+ * `storage` and a `ciVerifier`. The adapter never builds storage from a query function, never
+ * composes the owner verifier or the CI verifier from process configuration, and never verifies an
+ * owner attestation. Mission 128 removed the dead branches that claimed otherwise.
+ *
+ * `tests/support/recovery-storage.mjs` is the one storage mirror that tests import, and
+ * `ax-recovery-fixture-parity.test.mjs` (M111-PARITY-01) compares it to production.
+ *
+ * @param storage    required pre-built storage. Omitting it is a construction error.
+ * @param ciVerifier required test CI verifier function.
+ * @param now        test clock in milliseconds.
  */
-export function createTaskRecoveryService({ query, storage, ciVerifier, now = () => Date.now(), approvalTtlMs = RECOVERY_APPROVAL_TTL_MS } = {}) {
+export function createTaskRecoveryService({ storage, ciVerifier, now = () => Date.now(), approvalTtlMs = RECOVERY_APPROVAL_TTL_MS } = {}) {
   if (!storage) throw new Error("test recovery adapter requires storage");
-  // The production path is the query path. It never accepts an owner verifier, a nonce store or a
-  // CI verifier from the caller: all three are built here from trusted process configuration. The
-  // pre-built `storage` path exists only for focused tests and is never used by the gateway.
-  const production = !storage;
-  if (production) {
-    if (typeof query !== "function") throw new Error("task recovery needs a query function");
-    storage = createD1TaskRecoveryStorage({ query, now });
-  }
-  const ownerVerifier = production ? ownerVerifierFromEnv({ now }) : null;
-  if (production) {
-    const workflows = String(process.env.HABITAT_CI_WORKFLOWS || "").trim()
-      ? String(process.env.HABITAT_CI_WORKFLOWS).split(",").map(item => item.trim()).filter(Boolean)
-      : undefined;
-    ciVerifier = createGithubCiVerifier({
-      repository: process.env.HABITAT_GITHUB_REPO || "kushxwookiex420/Habitat",
-      token: process.env.HABITAT_GITHUB_READ_TOKEN || null,
-      ...(workflows ? { allowedWorkflows: workflows } : {})
-    });
-  }
-  if (typeof ciVerifier !== "function") throw new Error("task recovery needs the server-side CI verifier");
-
-  // Durable nonce consumption for owner authorization. A repeat of the same owner nonce is a
-  // replay across requests, workers and processes because the uniqueness constraint is the table.
-  const nonceStore = production ? {
-    async useNonce(clientId, nonce, expiresAt) {
-      try {
-        await query(
-          "INSERT INTO habitat_ax_gateway_nonces (client_id, nonce, expires_at) VALUES (?, ?, ?)",
-          [String(clientId), String(nonce), String(expiresAt)]
-        );
-        return { ok: true };
-      } catch (error) {
-        if (!/unique|constraint|already exists/i.test(String(error?.message || error))) throw error;
-        return { ok: false, code: "nonce_replayed" };
-      }
-    }
-  } : null;
+  if (typeof ciVerifier !== "function") throw new Error("test recovery adapter requires a CI verifier");
+  // Always false: the storage guard above makes this adapter single-path, so no production
+  // composition can run here. The binding stays because the service-body parity test
+  // (M124-PARITY-01) normalizes the two owner-verification seams in `approve` and `apply` against
+  // it. Nothing in this module assigns it.
+  const production = false;
+  // No owner verifier and no nonce store. Owner authorization belongs to the production
+  // constructor; this adapter must never appear to perform it.
+  const ownerVerifier = null;
+  const nonceStore = null;
 
   async function verifiedOwner({ operation, taskId, missionId, commit, approvalId = null, attestation }) {
     if (!production) return { ok: true, keyId: undefined, nonce: undefined };
@@ -911,267 +892,4 @@ export function createTaskRecoveryService({ query, storage, ciVerifier, now = ()
   }
 
   return Object.freeze({ approve, apply });
-}
-
-/**
- * D1 storage for the dedicated task-recovery ledger (migration 0036).
- *
- * All statements are parameterized. No token, token hash or secret is selected or stored.
- *
- * Expiry is decided from this storage's own clock, never from a caller-supplied `at` value. The
- * `at` arguments remain in the signatures for callers that still pass them, but they are ignored.
- * Tests inject a fixed `now`; production uses the system clock.
- */
-
-
-// The SQL half of the timestamp contract: a canonical UTC ISO-8601 instant with three fractional
-// digits, explicit calendar and clock ranges, and a round-trip through SQLite's parser. `now`,
-// numeric Julian values, padded text, offsets, date-only values, sub-millisecond fractions,
-// impossible dates and hour 24 all fail this predicate. D1 support for GLOB/strftime is not
-// verified; see docs/MISSION-103-RECOVERY-CONTRACT-CLOSURE.md.
-const CANONICAL_TIMESTAMP_GLOB = "[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]T[0-9][0-9]:[0-9][0-9]:[0-9][0-9].[0-9][0-9][0-9]Z";
-const canonicalTimestamp = (column) =>
-  "(length(" + column + ") = 24 AND " + column + " GLOB '" + CANONICAL_TIMESTAMP_GLOB + "' " +
-  "AND substr(" + column + ", 6, 2) BETWEEN '01' AND '12' " +
-  "AND substr(" + column + ", 9, 2) BETWEEN '01' AND '31' " +
-  // Hour 24 is a special case: SQLite echoes it from strftime and reads it as the next day,
-  // while JavaScript rejects it. The explicit range closes that gap.
-  "AND substr(" + column + ", 12, 2) BETWEEN '00' AND '23' " +
-  "AND substr(" + column + ", 15, 2) BETWEEN '00' AND '59' " +
-  "AND substr(" + column + ", 18, 2) BETWEEN '00' AND '59' " +
-  "AND strftime('%Y-%m-%dT%H:%M:%fZ', " + column + ") = " + column + ")";
-const unexpiredTimestamp = (column, atParam = "?") =>
-  canonicalTimestamp(column) + " AND julianday(" + column + ") > julianday(" + atParam + ")";
-const staleTimestamp = (column, atParam = "?") =>
-  canonicalTimestamp(column) + " AND julianday(" + column + ") <= julianday(" + atParam + ")";
-
-function createD1TaskRecoveryStorage({ query, now = () => Date.now() } = {}) {
-  if (typeof query !== "function") throw new Error("task recovery storage needs a query function");
-  if (typeof now !== "function") throw new Error("task recovery storage needs a clock");
-
-  // One authoritative clock for every expiry decision and every persisted timestamp.
-  const trustedAt = () => {
-    const ms = Number(now());
-    if (!Number.isFinite(ms)) throw new Error("task recovery storage clock is invalid");
-    return new Date(ms).toISOString();
-  };
-
-  // Write boundaries validate the canonical contract themselves. A direct caller cannot install a
-  // timestamp the read paths would later refuse.
-  const validRecordTimes = (record) =>
-    recoveryTimestampMs(record?.approval_expires_at) !== null &&
-    recoveryTimestampMs(record?.approved_at) !== null;
-
-  const approvalContext = async (record) => {
-    const task = (await query(
-      "SELECT delivery_id, state, attempts, lease_owner, lease_expires_at, mission_id, kind, directive, last_error " +
-      "FROM habitat_ax_task_deliveries WHERE delivery_id = ? LIMIT 1",
-      [String(record?.delivery_id)]
-    ))?.[0] || null;
-    const mission = (await query(
-      "SELECT id, status, record_json FROM habitat_ax_missions WHERE id = ? LIMIT 1",
-      [String(record?.mission_id)]
-    ))?.[0] || null;
-    const active = await query(
-      "SELECT delivery_id, state FROM habitat_ax_task_deliveries " +
-      "WHERE state IN ('prepared','queued','acknowledged','dispatched','running','blocked')"
-    ) || [];
-    return { task, mission, active };
-  };
-
-  // Defense in depth: every durable evidence write passes the same byte boundary as the service.
-  // This is a refusal, never a truncation.
-  const evidenceRefusal = (evidenceJson) => {
-    const bytes = recoveryEvidenceBytes(evidenceJson);
-    if (!Number.isFinite(bytes)) return "recovery_evidence_unserializable";
-    if (bytes > RECOVERY_EVIDENCE_MAX_BYTES) return "recovery_evidence_too_large";
-    return null;
-  };
-
-  return Object.freeze({
-    async getTask(deliveryId) {
-      const rows = await query(
-        "SELECT delivery_id, state, attempts, lease_owner, lease_expires_at, mission_id, kind, directive, last_error " +
-        "FROM habitat_ax_task_deliveries WHERE delivery_id = ? LIMIT 1",
-        [String(deliveryId)]
-      );
-      return rows?.[0] || null;
-    },
-
-    async getMission(missionId) {
-      const rows = await query(
-        "SELECT id, status, record_json FROM habitat_ax_missions WHERE id = ? LIMIT 1",
-        [String(missionId)]
-      );
-      return rows?.[0] || null;
-    },
-
-    async listActiveDeliveries() {
-      return await query(
-        "SELECT delivery_id, state FROM habitat_ax_task_deliveries " +
-        "WHERE state IN ('prepared','queued','acknowledged','dispatched','running','blocked')"
-      ) || [];
-    },
-
-    async getRecovery(deliveryId) {
-      const rows = await query(
-        "SELECT delivery_id, approval_id, mission_id, commit_sha, task_kind, directive, status, " +
-        "approval_statement, approved_key_id, approved_nonce, approved_at, approval_expires_at, " +
-        "requested_by_client_id, applied_key_id, applied_nonce, ci_evidence_json, ci_verified_at, failure_code, created_at, applied_at, updated_at " +
-        "FROM habitat_ax_task_recoveries WHERE delivery_id = ? LIMIT 1",
-        [String(deliveryId)]
-      );
-      return rows?.[0] || null;
-    },
-
-    async insertApproval(record) {
-      if (!record || typeof record !== "object") return { ok: false, code: "recovery_approval_record_invalid" };
-      if (!validRecordTimes(record)) return { ok: false, code: "recovery_approval_timestamp_invalid" };
-      const context = await approvalContext(record);
-      const canonical = validateCanonicalApproval({ record, ...context, nowMs: Number(now()) });
-      if (!canonical.ok) return canonical;
-      try {
-        await query(
-          "INSERT INTO habitat_ax_task_recoveries (" +
-          "delivery_id, approval_id, mission_id, commit_sha, task_kind, directive, status, " +
-          "approval_statement, approved_key_id, approved_nonce, approved_at, approval_expires_at, " +
-          "requested_by_client_id, created_at, updated_at" +
-          ") VALUES (?, ?, ?, ?, ?, ?, 'approved', ?, ?, ?, ?, ?, ?, ?, ?)",
-          [
-            record.delivery_id, record.approval_id, record.mission_id, record.commit_sha,
-            record.task_kind, record.directive, record.approval_statement, record.approved_key_id,
-            record.approved_nonce, record.approved_at, record.approval_expires_at,
-            record.requested_by_client_id, record.created_at, record.updated_at
-          ]
-        );
-        return { ok: true };
-      } catch (error) {
-        const text = String(error?.message || error);
-        if (/UNIQUE|constraint/i.test(text)) return { ok: false, code: "recovery_already_approved" };
-        return { ok: false, code: "recovery_approval_not_recorded" };
-      }
-    },
-
-    async claimExecution({ deliveryId, approvalId, clientId = null, keyId = null, nonce = null }) {
-      if (!approvalId) return { ok: false, code: "recovery_approval_id_required" };
-      const at = trustedAt();
-      const rows = await query(
-        "UPDATE habitat_ax_task_recoveries SET status = 'pending', requested_by_client_id = ?, applied_key_id = ?, applied_nonce = ?, updated_at = ? " +
-        "WHERE delivery_id = ? AND approval_id = ? AND status = 'approved' AND " + unexpiredTimestamp("approval_expires_at") + " RETURNING delivery_id",
-        [clientId ? String(clientId) : null, keyId ? String(keyId) : null, nonce ? String(nonce) : null, at, String(deliveryId), String(approvalId), at]
-      );
-      if (!Array.isArray(rows) || rows.length !== 1) return { ok: false, code: "recovery_already_in_progress" };
-      return { ok: true };
-    },
-
-    async finalize({ deliveryId, approvalId, evidenceJson }) {
-      const refused = evidenceRefusal(evidenceJson);
-      if (refused) return { ok: false, code: refused };
-      if (!approvalId) return { ok: false, code: "recovery_approval_id_required" };
-      // The repository validates the complete document itself. Service validation is not trusted,
-      // so a direct caller cannot install arbitrary JSON as applied proof.
-      const rows = await query(
-        "SELECT delivery_id, approval_id, mission_id, commit_sha, task_kind, directive, approval_statement, " +
-        "approved_key_id, approved_nonce, approved_at, approval_expires_at, created_at, updated_at, status " +
-        "FROM habitat_ax_task_recoveries WHERE delivery_id = ? AND approval_id = ? LIMIT 1",
-        [String(deliveryId), String(approvalId)]
-      );
-      const row = rows?.[0];
-      if (!row || String(row.status) !== "pending") return { ok: false, code: "recovery_ledger_update_failed" };
-      const identity = validateApprovalIdentity(row);
-      if (!identity.ok) return { ok: false, code: "recovery_approval_record_invalid" };
-      const proof = validatePersistedRecoveryEvidence(evidenceJson, { row });
-      if (!proof.ok) return { ok: false, code: proof.code };
-      const at = trustedAt();
-      // One conditional statement binds the evidence to the exact pending row, owner, mission,
-      // commit, live expiry and the completed task's identical durable proof. A direct caller
-      // cannot manufacture an applied record without that task completion.
-      const updated = await query(
-        "UPDATE habitat_ax_task_recoveries SET status = 'applied', ci_evidence_json = ?, ci_verified_at = ?, applied_at = ?, updated_at = ?, failure_code = NULL " +
-        "WHERE delivery_id = ? AND approval_id = ? AND status = 'pending' " +
-        "AND mission_id = ? AND commit_sha = ? AND approved_key_id = ? AND " + unexpiredTimestamp("approval_expires_at") + " " +
-        "AND EXISTS (SELECT 1 FROM habitat_ax_task_deliveries WHERE delivery_id = ? AND state = 'completed' AND last_error = ?) " +
-        "RETURNING delivery_id",
-        [evidenceJson, at, at, at, String(deliveryId), String(approvalId), row.mission_id, row.commit_sha,
-          row.approved_key_id, at, String(deliveryId), evidenceJson]
-      );
-      if (!Array.isArray(updated) || updated.length !== 1) return { ok: false, code: "recovery_ledger_update_failed" };
-      return { ok: true };
-    },
-
-    async release({ deliveryId, approvalId, code }) {
-      if (!approvalId) return { ok: false, code: "recovery_approval_id_required" };
-      const at = trustedAt();
-      const rows = await query(
-        "UPDATE habitat_ax_task_recoveries SET status = 'approved', failure_code = ?, updated_at = ? " +
-        "WHERE delivery_id = ? AND approval_id = ? AND status = 'pending' RETURNING delivery_id",
-        [String(code || "recovery_refused"), at, String(deliveryId), String(approvalId)]
-      );
-      if (!Array.isArray(rows) || rows.length !== 1) return { ok: false, code: "recovery_approval_mismatch" };
-      return { ok: true };
-    },
-
-    /** A failed or expired approval is terminal for that approval, not for the delivery: a fresh owner approval may replace it. */
-    async replaceStale(record) {
-      if (!record || typeof record !== "object") return { ok: false, code: "recovery_approval_record_invalid" };
-      if (!validRecordTimes(record)) return { ok: false, code: "recovery_approval_timestamp_invalid" };
-      const context = await approvalContext(record);
-      const canonical = validateCanonicalApproval({ record, ...context, nowMs: Number(now()) });
-      if (!canonical.ok) return canonical;
-      const at = trustedAt();
-      const rows = await query(
-        "UPDATE habitat_ax_task_recoveries SET approval_id = ?, status = 'approved', approval_statement = ?, " +
-        "approved_key_id = ?, approved_nonce = ?, approved_at = ?, approval_expires_at = ?, requested_by_client_id = ?, " +
-        "applied_key_id = NULL, applied_nonce = NULL, ci_evidence_json = NULL, ci_verified_at = NULL, failure_code = NULL, updated_at = ? " +
-        "WHERE delivery_id = ? AND (status = 'failed' OR (status = 'approved' AND " + staleTimestamp("approval_expires_at") + ")) RETURNING delivery_id",
-        [record.approval_id, record.approval_statement, record.approved_key_id, record.approved_nonce,
-          record.approved_at, record.approval_expires_at, record.requested_by_client_id, at, record.delivery_id, at]
-      );
-      if (!Array.isArray(rows) || rows.length !== 1) return { ok: false, code: "recovery_approval_not_recorded" };
-      return { ok: true };
-    },
-
-    async fail({ deliveryId, approvalId, code }) {
-      if (!approvalId) return { ok: false, code: "recovery_approval_id_required" };
-      const at = trustedAt();
-      const rows = await query(
-        "UPDATE habitat_ax_task_recoveries SET status = 'failed', failure_code = ?, updated_at = ? " +
-        "WHERE delivery_id = ? AND approval_id = ? AND status IN ('pending','approved') RETURNING delivery_id",
-        [String(code || "recovery_failed"), at, String(deliveryId), String(approvalId)]
-      );
-      if (!Array.isArray(rows) || rows.length !== 1) return { ok: false, code: "recovery_approval_mismatch" };
-      return { ok: true };
-    },
-
-    /**
-     * One final statement. The task move, mission eligibility, approval validity and single-active-work
-     * checks are evaluated in the same UPDATE, so a mission cancelled during CI cannot be completed on
-     * a stale read. D1 serializes writes; this is not a multi-statement transaction.
-     */
-    async completeTask({ deliveryId, approvalId, evidenceJson }) {
-      // `last_error` is the only free-text task column (migration 0025). The existing completion
-      // path stores its proof there and `readTask` exposes it as `task.evidence`. Never reference a
-      // physical `evidence` column: no migration creates one.
-      const refused = evidenceRefusal(evidenceJson);
-      if (refused) return { ok: false, code: refused };
-      if (!approvalId) return { ok: false, code: "recovery_approval_id_required" };
-      const at = trustedAt();
-      const rows = await query(
-        "UPDATE habitat_ax_task_deliveries SET state = 'completed', last_error = ?, updated_at = ? " +
-        "WHERE delivery_id = ? AND state = 'blocked' AND attempts = 1 " +
-        "AND mission_id = ? AND kind = ? AND directive = ? " +
-        "AND EXISTS (SELECT 1 FROM habitat_ax_missions WHERE id = ? AND status IN ('planned','approved','running')) " +
-        "AND EXISTS (SELECT 1 FROM habitat_ax_task_recoveries WHERE delivery_id = ? AND approval_id = ? AND status = 'pending' AND " + unexpiredTimestamp("approval_expires_at") + ") " +
-        "AND NOT EXISTS (SELECT 1 FROM habitat_ax_task_deliveries WHERE delivery_id <> ? AND state IN ('prepared','queued','acknowledged','dispatched','running','blocked')) " +
-        "RETURNING delivery_id, state, attempts",
-        [
-          evidenceJson, at, String(deliveryId),
-          String(RECOVERY_MISSION_ID), RECOVERY_TASK_KIND, RECOVERY_DIRECTIVE,
-          String(RECOVERY_MISSION_ID), String(deliveryId), String(approvalId), at, String(deliveryId)
-        ]
-      );
-      if (!Array.isArray(rows) || rows.length !== 1) return { ok: false, code: "cas_zero_rows" };
-      return { ok: true, task: rows[0] };
-    }
-  });
 }
