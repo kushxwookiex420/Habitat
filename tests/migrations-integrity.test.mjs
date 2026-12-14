@@ -47,7 +47,8 @@ test("a fresh database installs every migration with the expected tables and lea
     "habitat_ax_workforce_operations", "habitat_ax_workforce_reassignments",
     "habitat_ax_provider_executions",
     "habitat_ax_artifact_objects", "habitat_ax_artifact_chunks", "habitat_ax_artifact_manifests",
-    "habitat_ax_artifact_verifications"
+    "habitat_ax_artifact_verifications",
+    "habitat_ax_task_recoveries"
   ]) {
     assert.ok(present.includes(table), "missing table " + table);
   }
@@ -105,6 +106,41 @@ test("uniqueness constraints protect identities, nonces, dedupe keys and deliver
   const delivery = db.prepare("INSERT INTO habitat_ax_mcp_deliveries (id, subscription_id, event_seq, event_id, status, next_attempt_at, created_at, updated_at) VALUES (?, ?, ?, ?, 'pending', ?, ?, ?)");
   delivery.run("dlv_a", "sub_a", 1, "evt_1", "2026-01-01T00:00:00Z", "2026-01-01T00:00:00Z", "2026-01-01T00:00:00Z");
   assert.throws(() => delivery.run("dlv_b", "sub_a", 1, "evt_1", "2026-01-01T00:00:00Z", "2026-01-01T00:00:00Z", "2026-01-01T00:00:00Z"), /UNIQUE/);
+
+  // 0036: one recovery per delivery, one owner approval per recovery, and a closed status set.
+  const recovery = db.prepare(
+    "INSERT INTO habitat_ax_task_recoveries (delivery_id, approval_id, mission_id, commit_sha, task_kind, directive, status, approval_statement, approved_key_id, approved_nonce, approved_at, approval_expires_at, created_at, updated_at) " +
+    "VALUES (?, ?, 'msn_a', ?, 'ci.status', ?, ?, 'statement', 'key-1', 'nonce-1', ?, ?, ?, ?)"
+  );
+  const times = ["2026-01-01T00:00:00.000Z", "2026-01-01T00:00:00.000Z", "2026-01-01T00:00:00.000Z", "2026-01-01T00:00:00.000Z"];
+  recovery.run("tsk_1", "apr_1", "a".repeat(40), "/habitat-task ci.status " + "a".repeat(40), "approved", ...times);
+  assert.throws(() => recovery.run("tsk_1", "apr_2", "a".repeat(40), "/habitat-task ci.status " + "a".repeat(40), "approved", ...times), /UNIQUE|PRIMARY/);
+  assert.throws(() => recovery.run("tsk_2", "apr_1", "a".repeat(40), "/habitat-task ci.status " + "a".repeat(40), "approved", ...times), /UNIQUE/);
+  assert.throws(() => recovery.run("tsk_3", "apr_3", "a".repeat(40), "/habitat-task ci.status " + "a".repeat(40), "completed", ...times), /CHECK|CONSTRAINT/);
+  assert.deepEqual(db.prepare("SELECT delivery_id, status FROM habitat_ax_task_recoveries").all().map(row => row.delivery_id), ["tsk_1"]);
+  db.close();
+});
+
+test("migration 0036 carries every column the recovery module writes", async () => {
+  const db = new DatabaseSync(":memory:");
+  await apply(db, await files());
+  const columns = db.prepare("PRAGMA table_info(habitat_ax_task_recoveries)").all().map(row => row.name);
+  const source = await readFile(new URL("../ax-task-recovery.mjs", import.meta.url), "utf8");
+  void columns;
+  // The insert is assembled from concatenated string literals, so strip the quoting and the
+  // concatenation before reading the column names.
+  const insert = source.match(/INSERT INTO habitat_ax_task_recoveries \(([\s\S]*?)\) VALUES/);
+  assert.ok(insert, "the recovery module has no insert into the ledger");
+  const written = [...new Set(insert[1].replace(/"\s*\+/g, "").replace(/"/g, "").split(",").map(name => name.trim()).filter(name => /^[a-z_]+$/.test(name)))];
+  assert.ok(written.length > 0, "the insert names no columns");
+  for (const name of written) {
+    assert.ok(columns.includes(name), "migration 0036 is missing the column " + name);
+  }
+  const table = db.prepare("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'habitat_ax_task_recoveries'").get();
+  for (const status of ["approved", "pending", "applied", "failed"]) {
+    assert.ok(String(table.sql).includes("'" + status + "'"), "the status check is missing " + status);
+  }
+  assert.match(String(table.sql), /approval_id TEXT NOT NULL UNIQUE/i);
   db.close();
 });
 

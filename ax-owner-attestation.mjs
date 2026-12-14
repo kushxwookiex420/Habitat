@@ -1,5 +1,10 @@
 import { createHmac, randomBytes, timingSafeEqual } from "node:crypto";
 
+// Capture time primitives once. Replacing Date.now or Date.parse after this module loads cannot
+// move owner attestation freshness. Replacing them before import remains an in-process assumption.
+const systemNow = Date.now;
+const systemParse = Date.parse;
+
 /**
  * Owner attestation.
  *
@@ -57,7 +62,7 @@ export function createOwnerAttestation({
   // verification so previously signed data does not become unverifiable during a rotation.
   keys = null,
   revokedKeyIds = [],
-  now = () => Date.now(),
+  now = () => systemNow(),
   ttlMs = 5 * 60 * 1000,
   replay = null
 } = {}) {
@@ -110,9 +115,12 @@ export function createOwnerAttestation({
     const entry = keyring.get(String(attestation.keyId || ""));
     if (!entry) return { ok: false, code: "owner_attestation_unknown_key" };
     if (entry.status === "revoked") return { ok: false, code: "owner_attestation_key_revoked" };
-    const issuedMs = Date.parse(String(attestation.issuedAt || ""));
+    const issuedMs = systemParse(String(attestation.issuedAt || ""));
     if (!Number.isFinite(issuedMs)) return { ok: false, code: "owner_attestation_invalid_time" };
-    if (Math.abs(now() - issuedMs) > ttl) return { ok: false, code: "owner_attestation_expired" };
+    // Do not call a patchable helper for the freshness decision. Captured time plus arithmetic is
+    // the smallest surface that still accepts a small future/past skew.
+    const drift = now() - issuedMs;
+    if (drift > ttl || drift < -ttl) return { ok: false, code: "owner_attestation_expired" };
     if (!/^[a-f0-9]{16,64}$/i.test(String(attestation.nonce || ""))) return { ok: false, code: "owner_attestation_invalid_nonce" };
     const payload = attestationPayload(fields);
     const expected = macFor(entry.secret, {

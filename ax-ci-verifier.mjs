@@ -33,7 +33,7 @@ export function createGithubCiVerifier({
   const repo = String(repository || "").trim();
   const allowed = new Set((Array.isArray(allowedWorkflows) ? allowedWorkflows : []).map(String));
 
-  return async function verify({ commit } = {}) {
+  return async function verify({ commit, captureRuns = false } = {}) {
     const sha = String(commit || "").trim().toLowerCase();
     if (!FULL_SHA.test(sha)) return { ok: false, code: "ci_commit_not_full" };
     if (!REPOSITORY.test(repo)) return { ok: false, code: "ci_repository_invalid" };
@@ -111,7 +111,25 @@ export function createGithubCiVerifier({
         workflow: run.path,
         workflowName: run.name || null,
         conclusion: run.conclusion,
-        verifiedAt: now()
+        verifiedAt: now(),
+        // Opt-in snapshot: every newest run per allowlisted workflow that this decision used.
+        // Recovery stores these ids and conclusions; the default completion path keeps its shape.
+        ...(captureRuns ? {
+          runs: latest
+            .slice()
+            .sort((a, b) =>
+              (String(a?.path || "").localeCompare(String(b?.path || ""))) ||
+              (Number(a?.id || 0) - Number(b?.id || 0)))
+            .map((item) => ({
+              id: item?.id ?? null,
+              path: item?.path ?? null,
+              name: item?.name ?? null,
+              headSha: String(item?.head_sha || "").toLowerCase() || null,
+              status: item?.status ?? null,
+              conclusion: item?.conclusion ?? null,
+              updatedAt: item?.updated_at ?? null
+            }))
+        } : {})
       }
     };
   };

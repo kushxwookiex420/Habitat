@@ -449,6 +449,19 @@ export function capabilityEvidenceRollbackStatements() {
   ];
 }
 
+/**
+ * 0036 is the dedicated task-recovery ledger. It is additive to 0025, so its rollback runs before
+ * the pre-0008 comparison; a missing drop would leave the table and its index behind as `extra`.
+ */
+export const TASK_RECOVERY_TABLES = Object.freeze(["habitat_ax_task_recoveries"]);
+export const TASK_RECOVERY_INDEXES = Object.freeze(["habitat_ax_task_recoveries_status"]);
+export function taskRecoveryRollbackStatements() {
+  return [
+    ...TASK_RECOVERY_INDEXES.map(name => "DROP INDEX IF EXISTS " + name),
+    ...TASK_RECOVERY_TABLES.map(name => "DROP TABLE IF EXISTS " + name)
+  ];
+}
+
 /** 0034 cross-client commit claim: additive, dropped in the 0030+ group. */
 export function acceptanceClaimRollbackStatements() {
   return [
@@ -512,6 +525,9 @@ export async function runRollbackChecks() {
     check("0035 creates the tick capability evidence table and its index",
       CAPABILITY_EVIDENCE_TABLES.every(name => tables(db).includes(name)) &&
       CAPABILITY_EVIDENCE_INDEXES.every(name => objects(db).includes("index:" + name)));
+    check("0036 creates the task recovery ledger and its index",
+      TASK_RECOVERY_TABLES.every(name => tables(db).includes(name)) &&
+      TASK_RECOVERY_INDEXES.every(name => objects(db).includes("index:" + name)));
     check("0030 creates the mission graph tables and index", MISSION_GRAPH_TABLES.every(name => tables(db).includes(name)) && MISSION_GRAPH_INDEXES.every(name => objects(db).includes("index:" + name)));
     check("0024 creates every ChatGPT submission table", CHATGPT_TABLES.every(name => tables(db).includes(name)) && CHATGPT_INDEXES.every(name => objects(db).includes("index:" + name)));
     // 0018 stands alone: a database that stops there still has a working lease layer.
@@ -565,6 +581,12 @@ export async function runRollbackChecks() {
     check("0010 rollback removes every workforce table and index",
       WORKFORCE_TABLES.every(name => !tables(db).includes(name)) &&
       WORKFORCE_INDEXES.every(name => objects(db).every(item => item !== "index:" + name)));
+    // 0036 is additive over 0025, so its rollback runs before the pre-0008 comparison.
+    for (const statement of taskRecoveryRollbackStatements()) db.exec(statement);
+    check("0036 rollback removes the task recovery ledger and its index",
+      TASK_RECOVERY_TABLES.every(name => !tables(db).includes(name)) &&
+      TASK_RECOVERY_INDEXES.every(name => objects(db).every(item => item !== "index:" + name)));
+    check("0036 rollback leaves the task delivery ledger intact", TASK_DELIVERY_TABLES.every(name => tables(db).includes(name)));
     // 0035 depends on 0028, so its rollback runs first and must leave the run ledger in place.
     for (const statement of capabilityEvidenceRollbackStatements()) db.exec(statement);
     check("0035 rollback removes the capability evidence table and its index",
@@ -663,6 +685,9 @@ export async function runRollbackChecks() {
     check("capability evidence table can be recreated after rollback",
       CAPABILITY_EVIDENCE_TABLES.every(name => tables(db).includes(name)) &&
       CAPABILITY_EVIDENCE_INDEXES.every(name => objects(db).includes("index:" + name)));
+    check("task recovery ledger can be recreated after rollback",
+      TASK_RECOVERY_TABLES.every(name => tables(db).includes(name)) &&
+      TASK_RECOVERY_INDEXES.every(name => objects(db).includes("index:" + name)));
     check("heartbeat tables can be recreated after rollback", HEARTBEAT_TABLES.every(name => tables(db).includes(name)));
     check("rate-limit table can be recreated after rollback", RATE_LIMIT_TABLES.every(name => tables(db).includes(name)));
     check("MCP events tables can be recreated after rollback", MCP_TABLES.every(name => tables(db).includes(name)));
