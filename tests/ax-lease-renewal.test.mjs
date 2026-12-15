@@ -8,6 +8,7 @@ import { createAdapter, createMemoryCheckpoints, createWakeCoordinator, executeO
 function ledger() {
   const database = new DatabaseSync(":memory:");
   database.exec(readFileSync(new URL("../migrations/0025_ax_task_deliveries.sql", import.meta.url), "utf8"));
+  database.exec(readFileSync(new URL("../migrations/0036_ax_lease_clock.sql", import.meta.url), "utf8"));
   const query = async (sql, params = []) => {
     const statement = database.prepare(sql);
     if (/^\s*select/i.test(sql) || /\breturning\b/i.test(sql)) return statement.all(...params);

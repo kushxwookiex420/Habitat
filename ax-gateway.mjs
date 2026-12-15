@@ -259,11 +259,19 @@ export function registerAxGateway(app, {
   commandEngine = null,
   ownerVerifier = null,
   rateLimit = { windowMs: 60_000, max: 60 },
-  now = () => Date.now(),
+  now = null,
   log = console
 } = {}) {
+  const suppliedNow = now;
+  const wallNow = typeof suppliedNow === "function"
+    ? suppliedNow
+    : (typeof suppliedNow === "number" ? () => suppliedNow : () => Date.now());
+  const leaseNowMs = typeof suppliedNow === "function"
+    ? suppliedNow
+    : (typeof suppliedNow === "number" ? () => suppliedNow : undefined);
+  const leaseNowIso = leaseNowMs ? () => new Date(leaseNowMs()).toISOString() : undefined;
   const windows = new Map();
-  const requestId = () => "gw_" + now().toString(36) + "_" + randomBytes(4).toString("hex");
+  const requestId = () => "gw_" + wallNow().toString(36) + "_" + randomBytes(4).toString("hex");
   const leases = () => (typeof workforceV1 === "function" ? workforceV1() : workforceV1);
 
   async function audit(req, { clientId = null, status = 0, outcome = "unknown", detail = {} } = {}) {
@@ -286,11 +294,11 @@ export function registerAxGateway(app, {
     // instance spend the full budget. Fall back to memory only when 0014 is absent.
     if (repository && typeof repository.consumeRateLimit === "function") {
       try {
-        const shared = await repository.consumeRateLimit({ clientId, windowMs: rateLimit.windowMs, max: rateLimit.max, at: now() });
+        const shared = await repository.consumeRateLimit({ clientId, windowMs: rateLimit.windowMs, max: rateLimit.max, at: wallNow() });
         if (shared.shared) return !shared.ok;
       } catch { /* fall through to the in-process window */ }
     }
-    const at = now();
+    const at = wallNow();
     const current = windows.get(clientId);
     if (!current || current.resetAt <= at) {
       windows.set(clientId, { count: 1, resetAt: at + rateLimit.windowMs });
@@ -312,7 +320,7 @@ export function registerAxGateway(app, {
     if (!client) return { ok: false, response: fail(res, req, 401, "gateway_client_unknown") };
     if (!safeEqualHex(client.tokenHash, hashToken(match[2]))) return { ok: false, response: fail(res, req, 401, "gateway_token_invalid") };
     if (client.revokedAt) return { ok: false, response: fail(res, req, 401, "gateway_client_revoked") };
-    if (client.expiresAt && Date.parse(client.expiresAt) <= now()) return { ok: false, response: fail(res, req, 401, "gateway_client_expired") };
+    if (client.expiresAt && Date.parse(client.expiresAt) <= wallNow()) return { ok: false, response: fail(res, req, 401, "gateway_client_expired") };
     if (await rateLimited(client.id)) return { ok: false, response: fail(res, req, 429, "gateway_rate_limited") };
     if (scope && !client.scopes.includes(scope)) return { ok: false, response: fail(res, req, 403, "gateway_scope_required", { required: scope, granted: client.scopes }) };
 
@@ -321,8 +329,8 @@ export function registerAxGateway(app, {
       const nonce = String(req.headers["x-ax-nonce"] || "").trim();
       const timestamp = Number(req.headers["x-ax-timestamp"]);
       if (!nonce || !/^[A-Za-z0-9_-]{16,128}$/.test(nonce)) return { ok: false, response: fail(res, req, 400, "gateway_nonce_required") };
-      if (!Number.isFinite(timestamp) || Math.abs(now() - timestamp) > NONCE_WINDOW_MS) return { ok: false, response: fail(res, req, 400, "gateway_timestamp_invalid") };
-      const nonceResult = await repository.useNonce(client.id, nonce, new Date(now() + NONCE_WINDOW_MS).toISOString());
+      if (!Number.isFinite(timestamp) || Math.abs(wallNow() - timestamp) > NONCE_WINDOW_MS) return { ok: false, response: fail(res, req, 400, "gateway_timestamp_invalid") };
+      const nonceResult = await repository.useNonce(client.id, nonce, new Date(wallNow() + NONCE_WINDOW_MS).toISOString());
       if (!nonceResult.ok) return { ok: false, response: fail(res, req, 409, "gateway_nonce_replayed") };
     }
     try { await repository.touchClient(client.id); } catch { /* best effort */ }
@@ -568,7 +576,7 @@ export function registerAxGateway(app, {
         allowActorIds: config.actorIds,
         allowRepo: config.repo,
         allowIssues: config.issues,
-        now: () => new Date(now()).toISOString(),
+        now: () => new Date(wallNow()).toISOString(),
         // Every accepted delivery gets exactly one admission; a missing admissions table is a
         // deployment state, not a reason to reject an otherwise valid delivery.
         admit: async ({ taskId, directive, issueNumber }) => {
@@ -593,7 +601,7 @@ export function registerAxGateway(app, {
             engine,
             taskId: accepted.taskId,
             deliveryId,
-            now: () => new Date(now()).toISOString()
+            now: leaseNowIso
           });
           command = bridged.commandTaskId
             ? { ok: true, taskId: bridged.commandTaskId, state: bridged.state, replayed: bridged.replayed === true }
@@ -691,9 +699,11 @@ export function registerAxGateway(app, {
     return { ok: true, missionId, missionStatus: applied.missionStatus };
   };
 
+  const clockFailureStatus = (code) => ["clock_unavailable", "clock_invalid", "clock_rollback", "clock_high_water_missing"].includes(code) ? 503 : null;
+
   route("post", "/ax/v1/tasks/claim-next", "tasks:write", async (req, res) => {
-    const claimed = await claimNextTask({ query: repository.query, owner: taskOwner(req), now });
-    if (!claimed.ok) return fail(res, req, 404, claimed.code || "no_claimable_task");
+    const claimed = await claimNextTask({ query: repository.query, owner: taskOwner(req), now: leaseNowMs });
+    if (!claimed.ok) return fail(res, req, clockFailureStatus(claimed.code) || 404, claimed.code || "no_claimable_task");
     return ok(res, req, claimed, 200, "claimed_next");
   });
 
@@ -701,14 +711,14 @@ export function registerAxGateway(app, {
   // row: the path id is the only candidate, and the state change and eligibility test are one SQL
   // statement. A missing or ineligible task is a clean 404/409 with no side effect on other work.
   route("post", "/ax/v1/tasks/:id/claim-expected", "tasks:write", async (req, res) => {
-    const claimed = await claimExpectedTask({ query: repository.query, taskId: req.params.id, owner: taskOwner(req), now });
-    if (!claimed.ok) return fail(res, req, claimed.code === "task_not_found" ? 404 : 409, claimed.code || "task_not_claimable", { state: claimed.state || null });
+    const claimed = await claimExpectedTask({ query: repository.query, taskId: req.params.id, owner: taskOwner(req), now: leaseNowMs });
+    if (!claimed.ok) return fail(res, req, clockFailureStatus(claimed.code) || (claimed.code === "task_not_found" ? 404 : 409), claimed.code || "task_not_claimable", { state: claimed.state || null });
     return ok(res, req, claimed, 200, claimed.replay ? "claimed_expected_replay" : "claimed_expected");
   });
 
   route("post", "/ax/v1/tasks/:id/start", "tasks:write", async (req, res) => {
-    const started = await startTask({ query: repository.query, taskId: req.params.id, owner: taskOwner(req), now });
-    if (!started.ok) return fail(res, req, 409, started.code || "task_not_startable");
+    const started = await startTask({ query: repository.query, taskId: req.params.id, owner: taskOwner(req), now: leaseNowMs });
+    if (!started.ok) return fail(res, req, clockFailureStatus(started.code) || 409, started.code || "task_not_startable");
     return ok(res, req, started, 200, "task_started");
   });
 
@@ -724,8 +734,8 @@ export function registerAxGateway(app, {
   });
 
   route("post", "/ax/v1/tasks/:id/claim", "tasks:write", async (req, res) => {
-    const claimed = await claimTask({ query: repository.query, taskId: req.params.id, owner: taskOwner(req), now });
-    if (!claimed.ok) return fail(res, req, claimed.code === "task_not_found" ? 404 : 409, claimed.code || "task_not_claimable");
+    const claimed = await claimTask({ query: repository.query, taskId: req.params.id, owner: taskOwner(req), now: leaseNowMs });
+    if (!claimed.ok) return fail(res, req, clockFailureStatus(claimed.code) || (claimed.code === "task_not_found" ? 404 : 409), claimed.code || "task_not_claimable");
     return ok(res, req, claimed, 200, "claimed");
   });
 
@@ -738,15 +748,15 @@ export function registerAxGateway(app, {
       state: body.blocked === true ? "blocked" : "running",
       note: body.note,
       missionId: body.missionId,
-      now: () => new Date(now()).toISOString()
+      now: leaseNowIso
     });
-    if (!recorded.ok) return fail(res, req, 409, recorded.code || "task_not_running");
+    if (!recorded.ok) return fail(res, req, clockFailureStatus(recorded.code) || 409, recorded.code || "task_not_running");
     return ok(res, req, recorded, 202, "progress_recorded");
   });
 
   route("post", "/ax/v1/tasks/:id/renew", "tasks:write", async (req, res) => {
-    const renewed = await renewLease({ query: repository.query, taskId: req.params.id, owner: taskOwner(req), now });
-    if (!renewed.ok) return fail(res, req, 409, renewed.code || "lease_not_held");
+    const renewed = await renewLease({ query: repository.query, taskId: req.params.id, owner: taskOwner(req), now: leaseNowMs });
+    if (!renewed.ok) return fail(res, req, clockFailureStatus(renewed.code) || 409, renewed.code || "lease_not_held");
     return ok(res, req, renewed, 200, "lease_renewed");
   });
 
@@ -837,9 +847,10 @@ export function registerAxGateway(app, {
       state: outcome,
       evidence: typeof body.evidence === "string" ? body.evidence : JSON.stringify(body.evidence || {}),
       missionId: body.missionId,
-      now: () => new Date(now()).toISOString()
+      now: leaseNowIso
     });
     if (!completed.ok) {
+      if (clockFailureStatus(completed.code)) return fail(res, req, 503, completed.code);
       // Idempotent close-out: the same owner repeating the same terminal state is a replay, not an
       // error, and it never rewrites evidence or the completion time.
       const current = await readTask({ query: repository.query, taskId: req.params.id });
@@ -938,7 +949,7 @@ export function registerAxGateway(app, {
         missionId: predictedMissionId,
         clientId,
         idempotencyKey,
-        now: () => new Date(now()).toISOString()
+        now: () => new Date(wallNow()).toISOString()
       });
     } catch {
       return fail(res, req, 503, "acceptance_claim_storage_unavailable");
@@ -948,7 +959,7 @@ export function registerAxGateway(app, {
       const existingMission = await missionRuntime.mission(claim.missionId);
       if (existingMission.ok) return fail(res, req, 409, "acceptance_claim_conflict");
       const claimedAt = Date.parse(claim.createdAt);
-      const age = Number.isFinite(claimedAt) ? new Date(now()).getTime() - claimedAt : 0;
+      const age = Number.isFinite(claimedAt) ? new Date(wallNow()).getTime() - claimedAt : 0;
       if (age < ACCEPTANCE_CLAIM_TTL_MS) {
         return fail(res, req, 409, "acceptance_claim_pending", {
           retryAfterMs: Math.max(0, ACCEPTANCE_CLAIM_TTL_MS - age)
@@ -969,7 +980,7 @@ export function registerAxGateway(app, {
           missionId: predictedMissionId,
           clientId,
           idempotencyKey,
-          now: () => new Date(now()).toISOString()
+          now: () => new Date(wallNow()).toISOString()
         });
       } catch {
         return fail(res, req, 503, "acceptance_claim_storage_unavailable");
@@ -986,7 +997,7 @@ export function registerAxGateway(app, {
         clientId,
         idempotencyKey,
         payloadHash,
-        now: () => new Date(now()).toISOString()
+        now: () => new Date(wallNow()).toISOString()
       });
     } catch {
       return fail(res, req, 503, "chatgpt_submission_storage_unavailable");
@@ -1008,7 +1019,7 @@ export function registerAxGateway(app, {
         idempotencyKey,
         commit: delivery.commit,
         missionId: predictedMissionId,
-        now: () => new Date(now()).toISOString()
+        now: () => new Date(wallNow()).toISOString()
       });
     } catch {
       return fail(res, req, 503, "chatgpt_task_storage_unavailable");
@@ -1080,7 +1091,7 @@ export function registerAxGateway(app, {
         taskId: prepared.taskId,
         missionId: submitted.missionId,
         reason: blockedApprovals.length ? "approval_required" : "mission_not_executable",
-        now: () => new Date(now()).toISOString()
+        now: () => new Date(wallNow()).toISOString()
       });
       if (!blocked.ok) return fail(res, req, 503, blocked.code || "chatgpt_task_not_blocked", { missionId: submitted.missionId });
       return ok(res, req, {
@@ -1099,7 +1110,7 @@ export function registerAxGateway(app, {
         query: repository.query,
         taskId: prepared.taskId,
         missionId: submitted.missionId,
-        now: () => new Date(now()).toISOString()
+        now: () => new Date(wallNow()).toISOString()
       });
     } catch {
       return fail(res, req, 503, "chatgpt_task_storage_unavailable", { missionId: submitted.missionId });
@@ -1180,7 +1191,7 @@ export function registerAxGateway(app, {
       state: req.query.state || null,
       healthyOnly: String(req.query.healthy || "") === "true"
     });
-    return ok(res, req, { workers, count: workers.length, generatedAt: new Date(now()).toISOString() });
+    return ok(res, req, { workers, count: workers.length, generatedAt: new Date(wallNow()).toISOString() });
   });
 
   route("get", "/ax/v1/workforce/workers/:id", "workforce:read", async (req, res) => {
@@ -1455,7 +1466,7 @@ export function registerAxGateway(app, {
         workerId: entry.workerId,
         status: entry.health.status,
         heartbeatAgeMs: entry.health.heartbeatAgeMs,
-        lastHeartbeatAt: entry.health.heartbeatAgeMs === null ? null : new Date(now() - entry.health.heartbeatAgeMs).toISOString()
+        lastHeartbeatAt: entry.health.heartbeatAgeMs === null ? null : new Date(wallNow() - entry.health.heartbeatAgeMs).toISOString()
       }))
     });
   });
@@ -1638,7 +1649,7 @@ export function registerAxGateway(app, {
         missions: Boolean(missionRuntime),
         workforce: Boolean(workforceV1?.())
       },
-      generatedAt: new Date(now()).toISOString()
+      generatedAt: new Date(wallNow()).toISOString()
     });
   });
 

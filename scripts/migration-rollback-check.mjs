@@ -449,6 +449,26 @@ export function capabilityEvidenceRollbackStatements() {
   ];
 }
 
+/**
+ * 0036 is the storage lease-clock high-water table and 0037 is the expired-acknowledgement
+ * reconciliation ledger plus its audit trigger. Both are additive over 0025 and must be rolled
+ * back before the pre-0008 schema comparison.
+ */
+export const LEASE_CLOCK_TABLES = Object.freeze(["habitat_ax_lease_clock"]);
+export const ACK_RECONCILIATION_TABLES = Object.freeze(["habitat_ax_ack_reconciliations"]);
+export const ACK_RECONCILIATION_INDEXES = Object.freeze(["habitat_ax_ack_reconciliations_delivery"]);
+export const ACK_RECONCILIATION_TRIGGERS = Object.freeze(["habitat_ax_task_deliveries_ack_reconciled"]);
+export function leaseClockRollbackStatements() {
+  return LEASE_CLOCK_TABLES.map(name => "DROP TABLE IF EXISTS " + name);
+}
+export function ackReconciliationRollbackStatements() {
+  return [
+    ...ACK_RECONCILIATION_TRIGGERS.map(name => "DROP TRIGGER IF EXISTS " + name),
+    ...ACK_RECONCILIATION_INDEXES.map(name => "DROP INDEX IF EXISTS " + name),
+    ...ACK_RECONCILIATION_TABLES.map(name => "DROP TABLE IF EXISTS " + name)
+  ];
+}
+
 /** 0034 cross-client commit claim: additive, dropped in the 0030+ group. */
 export function acceptanceClaimRollbackStatements() {
   return [
@@ -495,6 +515,12 @@ export async function runRollbackChecks() {
     check("0008 and 0009 create every P1 table", P1_TABLES.every(name => tables(db).includes(name)));
     await apply(db, later);
     check("0010 creates every workforce table", WORKFORCE_TABLES.every(name => tables(db).includes(name)));
+    check("0036 creates the lease clock high-water table",
+      LEASE_CLOCK_TABLES.every(name => tables(db).includes(name)));
+    check("0037 creates the acknowledgement reconciliation table, index and trigger",
+      ACK_RECONCILIATION_TABLES.every(name => tables(db).includes(name)) &&
+      ACK_RECONCILIATION_INDEXES.every(name => objects(db).includes("index:" + name)) &&
+      ACK_RECONCILIATION_TRIGGERS.every(name => objects(db).includes("trigger:" + name)));
     check("0011 creates every mission table", MISSION_TABLES.every(name => tables(db).includes(name)));
     check("0012 creates every gateway table", GATEWAY_TABLES.every(name => tables(db).includes(name)));
     check("0013 creates every heartbeat table", HEARTBEAT_TABLES.every(name => tables(db).includes(name)));
@@ -634,6 +660,14 @@ export async function runRollbackChecks() {
     check("0033 rollback removes the scheduler lock table", SCHEDULER_LOCK_TABLES.every(name => !tables(db).includes(name)));
     for (const statement of SUPERVISOR_INDEXES.map(name => "DROP INDEX IF EXISTS " + name)) db.exec(statement);
     for (const statement of SUPERVISOR_TABLES.map(name => "DROP TABLE IF EXISTS " + name)) db.exec(statement);
+    for (const statement of ackReconciliationRollbackStatements()) db.exec(statement);
+    check("0037 rollback removes the acknowledgement reconciliation table, index and trigger",
+      ACK_RECONCILIATION_TABLES.every(name => !tables(db).includes(name)) &&
+      ACK_RECONCILIATION_INDEXES.every(name => !objects(db).includes("index:" + name)) &&
+      ACK_RECONCILIATION_TRIGGERS.every(name => !objects(db).includes("trigger:" + name)));
+    for (const statement of leaseClockRollbackStatements()) db.exec(statement);
+    check("0036 rollback removes the lease clock high-water table",
+      LEASE_CLOCK_TABLES.every(name => !tables(db).includes(name)));
 
     check("rollback removes every P1 table", P1_TABLES.every(name => !tables(db).includes(name)));
     const after = objects(db);
@@ -663,6 +697,12 @@ export async function runRollbackChecks() {
     check("capability evidence table can be recreated after rollback",
       CAPABILITY_EVIDENCE_TABLES.every(name => tables(db).includes(name)) &&
       CAPABILITY_EVIDENCE_INDEXES.every(name => objects(db).includes("index:" + name)));
+    check("lease clock high-water table can be recreated after rollback",
+      LEASE_CLOCK_TABLES.every(name => tables(db).includes(name)));
+    check("acknowledgement reconciliation table, index and trigger can be recreated after rollback",
+      ACK_RECONCILIATION_TABLES.every(name => tables(db).includes(name)) &&
+      ACK_RECONCILIATION_INDEXES.every(name => objects(db).includes("index:" + name)) &&
+      ACK_RECONCILIATION_TRIGGERS.every(name => objects(db).includes("trigger:" + name)));
     check("heartbeat tables can be recreated after rollback", HEARTBEAT_TABLES.every(name => tables(db).includes(name)));
     check("rate-limit table can be recreated after rollback", RATE_LIMIT_TABLES.every(name => tables(db).includes(name)));
     check("MCP events tables can be recreated after rollback", MCP_TABLES.every(name => tables(db).includes(name)));

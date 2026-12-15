@@ -23,7 +23,8 @@ const MIGRATIONS = [
   "0026_ax_run_checkpoints.sql",
   "0027_ax_wake_admissions.sql",
   "0028_ax_tick_runs.sql",
-  "0035_ax_tick_run_capabilities.sql"
+  "0035_ax_tick_run_capabilities.sql",
+  "0036_ax_lease_clock.sql"
 ];
 const CREDS = {
   CLOUDFLARE_ACCOUNT_ID: "acct-tick-runs",
