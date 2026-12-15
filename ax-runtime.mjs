@@ -11,7 +11,7 @@
  * - tools: allowlisted scopes, owner approval for consequential actions.
  * - watchdog: verifies the ledger lease, never the adapter’s claim.
  */
-import { claimNextTask, claimTask, completeTask, readTask, recordProgress, renewLease, startTask, sweepExpiredLeases } from "./ax-task-deliveries.mjs";
+import { claimNextTask, claimTask, completeTask, readTask, recordProgress, renewLease, startTask, sweepExpiredLeases, taskMissionActive } from "./ax-task-deliveries.mjs";
 import { resolveLeaseClock } from "./ax-lease-clock.mjs";
 
 export const RUN_STATES = ["queued", "admitted", "running", "waiting", "approval_required", "blocked", "recovering", "completed", "failed", "timed_out", "cancelled"];
@@ -150,6 +150,10 @@ export async function verifyRun({ query, taskId, now = null }) {
   const clock = await resolveLeaseClock({ run: (sql, params = []) => query(sql, params), now });
   if (!clock.ok) return { ok: false, code: clock.code || "clock_unavailable" };
   const task = read.task;
+  if (task.state === "running" && task.mission_id !== null && task.mission_id !== undefined) {
+    const mission = await taskMissionActive({ query, missionId: task.mission_id });
+    if (!mission.ok) return { ok: false, code: "mission_not_active", state: task.state };
+  }
   const leaseLive = task.lease_expires_at && Date.parse(task.lease_expires_at) > clock.ms;
   if (task.state === "running" && !leaseLive) return { ok: false, code: "lease_expired", state: task.state };
   return { ok: true, state: task.state, attempts: Number(task.attempts || 0) };
@@ -187,6 +191,10 @@ export async function executeOnce({
     const leaseLive = current.task.lease_expires_at && Date.parse(current.task.lease_expires_at) > clock.ms;
     if (current.task.state !== "running") return { ok: false, status: "not_owner", code: "task_not_running", taskId: claimTaskId };
     if (!leaseLive) return { ok: false, status: "not_owner", code: "lease_expired", taskId: claimTaskId };
+    if (resumeOwned && current.task.mission_id !== null && current.task.mission_id !== undefined) {
+      const mission = await taskMissionActive({ query, missionId: current.task.mission_id });
+      if (!mission.ok) return { ok: false, status: "recovering", code: "mission_not_active", taskId: claimTaskId };
+    }
     claim = { ok: true, taskId: current.task.delivery_id || claimTaskId };
   } else if (claimTaskId) {
     claim = await claimTask({ query, taskId: claimTaskId, owner: workerId, now: leaseClock, ...leaseArgs });
@@ -263,6 +271,10 @@ export async function executeOnce({
     if (!clock.ok) return { ok: false, code: clock.code || "clock_unavailable" };
     const latest = await readTask({ query, taskId });
     if (!latest.ok) return { ok: false, code: "task_not_found" };
+    if (latest.task.mission_id !== null && latest.task.mission_id !== undefined) {
+      const mission = await taskMissionActive({ query, missionId: latest.task.mission_id });
+      if (!mission.ok) return { ok: false, code: "mission_not_active", state: latest.task.state };
+    }
     const live = latest.task.state === "running" &&
       latest.task.lease_owner === workerId &&
       latest.task.lease_expires_at &&

@@ -263,7 +263,7 @@ test("the gateway returns 503 when the lease-clock migration is missing", async 
   }
 });
 
-test("reconciliation never treats an empty approval list as owner approval", async () => {
+test("reconciliation treats a valid empty approval list as no gate, not as an owner approval", async () => {
   const ledger = createLedger();
   const record = { id: "m-empty", status: "planned", approvals: [] };
   ledger.db.prepare(
@@ -272,9 +272,9 @@ test("reconciliation never treats an empty approval list as owner approval", asy
   ledger.insertDelivery({ id: "d-empty", state: "prepared", missionId: "m-empty" });
   const reconciled = await reconcilePreparedTasks({ query: ledger.query, now: () => AT });
   assert.equal(reconciled.ok, true);
-  assert.deepEqual(reconciled.promoted, []);
+  assert.deepEqual(reconciled.promoted, ["d-empty"]);
   const row = (await readTask({ query: ledger.query, taskId: "d-empty" })).task;
-  assert.equal(row.state, "prepared");
+  assert.equal(row.state, "queued");
   ledger.db.close();
 });
 
