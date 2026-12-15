@@ -513,15 +513,26 @@ export async function completeTask({
     return { ok: false, code: "delivery_evidence_too_large", length: bounded.length, max: DELIVERY_EVIDENCE_MAX };
   }
   const storedEvidence = bounded.ok ? bounded.text : bounded.text.slice(0, DELIVERY_EVIDENCE_MAX);
+  const missionsAvailable = await missionTableAvailable(query);
+  // Completion is a state-changing transition for the mission's work. Gate it with the same
+  // executable-mission predicate as claims and starts so an inactive mission cannot be finalized
+  // through a stale or mid-run completion write. The COALESCE covers a mission id supplied in this
+  // call as well as the persisted link.
+  const missionGate = missionGateSql(missionsAvailable, "COALESCE(?, habitat_ax_task_deliveries.mission_id)");
   const updated = await query(
     "UPDATE habitat_ax_task_deliveries SET state = ?, last_error = ?, mission_id = COALESCE(?, mission_id), " +
     "lease_expires_at = NULL, updated_at = ? WHERE delivery_id = ? AND lease_owner = ? AND state = 'running' " +
-    "AND lease_expires_at > ? RETURNING delivery_id",
-    [state, storedEvidence, missionId || null, nowIso, String(taskId), String(owner), nowIso]
+    "AND lease_expires_at > ?" + missionGate + " RETURNING delivery_id",
+    [state, storedEvidence, missionId || null, nowIso, String(taskId), String(owner), nowIso, missionId || null]
   );
   if (!Array.isArray(updated) || updated.length !== 1) {
     const current = await readTask({ query, taskId });
     if (!current.ok) return current;
+    const effectiveMission = missionId || current.task.mission_id || null;
+    if (effectiveMission !== null && effectiveMission !== undefined) {
+      const active = await taskMissionActive({ query, missionId: effectiveMission });
+      if (!active.ok) return { ok: false, code: "mission_not_active", state: current.task.state };
+    }
     return { ok: false, code: "task_not_completable", state: current.task.state };
   }
   return { ok: true, taskId: String(taskId), state };

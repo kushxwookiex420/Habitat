@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { DatabaseSync } from "node:sqlite";
 import { readFileSync } from "node:fs";
 import {
-  claimExpectedTask, claimNextTask, claimTask, readTask, reconcilePreparedTasks, startTask, sweepExpiredLeases
+  claimExpectedTask, claimNextTask, claimTask, completeTask, readTask, reconcilePreparedTasks, startTask, sweepExpiredLeases
 } from "../ax-task-deliveries.mjs";
 import { createAdapter, createMemoryCheckpoints, createWakeCoordinator, executeOnce, verifyRun } from "../ax-runtime.mjs";
 
@@ -295,5 +295,42 @@ test("verifyRun and resumed execution refuse running work on an inactive mission
   assert.equal(resumed.ok, false);
   assert.equal(resumed.code, "mission_not_active");
   assert.equal(adapterCalls, 0);
+  ledger.db.close();
+});
+
+test("completeTask refuses running work after the linked mission becomes inactive", async () => {
+  const ledger = createLedger();
+  ledger.insertMission("m-complete-gate", "running");
+  ledger.insertDelivery({
+    id: "d-complete-gate", state: "running", owner: "w1", expires: FUTURE,
+    missionId: "m-complete-gate", attempts: 1
+  });
+  ledger.setMissionStatus("m-complete-gate", "blocked");
+
+  const completed = await completeTask({
+    query: ledger.query, taskId: "d-complete-gate", owner: "w1", state: "completed",
+    evidence: "should not finalize", now: () => AT
+  });
+  assert.equal(completed.ok, false);
+  assert.equal(completed.code, "mission_not_active");
+  const failed = await completeTask({
+    query: ledger.query, taskId: "d-complete-gate", owner: "w1", state: "failed",
+    evidence: "should not finalize", now: () => AT
+  });
+  assert.equal(failed.ok, false);
+  assert.equal(failed.code, "mission_not_active");
+  const held = (await readTask({ query: ledger.query, taskId: "d-complete-gate" })).task;
+  assert.equal(held.state, "running");
+  assert.equal(held.lease_owner, "w1");
+
+  ledger.setMissionStatus("m-complete-gate", "running");
+  const allowed = await completeTask({
+    query: ledger.query, taskId: "d-complete-gate", owner: "w1", state: "completed",
+    evidence: "active mission may finalize", now: () => AT
+  });
+  assert.equal(allowed.ok, true);
+  assert.equal(allowed.state, "completed");
+  const done = (await readTask({ query: ledger.query, taskId: "d-complete-gate" })).task;
+  assert.equal(done.state, "completed");
   ledger.db.close();
 });
