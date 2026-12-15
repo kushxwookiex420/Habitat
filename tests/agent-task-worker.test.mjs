@@ -13,6 +13,7 @@ import { parseAgentDirective, runAgentTaskWorker } from "../ax-agent-task-worker
 const quiet = { log() {}, warn() {}, error() {} };
 const MIGRATION_0025 = new URL("../migrations/0025_ax_task_deliveries.sql", import.meta.url);
 const MIGRATION_0031 = new URL("../migrations/0031_ax_provider_executions.sql", import.meta.url);
+const MIGRATION_0036 = new URL("../migrations/0036_ax_lease_clock.sql", import.meta.url);
 const NOW = () => new Date().toISOString();
 
 function queryFrom(db) {
@@ -28,6 +29,7 @@ function openDb() {
   const db = new DatabaseSync(":memory:");
   db.exec(readFileSync(MIGRATION_0025, "utf8"));
   db.exec(readFileSync(MIGRATION_0031, "utf8"));
+  db.exec(readFileSync(MIGRATION_0036, "utf8"));
   return db;
 }
 
