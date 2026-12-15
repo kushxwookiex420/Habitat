@@ -11,7 +11,7 @@
  * - tools: allowlisted scopes, owner approval for consequential actions.
  * - watchdog: verifies the ledger lease, never the adapter’s claim.
  */
-import { claimNextTask, claimTask, completeTask, readTask, recordProgress, renewLease, startTask, sweepExpiredLeases, taskMissionActive } from "./ax-task-deliveries.mjs";
+import { claimNextTask, claimTask, completeTask, readTask, recordProgress, renewLease, startTask, sweepExpiredLeases, taskBridgeAvailable, taskMissionActive } from "./ax-task-deliveries.mjs";
 import { resolveLeaseClock } from "./ax-lease-clock.mjs";
 
 export const RUN_STATES = ["queued", "admitted", "running", "waiting", "approval_required", "blocked", "recovering", "completed", "failed", "timed_out", "cancelled"];
@@ -178,6 +178,12 @@ export async function executeOnce({
     ? coordinator.admit({ source: "runtime", key: wakeKey || workerId, agentId })
     : { id: workerId, duplicate: false };
   if (coordinator && !coordinator.capacity(agentId)) return { ok: true, status: "waiting", code: "agent_busy", wake: wake.id };
+  // Migration 0038 activates the strict delivery lifecycle. The legacy runtime must not infer
+  // delivery from a claim or report idle while bridge work is waiting; bridge workers use the
+  // explicit delivered -> acknowledged -> running operations in ax-execution-bridge.mjs.
+  if (await taskBridgeAvailable(query)) {
+    return { ok: false, status: "recovering", code: "bridge_worker_required", taskId: claimTaskId || null };
+  }
 
   const leaseArgs = leaseMs ? { leaseMs } : {};
   let claim;

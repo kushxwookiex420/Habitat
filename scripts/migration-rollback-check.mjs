@@ -469,6 +469,32 @@ export function ackReconciliationRollbackStatements() {
   ];
 }
 
+/** 0038 execution bridge lifecycle: additive tables, indexes and triggers over 0025. */
+export const BRIDGE_TABLES = Object.freeze([
+  "habitat_ax_task_lifecycle_events",
+  "habitat_ax_task_escalations",
+  "habitat_ax_task_lifecycle"
+]);
+export const BRIDGE_INDEXES = Object.freeze([
+  "habitat_ax_task_lifecycle_due",
+  "habitat_ax_task_lifecycle_events_delivery",
+  "habitat_ax_task_escalations_delivery",
+  "habitat_ax_task_escalations_status"
+]);
+export const BRIDGE_TRIGGERS = Object.freeze([
+  "habitat_ax_task_lifecycle_events_no_update",
+  "habitat_ax_task_lifecycle_events_no_delete",
+  "habitat_ax_task_deliveries_lifecycle_insert",
+  "habitat_ax_task_deliveries_lifecycle_state"
+]);
+export function bridgeRollbackStatements() {
+  return [
+    ...BRIDGE_TRIGGERS.map(name => "DROP TRIGGER IF EXISTS " + name),
+    ...BRIDGE_INDEXES.map(name => "DROP INDEX IF EXISTS " + name),
+    ...BRIDGE_TABLES.map(name => "DROP TABLE IF EXISTS " + name)
+  ];
+}
+
 /** 0034 cross-client commit claim: additive, dropped in the 0030+ group. */
 export function acceptanceClaimRollbackStatements() {
   return [
@@ -521,6 +547,10 @@ export async function runRollbackChecks() {
       ACK_RECONCILIATION_TABLES.every(name => tables(db).includes(name)) &&
       ACK_RECONCILIATION_INDEXES.every(name => objects(db).includes("index:" + name)) &&
       ACK_RECONCILIATION_TRIGGERS.every(name => objects(db).includes("trigger:" + name)));
+    check("0038 creates the bridge lifecycle, history and escalation tables, indexes and triggers",
+      BRIDGE_TABLES.every(name => tables(db).includes(name)) &&
+      BRIDGE_INDEXES.every(name => objects(db).includes("index:" + name)) &&
+      BRIDGE_TRIGGERS.every(name => objects(db).includes("trigger:" + name)));
     check("0011 creates every mission table", MISSION_TABLES.every(name => tables(db).includes(name)));
     check("0012 creates every gateway table", GATEWAY_TABLES.every(name => tables(db).includes(name)));
     check("0013 creates every heartbeat table", HEARTBEAT_TABLES.every(name => tables(db).includes(name)));
@@ -614,6 +644,11 @@ export async function runRollbackChecks() {
     check("0026 rollback leaves the task delivery ledger intact", TASK_DELIVERY_TABLES.every(name => tables(db).includes(name)));
     check("0026 and 0027 are additive: the ChatGPT and work-order tables are untouched",
       CHATGPT_TABLES.every(name => tables(db).includes(name)) && WORK_ORDER_TABLES.every(name => tables(db).includes(name)));
+    for (const statement of bridgeRollbackStatements()) db.exec(statement);
+    check("0038 rollback removes the bridge lifecycle, history, escalation objects and triggers",
+      BRIDGE_TABLES.every(name => !tables(db).includes(name)) &&
+      BRIDGE_INDEXES.every(name => objects(db).every(item => item !== "index:" + name)) &&
+      BRIDGE_TRIGGERS.every(name => objects(db).every(item => item !== "trigger:" + name)));
     for (const statement of taskDeliveryRollbackStatements()) db.exec(statement);
     check("0025 rollback removes the task delivery ledger and its indexes",
       TASK_DELIVERY_TABLES.every(name => !tables(db).includes(name)) &&
@@ -703,6 +738,10 @@ export async function runRollbackChecks() {
       ACK_RECONCILIATION_TABLES.every(name => tables(db).includes(name)) &&
       ACK_RECONCILIATION_INDEXES.every(name => objects(db).includes("index:" + name)) &&
       ACK_RECONCILIATION_TRIGGERS.every(name => objects(db).includes("trigger:" + name)));
+    check("bridge lifecycle, history, escalation objects and triggers can be recreated after rollback",
+      BRIDGE_TABLES.every(name => tables(db).includes(name)) &&
+      BRIDGE_INDEXES.every(name => objects(db).includes("index:" + name)) &&
+      BRIDGE_TRIGGERS.every(name => objects(db).includes("trigger:" + name)));
     check("heartbeat tables can be recreated after rollback", HEARTBEAT_TABLES.every(name => tables(db).includes(name)));
     check("rate-limit table can be recreated after rollback", RATE_LIMIT_TABLES.every(name => tables(db).includes(name)));
     check("MCP events tables can be recreated after rollback", MCP_TABLES.every(name => tables(db).includes(name)));
