@@ -24,7 +24,7 @@ export function resolveSweepInterval(value, min = MIN_SWEEP_INTERVAL_MS) {
  */
 export function createTaskSweeper({
   query, enabled = false, intervalMs = DEFAULT_SWEEP_INTERVAL_MS, sweep = sweepExpiredLeases,
-  log = console, now = () => Date.now()
+  log = console, now = null
 } = {}) {
   let timer = null;
   let inFlight = false;
@@ -34,7 +34,10 @@ export function createTaskSweeper({
     if (inFlight) return { ok: true, skipped: "overlap" };
     inFlight = true;
     try {
-      const result = await sweep({ query, now: () => new Date(now()).toISOString() });
+      const result = await sweep({
+        query,
+        now: typeof now === "function" ? () => new Date(now()).toISOString() : undefined
+      });
       return result;
     } catch (error) {
       const code = String(error?.code || error?.message || "sweep_failed").slice(0, 80);

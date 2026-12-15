@@ -90,7 +90,10 @@ export async function runMigrationChecks() {
       "habitat_ax_artifact_objects",
       "habitat_ax_artifact_chunks",
       "habitat_ax_artifact_manifests",
-      "habitat_ax_artifact_verifications"
+      "habitat_ax_artifact_verifications",
+      "habitat_ax_task_lifecycle",
+      "habitat_ax_task_lifecycle_events",
+      "habitat_ax_task_escalations"
     ]) {
       check("fresh table " + name, freshTables.includes(name));
     }
@@ -138,7 +141,11 @@ export async function runMigrationChecks() {
       "habitat_ax_artifact_objects_created",
       "habitat_ax_artifact_manifests_created",
       "habitat_ax_artifact_verifications_state",
-      "habitat_ax_tick_run_capabilities_updated"
+      "habitat_ax_tick_run_capabilities_updated",
+      "habitat_ax_task_lifecycle_due",
+      "habitat_ax_task_lifecycle_events_delivery",
+      "habitat_ax_task_escalations_delivery",
+      "habitat_ax_task_escalations_status"
     ]) {
       check("fresh index " + name, freshIndexes.includes(name));
     }

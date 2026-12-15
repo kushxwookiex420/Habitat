@@ -39,6 +39,12 @@ export const EXPECTED_TABLES = Object.freeze([
   "habitat_ax_acceptance_claims",
   // 0035 per-run capability evidence
   "habitat_ax_tick_run_capabilities",
+  // 0036 storage lease clock high-water table
+  "habitat_ax_lease_clock",
+  // 0037 expired-acknowledgement reconciliation audit
+  "habitat_ax_ack_reconciliations",
+  // 0038 provider-neutral execution bridge lifecycle, append-only history and escalations
+  "habitat_ax_task_lifecycle", "habitat_ax_task_lifecycle_events", "habitat_ax_task_escalations",
   // 0025 GitHub task delivery ledger
   "habitat_ax_task_deliveries",
   // 0026 durable run checkpoints
@@ -72,6 +78,9 @@ export const EXPECTED_INDEXES = Object.freeze([
   "habitat_ax_chatgpt_submissions_mission",
   "habitat_ax_acceptance_claims_mission",
   "habitat_ax_tick_run_capabilities_updated",
+  "habitat_ax_ack_reconciliations_delivery",
+  "habitat_ax_task_lifecycle_due", "habitat_ax_task_lifecycle_events_delivery",
+  "habitat_ax_task_escalations_delivery", "habitat_ax_task_escalations_status",
   "habitat_ax_task_deliveries_due", "habitat_ax_task_deliveries_mission",
   "habitat_ax_run_checkpoints_thread",
   "habitat_ax_wake_admissions_agent", "habitat_ax_wake_admissions_task",
@@ -93,11 +102,16 @@ export const REQUIRED_PREMIGRATION_TABLES = Object.freeze(
     "habitat_ax_acceptance_claims",
     "habitat_ax_task_deliveries",
     "habitat_ax_tick_runs",
-    "habitat_ax_tick_run_capabilities"
+    "habitat_ax_tick_run_capabilities",
+    "habitat_ax_lease_clock",
+    "habitat_ax_ack_reconciliations",
+    "habitat_ax_task_lifecycle",
+    "habitat_ax_task_lifecycle_events",
+    "habitat_ax_task_escalations"
   ].includes(name))
 );
 export const REQUIRED_PREMIGRATION_INDEXES = Object.freeze(
-  EXPECTED_INDEXES.filter((name) => name !== "habitat_ax_chatgpt_submissions_mission" && name !== "habitat_ax_acceptance_claims_mission" && name !== "habitat_ax_tick_run_capabilities_updated" && !name.startsWith("habitat_ax_task_deliveries_") && !name.startsWith("habitat_ax_tick_runs_"))
+  EXPECTED_INDEXES.filter((name) => name !== "habitat_ax_chatgpt_submissions_mission" && name !== "habitat_ax_acceptance_claims_mission" && name !== "habitat_ax_tick_run_capabilities_updated" && name !== "habitat_ax_ack_reconciliations_delivery" && !name.startsWith("habitat_ax_task_deliveries_") && !name.startsWith("habitat_ax_task_lifecycle_") && !name.startsWith("habitat_ax_task_escalations_") && !name.startsWith("habitat_ax_tick_runs_"))
 );
 
 // Migrations 0022, 0023 and 0024 form a dependency chain. A run scoped to 0024 skips the
@@ -124,6 +138,18 @@ export const MIGRATION_CREATES = Object.freeze({
   "0035_ax_tick_run_capabilities.sql": Object.freeze({
     tables: Object.freeze(["habitat_ax_tick_run_capabilities"]),
     indexes: Object.freeze(["habitat_ax_tick_run_capabilities_updated"])
+  }),
+  "0036_ax_lease_clock.sql": Object.freeze({
+    tables: Object.freeze(["habitat_ax_lease_clock"]),
+    indexes: Object.freeze([])
+  }),
+  "0037_ax_ack_reconciliations.sql": Object.freeze({
+    tables: Object.freeze(["habitat_ax_ack_reconciliations"]),
+    indexes: Object.freeze(["habitat_ax_ack_reconciliations_delivery"])
+  }),
+  "0038_ax_execution_bridge.sql": Object.freeze({
+    tables: Object.freeze(["habitat_ax_task_lifecycle", "habitat_ax_task_lifecycle_events", "habitat_ax_task_escalations"]),
+    indexes: Object.freeze(["habitat_ax_task_lifecycle_due", "habitat_ax_task_lifecycle_events_delivery", "habitat_ax_task_escalations_delivery", "habitat_ax_task_escalations_status"])
   }),
   "0025_ax_task_deliveries.sql": Object.freeze({
     tables: Object.freeze(["habitat_ax_task_deliveries"]),
@@ -180,6 +206,10 @@ export const MIGRATION_CREATES = Object.freeze({
 export const MIGRATION_REQUIRES = Object.freeze({
   "0035_ax_tick_run_capabilities.sql": Object.freeze({
     tables: Object.freeze(["habitat_ax_tick_runs"]),
+    indexes: Object.freeze([])
+  }),
+  "0038_ax_execution_bridge.sql": Object.freeze({
+    tables: Object.freeze(["habitat_ax_task_deliveries"]),
     indexes: Object.freeze([])
   })
 });
@@ -288,16 +318,21 @@ export async function runStagingMigration({ env = process.env, fetchImpl = fetch
   const expected = trimmed(env.STAGING_MIGRATE_EXPECT)
     ? trimmed(env.STAGING_MIGRATE_EXPECT).split(",").map((name) => name.trim()).filter(Boolean)
     : null;
-  // 0034 and 0035 are exact-scope approvals: the operator must state every file the approval
+  // 0034 through 0038 are exact-scope approvals: the operator must state every file the approval
   // covers. Refuse an unstated scope rather than applying every later file that happens to exist.
-  if ((from === "0034" || from === "0035") && !expected) {
-    const required = from === "0034"
-      ? "0034_ax_acceptance_claims.sql,0035_ax_tick_run_capabilities.sql"
-      : "0035_ax_tick_run_capabilities.sql";
+  const exactScopes = {
+    "0034": "0034_ax_acceptance_claims.sql,0035_ax_tick_run_capabilities.sql,0036_ax_lease_clock.sql,0037_ax_ack_reconciliations.sql,0038_ax_execution_bridge.sql",
+    "0035": "0035_ax_tick_run_capabilities.sql,0036_ax_lease_clock.sql,0037_ax_ack_reconciliations.sql,0038_ax_execution_bridge.sql",
+    "0036": "0036_ax_lease_clock.sql,0037_ax_ack_reconciliations.sql,0038_ax_execution_bridge.sql",
+    "0037": "0037_ax_ack_reconciliations.sql,0038_ax_execution_bridge.sql",
+    "0038": "0038_ax_execution_bridge.sql"
+  };
+  const exactRequired = exactScopes[from];
+  if (exactRequired && !expected) {
     return {
       ok: false,
       code: "scope_violation",
-      error: "STAGING_MIGRATE_FROM=" + from + " requires STAGING_MIGRATE_EXPECT=" + required + "; nothing was written.",
+      error: "STAGING_MIGRATE_FROM=" + from + " requires STAGING_MIGRATE_EXPECT=" + exactRequired + "; nothing was written.",
       mode: "migrate",
       target: targetIdentity,
       scope: { from, expected: null, selected: [] }

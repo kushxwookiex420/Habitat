@@ -13,6 +13,7 @@ import { createSqliteCheckpoints } from "../../ax-checkpoint-store.mjs";
 const [phase, dbPath, workerId] = process.argv.slice(2);
 const db = new DatabaseSync(dbPath);
 db.exec(readFileSync(new URL("../../migrations/0025_ax_task_deliveries.sql", import.meta.url), "utf8"));
+db.exec(readFileSync(new URL("../../migrations/0036_ax_lease_clock.sql", import.meta.url), "utf8"));
 
 const query = async (sql, params = []) => {
   const statement = db.prepare(sql);
