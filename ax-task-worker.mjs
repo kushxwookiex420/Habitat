@@ -59,8 +59,10 @@ const HANDLERS = { "queue.inspect": queueInspect, "ci.status": ciStatus };
 /**
  * One bounded worker tick. Returns a machine-readable outcome; never throws for task-level errors.
  */
-export async function runWorker({ query, workerId, env = {}, fetchImpl = globalThis.fetch, now = () => new Date().toISOString(), timeoutMs = HANDLER_TIMEOUT_MS, checkpoints, claimTaskId = null, stopAfterObserve = false, finishOwned = false, resumeOwned = false, leaseMs = null } = {}) {
+export async function runWorker({ query, workerId, env = {}, fetchImpl = globalThis.fetch, now = null, timeoutMs = HANDLER_TIMEOUT_MS, checkpoints, claimTaskId = null, stopAfterObserve = false, finishOwned = false, resumeOwned = false, leaseMs = null } = {}) {
   if (!workerId) return { ok: false, code: "worker_id_missing" };
+  const suppliedNow = now;
+  const wallNow = typeof suppliedNow === "function" ? suppliedNow : () => new Date().toISOString();
   const { executeOnce, createAdapter, createMemoryCheckpoints } = await import("./ax-runtime.mjs");
   const store = checkpoints || createMemoryCheckpoints();
   let produced = null;
@@ -78,13 +80,13 @@ export async function runWorker({ query, workerId, env = {}, fetchImpl = globalT
       if (!SUPPORTED_KINDS.includes(kind)) return { action: null, evidence: "unsupported task kind: " + (kind || "(none)") };
       const done = new Set((checkpoint && checkpoint.state && checkpoint.state.completed) || []);
       if (done.has(kind)) return { action: { tool: kind, args: { skipped: true } }, evidence: "skipped previously completed " + kind };
-      produced = { kind, outcome: await HANDLERS[kind]({ query, args, fetchImpl, token: env.GITHUB_TOKEN, repo: env.HABITAT_GITHUB_REPO, now }) };
+      produced = { kind, outcome: await HANDLERS[kind]({ query, args, fetchImpl, token: env.GITHUB_TOKEN, repo: env.HABITAT_GITHUB_REPO, now: wallNow }) };
       return { action: { tool: kind, args: {} }, evidence: produced.outcome.evidence, result: produced.outcome.result };
     }
   });
 
   const toolHandlers = Object.fromEntries(SUPPORTED_KINDS.map((kind) => [kind, async () => (produced && produced.outcome && produced.outcome.result) || {}]));
-  const outcome = await executeOnce({ query, workerId, agentId: "habitat-worker", adapter, checkpoints: store, toolHandlers, now, timeoutMs, claimTaskId, stopAfterObserve, finishOwned, resumeOwned, leaseMs });
+  const outcome = await executeOnce({ query, workerId, agentId: "habitat-worker", adapter, checkpoints: store, toolHandlers, now: wallNow, leaseNow: suppliedNow, timeoutMs, claimTaskId, stopAfterObserve, finishOwned, resumeOwned, leaseMs });
 
   // Keep the admission row in step with the ledger; a missing table simply means intake never ran.
   try {

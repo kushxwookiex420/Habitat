@@ -27,6 +27,7 @@
  * `cmd_` id and the engine returns the original task instead of creating a second one.
  */
 import { readTask } from "./ax-task-deliveries.mjs";
+import { resolveLeaseClock } from "./ax-lease-clock.mjs";
 import { taskIdForKey } from "./universal-command-engine.mjs";
 
 export const COMMAND_DIRECTIVE = "command";
@@ -94,11 +95,13 @@ export const DELIVERY_STATE_DISPATCHED = "dispatched";
 export const DELIVERY_LANE = "lane:command";
 export const HANDOFF_LEASE_MS = 60_000;
 
-function leaseWindow(now, leaseMs) {
-  const at = now();
-  const base = Date.parse(at);
+async function handoffClock(query, now) {
+  return resolveLeaseClock({ run: (sql, params = []) => query(sql, params), now });
+}
+
+function handoffWindow(clock, leaseMs) {
   const ttl = Math.max(1000, Number(leaseMs) || HANDOFF_LEASE_MS);
-  return { at, until: new Date((Number.isFinite(base) ? base : Date.now()) + ttl).toISOString() };
+  return { at: clock.iso, until: new Date(clock.ms + ttl).toISOString() };
 }
 
 /**
@@ -109,9 +112,11 @@ function leaseWindow(now, leaseMs) {
  * affected-row result is authoritative. `dispatched` is excluded by both legacy claim paths, so a
  * concurrent legacy claim loses this race instead of executing the delivery twice.
  */
-export async function reserveDeliveryForCommand({ query, deliveryId, now = () => new Date().toISOString(), leaseMs = HANDOFF_LEASE_MS } = {}) {
+export async function reserveDeliveryForCommand({ query, deliveryId, now = null, leaseMs = HANDOFF_LEASE_MS } = {}) {
   if (!deliveryId) return { ok: false, code: "delivery_id_required" };
-  const { at, until } = leaseWindow(now, leaseMs);
+  const clock = await handoffClock(query, now);
+  if (!clock.ok) return { ok: false, code: clock.code || "clock_unavailable" };
+  const { at, until } = handoffWindow(clock, leaseMs);
   const reserved = await query(
     "UPDATE habitat_ax_task_deliveries SET state = ?, lease_owner = ?, lease_expires_at = ?, " +
     "attempts = attempts + 1, updated_at = ? WHERE delivery_id = ? AND (" +
@@ -136,11 +141,13 @@ export async function reserveDeliveryForCommand({ query, deliveryId, now = () =>
 }
 
 /** Release the handoff lease while keeping the delivery owned by the command lane. */
-export async function finalizeCommandHandoff({ query, deliveryId, now = () => new Date().toISOString() } = {}) {
+export async function finalizeCommandHandoff({ query, deliveryId, now = null } = {}) {
+  const clock = await handoffClock(query, now);
+  if (!clock.ok) return false;
   const finished = await query(
     "UPDATE habitat_ax_task_deliveries SET lease_expires_at = NULL, updated_at = ? " +
     "WHERE delivery_id = ? AND state = ? AND lease_owner = ? RETURNING delivery_id",
-    [now(), String(deliveryId), DELIVERY_STATE_DISPATCHED, DELIVERY_LANE]
+    [clock.iso, String(deliveryId), DELIVERY_STATE_DISPATCHED, DELIVERY_LANE]
   );
   return Array.isArray(finished) && finished.length === 1;
 }
@@ -153,7 +160,7 @@ export async function finalizeCommandHandoff({ query, deliveryId, now = () => ne
  * idempotent submit); a crash after the submit replays the original task instead of creating a
  * second one. A legacy worker that already claimed the delivery is refused, never pre-empted.
  */
-export async function bridgeDeliveryToCommand({ query, engine, taskId, deliveryId, now = () => new Date().toISOString(), leaseMs = HANDOFF_LEASE_MS } = {}) {
+export async function bridgeDeliveryToCommand({ query, engine, taskId, deliveryId, now = null, leaseMs = HANDOFF_LEASE_MS } = {}) {
   if (!engine || typeof engine.submit !== "function") return { ok: false, code: "command_engine_unavailable" };
   if (!deliveryId) return { ok: false, code: "delivery_id_required" };
 
@@ -207,9 +214,11 @@ export async function bridgeDeliveryToCommand({ query, engine, taskId, deliveryI
  * the same idempotent bridge, so a handoff that already wrote its task replays it and one that did
  * not writes it now. Nothing is scheduled by this function; a caller decides when to reconcile.
  */
-export async function reconcileCommandHandoffs({ query, engine, limit = 20, now = () => new Date().toISOString(), leaseMs = HANDOFF_LEASE_MS } = {}) {
+export async function reconcileCommandHandoffs({ query, engine, limit = 20, now = null, leaseMs = HANDOFF_LEASE_MS } = {}) {
   if (!engine || typeof engine.submit !== "function") return { ok: false, code: "command_engine_unavailable" };
-  const at = now();
+  const clock = await handoffClock(query, now);
+  if (!clock.ok) return { ok: false, code: clock.code || "clock_unavailable", attempted: 0, recovered: 0, results: [] };
+  const at = clock.iso;
   const size = Math.max(1, Math.min(100, Math.floor(Number(limit)) || 20));
   // A stranded delivery is not only one whose lease expired. A row that reached `dispatched` and then
   // lost its lease (the process died between the state write and the lease write, or a lease column was
