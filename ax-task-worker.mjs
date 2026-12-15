@@ -104,11 +104,12 @@ export async function runWorker({ query, workerId, env = {}, fetchImpl = globalT
   return { ok: false, code, taskId: outcome.taskId, state: outcome.status };
 }
 
-export async function runWorkerWithRuntime({ query, workerId, agentId = "habitat-worker", adapter, checkpoints, toolHandlers = {}, approvedTools = [], now, timeoutMs } = {}) {
+export async function runWorkerWithRuntime({ query, workerId, agentId = "habitat-worker", adapter, checkpoints, toolHandlers = {}, approvedTools = [], now = null, leaseNow = null, timeoutMs } = {}) {
   const { executeOnce, createWakeCoordinator } = await import("./ax-runtime.mjs");
+  const wallNow = typeof now === "function" ? now : (now === null || now === undefined ? () => new Date().toISOString() : () => String(now));
   return executeOnce({
     query, workerId, agentId, adapter, checkpoints, toolHandlers, approvedTools,
-    now: now || (() => new Date().toISOString()), timeoutMs,
+    now: wallNow, leaseNow, timeoutMs,
     coordinator: createWakeCoordinator()
   });
 }

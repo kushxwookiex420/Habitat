@@ -699,7 +699,7 @@ export function registerAxGateway(app, {
     return { ok: true, missionId, missionStatus: applied.missionStatus };
   };
 
-  const clockFailureStatus = (code) => ["clock_unavailable", "clock_invalid", "clock_rollback"].includes(code) ? 503 : null;
+  const clockFailureStatus = (code) => ["clock_unavailable", "clock_invalid", "clock_rollback", "clock_high_water_missing"].includes(code) ? 503 : null;
 
   route("post", "/ax/v1/tasks/claim-next", "tasks:write", async (req, res) => {
     const claimed = await claimNextTask({ query: repository.query, owner: taskOwner(req), now: leaseNowMs });

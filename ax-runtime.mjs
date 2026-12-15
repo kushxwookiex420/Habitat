@@ -21,6 +21,9 @@ export class RuntimeAuthError extends Error { constructor(message) { super(messa
 export class RuntimeTimeout extends Error { constructor(message) { super(message); this.code = "runtime_timeout"; } }
 export class ActionRejected extends Error { constructor(message) { super(message); this.code = "action_rejected"; } }
 
+const CLOCK_FAILURE_CODES = Object.freeze(["clock_unavailable", "clock_invalid", "clock_rollback", "clock_high_water_missing"]);
+function isClockFailure(code) { return CLOCK_FAILURE_CODES.includes(code); }
+
 /* ---------------------------- wake coordinator ---------------------------- */
 
 /** One coordinator for every wake source. Keys are stable, so a repeated wake coalesces. */
@@ -194,7 +197,12 @@ export async function executeOnce({
     await sweepExpiredLeases({ query, now: leaseClock });
     claim = await claimNextTask({ query, owner: workerId, now: leaseClock, ...(leaseMs ? { leaseMs } : {}) });
   }
-  if (!claim.ok && !claimTaskId) return { ok: true, status: "idle", code: claim.code || "no_claimable_task" };
+  if (!claim.ok && !claimTaskId) {
+    // A clock failure is not an empty queue. Never report idle/success when the lease clock could
+    // not prove that no work is eligible.
+    if (isClockFailure(claim.code)) return { ok: false, status: "recovering", code: claim.code, taskId: null };
+    return { ok: true, status: "idle", code: claim.code || "no_claimable_task" };
+  }
   if (!claim.ok && claimTaskId) return { ok: false, status: "not_owner", code: claim.code || "task_not_claimable", taskId: claimTaskId };
   const threadId = claim.taskId;
   const { taskId } = claim;
@@ -222,8 +230,12 @@ export async function executeOnce({
   const freeze = async (state, note) => {
     stopRenewal();
     if (leaseLost) return { ok: false, status: "recovering", code: "lease_lost", taskId };
-    if (state === "blocked" || state === "approval_required") await recordProgress({ query, taskId, owner: workerId, state: "blocked", note, now: leaseClock });
-    else await completeTask({ query, taskId, owner: workerId, state: state === "cancelled" ? "failed" : state, evidence: note, now: leaseClock });
+    const recorded = state === "blocked" || state === "approval_required"
+      ? await recordProgress({ query, taskId, owner: workerId, state: "blocked", note, now: leaseClock })
+      : await completeTask({ query, taskId, owner: workerId, state: state === "cancelled" ? "failed" : state, evidence: note, now: leaseClock });
+    if (!recorded || recorded.ok !== true) {
+      return { ok: false, status: "recovering", code: isClockFailure(recorded?.code) ? recorded.code : "lease_expired", taskId };
+    }
     return { ok: false, status: state, code: note.split(":")[0], taskId };
   };
 
@@ -282,6 +294,11 @@ export async function executeOnce({
   } finally {
     if (timeoutTimer) clearTimeout(timeoutTimer);
   }
+
+  // The adapter may have run while the lease expired. Verify before recording any action or
+  // checkpoint for a stale owner.
+  const afterInvoke = await assertLeaseLive();
+  if (!afterInvoke.ok) { stopRenewal(); return { ok: false, status: "recovering", code: afterInvoke.code, taskId }; }
 
   const action = outcome && outcome.action;
   if (!action || !action.tool) {

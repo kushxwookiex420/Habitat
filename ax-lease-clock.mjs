@@ -7,9 +7,9 @@
  * reported as `clock_rollback` and every caller fails closed. A forward jump only advances the
  * high-water (leases can expire sooner, never later), which is the safe direction.
  *
- * When the additive high-water table is absent (partial or legacy local schema), the raw storage
- * clock is still used and reported as `storage_no_high_water`. Callers must not treat that as a
- * weaker grant: rollback detection from a batch guard timestamp still applies where available.
+ * When the additive high-water table is absent (partial migration or a legacy schema), the clock
+ * fails closed with `clock_high_water_missing`. A lease must never be granted without rollback
+ * detection. Apply migration 0036 before deploying code that uses the storage lease clock.
  *
  * A caller may pass a deterministic clock (`now`) for tests. That replaces the lease clock for that
  * call only; the returned observation is clearly marked `injected`.
@@ -64,7 +64,7 @@ export async function readLeaseClock(run) {
     );
   } catch (error) {
     if (/no such table/i.test(String(error?.message || ""))) {
-      return { ok: true, ms: raw.ms, iso: raw.iso, highWater: raw.iso, source: "storage_no_high_water" };
+      return { ok: false, code: "clock_high_water_missing" };
     }
     return { ok: false, code: "clock_unavailable" };
   }

@@ -20,11 +20,14 @@ export const DIRECTIVE_MARKER = "/habitat-task";
 export const DELIVERY_EVIDENCE_MAX = 500;
 
 // Mission 176: lease decisions use the storage clock with a persisted high-water mark. The
-// active-mission set for acknowledgement reconciliation matches the gateway's mission states; a
-// missing or inactive mission closes an expired acknowledgement instead of requeueing it.
+// active-mission set for acknowledgement reconciliation is limited to executable mission states:
+// a mission parked at an approval or policy gate (`approval_required`, `blocked`) must not have its
+// task requeued, because the worker would then execute without the owner gate. A missing or
+// inactive mission closes an expired acknowledgement instead of requeueing it.
 const ACTIVE_MISSION_STATES = Object.freeze([
-  "planned", "queued", "working", "awaiting_approval", "verified", "blocked", "approved", "running", "approval_required"
+  "planned", "queued", "working", "approved", "running"
 ]);
+const ACTIVE_MISSION_SQL = ACTIVE_MISSION_STATES.map((state) => "'" + state + "'").join(", ");
 function isActiveMissionStatus(value) {
   return ACTIVE_MISSION_STATES.includes(String(value ?? ""));
 }
@@ -316,14 +319,16 @@ export async function reconcilePreparedTasks({ query, now = null, maxAgeMs = 15 
     if (!record) continue;
     let approvals = [];
     try { approvals = JSON.parse(record.record_json || "{}").approvals || []; } catch { approvals = null; }
-    const ready = approvals !== null &&
+    const ready = approvals !== null && approvals.length > 0 &&
       ["planned", "approved", "running"].includes(String(record.status)) &&
       approvals.every((item) => item.status === "approved");
     if (!ready) continue;
     const updated = await query(
       "UPDATE habitat_ax_task_deliveries SET state = 'queued', last_error = NULL, updated_at = ? " +
-      "WHERE delivery_id = ? AND state IN ('prepared', 'blocked') AND mission_id = ? RETURNING delivery_id",
-      [nowIso, String(row.delivery_id), String(row.mission_id)]
+      "WHERE delivery_id = ? AND state IN ('prepared', 'blocked') AND mission_id = ? " +
+      "AND EXISTS (SELECT 1 FROM habitat_ax_missions m WHERE m.id = ? AND m.status = ? AND m.record_json = ?) " +
+      "RETURNING delivery_id",
+      [nowIso, String(row.delivery_id), String(row.mission_id), String(row.mission_id), String(record.status), record.record_json]
     );
     if ((updated || []).length) promoted.push(row.delivery_id);
   }
@@ -499,7 +504,7 @@ export async function sweepExpiredLeases({ query, now = null, maxAttempts = 3, l
   // Expired acknowledgements are reconciled, never executed. A bounded candidate read is
   // followed by one compare-and-set UPDATE per row that binds delivery, prior owner, prior expiry,
   // mission identity and the still-expired condition. A newer owner, renewal or re-acknowledgement
-  // changes the predicate and wins; a repeated or concurrent sweep is idempotent. The migration 0040
+  // changes the predicate and wins; a repeated or concurrent sweep is idempotent. The migration 0037
   // trigger writes the audit row in the same statement.
   const missionsAvailable = await missionTableAvailable(query);
   const reconciledAcks = [];
@@ -518,16 +523,43 @@ export async function sweepExpiredLeases({ query, now = null, maxAttempts = 3, l
         "AND lease_expires_at <= ? AND mission_id IS NULL ORDER BY lease_expires_at, delivery_id LIMIT ?",
       [at, batchLimit]
     );
+  // The audit row is written by the 0037 trigger in the same statement as the transition. If the
+  // partial migration state lacks the audit table or trigger, refuse to reconcile instead of
+  // changing a delivery with no durable evidence.
+  if ((acknowledgementCandidates || []).length) {
+    let auditReady = false;
+    try {
+      const objects = await query(
+        "SELECT type, name FROM sqlite_master WHERE type IN ('table', 'trigger') " +
+          "AND name IN ('habitat_ax_ack_reconciliations', 'habitat_ax_task_deliveries_ack_reconciled')"
+      );
+      const found = new Set((objects || []).map((row) => String(row.type) + ":" + String(row.name)));
+      auditReady = found.has("table:habitat_ax_ack_reconciliations") && found.has("trigger:habitat_ax_task_deliveries_ack_reconciled");
+    } catch {
+      auditReady = false;
+    }
+    if (!auditReady) {
+      return {
+        ok: false, code: "reconciliation_audit_unavailable",
+        requeued: (requeued || []).map((row) => row.delivery_id),
+        timedOut: (timedOut || []).map((row) => row.delivery_id),
+        reconciledAcks: [], timedOutAcks: []
+      };
+    }
+  }
   for (const candidate of acknowledgementCandidates || []) {
     const active = candidate.mission_id === null || candidate.mission_id === undefined
       ? true
       : (missionsAvailable && isActiveMissionStatus(candidate.mission_status));
     if (active) {
+      const missionGate = missionsAvailable
+        ? " AND (mission_id IS NULL OR EXISTS (SELECT 1 FROM habitat_ax_missions m WHERE m.id = habitat_ax_task_deliveries.mission_id AND m.status IN (" + ACTIVE_MISSION_SQL + ")))"
+        : "";
       const updated = await query(
         "UPDATE habitat_ax_task_deliveries SET state = 'queued', lease_owner = NULL, lease_expires_at = NULL, " +
           "last_error = 'acknowledgement_expired', updated_at = ? " +
           "WHERE delivery_id = ? AND state = 'acknowledged' AND lease_owner IS ? AND lease_expires_at = ? " +
-          "AND lease_expires_at <= ? AND mission_id IS ? RETURNING delivery_id",
+          "AND lease_expires_at <= ? AND mission_id IS ?" + missionGate + " RETURNING delivery_id",
         [at, candidate.delivery_id, candidate.lease_owner, candidate.lease_expires_at, at, candidate.mission_id]
       );
       if (Array.isArray(updated) && updated.length === 1) reconciledAcks.push(updated[0].delivery_id);
@@ -536,7 +568,9 @@ export async function sweepExpiredLeases({ query, now = null, maxAttempts = 3, l
         "UPDATE habitat_ax_task_deliveries SET state = 'timed_out', lease_owner = NULL, lease_expires_at = NULL, " +
           "last_error = 'mission_not_active', updated_at = ? " +
           "WHERE delivery_id = ? AND state = 'acknowledged' AND lease_owner IS ? AND lease_expires_at = ? " +
-          "AND lease_expires_at <= ? AND mission_id IS ? RETURNING delivery_id",
+          "AND lease_expires_at <= ? AND mission_id IS ? " +
+          "AND NOT EXISTS (SELECT 1 FROM habitat_ax_missions m WHERE m.id = habitat_ax_task_deliveries.mission_id AND m.status IN (" + ACTIVE_MISSION_SQL + ")) " +
+          "RETURNING delivery_id",
         [at, candidate.delivery_id, candidate.lease_owner, candidate.lease_expires_at, at, candidate.mission_id]
       );
       if (Array.isArray(updated) && updated.length === 1) timedOutAcks.push(updated[0].delivery_id);
