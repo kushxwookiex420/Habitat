@@ -1,4 +1,5 @@
 import { createHmac, randomUUID, timingSafeEqual } from "node:crypto";
+import { resolveLeaseClock } from "./ax-lease-clock.mjs";
 
 export const TASK_MIGRATION = "0025_ax_task_deliveries";
 // `dispatched` is the durable handoff marker: the command lane reserved this delivery and owns it.
@@ -17,6 +18,37 @@ export const DIRECTIVE_MARKER = "/habitat-task";
 // proof. Evidence that does not fit is refused, never cut: a truncated JSON proof is unreadable and
 // recovery would report it as unverified while the caller believed it had stored a success.
 export const DELIVERY_EVIDENCE_MAX = 500;
+
+// Mission 176: lease decisions use the storage clock with a persisted high-water mark. The
+// active-mission set for acknowledgement reconciliation matches the gateway's mission states; a
+// missing or inactive mission closes an expired acknowledgement instead of requeueing it.
+const ACTIVE_MISSION_STATES = Object.freeze([
+  "planned", "queued", "working", "awaiting_approval", "verified", "blocked", "approved", "running", "approval_required"
+]);
+function isActiveMissionStatus(value) {
+  return ACTIVE_MISSION_STATES.includes(String(value ?? ""));
+}
+async function missionTableAvailable(query) {
+  try {
+    await query("SELECT 1 FROM habitat_ax_missions LIMIT 1");
+    return true;
+  } catch (error) {
+    if (/no such table/i.test(String(error?.message || ""))) return false;
+    throw error;
+  }
+}
+
+/**
+ * Lease decisions use the storage clock by default. Tests may inject `now`; production callers omit
+ * it, so no process-local wall clock can extend a lease or authorize a stale owner.
+ */
+async function taskLeaseClock(query, now) {
+  return resolveLeaseClock({ run: (sql, params = []) => query(sql, params), now });
+}
+
+function clockFailure(clock) {
+  return { ok: false, code: clock.code || "clock_unavailable" };
+}
 
 /**
  * A failed delivery is only permanent when the work itself is bad. A GitHub outage, a rate limit or
@@ -266,10 +298,11 @@ export async function blockMissionTask({ query, taskId, missionId, reason, now =
  * terminal after the grace window; it stays visible with evidence instead of being stranded or
  * executed later without its approval check.
  */
-export async function reconcilePreparedTasks({ query, now = () => new Date().toISOString(), maxAgeMs = 15 * 60_000 } = {}) {
-  const at = Date.parse(now());
-  const cutoff = new Date(at - Math.max(60_000, Number(maxAgeMs) || 900_000)).toISOString();
-  const nowIso = now();
+export async function reconcilePreparedTasks({ query, now = null, maxAgeMs = 15 * 60_000 } = {}) {
+  const clock = await taskLeaseClock(query, now);
+  if (!clock.ok) return { ...clockFailure(clock), promoted: [], expired: [] };
+  const cutoff = new Date(clock.ms - Math.max(60_000, Number(maxAgeMs) || 900_000)).toISOString();
+  const nowIso = clock.iso;
   // Repair: a mission that exists and has no open or rejected approval can be promoted, whether the
   // row is still prepared or was parked as blocked while its approval was open.
   const candidates = await query(
@@ -331,11 +364,13 @@ export async function readTask({ query, taskId } = {}) {
  * acknowledged → running two-phase lifecycle.
  */
 export async function claimTask({
-  query, taskId, owner, leaseMs = 120000, now = () => Date.now()
+  query, taskId, owner, leaseMs = 120000, now = null
 } = {}) {
   if (!taskId || !owner) return { ok: false, code: "claim_arguments_required" };
-  const at = Number(now());
-  const iso = new Date(at).toISOString();
+  const clock = await taskLeaseClock(query, now);
+  if (!clock.ok) return clockFailure(clock);
+  const at = clock.ms;
+  const iso = clock.iso;
   const lease = new Date(at + leaseMs).toISOString();
   const updated = await query(
     "UPDATE habitat_ax_task_deliveries SET state = 'running', lease_owner = ?, lease_expires_at = ?, " +
@@ -359,11 +394,13 @@ export async function claimTask({
  * worker is an idempotent replay; any other live lease is a conflict.
  */
 export async function claimExpectedTask({
-  query, taskId, owner, leaseMs = 120000, now = () => Date.now()
+  query, taskId, owner, leaseMs = 120000, now = null
 } = {}) {
   if (!taskId || !owner) return { ok: false, code: "claim_arguments_required" };
-  const at = Number(now());
-  const iso = new Date(at).toISOString();
+  const clock = await taskLeaseClock(query, now);
+  if (!clock.ok) return clockFailure(clock);
+  const at = clock.ms;
+  const iso = clock.iso;
   const lease = new Date(at + leaseMs).toISOString();
   const updated = await query(
     "UPDATE habitat_ax_task_deliveries SET state = 'acknowledged', lease_owner = ?, lease_expires_at = ?, updated_at = ? " +
@@ -386,14 +423,17 @@ export async function claimExpectedTask({
 }
 
 /** Progress is a durable write while running; it can also park a task in `blocked`. */
-export async function recordProgress({ query, taskId, owner, state = "running", note, missionId, now = () => new Date().toISOString() } = {}) {
+export async function recordProgress({ query, taskId, owner, state = "running", note, missionId, now = null } = {}) {
   if (!taskId || !owner) return { ok: false, code: "progress_arguments_required" };
   if (!["running", "blocked"].includes(state)) return { ok: false, code: "progress_state_invalid" };
+  const clock = await taskLeaseClock(query, now);
+  if (!clock.ok) return clockFailure(clock);
+  const nowIso = clock.iso;
   const updated = await query(
     "UPDATE habitat_ax_task_deliveries SET state = ?, last_error = ?, mission_id = COALESCE(?, mission_id), updated_at = ? " +
     "WHERE delivery_id = ? AND lease_owner = ? AND state IN ('running', 'blocked') " +
     "AND lease_expires_at > ? RETURNING delivery_id",
-    [state, note ? String(note).slice(0, 500) : null, missionId || null, now(), String(taskId), String(owner), now()]
+    [state, note ? String(note).slice(0, 500) : null, missionId || null, nowIso, String(taskId), String(owner), nowIso]
   );
   if (!Array.isArray(updated) || updated.length !== 1) return { ok: false, code: "task_not_running" };
   return { ok: true, taskId: String(taskId), state };
@@ -404,10 +444,13 @@ export async function recordProgress({ query, taskId, owner, state = "running", 
  * owner, so a late or duplicated completion after failure cannot rewrite history.
  */
 export async function completeTask({
-  query, taskId, owner, state, evidence, missionId, now = () => new Date().toISOString()
+  query, taskId, owner, state, evidence, missionId, now = null
 } = {}) {
   if (!taskId || !owner) return { ok: false, code: "completion_arguments_required" };
   if (!TERMINAL_STATES.includes(state)) return { ok: false, code: "completion_state_invalid" };
+  const clock = await taskLeaseClock(query, now);
+  if (!clock.ok) return clockFailure(clock);
+  const nowIso = clock.iso;
   const bounded = boundedDeliveryEvidence(evidence);
   // A completed outcome is a proof: refuse rather than truncate, because a cut proof is not a proof.
   // A failed outcome is a diagnostic reason; the delivery path already sends a bounded, marked document
@@ -420,7 +463,7 @@ export async function completeTask({
     "UPDATE habitat_ax_task_deliveries SET state = ?, last_error = ?, mission_id = COALESCE(?, mission_id), " +
     "lease_expires_at = NULL, updated_at = ? WHERE delivery_id = ? AND lease_owner = ? AND state = 'running' " +
     "AND lease_expires_at > ? RETURNING delivery_id",
-    [state, storedEvidence, missionId || null, now(), String(taskId), String(owner), now()]
+    [state, storedEvidence, missionId || null, nowIso, String(taskId), String(owner), nowIso]
   );
   if (!Array.isArray(updated) || updated.length !== 1) {
     const current = await readTask({ query, taskId });
@@ -434,8 +477,13 @@ export async function completeTask({
  * Expired leases are recovered, not duplicated: a task under the retry limit returns to `queued`
  * and keeps its delivery id, and one at the limit becomes `timed_out` instead of retrying forever.
  */
-export async function sweepExpiredLeases({ query, now = () => new Date().toISOString(), maxAttempts = 3 } = {}) {
-  const at = now();
+export async function sweepExpiredLeases({ query, now = null, maxAttempts = 3, limit = 50 } = {}) {
+  const clock = await taskLeaseClock(query, now);
+  if (!clock.ok) {
+    return { ...clockFailure(clock), requeued: [], timedOut: [], reconciledAcks: [], timedOutAcks: [] };
+  }
+  const at = clock.iso;
+  const batchLimit = Math.max(1, Math.min(200, Number(limit) || 50));
   const requeued = await query(
     "UPDATE habitat_ax_task_deliveries SET state = 'queued', lease_owner = NULL, lease_expires_at = NULL, " +
     "last_error = 'lease_expired', updated_at = ? WHERE state = 'running' AND lease_expires_at IS NOT NULL " +
@@ -448,10 +496,58 @@ export async function sweepExpiredLeases({ query, now = () => new Date().toISOSt
     "AND lease_expires_at <= ? AND attempts >= ? RETURNING delivery_id",
     [at, at, Number(maxAttempts)]
   );
+  // Expired acknowledgements are reconciled, never executed. A bounded candidate read is
+  // followed by one compare-and-set UPDATE per row that binds delivery, prior owner, prior expiry,
+  // mission identity and the still-expired condition. A newer owner, renewal or re-acknowledgement
+  // changes the predicate and wins; a repeated or concurrent sweep is idempotent. The migration 0040
+  // trigger writes the audit row in the same statement.
+  const missionsAvailable = await missionTableAvailable(query);
+  const reconciledAcks = [];
+  const timedOutAcks = [];
+  const acknowledgementCandidates = missionsAvailable
+    ? await query(
+      "SELECT d.delivery_id, d.lease_owner, d.lease_expires_at, d.mission_id, m.status AS mission_status " +
+        "FROM habitat_ax_task_deliveries d LEFT JOIN habitat_ax_missions m ON m.id = d.mission_id " +
+        "WHERE d.state = 'acknowledged' AND d.lease_expires_at IS NOT NULL AND d.lease_expires_at <= ? " +
+        "ORDER BY d.lease_expires_at, d.delivery_id LIMIT ?",
+      [at, batchLimit]
+    )
+    : await query(
+      "SELECT delivery_id, lease_owner, lease_expires_at, mission_id, NULL AS mission_status " +
+        "FROM habitat_ax_task_deliveries WHERE state = 'acknowledged' AND lease_expires_at IS NOT NULL " +
+        "AND lease_expires_at <= ? AND mission_id IS NULL ORDER BY lease_expires_at, delivery_id LIMIT ?",
+      [at, batchLimit]
+    );
+  for (const candidate of acknowledgementCandidates || []) {
+    const active = candidate.mission_id === null || candidate.mission_id === undefined
+      ? true
+      : (missionsAvailable && isActiveMissionStatus(candidate.mission_status));
+    if (active) {
+      const updated = await query(
+        "UPDATE habitat_ax_task_deliveries SET state = 'queued', lease_owner = NULL, lease_expires_at = NULL, " +
+          "last_error = 'acknowledgement_expired', updated_at = ? " +
+          "WHERE delivery_id = ? AND state = 'acknowledged' AND lease_owner IS ? AND lease_expires_at = ? " +
+          "AND lease_expires_at <= ? AND mission_id IS ? RETURNING delivery_id",
+        [at, candidate.delivery_id, candidate.lease_owner, candidate.lease_expires_at, at, candidate.mission_id]
+      );
+      if (Array.isArray(updated) && updated.length === 1) reconciledAcks.push(updated[0].delivery_id);
+    } else {
+      const updated = await query(
+        "UPDATE habitat_ax_task_deliveries SET state = 'timed_out', lease_owner = NULL, lease_expires_at = NULL, " +
+          "last_error = 'mission_not_active', updated_at = ? " +
+          "WHERE delivery_id = ? AND state = 'acknowledged' AND lease_owner IS ? AND lease_expires_at = ? " +
+          "AND lease_expires_at <= ? AND mission_id IS ? RETURNING delivery_id",
+        [at, candidate.delivery_id, candidate.lease_owner, candidate.lease_expires_at, at, candidate.mission_id]
+      );
+      if (Array.isArray(updated) && updated.length === 1) timedOutAcks.push(updated[0].delivery_id);
+    }
+  }
   return {
     ok: true,
     requeued: (requeued || []).map((row) => row.delivery_id),
-    timedOut: (timedOut || []).map((row) => row.delivery_id)
+    timedOut: (timedOut || []).map((row) => row.delivery_id),
+    reconciledAcks,
+    timedOutAcks
   };
 }
 
@@ -494,10 +590,12 @@ export function githubIntakeConfig(env = {}) {
  * Renewal extends a live lease. An expired lease is refused, because by then another worker may
  * already own the task: this is the guard that stops a stale worker writing after reclaim.
  */
-export async function renewLease({ query, taskId, owner, leaseMs = 120000, now = () => Date.now() } = {}) {
+export async function renewLease({ query, taskId, owner, leaseMs = 120000, now = null } = {}) {
   if (!taskId || !owner) return { ok: false, code: "renew_arguments_required" };
-  const at = Number(now());
-  const iso = new Date(at).toISOString();
+  const clock = await taskLeaseClock(query, now);
+  if (!clock.ok) return clockFailure(clock);
+  const at = clock.ms;
+  const iso = clock.iso;
   const lease = new Date(at + leaseMs).toISOString();
   const updated = await query(
     "UPDATE habitat_ax_task_deliveries SET lease_expires_at = ?, updated_at = ? " +
@@ -515,10 +613,12 @@ export async function renewLease({ query, taskId, owner, leaseMs = 120000, now =
  * the same task. A separate startTask transition is required before execution. Blocked tasks are not
  * eligible: an owner-blocked task resumes only through an explicit claim by its id.
  */
-export async function claimNextTask({ query, owner, leaseMs = 120000, now = () => Date.now() } = {}) {
+export async function claimNextTask({ query, owner, leaseMs = 120000, now = null } = {}) {
   if (!owner) return { ok: false, code: "claim_arguments_required" };
-  const at = Number(now());
-  const iso = new Date(at).toISOString();
+  const clock = await taskLeaseClock(query, now);
+  if (!clock.ok) return clockFailure(clock);
+  const at = clock.ms;
+  const iso = clock.iso;
   const lease = new Date(at + leaseMs).toISOString();
   const updated = await query(
     "UPDATE habitat_ax_task_deliveries SET state = 'acknowledged', lease_owner = ?, lease_expires_at = ?, " +
@@ -537,9 +637,11 @@ export async function claimNextTask({ query, owner, leaseMs = 120000, now = () =
  * Start is a separate, idempotency-safe transition after the worker has read back its acknowledgment.
  * Only the authenticated lease owner may start, and the lease must still be live.
  */
-export async function startTask({ query, taskId, owner, now = () => Date.now() } = {}) {
+export async function startTask({ query, taskId, owner, now = null } = {}) {
   if (!taskId || !owner) return { ok: false, code: "start_arguments_required" };
-  const iso = new Date(Number(now())).toISOString();
+  const clock = await taskLeaseClock(query, now);
+  if (!clock.ok) return clockFailure(clock);
+  const iso = clock.iso;
   const updated = await query(
     "UPDATE habitat_ax_task_deliveries SET state = 'running', attempts = attempts + 1, updated_at = ? " +
     "WHERE delivery_id = ? AND lease_owner = ? AND state = 'acknowledged' AND lease_expires_at > ? " +
