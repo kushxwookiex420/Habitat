@@ -165,16 +165,36 @@ export function createMissionRepository({ query, now = () => new Date().toISOStr
       return record ? { record, version: Number(row.version) } : null;
     },
 
-    async save(record, expectedVersion) {
+    /**
+     * Compare-and-swap save. Mission 189: an optional `allowedStatuses` guard puts the current-status
+     * precondition in the same UPDATE as the version compare, so validation and the write are one
+     * atomic database operation. A concurrent status transition (with or without a version bump) makes
+     * this update select no row; the newer mission row is never overwritten.
+     */
+    async save(record, expectedVersion, options = {}) {
       const at = now();
       const nextVersion = Number(expectedVersion) + 1;
-      const rows = await query(
-        "UPDATE habitat_ax_missions SET status = ?, version = ?, record_json = ?, updated_at = ? WHERE id = ? AND version = ? RETURNING version",
-        [record.status, nextVersion, JSON.stringify({ ...record, version: nextVersion, updatedAt: at }), at, record.id, Number(expectedVersion)]
-      );
+      const allowed = Array.isArray(options?.allowedStatuses) ? [...new Set(options.allowedStatuses.map(String))] : null;
+      if (allowed && allowed.length === 0) return { ok: false, code: "mission_guard_invalid" };
+      const recordJson = JSON.stringify({ ...record, version: nextVersion, updatedAt: at });
+      const rows = allowed
+        ? await query(
+            "UPDATE habitat_ax_missions SET status = ?, version = ?, record_json = ?, updated_at = ? " +
+              "WHERE id = ? AND version = ? AND status IN (" + allowed.map(() => "?").join(", ") + ") RETURNING version",
+            [record.status, nextVersion, recordJson, at, record.id, Number(expectedVersion), ...allowed]
+          )
+        : await query(
+            "UPDATE habitat_ax_missions SET status = ?, version = ?, record_json = ?, updated_at = ? WHERE id = ? AND version = ? RETURNING version",
+            [record.status, nextVersion, recordJson, at, record.id, Number(expectedVersion)]
+          );
       if ((rows || []).length === 1) return { ok: true, version: nextVersion, record: { ...record, version: nextVersion, updatedAt: at } };
       const current = await this.get(record.id);
-      return { ok: false, code: current ? "mission_conflict" : "mission_missing", current };
+      if (!current) return { ok: false, code: "mission_missing", current: null };
+      const currentStatus = current.record?.status ?? null;
+      if (allowed && !allowed.includes(String(currentStatus ?? ""))) {
+        return { ok: false, code: "mission_not_active", current, currentStatus };
+      }
+      return { ok: false, code: current.version !== Number(expectedVersion) ? "mission_conflict" : "mission_status_conflict", current, currentStatus };
     },
 
     /** Indexed replay lookup. The registry is authoritative; a nonce is spent once its row exists. */
