@@ -29,7 +29,7 @@ const db = new DatabaseSync(":memory:");
 db.exec("PRAGMA foreign_keys = ON");
 // 0002 is the command engine's task table, which graph tasks link to without owning. 0011 is the
 // mission authority; 0030 is the sibling graph under test.
-for (const file of ["0002_habitat_command_tasks.sql", "0011_ax_missions.sql", "0030_ax_mission_graph.sql"]) {
+for (const file of ["0002_habitat_command_tasks.sql", "0011_ax_missions.sql", "0017_ax_approval_nonces.sql", "0030_ax_mission_graph.sql", "0042_ax_mission_transition_security.sql"]) {
   db.exec(readFileSync(join(root, "migrations", file), "utf8"));
 }
 

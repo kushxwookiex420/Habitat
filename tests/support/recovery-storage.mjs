@@ -17,6 +17,9 @@ import {
   recoveryEvidenceBytes, recoveryTimestampMs, validateApprovalIdentity, validateCanonicalApproval,
   validatePersistedRecoveryEvidence
 } from "../../ax-task-recovery.mjs";
+import { activeMissionStatusSqlList } from "../../ax-mission-transition-policy.mjs";
+
+const ACTIVE_MISSION_SQL = activeMissionStatusSqlList();
 
 // The SQL half of the timestamp contract: a canonical UTC ISO-8601 instant with three fractional
 // digits, explicit calendar and clock ranges, and a round-trip through SQLite's parser. `now`,
@@ -290,7 +293,7 @@ export function createD1TaskRecoveryStorage({ query, now = () => Date.now() } = 
         "UPDATE habitat_ax_task_deliveries SET state = 'completed', last_error = ?, updated_at = ? " +
         "WHERE delivery_id = ? AND state = 'blocked' AND attempts = 1 " +
         "AND mission_id = ? AND kind = ? AND directive = ? " +
-        "AND EXISTS (SELECT 1 FROM habitat_ax_missions WHERE id = ? AND status IN ('planned','approved','running')) " +
+        "AND EXISTS (SELECT 1 FROM habitat_ax_missions WHERE id = ? AND status IN (" + ACTIVE_MISSION_SQL + ")) " +
         "AND EXISTS (SELECT 1 FROM habitat_ax_task_recoveries WHERE delivery_id = ? AND approval_id = ? AND status = 'pending' AND " + unexpiredTimestamp("approval_expires_at") + ") " +
         "AND NOT EXISTS (SELECT 1 FROM habitat_ax_task_deliveries WHERE delivery_id <> ? AND state IN ('prepared','queued','acknowledged','dispatched','running','blocked')) " +
         "RETURNING delivery_id, state, attempts",

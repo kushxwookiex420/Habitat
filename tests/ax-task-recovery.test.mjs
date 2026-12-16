@@ -11,7 +11,7 @@ import {
   verifyRecoveryAttestation, approvalExpired, approvalExpiryMs, recoveryTimestampMs, recoveryEvidenceBytes,
   validatePersistedRecoveryEvidence, RECOVERY_EVIDENCE_MAX_BYTES, RECOVERY_PENDING_STALE_MS,
   archiveEvidenceDigest, buildArchiveTombstone, validateArchiveTombstone, RECOVERY_ARCHIVE_SOURCE,
-  RECOVERY_TASK_ID, RECOVERY_MISSION_ID, RECOVERY_COMMIT_SHA
+  RECOVERY_TASK_ID, RECOVERY_MISSION_ID, RECOVERY_COMMIT_SHA, RECOVERY_ALLOWED_MISSION_STATES
 } from "../ax-task-recovery.mjs";
 import { createTaskRecoveryService } from "./support/recovery-service.mjs";
 import { GATEWAY_SCOPES, recoveryFailureDetail } from "../ax-gateway.mjs";
@@ -163,7 +163,7 @@ function createStorage({ task = baseTask(), mission = missionRecord(), others = 
       }
       if (state.task.state !== "blocked" || Number(state.task.attempts) !== 1) return { ok: false, code: "cas_zero_rows" };
       if (String(commit || "").toLowerCase() !== RECOVERY_COMMIT_SHA) return { ok: false, code: "cas_zero_rows" };
-      if (!["planned", "approved", "running"].includes(String(state.mission?.status || ""))) return { ok: false, code: "cas_zero_rows" };
+      if (!RECOVERY_ALLOWED_MISSION_STATES.includes(String(state.mission?.status || ""))) return { ok: false, code: "cas_zero_rows" };
       const row = state.recoveries.get(deliveryId);
       if (!row || row.status !== "pending" || String(row.approval_id) !== String(approvalId) || approvalExpired(row.approval_expires_at, Date.parse(at))) return { ok: false, code: "cas_zero_rows" };
       const active = (state.others || []).filter((item) => ["prepared", "queued", "acknowledged", "dispatched", "running", "blocked"].includes(String(item?.state || "")));

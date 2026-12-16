@@ -1,6 +1,6 @@
 import { createHash, createHmac, randomUUID, timingSafeEqual } from "node:crypto";
 import { resolveLeaseClock } from "./ax-lease-clock.mjs";
-import { ACTIVE_MISSION_STATES, isActiveMissionStatus, isCanonicalMissionStatus } from "./ax-mission-transition-policy.mjs";
+import { ACTIVE_MISSION_STATES, activeMissionStatusSqlList, isActiveMissionStatus, isCanonicalMissionStatus } from "./ax-mission-transition-policy.mjs";
 export { ACTIVE_MISSION_STATES, isActiveMissionStatus };
 
 export const TASK_MIGRATION = "0025_ax_task_deliveries";
@@ -29,7 +29,7 @@ export const DELIVERY_EVIDENCE_MAX = 500;
 // a mission parked at an approval or policy gate (`approval_required`, `blocked`) must not have its
 // task requeued, because the worker would then execute without the owner gate. A missing or
 // inactive mission closes an expired acknowledgement instead of requeueing it.
-const ACTIVE_MISSION_SQL = ACTIVE_MISSION_STATES.map((state) => "'" + state + "'").join(", ");
+const ACTIVE_MISSION_SQL = activeMissionStatusSqlList();
 export async function missionTableAvailable(query) {
   try {
     await query("SELECT 1 FROM habitat_ax_missions LIMIT 1");
@@ -130,7 +130,7 @@ export async function readLeaseGrant({ query, taskId } = {}) {
 // A missing, empty or malformed token is never allowed to become a wildcard predicate.
 const LEASE_TOKEN_PATTERN = /^lease_[0-9a-f]{32}$/;
 function strictFencingVersion(value) {
-  if (typeof value !== "number" || !Number.isInteger(value) || value < 0) {
+  if (typeof value !== "number" || !Number.isSafeInteger(value) || value < 0) {
     return { ok: false, code: "fencing_version_invalid" };
   }
   return { ok: true, version: value };
@@ -689,7 +689,7 @@ export async function reconcilePreparedTasks({ query, now = null, maxAgeMs = 15 
     // state for a non-consequential mission, and the gateway promotes it immediately. A missing or
     // malformed approvals field is not equivalent to "no gate" and stays unclaimable.
     const ready = approvals !== null &&
-      ["planned", "approved", "running"].includes(String(record.status)) &&
+      isActiveMissionStatus(record.status) &&
       approvals.every((item) => item && item.status === "approved");
     if (!ready) continue;
     const updated = await query(

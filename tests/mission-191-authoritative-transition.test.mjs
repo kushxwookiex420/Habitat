@@ -624,7 +624,8 @@ test("M191-17 legitimate authorized transitions still succeed through the same b
     const approved = await h.store.transition({ ...(await h.store.get("msn_m191_owner")).record, status: "running" }, 1, {
       type: "owner_approval", actor: "owner", reason: "owner_approved",
       authority: { kind: "owner_attestation", verified: true, actor: "owner", keyId: "k1", nonce: "n1", approvalId: "apr_1", statement: "approve" },
-      evidence: { approvalId: "apr_1", decision: "approve" }
+      evidence: { approvalId: "apr_1", decision: "approve" },
+      event: { type: "mission.approved", payload: { by: "owner", approvalId: "apr_1" } }
     });
     assert.equal(approved.ok, true, JSON.stringify(approved));
     assert.equal(approved.record.status, "running");

@@ -11,6 +11,7 @@ import { createDurableWorkforce } from "../ax-durable-workforce.mjs";
 import { createOwnerAttestation } from "../ax-owner-attestation.mjs";
 import { approvalSigningFields } from "../ax-mission-policy.mjs";
 import { runningControls } from "./helpers/running-controls.mjs";
+import { applyMissionTransitionMigration } from "./helpers/mission-transition-fixture.mjs";
 
 const quiet = { log() {}, warn() {}, error() {} };
 const NOW = "2026-11-24T15:00:00.000Z";
@@ -36,6 +37,7 @@ async function setup({ ownerVerifier = null } = {}) {
   const query = queryFrom(db);
   const missionStore = createMissionRepository({ query, now });
   await missionStore.initialize();
+  applyMissionTransitionMigration(db);
   const workforceRepo = createWorkforceRepository({ query, now });
   await workforceRepo.initialize();
   const workforce = createDurableWorkforce({ repository: workforceRepo, adapters: adapters(), now, log: quiet });

@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import { createD1RowQuery } from "./nexus-runtime.mjs";
 import {
   MISSION_STATUSES,
+  MAX_MISSION_VERSION,
   isCanonicalMissionStatus,
   missionStatusSqlList,
   validateExpectedVersion,
@@ -21,10 +22,10 @@ import {
  *    events in the same SQLite statement transaction (migration 0042 triggers).
  *  - Expected versions must be exact positive integers. No string, boolean or fractional coercion.
  *
- * Migration 0042 adds the database guards that enforce the same rules for direct SQL. When the
- * schema predates 0042 (legacy isolated test schemas), the repository still applies the identical
- * policy and compare-and-swap but cannot use the database trigger. Runtime/deployment must have 0042
- * applied; `verifySchema()` reports `transitionReady` separately.
+ * Migration 0042 adds the database guards that enforce the same rules for direct SQL. A schema that
+ * predates 0042 is not transition-ready: `transition()` fails closed with
+ * `mission_transition_schema_unavailable` and never falls back to non-atomic legacy event writes.
+ * `verifySchema()` verifies the ledger table, its columns and every required trigger capability.
  */
 
 export const MISSION_TABLE_NAMES = Object.freeze([
@@ -36,48 +37,124 @@ export const MISSION_TRANSITION_TABLE = "habitat_ax_mission_transitions";
 export const MISSION_TRANSITION_TRIGGERS = Object.freeze([
   "habitat_ax_missions_insert_guard",
   "habitat_ax_missions_metadata_guard",
+  "habitat_ax_missions_metadata_audit",
   "habitat_ax_missions_transition_guard",
   "habitat_ax_missions_transition_audit",
+  "habitat_ax_missions_delete_guard",
+  "habitat_ax_mission_transitions_insert_guard",
   "habitat_ax_mission_transitions_update_guard",
   "habitat_ax_mission_transitions_delete_guard"
 ]);
+
+const MISSION_TRANSITION_COLUMNS = Object.freeze([
+  "transition_id", "mission_id", "from_status", "to_status", "expected_version", "next_version",
+  "transition_type", "actor", "authority_json", "reason", "evidence_json", "event_type",
+  "event_payload_json", "extra_event_type", "extra_event_payload_json", "created_at",
+  "consumed_at", "consumed_version"
+]);
+
+// Each required capability is checked against the actual trigger SQL, not only its name. This
+// prevents an older or partial migration with the same trigger names from being reported ready.
+const MISSION_TRANSITION_CAPABILITIES = Object.freeze({
+  "habitat_ax_missions_insert_guard": Object.freeze([
+    "mission_identity_conflict", "mission_version_invalid", "9007199254740991", "mission_record_mismatch"
+  ]),
+  "habitat_ax_missions_metadata_guard": Object.freeze([
+    "mission_identity_immutable", "mission_version_invalid", "9007199254740991", "mission_approval_event_authorization_required"
+  ]),
+  "habitat_ax_missions_metadata_audit": Object.freeze([
+    "mission.approved", "habitat_ax_approval_nonces", "habitat_ax_mission_events"
+  ]),
+      "habitat_ax_missions_transition_guard": Object.freeze([
+    "mission_identity_immutable", "mission_transition_denied", "mission_approval_event_required", "mission_completion_event_required", "9007199254740991"
+  ]),
+  "habitat_ax_missions_transition_audit": Object.freeze([
+    "consumed_version", "habitat_ax_mission_events"
+  ]),
+  "habitat_ax_missions_delete_guard": Object.freeze([
+    "mission_delete_forbidden"
+  ]),
+  "habitat_ax_mission_transitions_insert_guard": Object.freeze([
+    "mission_transition_mission_mismatch", "mission_transition_must_be_pending"
+  ]),
+  "habitat_ax_mission_transitions_update_guard": Object.freeze([
+    "mission_transition_immutable"
+  ]),
+  "habitat_ax_mission_transitions_delete_guard": Object.freeze([
+    "mission_transition_audit_immutable"
+  ])
+});
 
 export const NONCE_TABLE = "habitat_ax_approval_nonces";
 
 const MISSION_TRANSITION_TABLE_DDL =
   "CREATE TABLE IF NOT EXISTS habitat_ax_mission_transitions (" +
-  "transition_id TEXT PRIMARY KEY NOT NULL, mission_id TEXT NOT NULL, " +
+  "transition_id TEXT PRIMARY KEY NOT NULL, " +
+  "mission_id TEXT NOT NULL REFERENCES habitat_ax_missions(id) ON DELETE RESTRICT, " +
   "from_status TEXT NOT NULL CHECK (from_status IN (" + missionStatusSqlList() + ")), " +
   "to_status TEXT NOT NULL CHECK (to_status IN (" + missionStatusSqlList() + ")), " +
-  "expected_version INTEGER NOT NULL CHECK (typeof(expected_version) = 'integer' AND expected_version >= 1), " +
-  "next_version INTEGER NOT NULL CHECK (typeof(next_version) = 'integer' AND next_version = expected_version + 1), " +
+  "expected_version INTEGER NOT NULL CHECK (typeof(expected_version) = 'integer' AND expected_version BETWEEN 1 AND " + MAX_MISSION_VERSION + "), " +
+  "next_version INTEGER NOT NULL CHECK (typeof(next_version) = 'integer' AND next_version = expected_version + 1 AND next_version <= 9007199254740991), " +
   "transition_type TEXT NOT NULL CHECK (transition_type IN ('execute','external_outcome','owner_approval','repair')), " +
   "actor TEXT NOT NULL CHECK (length(trim(actor)) > 0), " +
   "authority_json TEXT NOT NULL DEFAULT '{}', reason TEXT, evidence_json TEXT NOT NULL DEFAULT '{}', " +
   "event_type TEXT, event_payload_json TEXT, extra_event_type TEXT, extra_event_payload_json TEXT, " +
-  "created_at TEXT NOT NULL, consumed_at TEXT, consumed_version INTEGER, UNIQUE (mission_id, expected_version))";
+  "created_at TEXT NOT NULL, consumed_at TEXT, " +
+  "consumed_version INTEGER CHECK (consumed_version IS NULL OR (typeof(consumed_version) = 'integer' AND consumed_version BETWEEN 2 AND 9007199254740991)), " +
+  "UNIQUE (mission_id, expected_version))";
 
 const CANONICAL_SQL = missionStatusSqlList();
 const MISSION_TRANSITION_TRIGGER_DDL = Object.freeze([
   "CREATE TRIGGER IF NOT EXISTS habitat_ax_missions_insert_guard BEFORE INSERT ON habitat_ax_missions BEGIN " +
     "SELECT CASE " +
+    "WHEN EXISTS (SELECT 1 FROM habitat_ax_missions WHERE id = NEW.id) THEN RAISE(ABORT, 'mission_identity_conflict') " +
     "WHEN NEW.status NOT IN (" + CANONICAL_SQL + ") THEN RAISE(ABORT, 'mission_status_invalid') " +
-    "WHEN typeof(NEW.version) <> 'integer' OR NEW.version < 1 THEN RAISE(ABORT, 'mission_version_invalid') " +
+    "WHEN typeof(NEW.version) <> 'integer' OR NEW.version < 1 OR NEW.version > 9007199254740991 THEN RAISE(ABORT, 'mission_version_invalid') " +
     "WHEN json_valid(NEW.record_json) = 0 OR json_extract(NEW.record_json, '$.status') IS NOT NEW.status " +
     "OR json_extract(NEW.record_json, '$.version') IS NOT NEW.version THEN RAISE(ABORT, 'mission_record_mismatch') END; END",
   "CREATE TRIGGER IF NOT EXISTS habitat_ax_missions_metadata_guard BEFORE UPDATE ON habitat_ax_missions " +
     "WHEN OLD.status = NEW.status BEGIN SELECT CASE " +
+    "WHEN NEW.id IS NOT OLD.id THEN RAISE(ABORT, 'mission_identity_immutable') " +
     "WHEN NEW.status NOT IN (" + CANONICAL_SQL + ") THEN RAISE(ABORT, 'mission_status_invalid') " +
-    "WHEN typeof(NEW.version) <> 'integer' OR NEW.version <> OLD.version + 1 THEN RAISE(ABORT, 'mission_version_invalid') " +
-    "WHEN json_valid(NEW.record_json) = 0 OR json_extract(NEW.record_json, '$.status') IS NOT NEW.status " +
-    "OR json_extract(NEW.record_json, '$.version') IS NOT NEW.version THEN RAISE(ABORT, 'mission_record_mismatch') END; END",
-  "CREATE TRIGGER IF NOT EXISTS habitat_ax_missions_transition_guard BEFORE UPDATE ON habitat_ax_missions " +
-    "WHEN OLD.status <> NEW.status BEGIN SELECT CASE " +
-    "WHEN OLD.status NOT IN (" + CANONICAL_SQL + ") THEN RAISE(ABORT, 'mission_status_invalid') " +
-    "WHEN NEW.status NOT IN (" + CANONICAL_SQL + ") THEN RAISE(ABORT, 'mission_status_invalid') " +
-    "WHEN typeof(NEW.version) <> 'integer' OR NEW.version <> OLD.version + 1 THEN RAISE(ABORT, 'mission_version_invalid') " +
+    "WHEN typeof(NEW.version) <> 'integer' OR NEW.version < 1 OR NEW.version > 9007199254740991 OR NEW.version <> OLD.version + 1 THEN RAISE(ABORT, 'mission_version_invalid') " +
     "WHEN json_valid(NEW.record_json) = 0 OR json_extract(NEW.record_json, '$.status') IS NOT NEW.status " +
     "OR json_extract(NEW.record_json, '$.version') IS NOT NEW.version THEN RAISE(ABORT, 'mission_record_mismatch') " +
+    "WHEN EXISTS (SELECT 1 FROM json_each(NEW.record_json, '$.approvals') n WHERE json_extract(n.value, '$.status') = 'approved' " +
+    "AND NOT EXISTS (SELECT 1 FROM json_each(OLD.record_json, '$.approvals') o WHERE json_extract(o.value, '$.id') = json_extract(n.value, '$.id') " +
+    "AND json_extract(o.value, '$.status') = 'approved') " +
+    "AND NOT EXISTS (SELECT 1 FROM habitat_ax_approval_nonces x WHERE x.mission_id = NEW.id AND x.approval_id = json_extract(n.value, '$.id') " +
+    "AND x.nonce = json_extract(n.value, '$.signed.nonce') AND x.status = 'consumed' AND x.decision = 'approve')) " +
+    "THEN RAISE(ABORT, 'mission_approval_event_authorization_required') END; END",
+  "CREATE TRIGGER IF NOT EXISTS habitat_ax_missions_metadata_audit AFTER UPDATE OF status, record_json ON habitat_ax_missions " +
+    "WHEN OLD.status = NEW.status BEGIN " +
+    "INSERT INTO habitat_ax_mission_events (mission_id, at, type, payload_json) " +
+    "SELECT NEW.id, NEW.updated_at, 'mission.approved', json_object('by', COALESCE(json_extract(a.value, '$.decidedBy'), 'owner'), 'approvalId', x.approval_id, 'nonce', x.nonce) " +
+    "FROM habitat_ax_approval_nonces x JOIN json_each(NEW.record_json, '$.approvals') a " +
+    "ON json_extract(a.value, '$.id') = x.approval_id AND json_extract(a.value, '$.signed.nonce') = x.nonce " +
+    "WHERE x.mission_id = NEW.id AND x.status = 'consumed' AND x.decision = 'approve' " +
+    "AND json_extract(a.value, '$.status') = 'approved' AND json_extract(a.value, '$.decision') = 'approved' " +
+    "AND NOT EXISTS (SELECT 1 FROM json_each(OLD.record_json, '$.approvals') o WHERE json_extract(o.value, '$.id') = x.approval_id AND json_extract(o.value, '$.status') = 'approved') " +
+    "AND NOT EXISTS (SELECT 1 FROM habitat_ax_mission_events e WHERE e.mission_id = NEW.id AND e.type = 'mission.approved' AND json_extract(e.payload_json, '$.nonce') = x.nonce); END",
+  "CREATE TRIGGER IF NOT EXISTS habitat_ax_missions_transition_guard BEFORE UPDATE ON habitat_ax_missions " +
+    "WHEN OLD.status <> NEW.status BEGIN SELECT CASE " +
+    "WHEN NEW.id IS NOT OLD.id THEN RAISE(ABORT, 'mission_identity_immutable') " +
+    "WHEN OLD.status NOT IN (" + CANONICAL_SQL + ") THEN RAISE(ABORT, 'mission_status_invalid') " +
+    "WHEN NEW.status NOT IN (" + CANONICAL_SQL + ") THEN RAISE(ABORT, 'mission_status_invalid') " +
+    "WHEN typeof(NEW.version) <> 'integer' OR NEW.version < 1 OR NEW.version > 9007199254740991 OR NEW.version <> OLD.version + 1 THEN RAISE(ABORT, 'mission_version_invalid') " +
+    "WHEN json_valid(NEW.record_json) = 0 OR json_extract(NEW.record_json, '$.status') IS NOT NEW.status " +
+    "OR json_extract(NEW.record_json, '$.version') IS NOT NEW.version THEN RAISE(ABORT, 'mission_record_mismatch') " +
+    "WHEN NOT EXISTS (SELECT 1 FROM habitat_ax_mission_transitions t WHERE t.mission_id = OLD.id " +
+    "AND t.expected_version = OLD.version AND t.next_version = NEW.version AND t.from_status = OLD.status " +
+    "AND t.to_status = NEW.status AND t.consumed_at IS NULL) THEN RAISE(ABORT, 'mission_transition_denied') " +
+    "WHEN EXISTS (SELECT 1 FROM habitat_ax_mission_transitions t WHERE t.mission_id = OLD.id " +
+    "AND t.expected_version = OLD.version AND t.next_version = NEW.version AND t.from_status = OLD.status " +
+    "AND t.to_status = NEW.status AND t.consumed_at IS NULL AND t.transition_type = 'owner_approval') " +
+    "AND NOT EXISTS (SELECT 1 FROM habitat_ax_mission_transitions t WHERE t.mission_id = OLD.id " +
+    "AND t.expected_version = OLD.version AND t.next_version = NEW.version AND t.from_status = OLD.status " +
+    "AND t.to_status = NEW.status AND t.consumed_at IS NULL AND t.transition_type = 'owner_approval' " +
+    "AND ((NEW.status = 'running' AND (t.event_type = 'mission.approved' OR t.extra_event_type = 'mission.approved')) " +
+    "OR (NEW.status = 'rejected' AND (t.event_type = 'mission.rejected' OR t.extra_event_type = 'mission.rejected')))) " +
+    "THEN RAISE(ABORT, 'mission_approval_event_required') " +
     "WHEN NOT EXISTS (SELECT 1 FROM habitat_ax_mission_transitions t WHERE t.mission_id = OLD.id " +
     "AND t.expected_version = OLD.version AND t.next_version = NEW.version AND t.from_status = OLD.status " +
     "AND t.to_status = NEW.status AND t.consumed_at IS NULL " +
@@ -106,6 +183,13 @@ const MISSION_TRANSITION_TRIGGER_DDL = Object.freeze([
     "INSERT INTO habitat_ax_mission_events (mission_id, at, type, payload_json) SELECT NEW.id, NEW.updated_at, t.extra_event_type, " +
     "COALESCE(t.extra_event_payload_json, '{}') FROM habitat_ax_mission_transitions t WHERE t.mission_id = OLD.id " +
     "AND t.expected_version = OLD.version AND t.consumed_version = NEW.version AND t.extra_event_type IS NOT NULL; END",
+  "CREATE TRIGGER IF NOT EXISTS habitat_ax_missions_delete_guard BEFORE DELETE ON habitat_ax_missions " +
+    "BEGIN SELECT RAISE(ABORT, 'mission_delete_forbidden'); END",
+  "CREATE TRIGGER IF NOT EXISTS habitat_ax_mission_transitions_insert_guard BEFORE INSERT ON habitat_ax_mission_transitions " +
+    "BEGIN SELECT CASE " +
+    "WHEN NOT EXISTS (SELECT 1 FROM habitat_ax_missions m WHERE m.id = NEW.mission_id AND m.status = NEW.from_status AND m.version = NEW.expected_version) " +
+    "THEN RAISE(ABORT, 'mission_transition_mission_mismatch') " +
+    "WHEN NEW.consumed_at IS NOT NULL OR NEW.consumed_version IS NOT NULL THEN RAISE(ABORT, 'mission_transition_must_be_pending') END; END",
   "CREATE TRIGGER IF NOT EXISTS habitat_ax_mission_transitions_update_guard BEFORE UPDATE ON habitat_ax_mission_transitions " +
     "WHEN OLD.consumed_at IS NOT NULL OR NEW.transition_id IS NOT OLD.transition_id OR NEW.mission_id IS NOT OLD.mission_id " +
     "OR NEW.from_status IS NOT OLD.from_status OR NEW.to_status IS NOT OLD.to_status OR NEW.expected_version IS NOT OLD.expected_version " +
@@ -148,12 +232,24 @@ function parse(json) {
 function transitionErrorCode(error, targetStatus = null) {
   const message = String(error?.message || error || "");
   if (/mission_status_invalid/.test(message)) return "mission_status_invalid";
-  if (/mission_version_invalid|CHECK constraint failed: (typeof|expected_version|next_version)/.test(message)) return "mission_version_invalid";
+  if (/mission_version_invalid|mission_transition_must_be_pending|CHECK constraint failed: (typeof|expected_version|next_version|consumed_version)/.test(message)) return "mission_version_invalid";
   if (/mission_record_mismatch/.test(message)) return "mission_record_mismatch";
+  if (/mission_identity_conflict|mission_identity_immutable/.test(message)) return "mission_identity_immutable";
+  if (/mission_delete_forbidden/.test(message)) return "mission_delete_forbidden";
   if (/mission_completion_event_required/.test(message)) return "mission_completion_event_required";
+  if (/mission_approval_event_authorization_required/.test(message)) return "mission_approval_event_authorization_required";
+  if (/mission_approval_event_required/.test(message)) return "mission_approval_event_required";
+  if (/mission_transition_mission_mismatch/.test(message)) return "mission_transition_conflict";
   if (/mission_transition_denied|mission_transition_immutable|mission_transition_audit_immutable/.test(message)) return "mission_transition_denied";
-  if (/mission_event|habitat_ax_mission_events/i.test(message) || targetStatus === "completed") return "mission_completion_event_not_durable";
+  if (/mission_event|event_failure|habitat_ax_mission_events/i.test(message)) {
+    return targetStatus === "completed" ? "mission_completion_event_not_durable" : "mission_event_not_durable";
+  }
+  if (targetStatus === "completed") return "mission_completion_event_not_durable";
   return "mission_save_failed";
+}
+
+function normalizeSql(value) {
+  return String(value || "").toLowerCase().replace(/\s+/g, " ").trim();
 }
 
 function eventSql(event) {
@@ -179,18 +275,58 @@ function normalizeNewRecord(record) {
 export function createMissionRepository({ query, now = () => new Date().toISOString() } = {}) {
   if (typeof query !== "function") throw new Error("The mission repository needs a query function.");
   let initializing = null;
-  let transitionTableCache = null;
+  let transitionSchemaCache = null;
+
+  async function transitionSchemaState() {
+    if (transitionSchemaCache) return transitionSchemaCache;
+    const missing = [];
+    const tableRows = await query(
+      "SELECT name, sql FROM sqlite_master WHERE type = 'table' AND name = ?",
+      [MISSION_TRANSITION_TABLE]
+    );
+    const table = Array.isArray(tableRows) ? tableRows[0] : null;
+    if (!table) {
+      missing.push("table:" + MISSION_TRANSITION_TABLE);
+    } else {
+      const tableSql = normalizeSql(table.sql);
+      if (!tableSql.includes("references habitat_ax_missions")) {
+        missing.push("table:" + MISSION_TRANSITION_TABLE + ":mission_foreign_key");
+      }
+      if (!tableSql.includes("9007199254740990") || !tableSql.includes("9007199254740991")) {
+        missing.push("table:" + MISSION_TRANSITION_TABLE + ":version_bounds");
+      }
+      try {
+        await query("SELECT " + MISSION_TRANSITION_COLUMNS.join(", ") + " FROM " + MISSION_TRANSITION_TABLE + " LIMIT 0");
+      } catch {
+        missing.push("table:" + MISSION_TRANSITION_TABLE + ":columns");
+      }
+    }
+    const triggerRows = await query(
+      "SELECT name, sql FROM sqlite_master WHERE type = 'trigger' AND name IN (" + MISSION_TRANSITION_TRIGGERS.map(() => "?").join(", ") + ")",
+      MISSION_TRANSITION_TRIGGERS
+    );
+    const triggerSql = new Map((triggerRows || []).map(row => [String(row.name), normalizeSql(row.sql)]));
+    for (const name of MISSION_TRANSITION_TRIGGERS) {
+      if (!triggerSql.has(name)) {
+        missing.push("trigger:" + name);
+        continue;
+      }
+      const sql = triggerSql.get(name);
+      for (const clause of MISSION_TRANSITION_CAPABILITIES[name] || []) {
+        if (!sql.includes(String(clause).toLowerCase())) {
+          missing.push("capability:" + name + ":" + clause);
+        }
+      }
+    }
+    const tableReady = !missing.some(item => item.startsWith("table:"));
+    const triggersReady = !missing.some(item => item.startsWith("trigger:") || item.startsWith("capability:"));
+    const state = { ready: tableReady && triggersReady, tableReady, triggersReady, missing };
+    if (state.ready) transitionSchemaCache = state;
+    return state;
+  }
 
   async function transitionSchemaReady() {
-    if (transitionTableCache !== null) return transitionTableCache;
-    try {
-      await query("SELECT 1 AS ready FROM " + MISSION_TRANSITION_TABLE + " LIMIT 1");
-      transitionTableCache = true;
-    } catch (error) {
-      if (/no such table/i.test(String(error?.message || ""))) transitionTableCache = false;
-      else throw error;
-    }
-    return transitionTableCache;
+    return (await transitionSchemaState()).ready;
   }
 
   async function getStored(id) {
@@ -200,35 +336,83 @@ export function createMissionRepository({ query, now = () => new Date().toISOStr
     return record ? { record, version: Number(row.version) } : null;
   }
 
-  async function legacyTransition({ id, recordJson, nextVersion, at, fromStatus, version, targetStatus, events }) {
-    // Only reachable on a schema that predates migration 0042 (isolated legacy tests). The same
-    // policy and exact status/version compare-and-swap are enforced. Atomic event coupling requires
-    // migration 0042 triggers; on this legacy path events are appended after the accepted UPDATE.
+  async function discardPendingTransition(missionId, expectedVersion, transitionId) {
     try {
-      const rows = await query(
+      await query(
+        "DELETE FROM " + MISSION_TRANSITION_TABLE + " WHERE mission_id = ? AND expected_version = ? AND transition_id = ? AND consumed_at IS NULL RETURNING transition_id",
+        [String(missionId), expectedVersion, transitionId]
+      );
+      return { ok: true };
+    } catch (error) {
+      return { ok: false, error: String(error?.message || error).slice(0, 200) };
+    }
+  }
+
+  async function persistMetadata(record, expectedVersion, options = {}, withEvent = false) {
+    if (options && Object.prototype.hasOwnProperty.call(options, "allowedStatuses")) {
+      return { ok: false, code: "mission_transition_required", detail: "allowedStatuses_removed" };
+    }
+    const checkedVersion = validateExpectedVersion(expectedVersion);
+    if (!checkedVersion.ok) return checkedVersion;
+    if (!record || typeof record !== "object" || typeof record.id !== "string" || !record.id.trim()) {
+      return { ok: false, code: "mission_record_invalid" };
+    }
+    if (!isCanonicalMissionStatus(record.status)) return { ok: false, code: "mission_status_invalid", status: record.status ?? null };
+    const event = withEvent ? eventSql(options?.event) : null;
+    if (withEvent) {
+      if (!event || event.invalid || !["mission.approved", "mission.rejected"].includes(event.type)) {
+        return { ok: false, code: "mission_approval_event_invalid" };
+      }
+      if (event.type === "mission.approved" && record.status !== "running") {
+        return { ok: false, code: "mission_approval_event_invalid", status: record.status };
+      }
+      if (event.type === "mission.rejected" && record.status !== "rejected") {
+        return { ok: false, code: "mission_approval_event_invalid", status: record.status };
+      }
+      const schema = await transitionSchemaState();
+      if (!schema.ready) {
+        return { ok: false, code: "mission_transition_schema_unavailable", missing: schema.missing };
+      }
+    }
+    const version = checkedVersion.version;
+    const current = await getStored(record.id);
+    if (!current) return { ok: false, code: "mission_missing", current: null };
+    const currentStatus = current.record?.status ?? null;
+    if (!isCanonicalMissionStatus(currentStatus)) {
+      return { ok: false, code: "mission_status_invalid", current, currentStatus };
+    }
+    if (currentStatus !== record.status) {
+      return { ok: false, code: "mission_transition_required", current, currentStatus };
+    }
+    if (current.version !== version) {
+      return { ok: false, code: "mission_conflict", current, currentStatus };
+    }
+    const at = now();
+    const nextVersion = version + 1;
+    const nextRecord = { ...record, status: currentStatus, version: nextVersion, updatedAt: at };
+    const recordJson = JSON.stringify(nextRecord);
+    let rows;
+    try {
+      rows = await query(
         "UPDATE habitat_ax_missions SET status = ?, version = ?, record_json = ?, updated_at = ? " +
           "WHERE id = ? AND version = ? AND status = ? RETURNING version",
-        [targetStatus, nextVersion, recordJson, at, id, version, fromStatus]
+        [currentStatus, nextVersion, recordJson, at, record.id, version, currentStatus]
       );
-      if ((rows || []).length !== 1) {
-        const current = await getStored(id);
-        if (!current) return { ok: false, code: "mission_missing", current: null };
-        const currentStatus = current.record?.status ?? null;
-        if (!isCanonicalMissionStatus(currentStatus)) return { ok: false, code: "mission_status_invalid", current, currentStatus };
-        if (currentStatus !== fromStatus) return { ok: false, code: "mission_not_active", current, currentStatus };
-        if (current.version !== version) return { ok: false, code: "mission_conflict", current, currentStatus };
-        return { ok: false, code: "mission_status_conflict", current, currentStatus };
-      }
-      for (const item of events) {
-        await query(
-          "INSERT INTO habitat_ax_mission_events (mission_id, at, type, payload_json) VALUES (?, ?, ?, ?)",
-          [id, at, item.type, item.payload]
-        );
-      }
-      return { ok: true, version: nextVersion };
     } catch (error) {
-      return { ok: false, code: transitionErrorCode(error, targetStatus), error: String(error?.message || error).slice(0, 200) };
+      return { ok: false, code: transitionErrorCode(error, currentStatus), error: String(error?.message || error).slice(0, 200) };
     }
+    if ((rows || []).length === 1) {
+      return {
+        ok: true, version: nextVersion, record: nextRecord,
+        ...(withEvent ? { event: { type: event.type, payload: JSON.parse(event.payload) } } : {})
+      };
+    }
+    const latest = await getStored(record.id);
+    if (!latest) return { ok: false, code: "mission_missing", current: null };
+    const latestStatus = latest.record?.status ?? null;
+    if (!isCanonicalMissionStatus(latestStatus)) return { ok: false, code: "mission_status_invalid", current: latest, currentStatus: latestStatus };
+    if (latestStatus !== currentStatus) return { ok: false, code: "mission_not_active", current: latest, currentStatus: latestStatus };
+    return { ok: false, code: latest.version !== version ? "mission_conflict" : "mission_status_conflict", current: latest, currentStatus: latestStatus };
   }
 
   return Object.freeze({
@@ -239,9 +423,9 @@ export function createMissionRepository({ query, now = () => new Date().toISOStr
       if (!initializing) {
         initializing = (async () => {
           for (const statement of MISSION_DDL) await query(statement);
-          // The legacy schema has no transition ledger; detect it lazily so migration 0042 applied
-          // afterward is recognized without re-initializing the repository.
-          transitionTableCache = null;
+          // Detect migration 0042 lazily so a migration applied afterward is recognized without
+          // re-initializing the repository.
+          transitionSchemaCache = null;
           return { ok: true, statements: MISSION_DDL.length };
         })().catch(error => {
           initializing = null;
@@ -258,21 +442,16 @@ export function createMissionRepository({ query, now = () => new Date().toISOStr
       );
       const present = new Set((rows || []).map(row => row.name));
       const missing = MISSION_TABLE_NAMES.filter(name => !present.has(name));
-      const transitionReady = missing.length === 0 ? await transitionSchemaReady() : false;
-      const triggerRows = transitionReady
-        ? await query(
-            "SELECT name FROM sqlite_master WHERE type = 'trigger' AND name IN (" + MISSION_TRANSITION_TRIGGERS.map(() => "?").join(", ") + ")",
-            MISSION_TRANSITION_TRIGGERS
-          )
-        : [];
-      const triggerNames = new Set((triggerRows || []).map(row => row.name));
-      const triggersReady = MISSION_TRANSITION_TRIGGERS.every(name => triggerNames.has(name));
+      const transition = await transitionSchemaState();
+      const baseReady = missing.length === 0;
       return {
-        ok: MISSION_TABLE_NAMES.every(name => present.has(name)),
+        ok: baseReady && transition.ready,
         missing,
         expected: MISSION_TABLE_NAMES.length,
-        transitionReady,
-        transitionTriggersReady: triggersReady
+        transitionReady: transition.tableReady,
+        transitionTriggersReady: transition.triggersReady,
+        enforcementReady: transition.ready,
+        transitionMissing: transition.missing
       };
     },
 
@@ -363,51 +542,16 @@ export function createMissionRepository({ query, now = () => new Date().toISOStr
      * `allowedStatuses` is not an authorization channel and is rejected when supplied.
      */
     async save(record, expectedVersion, options = {}) {
-      if (options && Object.prototype.hasOwnProperty.call(options, "allowedStatuses")) {
-        return { ok: false, code: "mission_transition_required", detail: "allowedStatuses_removed" };
-      }
-      const checkedVersion = validateExpectedVersion(expectedVersion);
-      if (!checkedVersion.ok) return checkedVersion;
-      if (!record || typeof record !== "object" || typeof record.id !== "string" || !record.id.trim()) {
-        return { ok: false, code: "mission_record_invalid" };
-      }
-      if (!isCanonicalMissionStatus(record.status)) return { ok: false, code: "mission_status_invalid", status: record.status ?? null };
-      const version = checkedVersion.version;
-      const current = await this.get(record.id);
-      if (!current) return { ok: false, code: "mission_missing", current: null };
-      const currentStatus = current.record?.status ?? null;
-      if (!isCanonicalMissionStatus(currentStatus)) {
-        return { ok: false, code: "mission_status_invalid", current, currentStatus };
-      }
-      if (currentStatus !== record.status) {
-        return { ok: false, code: "mission_transition_required", current, currentStatus };
-      }
-      if (current.version !== version) {
-        return { ok: false, code: "mission_conflict", current, currentStatus };
-      }
-      const at = now();
-      const nextVersion = version + 1;
-      const nextRecord = { ...record, status: currentStatus, version: nextVersion, updatedAt: at };
-      const recordJson = JSON.stringify(nextRecord);
-      let rows;
-      try {
-        rows = await query(
-          "UPDATE habitat_ax_missions SET status = ?, version = ?, record_json = ?, updated_at = ? " +
-            "WHERE id = ? AND version = ? AND status = ? RETURNING version",
-          [currentStatus, nextVersion, recordJson, at, record.id, version, currentStatus]
-        );
-      } catch (error) {
-        return { ok: false, code: transitionErrorCode(error, currentStatus), error: String(error?.message || error).slice(0, 200) };
-      }
-      if ((rows || []).length === 1) {
-        return { ok: true, version: nextVersion, record: nextRecord };
-      }
-      const latest = await this.get(record.id);
-      if (!latest) return { ok: false, code: "mission_missing", current: null };
-      const latestStatus = latest.record?.status ?? null;
-      if (!isCanonicalMissionStatus(latestStatus)) return { ok: false, code: "mission_status_invalid", current: latest, currentStatus: latestStatus };
-      if (latestStatus !== currentStatus) return { ok: false, code: "mission_not_active", current: latest, currentStatus: latestStatus };
-      return { ok: false, code: latest.version !== version ? "mission_conflict" : "mission_status_conflict", current: latest, currentStatus: latestStatus };
+      return persistMetadata(record, expectedVersion, options, false);
+    },
+
+    /**
+     * Same-status owner-decision metadata save whose required approval event is written by the
+     * migration 0042 metadata trigger in the same SQLite statement transaction. Event failure rolls
+     * back the metadata update; an approval change without its consumed owner nonce is refused.
+     */
+    async saveWithEvent(record, expectedVersion, options = {}) {
+      return persistMetadata(record, expectedVersion, options, true);
     },
 
     /**
@@ -448,6 +592,16 @@ export function createMissionRepository({ query, now = () => new Date().toISOStr
         type, from: currentStatus, to: record.status, actor, reason, authority, evidence
       });
       if (!policy.ok) return { ...policy, current, currentStatus };
+      if (type === "owner_approval") {
+        const requiredEvent = record.status === "running" ? "mission.approved" : "mission.rejected";
+        if (primaryEvent.type !== requiredEvent && extraEvent.type !== requiredEvent) {
+          return { ok: false, code: "mission_approval_event_required", current, currentStatus };
+        }
+      }
+      const schema = await transitionSchemaState();
+      if (!schema.ready) {
+        return { ok: false, code: "mission_transition_schema_unavailable", missing: schema.missing, current, currentStatus };
+      }
       if (current.version !== version) {
         return { ok: false, code: "mission_conflict", current, currentStatus };
       }
@@ -461,9 +615,8 @@ export function createMissionRepository({ query, now = () => new Date().toISOStr
         .digest("hex").slice(0, 32);
       const authorityJson = JSON.stringify(authority ?? {});
       const evidenceJson = JSON.stringify(evidence ?? {});
-      const events = [primaryEvent, extraEvent].filter(item => item && item.type);
 
-      if (await transitionSchemaReady()) {
+      {
         let inserted;
         try {
           inserted = await query(
@@ -510,27 +663,35 @@ export function createMissionRepository({ query, now = () => new Date().toISOStr
             [record.status, nextVersion, recordJson, at, record.id, version, currentStatus]
           );
         } catch (error) {
-          return { ok: false, code: transitionErrorCode(error, record.status), error: String(error?.message || error).slice(0, 200) };
+          // Owner approvals retry with a fresh signed nonce, so a failed statement must not leave
+          // its superseded pending authorization row behind. Other transitions keep their pending
+          // row for the deterministic same-request retry covered by the Mission 191 suite.
+          const cleanup = type === "owner_approval"
+            ? await discardPendingTransition(record.id, version, transitionId)
+            : { ok: true };
+          return {
+            ok: false, code: transitionErrorCode(error, record.status),
+            error: String(error?.message || error).slice(0, 200),
+            ...(cleanup.ok ? {} : { cleanupFailed: true })
+          };
         }
         if ((rows || []).length === 1) {
           return { ok: true, version: nextVersion, record: nextRecord };
         }
+        const cleanup = type === "owner_approval"
+          ? await discardPendingTransition(record.id, version, transitionId)
+          : { ok: true };
         const latest = await this.get(record.id);
         if (!latest) return { ok: false, code: "mission_missing", current: null };
         const latestStatus = latest.record?.status ?? null;
         if (!isCanonicalMissionStatus(latestStatus)) return { ok: false, code: "mission_status_invalid", current: latest, currentStatus: latestStatus };
         if (latestStatus !== currentStatus) return { ok: false, code: "mission_not_active", current: latest, currentStatus: latestStatus };
-        return { ok: false, code: latest.version !== version ? "mission_conflict" : "mission_status_conflict", current: latest, currentStatus: latestStatus };
+        return {
+          ok: false, code: latest.version !== version ? "mission_conflict" : "mission_status_conflict",
+          current: latest, currentStatus: latestStatus,
+          ...(cleanup.ok ? {} : { cleanupFailed: true })
+        };
       }
-
-      // Legacy schema without migration 0042: same policy + exact CAS, transaction for events when
-      // the driver supports explicit SQLite transactions. Not used once 0042 is applied.
-      const legacy = await legacyTransition({
-        id: record.id, recordJson, nextVersion, at, fromStatus: currentStatus, version,
-        targetStatus: record.status, events
-      });
-      if (!legacy.ok) return { ...legacy, current, currentStatus };
-      return { ok: true, version: nextVersion, record: nextRecord, legacySchema: true };
     },
 
     /** Indexed replay lookup. The registry is authoritative; a nonce is spent once its row exists. */

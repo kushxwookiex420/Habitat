@@ -35,6 +35,12 @@ const ACTIVE = new Set(ACTIVE_MISSION_STATES);
 // owner workflow is needed to continue them.
 export const TERMINAL_MISSION_STATUSES = Object.freeze(["completed", "rejected"]);
 
+// Expected versions are JSON/SQLite safe integers. Keeping expected_version at most MAX_SAFE_INTEGER - 1
+// makes the single next_version increment exactly representable as a JavaScript number. Migration 0042
+// enforces the same numeric bounds in the database.
+export const MAX_MISSION_VERSION = Number.MAX_SAFE_INTEGER - 1;
+export const MAX_PERSISTED_MISSION_VERSION = Number.MAX_SAFE_INTEGER;
+
 export const MISSION_TRANSITION_TYPES = Object.freeze([
   "execute",
   "external_outcome",
@@ -72,11 +78,12 @@ export function isActiveMissionStatus(value) {
 }
 
 /**
- * Expected version must be an exact positive integer number. Strings, booleans, fractions, null,
- * undefined, NaN, Infinity, negative values and objects are refused without coercion.
+ * Expected version must be a safe, exact, positive integer number within the supported range.
+ * Strings, booleans, fractions, null, undefined, NaN, Infinity, unsafe integers, out-of-range
+ * values, negative values and objects are refused without coercion.
  */
 export function validateExpectedVersion(value) {
-  if (typeof value !== "number" || !Number.isInteger(value) || value < 1) {
+  if (typeof value !== "number" || !Number.isSafeInteger(value) || value < 1 || value > MAX_MISSION_VERSION) {
     return { ok: false, code: "mission_version_invalid" };
   }
   return { ok: true, version: value };
@@ -99,6 +106,11 @@ export function validateMissionTransition({
   }
   if (!MISSION_TRANSITION_TYPES.includes(type)) {
     return { ok: false, code: "mission_transition_type_invalid", transitionType: type ?? null };
+  }
+  if (from === to) {
+    // Same-status requests are not transitions. They must not advance a version, write a pending
+    // ledger authorization or report success; metadata-only owner metadata is handled separately.
+    return { ok: false, code: "mission_transition_noop", transitionType: type, from, to };
   }
   const policy = MISSION_TRANSITION_POLICIES[type];
   if (!policy.from.includes(from) || !policy.to.includes(to)) {
@@ -143,4 +155,9 @@ export function validateMissionTransition({
 /** Valid statuses in a SQL IN-list, derived from the single canonical list. */
 export function missionStatusSqlList() {
   return MISSION_STATUSES.map((status) => "'" + status + "'").join(", ");
+}
+
+/** Executable mission statuses in a SQL IN-list, derived from ACTIVE_MISSION_STATES. */
+export function activeMissionStatusSqlList() {
+  return ACTIVE_MISSION_STATES.map((status) => "'" + status + "'").join(", ");
 }

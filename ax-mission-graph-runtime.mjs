@@ -18,7 +18,7 @@
  */
 import { evidenceDigest, normalizeState } from "./universal-command-engine.mjs";
 import { INDEPENDENT_VERIFIER_ID } from "./ax-task-verifier.mjs";
-import { MISSION_STATUSES, isActiveMissionStatus, isCanonicalMissionStatus } from "./ax-mission-transition-policy.mjs";
+import { MISSION_STATUSES, ACTIVE_MISSION_STATES, isActiveMissionStatus, isCanonicalMissionStatus } from "./ax-mission-transition-policy.mjs";
 import { objectiveDigest } from "./ax-mission-graph.mjs";
 import { CONTAINED_ARTIFACT_ADAPTER } from "./ax-artifact-adapter.mjs";
 
@@ -400,7 +400,7 @@ export function createMissionGraphRuntime({
    * Because all progress is durable, a resumed process adopts existing command tasks instead of
    * submitting new ones.
    */
-  async function resume({ limit = 10, statuses = ["planned", "running", "blocked", "failed", "verification_failed"] } = {}) {
+  async function resume({ limit = 10, statuses = ACTIVE_MISSION_STATES } = {}) {
     const seen = new Set();
     const results = [];
     for (const status of statuses) {

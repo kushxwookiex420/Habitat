@@ -10,6 +10,7 @@ import { createWorkforceRuntime } from "../ax-workforce-runtime.mjs";
 import { createWorkforceRepository } from "../d1-workforce-repository.mjs";
 import { createMissionRepository } from "../d1-mission-repository.mjs";
 import { createWorkforceV1Repository } from "../d1-workforce-v1-repository.mjs";
+import { applyMissionTransitionMigration } from "./helpers/mission-transition-fixture.mjs";
 
 /**
  * Mission 079 — engine-level enforcement of the execution-control boundary.
@@ -533,6 +534,7 @@ test("the workforce runtime passes the same plane into the mission service engin
   const query = queryFrom(db);
   await createWorkforceRepository({ query, now: () => new Date().toISOString() }).initialize();
   await createMissionRepository({ query, now: () => new Date().toISOString() }).initialize();
+  applyMissionTransitionMigration(db);
   await createWorkforceV1Repository({ query, now: () => new Date().toISOString() }).initialize();
   let snapshots = 0;
   const controls = {

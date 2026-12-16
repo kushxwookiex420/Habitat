@@ -105,7 +105,15 @@ test("a consumed nonce survives restart and stays replay-protected", async () =>
 
     const second = new DatabaseSync(dbPath);
     const repoB = createMissionRepository({ query: sqliteQuery(second) });
-    assert.deepEqual(await repoB.verifySchema(), { ok: true, missing: [], expected: 3, transitionReady: false, transitionTriggersReady: false });
+    const legacySchema = await repoB.verifySchema();
+    assert.equal(legacySchema.ok, false, "pre-0042 schema is not transition-ready");
+    assert.deepEqual(legacySchema.missing, []);
+    assert.equal(legacySchema.expected, 3);
+    assert.equal(legacySchema.transitionReady, false);
+    assert.equal(legacySchema.transitionTriggersReady, false);
+    assert.equal(legacySchema.enforcementReady, false);
+    assert.ok(legacySchema.transitionMissing.includes("table:habitat_ax_mission_transitions"));
+    assert.ok(legacySchema.transitionMissing.includes("trigger:habitat_ax_missions_insert_guard"));
     assert.equal(await repoB.nonceUsed(nonce(20)), true);
     const again = await repoB.consumeNonce({ nonce: nonce(20), missionId: "msn_a", approvalId: "apr_a", decision: "approve" });
     assert.equal(again.code, "owner_attestation_replayed");
@@ -253,7 +261,7 @@ test("two independent runtime instances cannot consume the same approval nonce",
 
     // A second runtime instance: its own database connection and its own repository over the same file.
     const secondStore = createMissionRepository({ query: sqliteQuery(secondDb) });
-    assert.deepEqual(await secondStore.verifySchema(), { ok: true, missing: [], expected: 3, transitionReady: false, transitionTriggersReady: false });
+    assert.deepEqual(await secondStore.verifySchema(), { ok: true, missing: [], expected: 3, transitionReady: true, transitionTriggersReady: true, enforcementReady: true, transitionMissing: [] });
     const secondEngine = createMissionEngine({
     controls: runningControls(),
       store: secondStore,

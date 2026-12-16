@@ -12,10 +12,12 @@
  * so a second pass adopts work instead of duplicating it. After the bound, the mission is reported with
  * `mission_conflict_exhausted` and the pass continues; no mission is retried forever.
  */
+import { ACTIVE_MISSION_STATES } from "./ax-mission-transition-policy.mjs";
+
 export const MISSION_PASS_DEFAULTS = Object.freeze({
   missionsPerTick: 2,
   conflictRetries: 2,
-  statuses: Object.freeze(["planned", "running"])
+  statuses: ACTIVE_MISSION_STATES
 });
 
 export const MISSION_PASS_BOUNDS = Object.freeze({ min: 1, max: 10, maxRetries: 5 });

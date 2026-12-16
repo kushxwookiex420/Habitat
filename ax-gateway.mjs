@@ -1534,7 +1534,7 @@ export function registerAxGateway(app, {
     // replay. The mission stays linked to its prepared task, and the task stays unclaimable.
     const approvals = mission?.approvals || submitted.approvals || [];
     const blockedApprovals = approvals.filter(item => item.status !== "approved");
-    const executableStatus = ["planned", "approved", "running"].includes(String(mission?.status || ""));
+    const executableStatus = isActiveMissionStatus(mission?.status);
     if (blockedApprovals.length || !executableStatus) {
       const blocked = await blockMissionTask({
         query: repository.query,

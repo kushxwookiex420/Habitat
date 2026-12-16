@@ -1,4 +1,5 @@
 import { DatabaseSync } from "node:sqlite";
+import { readFileSync } from "node:fs";
 import { createD1CommandTaskRepository } from "./d1-command-task-repository.mjs";
 import { createUniversalCommandEngine } from "./universal-command-engine.mjs";
 import { createToolRegistry } from "./tool-registry.mjs";
@@ -73,6 +74,8 @@ export async function buildMissionEnvironment({
 
   const missionStore = createMissionRepository({ query, now });
   await missionStore.initialize();
+  // The real migration 0042 enforcement boundary, applied after the base mission/nonce tables.
+  db.exec(readFileSync(new URL("./migrations/0042_ax_mission_transition_security.sql", import.meta.url), "utf8"));
   const workforceRepo = createWorkforceRepository({ query, now });
   await workforceRepo.initialize();
 

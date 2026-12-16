@@ -72,9 +72,7 @@ test("mission 181: F-01 task mission identity is immutable and authorized at eve
     assert.equal(firstProgress.ok, true, JSON.stringify(firstProgress));
 
     // The original mission becomes blocked. The attacker supplies another active mission.
-    await stack.query("UPDATE habitat_ax_missions SET status = 'blocked', record_json = ? WHERE id = ?", [
-      JSON.stringify({ id: a.missionId, status: "blocked", approvals: [] }), a.missionId
-    ]);
+    stack.forceMissionStatus(a.missionId, "blocked");
 
     // 1. A worker cannot reassign a task to another mission through progress, completion or SQL.
     const reassignProgress = await reportProgress({
@@ -142,9 +140,7 @@ test("mission 181: F-01 task mission identity is immutable and authorized at eve
         } catch (error) {
           raceError = error;
         }
-        await stack.query("UPDATE habitat_ax_missions SET status = 'blocked', record_json = ? WHERE id = ?", [
-          JSON.stringify({ id: c.missionId, status: "blocked", approvals: [] }), c.missionId
-        ]);
+        stack.forceMissionStatus(c.missionId, "blocked");
       }
       return stack.query(sql, params);
     };
@@ -398,7 +394,7 @@ test("mission 181: F-06 missing mission rows fail closed at every lifecycle endp
     const orphan = await submit(stack, missions.token, {
       key: "mission181_f06_orphan", kind: "bridge.probe", commit: commitFor("f06-orphan")
     });
-    await stack.query("DELETE FROM habitat_ax_missions WHERE id = ?", [orphan.missionId]);
+    stack.forceDeleteMission(orphan.missionId);
     const orphanDeliver = await deliverExpectedTask({ query: stack.query, taskId: orphan.taskId, owner: "worker.orphan", now: stack.now() });
     assert.equal(orphanDeliver.ok, false);
     assert.equal(orphanDeliver.code, "mission_not_found");
@@ -435,7 +431,7 @@ test("mission 181: F-06 missing mission rows fail closed at every lifecycle endp
       query: stack.query, taskId: disappearing.taskId, owner: "worker.gone", leaseMs: 30000, now: stack.now()
     });
     assert.equal(delivered.ok, true, JSON.stringify(delivered));
-    await stack.query("DELETE FROM habitat_ax_missions WHERE id = ?", [disappearing.missionId]);
+    stack.forceDeleteMission(disappearing.missionId);
     const missingAckStart = await acknowledgeExecutionStart({
       query: stack.query, taskId: disappearing.taskId, owner: "worker.gone",
       receipt: delivered.receipt, leaseToken: delivered.leaseToken, now: stack.now()
@@ -461,7 +457,7 @@ test("mission 181: F-06 missing mission rows fail closed at every lifecycle endp
 
     // Running task whose mission is deleted: every mutation fails, no completion evidence exists.
     const running = await runningTask(stack, { key: "mission181_f06_running", owner: "worker.running" });
-    await stack.query("DELETE FROM habitat_ax_missions WHERE id = ?", [running.missionId]);
+    stack.forceDeleteMission(running.missionId);
     const missingProgress = await reportProgress({
       query: stack.query, taskId: running.taskId, owner: running.owner, note: "after delete",
       leaseToken: running.leaseToken, now: stack.now()
@@ -520,7 +516,7 @@ test("mission 181: F-06 missing mission rows fail closed at every lifecycle endp
       query: stack.query, taskId: blockedTask.taskId, owner: blockedTask.owner,
       note: "blocked before delete", leaseToken: blockedTask.leaseToken, now: stack.now()
     })).ok, true);
-    await stack.query("DELETE FROM habitat_ax_missions WHERE id = ?", [blockedTask.missionId]);
+    stack.forceDeleteMission(blockedTask.missionId);
     const missingRecover = await manualRecoverTask({
       query: stack.query, taskId: blockedTask.taskId, actor: "owner.test",
       reason: "mission was deleted", confirm: "requeue", now: stack.now()
@@ -535,7 +531,7 @@ test("mission 181: F-06 missing mission rows fail closed at every lifecycle endp
 
     // Sweeper closes expired running work whose mission disappeared and escalates it.
     const sweptOrphan = await runningTask(stack, { key: "mission181_f06_sweep", owner: "worker.sweep" });
-    await stack.query("DELETE FROM habitat_ax_missions WHERE id = ?", [sweptOrphan.missionId]);
+    stack.forceDeleteMission(sweptOrphan.missionId);
     stack.advance(46000);
     const swept = await sweepExpiredLeases({ query: stack.query, now: stack.now(), maxAttempts: 3, backoffMs: 30000, limit: 50 });
     assert.equal(swept.ok, true, JSON.stringify(swept));

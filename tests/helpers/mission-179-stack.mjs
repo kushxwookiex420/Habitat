@@ -9,6 +9,7 @@ import { createMissionRuntime } from "../../ax-mission-runtime.mjs";
 import { createOwnerAttestation } from "../../ax-owner-attestation.mjs";
 import { issueClientToken, registerAxGateway } from "../../ax-gateway.mjs";
 import { runningControls } from "./running-controls.mjs";
+import { forceDeleteMission, forceMissionRecord, forceMissionStatus } from "./mission-transition-fixture.mjs";
 
 const NOW = Date.parse("2026-12-11T12:00:00.000Z");
 const quiet = { log() {}, warn() {}, error() {} };
@@ -19,6 +20,7 @@ const SECRET = "mission-179-bridge-owner-secret-012345678901";
 // Mission 176-184 stack runs with the replacement task-recovery schema and narrowed guard.
 const MIGRATIONS = [
   "0011_ax_missions.sql",
+  "0017_ax_approval_nonces.sql",
   "0024_chatgpt_submissions.sql",
   "0025_ax_task_deliveries.sql",
   "0034_ax_acceptance_claims.sql",
@@ -27,7 +29,8 @@ const MIGRATIONS = [
   "0038_ax_execution_bridge.sql",
   "0039_ax_execution_bridge_hardening.sql",
   "0040_ax_execution_bridge_escalation.sql",
-  "0041_ax_task_recoveries.sql"
+  "0041_ax_task_recoveries.sql",
+  "0042_ax_mission_transition_security.sql"
 ];
 
 function queryFrom(db) {
@@ -120,6 +123,9 @@ export async function createMission179Stack({ commit = "a".repeat(40) } = {}) {
     gatewayRepo,
     ownerVerifier,
     migrations: MIGRATIONS,
+    forceDeleteMission(id) { forceDeleteMission(db, id); },
+    forceMissionStatus(id, status, options = {}) { forceMissionStatus(db, id, status, options); },
+    forceMissionRecord(id, record) { forceMissionRecord(db, id, record); },
     now,
     iso,
     setNow(ms) { currentMs = Number(ms); },

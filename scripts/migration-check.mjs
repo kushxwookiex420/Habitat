@@ -177,8 +177,11 @@ export async function runMigrationChecks() {
       "habitat_ax_task_bridge_promoted",
       "habitat_ax_missions_insert_guard",
       "habitat_ax_missions_metadata_guard",
+      "habitat_ax_missions_metadata_audit",
       "habitat_ax_missions_transition_guard",
       "habitat_ax_missions_transition_audit",
+      "habitat_ax_missions_delete_guard",
+      "habitat_ax_mission_transitions_insert_guard",
       "habitat_ax_mission_transitions_update_guard",
       "habitat_ax_mission_transitions_delete_guard"
     ]) check("fresh trigger " + name, freshTriggers.includes(name));

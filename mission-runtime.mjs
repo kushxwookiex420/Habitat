@@ -129,7 +129,10 @@ export async function createMissionService({
   // Runtime startup is verification-only. Migration 0011 is applied by the guarded operator workflow;
   // never create mission tables as a side effect of enabling the workforce.
   const schema = await runMissionStage("mission_schema_inspection", () => store.verifySchema());
-  if (!schema.ok) throw new Error("The mission store schema is incomplete: " + schema.missing.join(", "));
+  if (!schema.ok || !schema.transitionReady || !schema.transitionTriggersReady) {
+    const incomplete = [...(schema.missing || []), ...(schema.transitionMissing || [])];
+    throw new Error("The mission store schema is incomplete: " + (incomplete.join(", ") || "transition enforcement unavailable"));
+  }
 
   const directory = artifactsDir || resolveArtifactsDir(env);
   const probeTimeoutMs = Math.max(1, Math.min(60_000, Number(artifactProbeTimeoutMs) || ARTIFACT_PROBE_TIMEOUT_MS));

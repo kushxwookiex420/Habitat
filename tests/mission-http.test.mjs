@@ -10,6 +10,21 @@ import { createOwnerAttestation } from "../ax-owner-attestation.mjs";
 import { approvalSigningFields } from "../ax-mission-policy.mjs";
 import { runningControls } from "./helpers/running-controls.mjs";
 
+let httpApprovalNonceCounter = 0;
+function approveWithTestAttestation(service, spec) {
+  httpApprovalNonceCounter += 1;
+  return service.approve({
+    ...spec,
+    attestation: {
+      v: 1,
+      keyId: "http-test-key",
+      issuedAt: new Date().toISOString(),
+      nonce: "http-test-nonce-" + httpApprovalNonceCounter,
+      mac: "test-mac"
+    }
+  });
+}
+
 /**
  * These are HTTP tests: a real node:http server, real sockets, real `fetch`, the real route handlers and the
  * real `requireAx` guard. The only thing that differs from production is the storage behind the D1-shaped
@@ -343,7 +358,7 @@ test("HTTP: an approval authorises one action, and the API refuses a changed one
   const provider = {
     submit: (spec) => env.pipeline.submit(spec),
     run: (id, options) => env.pipeline.run(id, options),
-    approve: (spec) => env.missions.approve(spec),
+    approve: (spec) => approveWithTestAttestation(env.missions, spec),
     get: async (id) => { const loaded = await env.missions.get(id); return loaded ? loaded.record : null; },
     events: (id) => env.missions.events(id)
   };
@@ -418,7 +433,7 @@ test("HTTP: expired, rejected, revoked, wrong-task and wrong-mission approvals a
   const provider = {
     submit: (spec) => env.pipeline.submit(spec),
     run: (id, options) => env.pipeline.run(id, options),
-    approve: (spec) => env.missions.approve(spec),
+    approve: (spec) => approveWithTestAttestation(env.missions, spec),
     revoke: (spec) => env.missions.revoke(spec),
     get: async (id) => { const loaded = await env.missions.get(id); return loaded ? loaded.record : null; },
     events: (id) => env.missions.events(id)

@@ -489,6 +489,21 @@ export function createMissionEngine({
           event,
           extraEvent
         });
+      } else if (settings.event) {
+        // A same-status decision still requires durable evidence. The repository writes the
+        // metadata update and its owner-approval event in one database statement; if the event
+        // fails, the metadata update rolls back and this returns failure rather than success.
+        if (typeof store.saveWithEvent !== "function") {
+          return { ok: false, code: "mission_metadata_event_unsupported" };
+        }
+        result = await store.saveWithEvent(mission, mission.version, {
+          type: settings.type || "owner_approval",
+          actor: settings.actor || "mission-engine",
+          reason: settings.reason || null,
+          authority: settings.authority || {},
+          evidence: settings.evidence || {},
+          event: settings.event
+        });
       } else {
         result = await store.save(mission, mission.version);
       }
@@ -2447,6 +2462,14 @@ export function createMissionEngine({
     }
     // An approved mission becomes runnable; it is never marked completed by a signature alone.
     const priorStatus = mission.status;
+    const decisionEvent = {
+      type: decision === "approve" ? "mission.approved" : "mission.rejected",
+      payload: {
+        by: clean(by, 64) || "owner",
+        approvalId: selected[0]?.id || null,
+        ...(attestation?.nonce ? { nonce: String(attestation.nonce) } : {})
+      }
+    };
     mission.status = decision === "approve" ? "running" : "rejected";
     const saved = await persist(mission, {
       priorStatus,
@@ -2454,7 +2477,8 @@ export function createMissionEngine({
       actor: clean(by, 64) || "owner",
       reason: reason ? clean(reason, 200) : "owner_" + decision,
       authority: ownerAuthority,
-      evidence: { approvalId: selected[0]?.id || null, decision, nonce: attestation?.nonce || null }
+      evidence: { approvalId: selected[0]?.id || null, decision, nonce: attestation?.nonce || null },
+      event: decisionEvent
     });
     if (!saved.ok) {
       // The nonce row was written first so uniqueness, not a check-then-act race, decided the winner. If the
@@ -2465,7 +2489,9 @@ export function createMissionEngine({
       }
       return { ok: false, code: saved.code };
     }
-    await emit(mission.id, decision === "approve" ? "mission.approved" : "mission.rejected", { by: clean(by, 64) || "owner" });
+    // The required event was committed atomically with the decision (transition ledger or metadata
+    // trigger). Only mirror it into the in-process audit buffer; do not append a second durable event.
+    events.push({ missionId: mission.id, type: decisionEvent.type, at: now(), ...decisionEvent.payload });
     return { ok: true, status: mission.status, mission };
   }
 

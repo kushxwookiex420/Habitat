@@ -10,6 +10,7 @@ import { createMissionRepository } from "../d1-mission-repository.mjs";
 import { createMissionEngine } from "../ax-mission-engine.mjs";
 import { createMissionRuntime } from "../ax-mission-runtime.mjs";
 import { createOwnerAttestation } from "../ax-owner-attestation.mjs";
+import { forceDeleteMission, forceMissionStatus } from "./helpers/mission-transition-fixture.mjs";
 
 // Mission 189: atomic mission advancement regression suite. Uses the real migration chain,
 // real SQLite repository and real mission runtime/engine. Deterministic query hooks replace sleeps.
@@ -26,13 +27,15 @@ const MIGRATIONS = [
   "0011_ax_missions.sql",
   "0012_ax_gateway.sql",
   "0014_ax_gateway_rate_limits.sql",
+  "0017_ax_approval_nonces.sql",
   "0025_ax_task_deliveries.sql",
   "0036_ax_lease_clock.sql",
   "0037_ax_ack_reconciliations.sql",
   "0038_ax_execution_bridge.sql",
   "0039_ax_execution_bridge_hardening.sql",
   "0040_ax_execution_bridge_escalation.sql",
-  "0041_ax_task_recoveries.sql"
+  "0041_ax_task_recoveries.sql",
+  "0042_ax_mission_transition_security.sql"
 ];
 
 process.env.HABITAT_OWNER_ATTESTATION_KEY = OWNER_SECRET;
@@ -93,17 +96,7 @@ function leaseRow(db, taskId) {
 }
 
 function setMissionStatus(db, status, { bumpVersion = false } = {}) {
-  const at = new Date(Date.now() + 5).toISOString();
-  if (bumpVersion) {
-    db.prepare(
-      "UPDATE habitat_ax_missions SET status = ?, version = version + 1, " +
-        "record_json = json_set(record_json, '$.status', ?, '$.version', version + 1, '$.updatedAt', ?), updated_at = ? WHERE id = ?"
-    ).run(status, status, at, at, MISSION_ID);
-  } else {
-    db.prepare(
-      "UPDATE habitat_ax_missions SET status = ?, record_json = json_set(record_json, '$.status', ?, '$.updatedAt', ?), updated_at = ? WHERE id = ?"
-    ).run(status, status, at, at, MISSION_ID);
-  }
+  forceMissionStatus(db, MISSION_ID, status, { bumpVersion, at: new Date(Date.now() + 5).toISOString() });
 }
 
 function createDoubleRuntime(db) {
@@ -495,7 +488,7 @@ test("M189-09 missing mission refuses fresh completion and leaves the task runni
   const h = await setup();
   try {
     const run = await h.startWorker("tsk_m189_missing");
-    h.db.prepare("DELETE FROM habitat_ax_missions WHERE id = ?").run(MISSION_ID);
+    forceDeleteMission(h.db, MISSION_ID);
     const res = await h.complete(run);
     assert.equal(res.status, 409, JSON.stringify(res.body));
     assert.equal(res.body.code, "mission_not_found");

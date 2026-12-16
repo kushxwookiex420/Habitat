@@ -14,6 +14,7 @@ import { createMissionExecutors } from "../mission-pipeline.mjs";
 import { createMissionEngine, selectVerifier } from "../ax-mission-engine.mjs";
 import { PRODUCTION_HOSTS, resolveOrigin } from "../scripts/staging-first-mission.mjs";
 import { runningControls } from "./helpers/running-controls.mjs";
+import { applyMissionTransitionMigration } from "./helpers/mission-transition-fixture.mjs";
 
 /**
  * Mission 057 — the real runtime composition, not a fixture.
@@ -46,6 +47,7 @@ async function preparedDatabase(file) {
   await createWorkforceRepository({ query, now }).initialize();
   // Migration 0011 is the operator-applied prerequisite for the mission service.
   await createMissionRepository({ query, now }).initialize();
+  applyMissionTransitionMigration(db);
   return { db, query };
 }
 
@@ -256,6 +258,7 @@ test("a workforce with no mounted verifier fails the task instead of completing 
   const query = queryFrom(db);
   const missionStore = createMissionRepository({ query, now });
   await missionStore.initialize();
+  applyMissionTransitionMigration(db);
   const workforceRepo = createWorkforceRepository({ query, now });
   await workforceRepo.initialize();
   const workforce = createDurableWorkforce({ repository: workforceRepo, adapters: EXECUTOR_ADAPTERS, now, log: quiet });

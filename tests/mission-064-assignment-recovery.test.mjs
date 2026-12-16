@@ -7,6 +7,7 @@ import { createMissionEngine } from "../ax-mission-engine.mjs";
 import { createWorkforceRepository } from "../d1-workforce-repository.mjs";
 import { createMissionRepository } from "../d1-mission-repository.mjs";
 import { runningControls } from "./helpers/running-controls.mjs";
+import { applyMissionTransitionMigration } from "./helpers/mission-transition-fixture.mjs";
 
 /**
  * Mission 064 — assignment recovery on the real engine and durable workforce.
@@ -51,6 +52,7 @@ async function harness({ executors = workingExecutors(), leases = null, maxAttem
   const baseWorkforceRepository = createWorkforceRepository({ query, now });
   const workforceRepository = wrapRepository ? wrapRepository(baseWorkforceRepository) : baseWorkforceRepository;
   await missionStore.initialize();
+  applyMissionTransitionMigration(db);
   await workforceRepository.initialize();
 
   let workforce = createDurableWorkforce({ repository: workforceRepository, adapters: [], now, log: quiet });

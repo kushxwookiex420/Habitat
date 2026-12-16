@@ -573,7 +573,7 @@ export function taskRecoveryRollbackStatements() {
 
 /**
  * 0042 is the Mission 191 authoritative mission-transition boundary. It adds one additive ledger
- * table, one index and six triggers over 0011. Rollback drops only those objects; mission rows,
+ * table, one index and nine triggers over 0011. Rollback drops only those objects; mission rows,
  * events and approval nonces are untouched.
  */
 export const MISSION_TRANSITION_TABLES = Object.freeze(["habitat_ax_mission_transitions"]);
@@ -581,8 +581,11 @@ export const MISSION_TRANSITION_INDEXES = Object.freeze(["habitat_ax_mission_tra
 export const MISSION_TRANSITION_TRIGGERS = Object.freeze([
   "habitat_ax_missions_insert_guard",
   "habitat_ax_missions_metadata_guard",
+  "habitat_ax_missions_metadata_audit",
   "habitat_ax_missions_transition_guard",
   "habitat_ax_missions_transition_audit",
+  "habitat_ax_missions_delete_guard",
+  "habitat_ax_mission_transitions_insert_guard",
   "habitat_ax_mission_transitions_update_guard",
   "habitat_ax_mission_transitions_delete_guard"
 ]);

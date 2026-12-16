@@ -8,6 +8,7 @@ import path from "node:path";
 import { createHmac } from "node:crypto";
 
 import { runningControls } from "./helpers/running-controls.mjs";
+import { applyMissionTransitionMigration } from "./helpers/mission-transition-fixture.mjs";
 import { createWorkforceRuntime } from "../ax-workforce-runtime.mjs";
 import { createWorkforceRepository } from "../d1-workforce-repository.mjs";
 import { createMissionRepository } from "../d1-mission-repository.mjs";
@@ -72,11 +73,13 @@ const CREDENTIALS = { CLOUDFLARE_ACCOUNT_ID: "acct", HABITAT_D1_DATABASE_ID: "db
 const MIGRATIONS = [
   "0003_ax_memory_notifications.sql",
   "0011_ax_missions.sql",
+  "0017_ax_approval_nonces.sql",
   "0025_ax_task_deliveries.sql",
   "0026_ax_run_checkpoints.sql",
   "0027_ax_wake_admissions.sql",
   "0028_ax_tick_runs.sql",
-  "0029_ax_supervisor.sql"
+  "0029_ax_supervisor.sql",
+  "0042_ax_mission_transition_security.sql"
 ];
 
 function queryFrom(db) {
@@ -282,6 +285,7 @@ async function missionHarness() {
   const query = queryFrom(db);
   await createWorkforceRepository({ query, now: () => NOW }).initialize();
   await createMissionRepository({ query, now: () => NOW }).initialize();
+  applyMissionTransitionMigration(db);
   await createWorkforceV1Repository({ query, now: () => NOW }).initialize();
   const artifactsDir = path.join(dir, "artifacts");
   const runtime = createWorkforceRuntime({
@@ -448,7 +452,7 @@ test("failure path: an approval-required mission stops before execution and is r
     await h.repository.initialize();
     h.db.prepare(
       "INSERT INTO habitat_ax_missions (id, project, status, version, record_json, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)"
-    ).run("msn_approval", "habitat", "approval_required", 1, "{}", NOW, NOW);
+    ).run("msn_approval", "habitat", "approval_required", 1, JSON.stringify({ id: "msn_approval", status: "approval_required", version: 1 }), NOW, NOW);
 
     const report = await h.service.cycle({ trigger: "acceptance", autonomyLevel: 0 });
     assert.equal(report.ok, true);

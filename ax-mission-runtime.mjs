@@ -3,6 +3,7 @@ import { deliveryFailure } from "./ax-task-deliveries.mjs";
 import { createMissionRepository, createD1MissionRepository, MISSION_TABLE_NAMES } from "./d1-mission-repository.mjs";
 import { createD1RowQuery } from "./nexus-runtime.mjs";
 import { createAdvanceLoop, ADVANCE_STATUS } from "./ax-advance-loop.mjs";
+import { ACTIVE_MISSION_STATES, activeMissionStatusSqlList } from "./ax-mission-transition-policy.mjs";
 
 /**
  * Mission runtime attachment, disabled by default.
@@ -104,8 +105,26 @@ export function createMissionRuntime({
         const attached = typeof service === "function" ? service() : service;
         if (attached?.engine && attached?.store && attached?.workforce &&
             typeof attached.engine.intake === "function" && typeof attached.engine.recover === "function") {
-          // createMissionService has already verified the D1 mission schema and built the engine
-          // with the same hydrated workforce, worker executors and durable lease layer.
+          // Verify the shared service's actual store schema, including every 0042 enforcement
+          // capability. A pre-0042 or partial schema must fail closed even if the service object
+          // was built manually.
+          if (typeof attached.store.verifySchema !== "function") {
+            state.schemaReady = false;
+            state.status = "schema_incomplete";
+            state.lastError = "transition_schema_verification_unavailable";
+            log.warn?.("MISSION_SCHEMA_INCOMPLETE", JSON.stringify({ migration: MISSION_MIGRATION, missing: [state.lastError] }));
+            return;
+          }
+          const schema = await attached.store.verifySchema();
+          if (!schema.ok || !schema.transitionReady || !schema.transitionTriggersReady) {
+            state.schemaReady = false;
+            state.status = (schema.missing && schema.missing.length) ? "schema_missing" : "schema_incomplete";
+            state.lastError = (schema.missing && schema.missing.length)
+              ? "missing:" + schema.missing.join(",")
+              : "transition_missing:" + ((schema.transitionMissing || []).join(",") || "unknown");
+            log.warn?.("MISSION_SCHEMA_INCOMPLETE", JSON.stringify({ migration: MISSION_MIGRATION, missing: schema.missing || [], transitionMissing: schema.transitionMissing || [] }));
+            return;
+          }
           sharedService = attached;
           engine = attached.engine;
           state.schemaReady = true;
@@ -121,19 +140,48 @@ export function createMissionRuntime({
         }
 
         const store = buildStore();
-        const rows = await resolveQuery()(
-          "SELECT name FROM sqlite_master WHERE type = 'table' AND name IN (" + MISSION_TABLE_NAMES.map(() => "?").join(", ") + ")",
-          MISSION_TABLE_NAMES
-        );
-        const present = new Set((rows || []).map(row => row.name));
-        const missing = MISSION_TABLE_NAMES.filter(name => !present.has(name));
-        state.schemaReady = missing.length === 0;
-        if (!state.schemaReady) {
-          state.status = "schema_missing";
-          state.lastError = "missing:" + missing.join(",");
-          log.warn?.("MISSION_SCHEMA_MISSING", JSON.stringify({ migration: MISSION_MIGRATION, missing }));
+        if (typeof store.verifySchema !== "function") {
+          // A custom repository without capability inspection can still prove base-table absence
+          // when a query function is available; otherwise it fails closed as incomplete.
+          let baseMissing = null;
+          if (typeof resolveQuery() === "function") {
+            try {
+              const rows = await resolveQuery()(
+                "SELECT name FROM sqlite_master WHERE type = 'table' AND name IN (" + MISSION_TABLE_NAMES.map(() => "?").join(", ") + ")",
+                MISSION_TABLE_NAMES
+              );
+              const present = new Set((rows || []).map(row => row.name));
+              baseMissing = MISSION_TABLE_NAMES.filter(name => !present.has(name));
+            } catch { baseMissing = null; }
+          }
+          state.schemaReady = false;
+          if (baseMissing && baseMissing.length) {
+            state.status = "schema_missing";
+            state.lastError = "missing:" + baseMissing.join(",");
+            log.warn?.("MISSION_SCHEMA_MISSING", JSON.stringify({ migration: MISSION_MIGRATION, missing: baseMissing }));
+            return;
+          }
+          state.status = "schema_incomplete";
+          state.lastError = "transition_schema_verification_unavailable";
+          log.warn?.("MISSION_SCHEMA_INCOMPLETE", JSON.stringify({ migration: MISSION_MIGRATION, missing: [state.lastError] }));
           return;
         }
+        const schema = await store.verifySchema();
+        if (schema.missing && schema.missing.length) {
+          state.schemaReady = false;
+          state.status = "schema_missing";
+          state.lastError = "missing:" + schema.missing.join(",");
+          log.warn?.("MISSION_SCHEMA_MISSING", JSON.stringify({ migration: MISSION_MIGRATION, missing: schema.missing }));
+          return;
+        }
+        if (!schema.ok || !schema.transitionReady || !schema.transitionTriggersReady) {
+          state.schemaReady = false;
+          state.status = "schema_incomplete";
+          state.lastError = "transition_missing:" + ((schema.transitionMissing || []).join(",") || "unknown");
+          log.warn?.("MISSION_SCHEMA_INCOMPLETE", JSON.stringify({ migration: MISSION_MIGRATION, transitionMissing: schema.transitionMissing || [] }));
+          return;
+        }
+        state.schemaReady = true;
         if (!workforce) {
           state.status = "worker_unavailable";
           state.lastError = "no workforce attached";
@@ -161,7 +209,7 @@ export function createMissionRuntime({
   function guard() {
     if (!configuration.enabled) return { ok: false, code: "missions_disabled" };
     if (!configuration.configured) return { ok: false, code: "missions_unconfigured" };
-    if (!state.initialized) return { ok: false, code: state.status === "schema_missing" ? "missions_schema_missing" : state.status === "worker_unavailable" ? "missions_worker_unavailable" : "missions_not_initialized" };
+    if (!state.initialized) return { ok: false, code: state.status === "schema_missing" ? "missions_schema_missing" : state.status === "schema_incomplete" ? "missions_schema_incomplete" : state.status === "worker_unavailable" ? "missions_worker_unavailable" : "missions_not_initialized" };
     return { ok: true };
   }
 
@@ -259,7 +307,7 @@ export function createMissionRuntime({
       rows = await resolveQuery()(
         "SELECT d.delivery_id, d.mission_id, d.directive, d.state, d.last_error " +
         "FROM habitat_ax_task_deliveries d JOIN habitat_ax_missions m ON m.id = d.mission_id " +
-        "WHERE d.state IN ('completed', 'failed') AND d.mission_id IS NOT NULL AND m.status IN ('planned', 'running') " +
+        "WHERE d.state IN ('completed', 'failed') AND d.mission_id IS NOT NULL AND m.status IN (" + activeMissionStatusSqlList() + ") " +
         // A completed proof is work waiting to be applied; a deferred failure is deliberately parked.
         // Serving completions first means a durable success can never be starved by retryable failures.
         "ORDER BY CASE d.state WHEN 'completed' THEN 0 ELSE 1 END, d.updated_at ASC LIMIT ?",
@@ -278,14 +326,29 @@ export function createMissionRuntime({
     // outcome is applied, not lost; if it did not, the failure is real and stays visible.
     const settled = async (outcome, missionId, target) => {
       if (outcome?.ok) return { ok: true, status: outcome.missionStatus };
-      const conflict = outcome?.code === "mission_state_persist_failed" &&
-        ["mission_conflict", "mission_version_conflict"].includes(String(outcome.persistenceCode || ""));
+      const persistence = String(outcome?.persistenceCode || "");
+      const conflict = (outcome?.code === "mission_state_persist_failed" &&
+        ["mission_conflict", "mission_version_conflict", "mission_transition_conflict", "mission_status_conflict"].includes(persistence)) ||
+        outcome?.code === "mission_not_active";
       if (conflict) {
         const reread = await engine.get(String(missionId));
         const status = reread?.record?.status;
         if (target.includes(status)) return { ok: true, status, converged: true };
+        // Another sweep may have moved the mission to an active state and not yet applied this
+        // outcome. Re-read and retry a bounded number of times instead of reporting it stranded.
+        if (ACTIVE_MISSION_STATES.includes(status)) return { ok: false, code: outcome?.code || "mission_advance_failed", retryable: true };
       }
       return { ok: false, code: outcome?.code || "mission_advance_failed" };
+    };
+    const applySettled = async (invoke, missionId, target) => {
+      let result = null;
+      for (let attempt = 0; attempt < 3; attempt += 1) {
+        const outcome = await invoke();
+        result = await settled(outcome, missionId, target);
+        if (result.ok || !result.retryable) return result;
+        await new Promise(resolve => setImmediate(resolve));
+      }
+      return { ok: false, code: result?.code || "mission_advance_failed" };
     };
     for (const row of rows || []) {
       const missionId = String(row.mission_id);
@@ -312,7 +375,7 @@ export function createMissionRuntime({
           } catch { /* ordering only; the row is unchanged and the next sweep retries it */ }
           continue;
         }
-        const outcome = await engine.attachExternalOutcome({
+        const result = await applySettled(() => engine.attachExternalOutcome({
           missionId,
           taskId: "delivery",
           status: "failed",
@@ -320,8 +383,7 @@ export function createMissionRuntime({
           verifierEvidence: [],
           code: failure.code,
           by: "recovery:delivery:" + deliveryId
-        });
-        const result = await settled(outcome, missionId, ["failed", "verification_failed"]);
+        }), missionId, ["failed", "verification_failed"]);
         if (!result.ok) {
           failed += 1;
           findings.push({ deliveryId, missionId, code: result.code });
@@ -348,15 +410,14 @@ export function createMissionRuntime({
         findings.push({ deliveryId, missionId, code: "delivery_proof_unverified" });
         continue;
       }
-      const outcome = await engine.attachExternalOutcome({
+      const result = await applySettled(() => engine.attachExternalOutcome({
         missionId,
         taskId: "delivery",
         status: "completed",
         evidence: [JSON.stringify(proof)],
         verifierEvidence: [JSON.stringify(proof)],
         by: "recovery:delivery:" + deliveryId
-      });
-      const result = await settled(outcome, missionId, ["completed"]);
+      }), missionId, ["completed"]);
       if (!result.ok) {
         failed += 1;
         findings.push({ deliveryId, missionId, code: result.code });
