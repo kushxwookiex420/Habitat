@@ -24,7 +24,8 @@ const MIGRATIONS = [
   "0036_ax_lease_clock.sql",
   "0037_ax_ack_reconciliations.sql",
   "0038_ax_execution_bridge.sql",
-  "0039_ax_execution_bridge_hardening.sql"
+  "0039_ax_execution_bridge_hardening.sql",
+  "0040_ax_execution_bridge_escalation.sql"
 ];
 
 function queryFrom(db) {

@@ -10249,6 +10249,29 @@
             }
           }
         ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": [
+                  "receipt",
+                  "leaseToken"
+                ],
+                "properties": {
+                  "receipt": {
+                    "type": "string"
+                  },
+                  "leaseToken": {
+                    "type": "string",
+                    "pattern": "^lease_[0-9a-f]{32}$"
+                  }
+                }
+              }
+            }
+          }
+        },
         "responses": {
           "200": {
             "description": "Started",
@@ -10752,11 +10775,14 @@
           }
         ],
         "requestBody": {
-          "required": false,
+          "required": true,
           "content": {
             "application/json": {
               "schema": {
                 "type": "object",
+                "required": [
+                  "leaseToken"
+                ],
                 "properties": {
                   "note": {
                     "type": "string"
@@ -10768,7 +10794,11 @@
                     "type": "string"
                   },
                   "leaseToken": {
-                    "type": "string"
+                    "type": "string",
+                    "pattern": "^lease_[0-9a-f]{32}$"
+                  },
+                  "fencingVersion": {
+                    "type": "integer"
                   }
                 }
               }
@@ -10891,14 +10921,18 @@
           }
         ],
         "requestBody": {
-          "required": false,
+          "required": true,
           "content": {
             "application/json": {
               "schema": {
                 "type": "object",
+                "required": [
+                  "leaseToken"
+                ],
                 "properties": {
                   "leaseToken": {
-                    "type": "string"
+                    "type": "string",
+                    "pattern": "^lease_[0-9a-f]{32}$"
                   },
                   "fencingVersion": {
                     "type": "integer"
@@ -11027,17 +11061,21 @@
           }
         ],
         "requestBody": {
-          "required": false,
+          "required": true,
           "content": {
             "application/json": {
               "schema": {
                 "type": "object",
+                "required": [
+                  "leaseToken"
+                ],
                 "properties": {
                   "reason": {
                     "type": "string"
                   },
                   "leaseToken": {
-                    "type": "string"
+                    "type": "string",
+                    "pattern": "^lease_[0-9a-f]{32}$"
                   }
                 }
               }
@@ -11166,7 +11204,8 @@
               "schema": {
                 "type": "object",
                 "required": [
-                  "receipt"
+                  "receipt",
+                  "leaseToken"
                 ],
                 "properties": {
                   "receipt": {
@@ -11176,7 +11215,8 @@
                     "type": "string"
                   },
                   "leaseToken": {
-                    "type": "string"
+                    "type": "string",
+                    "pattern": "^lease_[0-9a-f]{32}$"
                   }
                 }
               }
@@ -11571,11 +11611,19 @@
               "schema": {
                 "type": "object",
                 "required": [
-                  "receipt"
+                  "receipt",
+                  "leaseToken"
                 ],
                 "properties": {
                   "receipt": {
                     "type": "string"
+                  },
+                  "leaseToken": {
+                    "type": "string",
+                    "pattern": "^lease_[0-9a-f]{32}$"
+                  },
+                  "fencingVersion": {
+                    "type": "integer"
                   }
                 }
               }
@@ -11704,11 +11752,16 @@
               "schema": {
                 "type": "object",
                 "required": [
-                  "receipt"
+                  "receipt",
+                  "leaseToken"
                 ],
                 "properties": {
                   "receipt": {
                     "type": "string"
+                  },
+                  "leaseToken": {
+                    "type": "string",
+                    "pattern": "^lease_[0-9a-f]{32}$"
                   }
                 }
               }
@@ -12227,11 +12280,14 @@
           }
         ],
         "requestBody": {
-          "required": false,
+          "required": true,
           "content": {
             "application/json": {
               "schema": {
                 "type": "object",
+                "required": [
+                  "leaseToken"
+                ],
                 "properties": {
                   "outcome": {
                     "type": "string",
@@ -12247,7 +12303,11 @@
                     "type": "string"
                   },
                   "leaseToken": {
-                    "type": "string"
+                    "type": "string",
+                    "pattern": "^lease_[0-9a-f]{32}$"
+                  },
+                  "fencingVersion": {
+                    "type": "integer"
                   }
                 }
               }

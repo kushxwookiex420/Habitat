@@ -16,11 +16,11 @@ const SCOPE_0034 = {
   STAGING_MIGRATE_FROM: "0034",
   // 0035 is part of the same pending tail. The runner has no hardcoded file list: the operator
   // names every file the approval covers, and the scope check compares that list with the directory.
-  STAGING_MIGRATE_EXPECT: "0034_ax_acceptance_claims.sql,0035_ax_tick_run_capabilities.sql,0036_ax_lease_clock.sql,0037_ax_ack_reconciliations.sql,0038_ax_execution_bridge.sql,0039_ax_execution_bridge_hardening.sql"
+  STAGING_MIGRATE_EXPECT: "0034_ax_acceptance_claims.sql,0035_ax_tick_run_capabilities.sql,0036_ax_lease_clock.sql,0037_ax_ack_reconciliations.sql,0038_ax_execution_bridge.sql,0039_ax_execution_bridge_hardening.sql,0040_ax_execution_bridge_escalation.sql"
 };
 const SCOPE_0035 = {
   STAGING_MIGRATE_FROM: "0035",
-  STAGING_MIGRATE_EXPECT: "0035_ax_tick_run_capabilities.sql,0036_ax_lease_clock.sql,0037_ax_ack_reconciliations.sql,0038_ax_execution_bridge.sql,0039_ax_execution_bridge_hardening.sql"
+  STAGING_MIGRATE_EXPECT: "0035_ax_tick_run_capabilities.sql,0036_ax_lease_clock.sql,0037_ax_ack_reconciliations.sql,0038_ax_execution_bridge.sql,0039_ax_execution_bridge_hardening.sql,0040_ax_execution_bridge_escalation.sql"
 };
 
 /** Count writes and restore-point reads so a refusal can be shown to send neither. */
@@ -183,14 +183,14 @@ test("an explicit scope applies only the authorised files", async () => {
     env: {
       ...env(),
       STAGING_MIGRATE_FROM: "0020",
-      STAGING_MIGRATE_EXPECT: "0020_ax_browser.sql,0021_ax_cockpit.sql,0022_ax_opportunities.sql,0023_ax_work_orders.sql,0024_chatgpt_submissions.sql,0025_ax_task_deliveries.sql,0026_ax_run_checkpoints.sql,0027_ax_wake_admissions.sql,0028_ax_tick_runs.sql,0029_ax_supervisor.sql,0030_ax_mission_graph.sql,0031_ax_provider_executions.sql,0032_ax_artifacts.sql,0033_ax_scheduler_fencing.sql,0034_ax_acceptance_claims.sql,0035_ax_tick_run_capabilities.sql,0036_ax_lease_clock.sql,0037_ax_ack_reconciliations.sql,0038_ax_execution_bridge.sql,0039_ax_execution_bridge_hardening.sql"
+      STAGING_MIGRATE_EXPECT: "0020_ax_browser.sql,0021_ax_cockpit.sql,0022_ax_opportunities.sql,0023_ax_work_orders.sql,0024_chatgpt_submissions.sql,0025_ax_task_deliveries.sql,0026_ax_run_checkpoints.sql,0027_ax_wake_admissions.sql,0028_ax_tick_runs.sql,0029_ax_supervisor.sql,0030_ax_mission_graph.sql,0031_ax_provider_executions.sql,0032_ax_artifacts.sql,0033_ax_scheduler_fencing.sql,0034_ax_acceptance_claims.sql,0035_ax_tick_run_capabilities.sql,0036_ax_lease_clock.sql,0037_ax_ack_reconciliations.sql,0038_ax_execution_bridge.sql,0039_ax_execution_bridge_hardening.sql,0040_ax_execution_bridge_escalation.sql"
     },
     fetchImpl: sim.fetchImpl,
     rootDir: process.cwd()
   });
   assert.equal(report.ok, true, JSON.stringify(report));
   assert.equal(report.fromMigration, "0020");
-  assert.deepEqual(report.applied, ["0020_ax_browser.sql", "0021_ax_cockpit.sql", "0022_ax_opportunities.sql", "0023_ax_work_orders.sql", "0024_chatgpt_submissions.sql", "0025_ax_task_deliveries.sql", "0026_ax_run_checkpoints.sql", "0027_ax_wake_admissions.sql", "0028_ax_tick_runs.sql", "0029_ax_supervisor.sql", "0030_ax_mission_graph.sql", "0031_ax_provider_executions.sql", "0032_ax_artifacts.sql", "0033_ax_scheduler_fencing.sql", "0034_ax_acceptance_claims.sql", "0035_ax_tick_run_capabilities.sql", "0036_ax_lease_clock.sql", "0037_ax_ack_reconciliations.sql", "0038_ax_execution_bridge.sql", "0039_ax_execution_bridge_hardening.sql"]);
+  assert.deepEqual(report.applied, ["0020_ax_browser.sql", "0021_ax_cockpit.sql", "0022_ax_opportunities.sql", "0023_ax_work_orders.sql", "0024_chatgpt_submissions.sql", "0025_ax_task_deliveries.sql", "0026_ax_run_checkpoints.sql", "0027_ax_wake_admissions.sql", "0028_ax_tick_runs.sql", "0029_ax_supervisor.sql", "0030_ax_mission_graph.sql", "0031_ax_provider_executions.sql", "0032_ax_artifacts.sql", "0033_ax_scheduler_fencing.sql", "0034_ax_acceptance_claims.sql", "0035_ax_tick_run_capabilities.sql", "0036_ax_lease_clock.sql", "0037_ax_ack_reconciliations.sql", "0038_ax_execution_bridge.sql","0039_ax_execution_bridge_hardening.sql", "0040_ax_execution_bridge_escalation.sql"]);
   const ddl = sim.calls.filter((call) => call.method === "POST" && /CREATE (TABLE|INDEX)/i.test(call.sql || ""));
   assert.equal(ddl.length, 20, "one statement batch per scoped migration file, nothing else");
   assert.deepEqual(report.missingTables, []);
@@ -203,13 +203,13 @@ test("an exact 0024-only scope never includes earlier migrations", async () => {
     env: {
       ...env(),
       STAGING_MIGRATE_FROM: "0024",
-      STAGING_MIGRATE_EXPECT: "0024_chatgpt_submissions.sql,0025_ax_task_deliveries.sql,0026_ax_run_checkpoints.sql,0027_ax_wake_admissions.sql,0028_ax_tick_runs.sql,0029_ax_supervisor.sql,0030_ax_mission_graph.sql,0031_ax_provider_executions.sql,0032_ax_artifacts.sql,0033_ax_scheduler_fencing.sql,0034_ax_acceptance_claims.sql,0035_ax_tick_run_capabilities.sql,0036_ax_lease_clock.sql,0037_ax_ack_reconciliations.sql,0038_ax_execution_bridge.sql,0039_ax_execution_bridge_hardening.sql"
+      STAGING_MIGRATE_EXPECT: "0024_chatgpt_submissions.sql,0025_ax_task_deliveries.sql,0026_ax_run_checkpoints.sql,0027_ax_wake_admissions.sql,0028_ax_tick_runs.sql,0029_ax_supervisor.sql,0030_ax_mission_graph.sql,0031_ax_provider_executions.sql,0032_ax_artifacts.sql,0033_ax_scheduler_fencing.sql,0034_ax_acceptance_claims.sql,0035_ax_tick_run_capabilities.sql,0036_ax_lease_clock.sql,0037_ax_ack_reconciliations.sql,0038_ax_execution_bridge.sql,0039_ax_execution_bridge_hardening.sql,0040_ax_execution_bridge_escalation.sql"
     },
     fetchImpl: sim.fetchImpl,
     rootDir: process.cwd()
   });
   assert.equal(report.ok, true, JSON.stringify(report));
-  assert.deepEqual(report.applied, ["0024_chatgpt_submissions.sql", "0025_ax_task_deliveries.sql", "0026_ax_run_checkpoints.sql", "0027_ax_wake_admissions.sql", "0028_ax_tick_runs.sql", "0029_ax_supervisor.sql", "0030_ax_mission_graph.sql", "0031_ax_provider_executions.sql", "0032_ax_artifacts.sql", "0033_ax_scheduler_fencing.sql", "0034_ax_acceptance_claims.sql", "0035_ax_tick_run_capabilities.sql", "0036_ax_lease_clock.sql", "0037_ax_ack_reconciliations.sql", "0038_ax_execution_bridge.sql", "0039_ax_execution_bridge_hardening.sql"]);
+  assert.deepEqual(report.applied, ["0024_chatgpt_submissions.sql", "0025_ax_task_deliveries.sql", "0026_ax_run_checkpoints.sql", "0027_ax_wake_admissions.sql", "0028_ax_tick_runs.sql", "0029_ax_supervisor.sql", "0030_ax_mission_graph.sql", "0031_ax_provider_executions.sql", "0032_ax_artifacts.sql", "0033_ax_scheduler_fencing.sql", "0034_ax_acceptance_claims.sql", "0035_ax_tick_run_capabilities.sql", "0036_ax_lease_clock.sql", "0037_ax_ack_reconciliations.sql", "0038_ax_execution_bridge.sql","0039_ax_execution_bridge_hardening.sql", "0040_ax_execution_bridge_escalation.sql"]);
   assert.deepEqual(report.missingTables, []);
   assert.deepEqual(report.missingIndexes, []);
 });
@@ -226,7 +226,7 @@ test("a scope that does not match the authorised list refuses before the bookmar
   assert.equal(sim.calls.length, 0, "no bookmark request and no SQL");
 });
 
-test("a 0034 scope applies exactly the authorised migrations through 0039 and records redacted evidence", async () => {
+test("a 0034 scope applies exactly the authorised migrations through 0040 and records redacted evidence", async () => {
   const sim = d1Sim();
   const report = await runStagingMigration({
     env: { ...env(), ...SCOPE_0034 },
@@ -234,17 +234,17 @@ test("a 0034 scope applies exactly the authorised migrations through 0039 and re
     rootDir: process.cwd()
   });
   assert.equal(report.ok, true, JSON.stringify(report));
-  assert.deepEqual(report.applied, ["0034_ax_acceptance_claims.sql", "0035_ax_tick_run_capabilities.sql", "0036_ax_lease_clock.sql", "0037_ax_ack_reconciliations.sql", "0038_ax_execution_bridge.sql", "0039_ax_execution_bridge_hardening.sql"]);
+  assert.deepEqual(report.applied, ["0034_ax_acceptance_claims.sql", "0035_ax_tick_run_capabilities.sql", "0036_ax_lease_clock.sql", "0037_ax_ack_reconciliations.sql", "0038_ax_execution_bridge.sql","0039_ax_execution_bridge_hardening.sql", "0040_ax_execution_bridge_escalation.sql"]);
   assert.deepEqual(report.scope, {
     from: "0034",
-    expected: ["0034_ax_acceptance_claims.sql", "0035_ax_tick_run_capabilities.sql", "0036_ax_lease_clock.sql", "0037_ax_ack_reconciliations.sql", "0038_ax_execution_bridge.sql", "0039_ax_execution_bridge_hardening.sql"],
-    selected: ["0034_ax_acceptance_claims.sql", "0035_ax_tick_run_capabilities.sql", "0036_ax_lease_clock.sql", "0037_ax_ack_reconciliations.sql", "0038_ax_execution_bridge.sql", "0039_ax_execution_bridge_hardening.sql"]
+    expected: ["0034_ax_acceptance_claims.sql", "0035_ax_tick_run_capabilities.sql", "0036_ax_lease_clock.sql", "0037_ax_ack_reconciliations.sql", "0038_ax_execution_bridge.sql","0039_ax_execution_bridge_hardening.sql", "0040_ax_execution_bridge_escalation.sql"],
+    selected: ["0034_ax_acceptance_claims.sql", "0035_ax_tick_run_capabilities.sql", "0036_ax_lease_clock.sql", "0037_ax_ack_reconciliations.sql", "0038_ax_execution_bridge.sql","0039_ax_execution_bridge_hardening.sql", "0040_ax_execution_bridge_escalation.sql"]
   });
   assert.equal(report.target.environment, "staging");
   assert.match(report.target.databaseFingerprint, /^[a-f0-9]{16}$/);
   assert.equal(report.restorePoint.verified, true);
   assert.match(report.restorePoint.timestamp, /^\d{4}-\d{2}-\d{2}T/);
-  assert.deepEqual(report.result, { ok: true, code: null, applied: ["0034_ax_acceptance_claims.sql", "0035_ax_tick_run_capabilities.sql", "0036_ax_lease_clock.sql", "0037_ax_ack_reconciliations.sql", "0038_ax_execution_bridge.sql", "0039_ax_execution_bridge_hardening.sql"] });
+  assert.deepEqual(report.result, { ok: true, code: null, applied: ["0034_ax_acceptance_claims.sql", "0035_ax_tick_run_capabilities.sql", "0036_ax_lease_clock.sql", "0037_ax_ack_reconciliations.sql", "0038_ax_execution_bridge.sql","0039_ax_execution_bridge_hardening.sql", "0040_ax_execution_bridge_escalation.sql"] });
   const serialised = JSON.stringify(report);
   assert.equal(serialised.includes(STAGING), false, "the raw target database id is not in evidence");
   assert.equal(serialised.includes(ACCOUNT), false, "the account id is not in evidence");
@@ -408,9 +408,9 @@ test("an existing tick-run table lets a 0035 scope apply the authorised tail", a
     rootDir: process.cwd()
   });
   assert.equal(report.ok, true, JSON.stringify(report));
-  assert.deepEqual(report.applied, ["0035_ax_tick_run_capabilities.sql", "0036_ax_lease_clock.sql", "0037_ax_ack_reconciliations.sql", "0038_ax_execution_bridge.sql", "0039_ax_execution_bridge_hardening.sql"]);
+  assert.deepEqual(report.applied, ["0035_ax_tick_run_capabilities.sql", "0036_ax_lease_clock.sql", "0037_ax_ack_reconciliations.sql", "0038_ax_execution_bridge.sql","0039_ax_execution_bridge_hardening.sql", "0040_ax_execution_bridge_escalation.sql"]);
   assert.equal(report.scope.from, "0035");
-  assert.deepEqual(report.scope.selected, ["0035_ax_tick_run_capabilities.sql", "0036_ax_lease_clock.sql", "0037_ax_ack_reconciliations.sql", "0038_ax_execution_bridge.sql", "0039_ax_execution_bridge_hardening.sql"]);
+  assert.deepEqual(report.scope.selected, ["0035_ax_tick_run_capabilities.sql", "0036_ax_lease_clock.sql", "0037_ax_ack_reconciliations.sql", "0038_ax_execution_bridge.sql","0039_ax_execution_bridge_hardening.sql", "0040_ax_execution_bridge_escalation.sql"]);
   assert.equal(report.restorePoint.verified, true);
   const ddl = sim.calls.filter((call) => call.method === "POST" && /CREATE (TABLE|INDEX)/i.test(call.sql || ""));
   assert.equal(ddl.length, 5, "only the 0035 through 0039 statement batches are applied");
@@ -431,7 +431,7 @@ test("the 0035 evidence table and index are not required before migration", asyn
     rootDir: process.cwd()
   });
   assert.equal(report.ok, true, JSON.stringify(report));
-  assert.deepEqual(report.applied, ["0034_ax_acceptance_claims.sql", "0035_ax_tick_run_capabilities.sql", "0036_ax_lease_clock.sql", "0037_ax_ack_reconciliations.sql", "0038_ax_execution_bridge.sql", "0039_ax_execution_bridge_hardening.sql"]);
+  assert.deepEqual(report.applied, ["0034_ax_acceptance_claims.sql", "0035_ax_tick_run_capabilities.sql", "0036_ax_lease_clock.sql", "0037_ax_ack_reconciliations.sql", "0038_ax_execution_bridge.sql","0039_ax_execution_bridge_hardening.sql", "0040_ax_execution_bridge_escalation.sql"]);
   assert.deepEqual(report.missingTables, []);
   assert.deepEqual(report.missingIndexes, []);
   assert.ok(sim.objects.has("table:habitat_ax_tick_run_capabilities"), "0035 creates the evidence table");
@@ -452,7 +452,10 @@ test("0034 and 0035 accept only the exact authorised scope", async () => {
     { from: "0038", expect: "0037_ax_ack_reconciliations.sql" },
     { from: "0038", expect: "0038_ax_execution_bridge.sql" },
     { from: "0039", expect: "" },
-    { from: "0039", expect: "0038_ax_execution_bridge.sql" }
+    { from: "0039", expect: "0038_ax_execution_bridge.sql" },
+    { from: "0039", expect: "0039_ax_execution_bridge_hardening.sql" },
+    { from: "0040", expect: "" },
+    { from: "0040", expect: "0039_ax_execution_bridge_hardening.sql" }
   ];
   for (const item of refused) {
     const sim = d1Sim();
@@ -495,7 +498,7 @@ test("a missing 0022/0023 prerequisite aborts before the bookmark and before any
     return inner(url, options);
   };
   const report = await runStagingMigration({
-    env: { ...env(), STAGING_MIGRATE_FROM: "0024", STAGING_MIGRATE_EXPECT: "0024_chatgpt_submissions.sql,0025_ax_task_deliveries.sql,0026_ax_run_checkpoints.sql,0027_ax_wake_admissions.sql,0028_ax_tick_runs.sql,0029_ax_supervisor.sql,0030_ax_mission_graph.sql,0031_ax_provider_executions.sql,0032_ax_artifacts.sql,0033_ax_scheduler_fencing.sql,0034_ax_acceptance_claims.sql,0035_ax_tick_run_capabilities.sql,0036_ax_lease_clock.sql,0037_ax_ack_reconciliations.sql,0038_ax_execution_bridge.sql,0039_ax_execution_bridge_hardening.sql" },
+    env: { ...env(), STAGING_MIGRATE_FROM: "0024", STAGING_MIGRATE_EXPECT: "0024_chatgpt_submissions.sql,0025_ax_task_deliveries.sql,0026_ax_run_checkpoints.sql,0027_ax_wake_admissions.sql,0028_ax_tick_runs.sql,0029_ax_supervisor.sql,0030_ax_mission_graph.sql,0031_ax_provider_executions.sql,0032_ax_artifacts.sql,0033_ax_scheduler_fencing.sql,0034_ax_acceptance_claims.sql,0035_ax_tick_run_capabilities.sql,0036_ax_lease_clock.sql,0037_ax_ack_reconciliations.sql,0038_ax_execution_bridge.sql,0039_ax_execution_bridge_hardening.sql,0040_ax_execution_bridge_escalation.sql" },
     fetchImpl,
     rootDir: process.cwd()
   });
@@ -521,7 +524,7 @@ async function runScopedWithOmit(omit) {
     return inner(url, options);
   };
   const report = await runStagingMigration({
-    env: { ...env(), STAGING_MIGRATE_FROM: "0024", STAGING_MIGRATE_EXPECT: "0024_chatgpt_submissions.sql,0025_ax_task_deliveries.sql,0026_ax_run_checkpoints.sql,0027_ax_wake_admissions.sql,0028_ax_tick_runs.sql,0029_ax_supervisor.sql,0030_ax_mission_graph.sql,0031_ax_provider_executions.sql,0032_ax_artifacts.sql,0033_ax_scheduler_fencing.sql,0034_ax_acceptance_claims.sql,0035_ax_tick_run_capabilities.sql,0036_ax_lease_clock.sql,0037_ax_ack_reconciliations.sql,0038_ax_execution_bridge.sql,0039_ax_execution_bridge_hardening.sql" },
+    env: { ...env(), STAGING_MIGRATE_FROM: "0024", STAGING_MIGRATE_EXPECT: "0024_chatgpt_submissions.sql,0025_ax_task_deliveries.sql,0026_ax_run_checkpoints.sql,0027_ax_wake_admissions.sql,0028_ax_tick_runs.sql,0029_ax_supervisor.sql,0030_ax_mission_graph.sql,0031_ax_provider_executions.sql,0032_ax_artifacts.sql,0033_ax_scheduler_fencing.sql,0034_ax_acceptance_claims.sql,0035_ax_tick_run_capabilities.sql,0036_ax_lease_clock.sql,0037_ax_ack_reconciliations.sql,0038_ax_execution_bridge.sql,0039_ax_execution_bridge_hardening.sql,0040_ax_execution_bridge_escalation.sql" },
     fetchImpl,
     rootDir: process.cwd()
   });

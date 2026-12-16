@@ -174,6 +174,13 @@ export async function runMigrationChecks() {
       "habitat_ax_task_bridge_manual_recovery",
       "habitat_ax_task_bridge_promoted"
     ]) check("fresh trigger " + name, freshTriggers.includes(name));
+    const escalationTriggerSql = (name) => fresh.prepare("SELECT sql FROM sqlite_master WHERE type = 'trigger' AND name = ?").get(name)?.sql || "";
+    for (const name of [
+      "habitat_ax_task_bridge_blocked_for_unavailable_adapter",
+      "habitat_ax_task_bridge_running_timeout",
+      "habitat_ax_task_bridge_delivery_timeout_terminal",
+      "habitat_ax_task_bridge_ack_timeout_terminal"
+    ]) check("0040 recovery-aware trigger " + name, escalationTriggerSql(name).includes("manual_recoveries"));
     // Repeated execution must be a no-op, not an error.
     await applyAll(fresh, files);
     check("repeated migrations are idempotent", tables(fresh).length === freshTables.length && indexes(fresh).length === freshIndexes.length);

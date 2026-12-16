@@ -201,30 +201,32 @@ test("mission 179: receipt, worker identity, legacy bypass, replay and stale lea
     const wrongReceipt = await request(stack, tasksA.token, "POST", "/ax/v1/tasks/" + taskId + "/acknowledge", { body: { receipt: "rcpt_wrong" } });
     assert.equal(wrongReceipt.status, 403);
     assert.equal(wrongReceipt.body.code, "receipt_invalid");
-    const wrongOwner = await request(stack, tasksB.token, "POST", "/ax/v1/tasks/" + taskId + "/acknowledge", { body: { receipt } });
+    const wrongOwner = await request(stack, tasksB.token, "POST", "/ax/v1/tasks/" + taskId + "/acknowledge", { body: { receipt, leaseToken: delivered.body.leaseToken } });
     assert.equal(wrongOwner.status, 403);
     assert.equal(wrongOwner.body.code, "lease_not_held");
     const wrongStartReceipt = await request(stack, tasksA.token, "POST", "/ax/v1/tasks/" + taskId + "/acknowledge-start", { body: { receipt: "rcpt_wrong" } });
     assert.equal(wrongStartReceipt.status, 403);
     assert.equal(wrongStartReceipt.body.code, "receipt_invalid");
 
-    const acknowledged = await request(stack, tasksA.token, "POST", "/ax/v1/tasks/" + taskId + "/acknowledge", { body: { receipt } });
+    const acknowledged = await request(stack, tasksA.token, "POST", "/ax/v1/tasks/" + taskId + "/acknowledge", { body: { receipt, leaseToken: delivered.body.leaseToken } });
     assert.equal(acknowledged.status, 200, JSON.stringify(acknowledged.body));
     assert.equal(acknowledged.body.state, "acknowledged");
     assert.equal(acknowledged.body.receiptVerified, true);
-    const ackReplay = await request(stack, tasksA.token, "POST", "/ax/v1/tasks/" + taskId + "/acknowledge", { body: { receipt } });
+    const ackReplay = await request(stack, tasksA.token, "POST", "/ax/v1/tasks/" + taskId + "/acknowledge", { body: { receipt, leaseToken: delivered.body.leaseToken } });
     assert.equal(ackReplay.status, 200, JSON.stringify(ackReplay.body));
     assert.equal(ackReplay.body.replay, true);
     const startWrongReceipt = await request(stack, tasksB.token, "POST", "/ax/v1/tasks/" + taskId + "/acknowledge-start", { body: { receipt } });
     assert.equal(startWrongReceipt.status, 409);
-    const started = await request(stack, tasksA.token, "POST", "/ax/v1/tasks/" + taskId + "/acknowledge-start", { body: { receipt } });
+    const started = await request(stack, tasksA.token, "POST", "/ax/v1/tasks/" + taskId + "/acknowledge-start", { body: { receipt, leaseToken: delivered.body.leaseToken } });
     assert.equal(started.status, 200, JSON.stringify(started.body));
     assert.equal(started.body.state, "running");
 
-    const otherProgress = await request(stack, tasksB.token, "POST", "/ax/v1/tasks/" + taskId + "/progress", { body: { note: "impersonation" } });
-    assert.equal(otherProgress.status, 409);
-    const otherComplete = await request(stack, tasksB.token, "POST", "/ax/v1/tasks/" + taskId + "/complete", { body: { outcome: "completed", evidence: { kind: "bridge.probe", status: "completed", sideEffects: [] } } });
-    assert.equal(otherComplete.status, 409);
+    const otherProgress = await request(stack, tasksB.token, "POST", "/ax/v1/tasks/" + taskId + "/progress", { body: { note: "impersonation", leaseToken: delivered.body.leaseToken } });
+    assert.equal(otherProgress.status, 403);
+    assert.equal(otherProgress.body.code, "lease_not_held");
+    const otherComplete = await request(stack, tasksB.token, "POST", "/ax/v1/tasks/" + taskId + "/complete", { body: { outcome: "completed", evidence: { kind: "bridge.probe", status: "completed", sideEffects: [] }, leaseToken: delivered.body.leaseToken } });
+    assert.equal(otherComplete.status, 403);
+    assert.equal(otherComplete.body.code, "lease_not_held");
 
     // Legacy claim and runtime paths fail closed while migration 0038 is present.
     for (const path of ["/ax/v1/tasks/" + taskId + "/claim", "/ax/v1/tasks/" + taskId + "/claim-expected"]) {
@@ -253,7 +255,7 @@ test("mission 179: receipt, worker identity, legacy bypass, replay and stale lea
     const stale = await deliverExpectedTask({ query: stack.query, taskId: second.taskId, owner: "stale.worker", leaseMs: 30000, now: stack.now() });
     assert.equal(stale.ok, true);
     stack.advance(31000);
-    const staleAck = await acknowledgeTask({ query: stack.query, taskId: second.taskId, owner: "stale.worker", receipt: stale.receipt, leaseMs: 30000, now: stack.now() });
+    const staleAck = await acknowledgeTask({ query: stack.query, taskId: second.taskId, owner: "stale.worker", receipt: stale.receipt, leaseToken: stale.leaseToken, leaseMs: 30000, now: stack.now() });
     assert.equal(staleAck.ok, false);
     assert.equal(staleAck.code, "lease_expired");
     const sweep = await sweepExpiredLeases({ query: stack.query, now: stack.now(), maxAttempts: 3, backoffMs: 30000 });
@@ -269,19 +271,19 @@ test("mission 179: receipt, worker identity, legacy bypass, replay and stale lea
     const fresh = await deliverExpectedTask({ query: stack.query, taskId: second.taskId, owner: "fresh.worker", leaseMs: 30000, now: stack.now() });
     assert.equal(fresh.ok, true, JSON.stringify(fresh));
     assert.notEqual(fresh.receipt, stale.receipt);
-    const oldReceipt = await acknowledgeTask({ query: stack.query, taskId: second.taskId, owner: "stale.worker", receipt: stale.receipt, now: stack.now() });
+    const oldReceipt = await acknowledgeTask({ query: stack.query, taskId: second.taskId, owner: "stale.worker", receipt: stale.receipt, leaseToken: stale.leaseToken, now: stack.now() });
     assert.equal(oldReceipt.ok, false);
     assert.equal(oldReceipt.code, "receipt_invalid");
-    const staleProgress = await reportProgress({ query: stack.query, taskId: second.taskId, owner: "stale.worker", note: "late", now: stack.now() });
+    const staleProgress = await reportProgress({ query: stack.query, taskId: second.taskId, owner: "stale.worker", note: "late", leaseToken: stale.leaseToken, now: stack.now() });
     assert.equal(staleProgress.ok, false);
-    const freshAck = await acknowledgeTask({ query: stack.query, taskId: second.taskId, owner: "fresh.worker", receipt: fresh.receipt, leaseMs: 45000, now: stack.now() });
+    const freshAck = await acknowledgeTask({ query: stack.query, taskId: second.taskId, owner: "fresh.worker", receipt: fresh.receipt, leaseToken: fresh.leaseToken, leaseMs: 45000, now: stack.now() });
     assert.equal(freshAck.ok, true);
-    const freshStart = await acknowledgeExecutionStart({ query: stack.query, taskId: second.taskId, owner: "fresh.worker", receipt: fresh.receipt, now: stack.now() });
+    const freshStart = await acknowledgeExecutionStart({ query: stack.query, taskId: second.taskId, owner: "fresh.worker", receipt: fresh.receipt, leaseToken: fresh.leaseToken, now: stack.now() });
     assert.equal(freshStart.ok, true);
-    const staleComplete = await completeTask({ query: stack.query, taskId: second.taskId, owner: "stale.worker", state: "completed", evidence: "{}", now: stack.now() });
+    const staleComplete = await completeTask({ query: stack.query, taskId: second.taskId, owner: "stale.worker", state: "completed", evidence: "{}", leaseToken: stale.leaseToken, now: stack.now() });
     assert.equal(staleComplete.ok, false);
-    assert.equal(staleComplete.code, "task_not_completable");
-    const liveLease = await verifyTaskLease({ query: stack.query, taskId: second.taskId, owner: "fresh.worker", now: stack.now() });
+    assert.equal(staleComplete.code, "lease_not_held");
+    const liveLease = await verifyTaskLease({ query: stack.query, taskId: second.taskId, owner: "fresh.worker", leaseToken: fresh.leaseToken, now: stack.now() });
     assert.equal(liveLease.ok, true);
   } finally {
     await stack.close();
@@ -399,11 +401,11 @@ test("mission 179: missing receipt acknowledgement retries with backoff then esc
     // Park it as blocked with a new live lease and prove the manual recovery budget is enforced.
     const deliveredAgain = await deliverExpectedTask({ query: stack.query, taskId, owner: "worker.four", leaseMs: 30000, now: stack.now() });
     assert.equal(deliveredAgain.ok, true, JSON.stringify(deliveredAgain));
-    const ackAgain = await acknowledgeTask({ query: stack.query, taskId, owner: "worker.four", receipt: deliveredAgain.receipt, leaseMs: 45000, now: stack.now() });
+    const ackAgain = await acknowledgeTask({ query: stack.query, taskId, owner: "worker.four", receipt: deliveredAgain.receipt, leaseToken: deliveredAgain.leaseToken, leaseMs: 45000, now: stack.now() });
     assert.equal(ackAgain.ok, true);
-    const startAgain = await acknowledgeExecutionStart({ query: stack.query, taskId, owner: "worker.four", receipt: deliveredAgain.receipt, now: stack.now() });
+    const startAgain = await acknowledgeExecutionStart({ query: stack.query, taskId, owner: "worker.four", receipt: deliveredAgain.receipt, leaseToken: ackAgain.leaseToken, now: stack.now() });
     assert.equal(startAgain.ok, true);
-    const blocked = await reportBlocker({ query: stack.query, taskId, owner: "worker.four", note: "needs owner input", now: stack.now() });
+    const blocked = await reportBlocker({ query: stack.query, taskId, owner: "worker.four", note: "needs owner input", leaseToken: startAgain.leaseToken, now: stack.now() });
     assert.equal(blocked.ok, true);
     assert.equal(blocked.state, "blocked");
     const limit = await manualRecoverTask({
@@ -433,7 +435,7 @@ test("mission 179: execution-start timeout is bounded and escalates after retry 
       assert.equal(delivered.ok, true, JSON.stringify(delivered));
       assert.equal(delivered.deliveryAttempts, attempt);
       const acknowledged = await acknowledgeTask({
-        query: stack.query, taskId, owner: "worker.start." + attempt, receipt: delivered.receipt, leaseMs: 45000, now: stack.now()
+        query: stack.query, taskId, owner: "worker.start." + attempt, receipt: delivered.receipt, leaseToken: delivered.leaseToken, leaseMs: 45000, now: stack.now()
       });
       assert.equal(acknowledged.ok, true, JSON.stringify(acknowledged));
       const before = await readTaskHistory({ query: stack.query, taskId });
@@ -492,20 +494,20 @@ test("mission 179: mission gate blocks delivery, progress, completion and expire
     await stack.query("UPDATE habitat_ax_missions SET status = 'planned', record_json = ? WHERE id = ?", [JSON.stringify(record), missionId]);
     const delivered = await deliverExpectedTask({ query: stack.query, taskId, owner: "worker.live", leaseMs: 30000, now: stack.now() });
     assert.equal(delivered.ok, true, JSON.stringify(delivered));
-    const acked = await acknowledgeTask({ query: stack.query, taskId, owner: "worker.live", receipt: delivered.receipt, leaseMs: 45000, now: stack.now() });
+    const acked = await acknowledgeTask({ query: stack.query, taskId, owner: "worker.live", receipt: delivered.receipt, leaseToken: delivered.leaseToken, leaseMs: 45000, now: stack.now() });
     assert.equal(acked.ok, true);
-    const started = await acknowledgeExecutionStart({ query: stack.query, taskId, owner: "worker.live", receipt: delivered.receipt, now: stack.now() });
+    const started = await acknowledgeExecutionStart({ query: stack.query, taskId, owner: "worker.live", receipt: delivered.receipt, leaseToken: acked.leaseToken, now: stack.now() });
     assert.equal(started.ok, true);
     await stack.query("UPDATE habitat_ax_missions SET status = 'blocked' WHERE id = ?", [missionId]);
-    const progressBlocked = await reportProgress({ query: stack.query, taskId, owner: "worker.live", note: "should fail", now: stack.now() });
+    const progressBlocked = await reportProgress({ query: stack.query, taskId, owner: "worker.live", note: "should fail", leaseToken: started.leaseToken, now: stack.now() });
     assert.equal(progressBlocked.ok, false);
     assert.equal(progressBlocked.code, "mission_not_active");
-    const leaseBlocked = await verifyTaskLease({ query: stack.query, taskId, owner: "worker.live", now: stack.now() });
+    const leaseBlocked = await verifyTaskLease({ query: stack.query, taskId, owner: "worker.live", leaseToken: started.leaseToken, now: stack.now() });
     assert.equal(leaseBlocked.ok, false);
     assert.equal(leaseBlocked.code, "mission_not_active");
     const completeBlocked = await completeTask({
       query: stack.query, taskId, owner: "worker.live", state: "completed",
-      evidence: JSON.stringify({ kind: "bridge.probe", status: "completed", sideEffects: [] }), now: stack.now()
+      evidence: JSON.stringify({ kind: "bridge.probe", status: "completed", sideEffects: [] }), leaseToken: started.leaseToken, now: stack.now()
     });
     assert.equal(completeBlocked.ok, false);
     assert.equal(completeBlocked.code, "mission_not_active");

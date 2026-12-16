@@ -130,6 +130,29 @@ export async function readLeaseGrant({ query, taskId } = {}) {
   }
 }
 
+// Mission 183: every lease-bound mutation under the bridge requires a well-formed current token.
+// A missing, empty or malformed token is never allowed to become a wildcard predicate.
+const LEASE_TOKEN_PATTERN = /^lease_[0-9a-f]{32}$/;
+export function validateLeaseToken(value) {
+  if (value === null || value === undefined) return { ok: false, code: "lease_token_required" };
+  if (typeof value !== "string") return { ok: false, code: "lease_token_invalid" };
+  if (!value.trim()) return { ok: false, code: "lease_token_required" };
+  if (!LEASE_TOKEN_PATTERN.test(value)) return { ok: false, code: "lease_token_invalid" };
+  return { ok: true, leaseToken: value };
+}
+
+/** Compare a caller token with the persisted current lease row without mutating state. */
+export async function verifyBridgeLeaseToken({ query, taskId, leaseToken = null } = {}) {
+  if (!(await taskBridgeAvailable(query))) return { ok: true, bridge: false };
+  const checked = validateLeaseToken(leaseToken);
+  if (!checked.ok) return { ...checked, bridge: true };
+  const grant = await readLeaseGrant({ query, taskId });
+  if (!grant.ok || grant.leaseToken !== checked.leaseToken) {
+    return { ok: false, code: "lease_token_invalid", bridge: true };
+  }
+  return { ok: true, bridge: true, leaseToken: checked.leaseToken, fencingVersion: grant.fencingVersion };
+}
+
 /** Controlled transition errors: a rollback returns a stable code, never an uncaught SQL exception. */
 function transitionFailure(error, fallbackCode = "atomic_transition_failed") {
   const message = String(error?.message || error || "");
@@ -140,19 +163,72 @@ function transitionFailure(error, fallbackCode = "atomic_transition_failed") {
   return { ok: false, code: fallbackCode, retryable: false };
 }
 
-function leaseGrantWhere(alias, { leaseToken = null, fencingVersion = null } = {}) {
-  const clauses = [];
+function leaseGrantWhere(alias, { leaseToken = null, fencingVersion = null, requireToken = false, requireAttempt = false } = {}) {
+  const filters = [];
   const params = [];
-  if (leaseToken !== null && leaseToken !== undefined) {
-    clauses.push("EXISTS (SELECT 1 FROM habitat_ax_task_leases l WHERE l.delivery_id = " + alias + ".delivery_id AND l.lease_token = ?");
-    params.push(String(leaseToken));
+  let token = leaseToken;
+  if (requireToken) {
+    const checked = validateLeaseToken(leaseToken);
+    if (!checked.ok) return { ok: false, code: checked.code, sql: "", params: [] };
+    token = checked.leaseToken;
+  }
+  if (token !== null && token !== undefined) {
+    let tokenSql = "EXISTS (SELECT 1 FROM habitat_ax_task_leases l WHERE l.delivery_id = " + alias + ".delivery_id AND l.lease_token = ?";
+    params.push(String(token));
     if (fencingVersion !== null && fencingVersion !== undefined) {
-      clauses.push("AND l.fencing_version = ?");
+      if (!Number.isInteger(Number(fencingVersion)) || Number(fencingVersion) < 0) {
+        return { ok: false, code: "lease_token_invalid", sql: "", params: [] };
+      }
+      tokenSql += " AND l.fencing_version = ?";
       params.push(Number(fencingVersion));
     }
-    clauses.push(")");
+    tokenSql += ")";
+    filters.push(tokenSql);
   }
-  return { sql: clauses.length ? " AND " + clauses.join(" ") : "", params };
+  if (requireAttempt) {
+    // Bind the token to the current in-flight execution attempt owned by the same worker.
+    filters.push(
+      "EXISTS (SELECT 1 FROM habitat_ax_task_execution_attempts a WHERE a.delivery_id = " + alias + ".delivery_id " +
+      "AND a.status = 'in_flight' AND a.lease_owner = " + alias + ".lease_owner " +
+      "AND a.attempt_no = (SELECT MAX(a2.attempt_no) FROM habitat_ax_task_execution_attempts a2 WHERE a2.delivery_id = " + alias + ".delivery_id))"
+    );
+  }
+  return { ok: true, leaseToken: token, fencingVersion, sql: filters.length ? " AND " + filters.join(" AND ") : "", params };
+}
+
+export async function bridgeLeaseGrant(query, { leaseToken = null, fencingVersion = null, requireAttempt = false } = {}) {
+  const bridge = await taskBridgeAvailable(query);
+  const grant = leaseGrantWhere("habitat_ax_task_deliveries", {
+    leaseToken, fencingVersion,
+    requireToken: bridge,
+    requireAttempt: bridge && requireAttempt
+  });
+  return { ...grant, bridge };
+}
+
+async function classifyLeaseFailure({ query, taskId, owner, grant, nowIso, task, expectAttempt = false }) {
+  if (!grant.bridge || String(task.state) !== "running") return null;
+  if (String(task.lease_owner || "") !== String(owner)) {
+    return { ok: false, code: "lease_not_held", state: task.state };
+  }
+  const currentGrant = await readLeaseGrant({ query, taskId });
+  const fencingMismatch = grant.fencingVersion !== null && grant.fencingVersion !== undefined &&
+    Number(currentGrant.fencingVersion) !== Number(grant.fencingVersion);
+  if (!currentGrant.ok || currentGrant.leaseToken !== grant.leaseToken || fencingMismatch) {
+    return { ok: false, code: "lease_token_invalid", state: task.state };
+  }
+  if (!task.lease_expires_at || String(task.lease_expires_at) <= String(nowIso)) {
+    return { ok: false, code: "lease_expired", state: task.state };
+  }
+  if (expectAttempt) {
+    const attempts = await query(
+      "SELECT 1 FROM habitat_ax_task_execution_attempts WHERE delivery_id = ? AND status = 'in_flight' " +
+        "AND lease_owner = ? ORDER BY attempt_no DESC LIMIT 1",
+      [String(taskId), String(owner)]
+    );
+    if (!(attempts || []).length) return { ok: false, code: "lease_not_held", state: task.state };
+  }
+  return null;
 }
 
 function requestedMissionMismatch(requestedMissionId, persistedMissionId) {
@@ -638,7 +714,7 @@ export async function claimExpectedTask({
  * never resumes through progress: only an explicit owner-authorized recovery requeues it.
  */
 export async function recordProgress({
-  query, taskId, owner, state = "running", note, missionId, leaseToken = null, now = null
+  query, taskId, owner, state = "running", note, missionId, leaseToken = null, fencingVersion = null, now = null
 } = {}) {
   if (!taskId || !owner) return { ok: false, code: "progress_arguments_required" };
   if (!["running", "blocked"].includes(state)) return { ok: false, code: "progress_state_invalid" };
@@ -648,7 +724,18 @@ export async function recordProgress({
   const missionsAvailable = await missionTableAvailable(query);
   const requestedMission = missionId === undefined || missionId === null ? null : String(missionId);
   const storedNote = note ? String(note).slice(0, 500) : null;
-  const grant = leaseGrantWhere("habitat_ax_task_deliveries", { leaseToken });
+  const grant = await bridgeLeaseGrant(query, { leaseToken, fencingVersion, requireAttempt: true });
+  if (!grant.ok) {
+    const current = await readTask({ query, taskId });
+    if (current.ok) {
+      if (requestedMissionMismatch(requestedMission, current.task.mission_id)) {
+        return { ok: false, code: "mission_identity_mismatch", state: current.task.state };
+      }
+      const refused = await missionGateRefusal(query, current.task);
+      if (refused) return refused;
+    }
+    return { ok: false, code: grant.code };
+  }
   let updated;
   try {
     updated = await query(
@@ -673,6 +760,8 @@ export async function recordProgress({
     if (current.task.state === "blocked") {
       return { ok: false, code: "blocker_requires_owner_recovery", state: "blocked" };
     }
+    const leaseFailure = await classifyLeaseFailure({ query, taskId, owner, grant, nowIso, task: current.task, expectAttempt: true });
+    if (leaseFailure) return leaseFailure;
     return { ok: false, code: "task_not_running", state: current.task.state };
   }
   return { ok: true, taskId: String(taskId), state };
@@ -684,7 +773,7 @@ export async function recordProgress({
  * task mission is the only mission authority; a caller-supplied mission id is only compared.
  */
 export async function completeTask({
-  query, taskId, owner, state, evidence, missionId, leaseToken = null, now = null
+  query, taskId, owner, state, evidence, missionId, leaseToken = null, fencingVersion = null, now = null
 } = {}) {
   if (!taskId || !owner) return { ok: false, code: "completion_arguments_required" };
   if (!TERMINAL_STATES.includes(state)) return { ok: false, code: "completion_state_invalid" };
@@ -702,7 +791,18 @@ export async function completeTask({
   const missionsAvailable = await missionTableAvailable(query);
   const requestedMission = missionId === undefined || missionId === null ? null : String(missionId);
   const missionGate = missionGateSql(missionsAvailable, "habitat_ax_task_deliveries.mission_id");
-  const grant = leaseGrantWhere("habitat_ax_task_deliveries", { leaseToken });
+  const grant = await bridgeLeaseGrant(query, { leaseToken, fencingVersion, requireAttempt: true });
+  if (!grant.ok) {
+    const current = await readTask({ query, taskId });
+    if (current.ok) {
+      if (requestedMissionMismatch(requestedMission, current.task.mission_id)) {
+        return { ok: false, code: "mission_identity_mismatch", state: current.task.state };
+      }
+      const refused = await missionGateRefusal(query, current.task);
+      if (refused) return refused;
+    }
+    return { ok: false, code: grant.code };
+  }
   let updated;
   try {
     updated = await query(
@@ -729,6 +829,8 @@ export async function completeTask({
       const active = await taskMissionActive({ query, missionId: current.task.mission_id });
       if (!active.ok) return { ok: false, code: active.code || "mission_not_active", state: current.task.state };
     }
+    const leaseFailure = await classifyLeaseFailure({ query, taskId, owner, grant, nowIso, task: current.task, expectAttempt: true });
+    if (leaseFailure) return leaseFailure;
     return { ok: false, code: "task_not_completable", state: current.task.state };
   }
   return { ok: true, taskId: String(taskId), state };
@@ -1077,8 +1179,8 @@ export async function renewLease({
   const lease = new Date(at + leaseMs).toISOString();
   const missionsAvailable = await missionTableAvailable(query);
   const bridge = await taskBridgeAvailable(query);
-  if (bridge && !leaseToken) return { ok: false, code: "lease_token_required" };
-  const grant = leaseGrantWhere("habitat_ax_task_deliveries", { leaseToken, fencingVersion });
+  const grant = await bridgeLeaseGrant(query, { leaseToken, fencingVersion, requireAttempt: true });
+  if (!grant.ok) return { ok: false, code: grant.code };
   const missionGate = missionGateSql(missionsAvailable, "habitat_ax_task_deliveries.mission_id");
   let updated;
   try {
@@ -1098,15 +1200,8 @@ export async function renewLease({
     if (refused) return refused;
     if (current.task.state !== "running") return { ok: false, code: "lease_not_held", state: current.task.state };
     if (String(current.task.lease_owner || "") !== String(owner)) return { ok: false, code: "lease_not_held", state: current.task.state };
-    if (bridge) {
-      const currentGrant = await readLeaseGrant({ query, taskId });
-      if (currentGrant.ok && leaseToken && currentGrant.leaseToken !== String(leaseToken)) {
-        return { ok: false, code: "lease_token_invalid", state: current.task.state };
-      }
-      if (currentGrant.ok && fencingVersion !== null && fencingVersion !== undefined && currentGrant.fencingVersion !== Number(fencingVersion)) {
-        return { ok: false, code: "lease_token_invalid", state: current.task.state };
-      }
-    }
+    const leaseFailure = await classifyLeaseFailure({ query, taskId, owner, grant, nowIso: iso, task: current.task, expectAttempt: true });
+    if (leaseFailure) return leaseFailure;
     return { ok: false, code: "lease_not_held", state: current.task.state };
   }
   const nextGrant = await readLeaseGrant({ query, taskId });
@@ -1158,7 +1253,15 @@ export async function startTask({ query, taskId, owner, leaseToken = null, now =
   const missionsAvailable = await missionTableAvailable(query);
   const bridge = await taskBridgeAvailable(query);
   const iso = clock.iso;
-  const grant = leaseGrantWhere("habitat_ax_task_deliveries", { leaseToken });
+  const grant = await bridgeLeaseGrant(query, { leaseToken, requireAttempt: false });
+  if (!grant.ok) {
+    const current = await readTask({ query, taskId });
+    if (current.ok) {
+      const refused = await missionGateRefusal(query, current.task);
+      if (refused) return refused;
+    }
+    return { ok: false, code: grant.code };
+  }
   const receiptGuard = bridge
     ? " AND NOT EXISTS (SELECT 1 FROM habitat_ax_task_execution_attempts a WHERE a.delivery_id = habitat_ax_task_deliveries.delivery_id AND a.status = 'succeeded')"
     : "";
@@ -1186,9 +1289,11 @@ export async function startTask({ query, taskId, owner, leaseToken = null, now =
         [String(taskId)]
       );
       if ((prior || []).length) return { ok: false, code: "execution_receipt_exists", state: current.task.state };
-      if (leaseToken) {
+      if (current.task.state === "acknowledged") {
+        if (String(current.task.lease_owner || "") !== String(owner)) return { ok: false, code: "lease_not_held", state: current.task.state };
         const currentGrant = await readLeaseGrant({ query, taskId });
-        if (currentGrant.ok && currentGrant.leaseToken !== String(leaseToken)) return { ok: false, code: "lease_token_invalid", state: current.task.state };
+        if (!currentGrant.ok || currentGrant.leaseToken !== grant.leaseToken) return { ok: false, code: "lease_token_invalid", state: current.task.state };
+        if (!current.task.lease_expires_at || String(current.task.lease_expires_at) <= iso) return { ok: false, code: "lease_expired", state: current.task.state };
       }
     }
     return { ok: false, code: "task_not_startable", state: current.task.state };
