@@ -9,7 +9,19 @@ import { admitOnce, admissionKeyFor } from "./ax-admission.mjs";
 import { DELIVERY_EVIDENCE_MAX, TASK_STATES, blockMissionTask, boundedDeliveryEvidence, claimExpectedTask, claimNextTask, claimTask, completeTask, deliveryFailure, githubIntakeConfig, intakeGithubEvent, listTasks, prepareMissionTask, promoteMissionTask, readTask, recordProgress, renewLease, startTask, taskBridgeAvailable, validateLeaseToken, verifyBridgeLeaseToken, taskMissionActive, verifyGithubSignature } from "./ax-task-deliveries.mjs";
 import { acknowledgeExecutionStart, acknowledgeTask, deliverExpectedTask, deliverNextTask, listEscalations, manualRecoverTask, parkUndeliverableTask, readTaskHistory, reportExecutionUncertain } from "./ax-execution-bridge.mjs";
 import { bridgeDeliveryToCommand } from "./ax-command-intake.mjs";
+import { createTaskRecoveryService, RECOVERY_COMMIT_SHA, RECOVERY_MISSION_ID, RECOVERY_TASK_ID } from "./ax-task-recovery.mjs";
 import { isProviderAgentDirective } from "./ax-agent-task-worker.mjs";
+
+/** Stable failure detail for the recovery routes. Bounded counters are included when present. */
+export function recoveryFailureDetail(result) {
+  const detail = {
+    approvalId: result?.approvalId ?? null,
+    taskChanged: result?.taskChanged === true
+  };
+  if (Number.isFinite(result?.limitBytes)) detail.limitBytes = result.limitBytes;
+  if (Number.isFinite(result?.priorEvidenceBytes)) detail.priorEvidenceBytes = result.priorEvidenceBytes;
+  return detail;
+}
 
 /**
  * Bound a failure reason for the one free-text column without losing its meaning. The document keeps the
@@ -127,7 +139,8 @@ export const GATEWAY_SCOPES = Object.freeze([
   "pipeline:write",
   "pipeline:approve",
   "tasks:read",
-  "tasks:write"
+  "tasks:write",
+  "tasks:recover"
 ]);
 
 export const SCOPE_DESCRIPTIONS = Object.freeze({
@@ -144,6 +157,7 @@ export const SCOPE_DESCRIPTIONS = Object.freeze({
   "mcp:events": "Use the MCP Events endpoint: list events, subscribe and unsubscribe.",
   "tasks:read": "Read task status, lifecycle history, delivery receipts, progress, completion evidence, attempts and escalations for tasks this client owns. Read-only: never authorizes mutation.",
   "tasks:write": "Claim, deliver, acknowledge, progress, renew and complete durable task deliveries. Legacy compatibility: also authorizes the task readback endpoints (GET /ax/v1/tasks, /ax/v1/tasks/:id and /ax/v1/tasks/:id/history) for existing worker clients; grants no unrelated read access.",
+  "tasks:recover": "Apply one owner-approved, CI-verified recovery to one exact blocked task. Never claims, requeues or changes attempts.",
   "vision:read": "Read the Shared Vision projections: demo screenshots and page snapshots, browser console and network failures, staging health, and (when the owner configures a private data directory) the lead registry and proposals. Read-only.",
   "browser:read": "Read Ax Browser status, sessions, navigation history and stored screenshots.",
   "browser:operate": "Open, navigate, inspect and close Ax Browser sessions. Read-only by default: consequential actions are parked, not executed.",
@@ -818,6 +832,18 @@ export function registerAxGateway(app, {
     }
   };
 
+  // Dedicated task recovery. It is mounted only when the gateway repository is present; the service
+  // builds its own storage, owner verifier, nonce store and CI verifier. No route or unrelated module
+  // receives a mutation-capable repository instance or a verifier injection point.
+  const recoveryService = repository
+    ? createTaskRecoveryService({ query: repository.query })
+    : null;
+
+  const recoveryFailStatus = (code) => {
+    if (["owner_attestation_unavailable", "owner_attestation_replay_unavailable"].includes(String(code))) return 503;
+    return ["owner_attestation_invalid", "owner_attestation_required", "owner_attestation_expired", "owner_attestation_replayed", "owner_attestation_key_revoked", "recovery_lease_active"].includes(String(code)) ? 403 : 409;
+  };
+
   // The one mission task a delivery outcome may close. The gateway plans it at intake and records its
   // verified outcome here; no other task id is accepted.
   const DELIVERY_MISSION_TASK_ID = "delivery";
@@ -1031,6 +1057,47 @@ export function registerAxGateway(app, {
     const claimed = await claimTask({ query: repository.query, taskId: req.params.id, owner: taskOwner(req), now: leaseNowMs });
     if (!claimed.ok) return fail(res, req, clockFailureStatus(claimed.code) || (claimed.code === "task_not_found" ? 404 : 409), claimed.code || "task_not_claimable");
     return ok(res, req, claimed, 200, "claimed");
+  });
+
+  // Dedicated recovery: owner approval first, then one CI-verified compare-and-set. Never a claim.
+  route("post", "/ax/v1/tasks/:id/recovery/approval", "tasks:recover", async (req, res) => {
+    if (!recoveryService) return fail(res, req, 503, "recovery_not_configured");
+    const body = req.body || {};
+    const taskId = String(req.params.id || "");
+    const missionId = String(body.missionId || RECOVERY_MISSION_ID);
+    const commit = String(body.commit || RECOVERY_COMMIT_SHA).toLowerCase();
+    let approved;
+    try {
+      // The service verifies the owner signature and consumes the nonce itself. Passing a key id or
+      // nonce from the route would make the route, not the service, the security boundary.
+      approved = await recoveryService.approve({ taskId, missionId, commit, attestation: body.attestation, clientId: taskOwner(req) });
+    } catch {
+      // A missing table or an unavailable database is a deployment state. Fail closed without
+      // exposing driver text or secrets; never let a recovery route crash the handler.
+      return fail(res, req, 503, "recovery_ledger_unavailable");
+    }
+    if (!approved.ok) return fail(res, req, recoveryFailStatus(approved.code), approved.code, { approvalId: approved.approvalId || null, status: approved.status || null });
+    audit(req, { clientId: req.axClient?.id || null, status: approved.replay ? 200 : 201, outcome: approved.replay ? "task_recovery_approval_replay" : "task_recovery_approved", detail: { taskId, missionId, commit, approvalId: approved.approvalId } });
+    return ok(res, req, approved, approved.replay ? 200 : 201, approved.replay ? "task_recovery_approval_replay" : "task_recovery_approved");
+  });
+
+  route("post", "/ax/v1/tasks/:id/recovery", "tasks:recover", async (req, res) => {
+    if (!recoveryService) return fail(res, req, 503, "recovery_not_configured");
+    const body = req.body || {};
+    const taskId = String(req.params.id || "");
+    const missionId = String(body.missionId || RECOVERY_MISSION_ID);
+    const commit = String(body.commit || RECOVERY_COMMIT_SHA).toLowerCase();
+    const approvalId = String(body.approvalId || "");
+    if (!approvalId) return fail(res, req, 400, "recovery_approval_id_required");
+    let applied;
+    try {
+      applied = await recoveryService.apply({ taskId, missionId, commit, approvalId, attestation: body.attestation, clientId: taskOwner(req) });
+    } catch {
+      return fail(res, req, 503, "recovery_ledger_unavailable");
+    }
+    if (!applied.ok) return fail(res, req, recoveryFailStatus(applied.code), applied.code, recoveryFailureDetail({ ...applied, approvalId }));
+    audit(req, { clientId: req.axClient?.id || null, status: 200, outcome: applied.replay ? "task_recovery_replay" : "task_recovery_applied", detail: { taskId, missionId, commit, approvalId, runIds: (applied.evidence?.runs || []).map((run) => run.id ?? null) } });
+    return ok(res, req, applied, 200, applied.replay ? "task_recovery_replay" : "task_recovery_applied");
   });
 
   route("post", "/ax/v1/tasks/:id/progress", "tasks:write", async (req, res) => {
@@ -2313,7 +2380,7 @@ export const OPENAPI = Object.freeze({
     description: "Read status, mission results and heartbeat events; submit missions, decide approvals with an owner attestation, and run bounded recovery. Disabled unless HABITAT_GATEWAY_ENABLED=true. Every POST requires x-ax-timestamp and x-ax-nonce. A 202 means received, not executed; a completed mission is verified only when its detail reports verification evidence."
   },
   servers: [{ url: "/", description: "Set this to the public HTTPS origin of the Habitat gateway before importing into ChatGPT." }],
-  tags: [{ name: "status" }, { name: "missions" }, { name: "workforce" }, { name: "heartbeat" }, { name: "audit" }, { name: "vision" }, { name: "browser" }, { name: "cockpit" }],
+  tags: [{ name: "status" }, { name: "missions" }, { name: "tasks" }, { name: "workforce" }, { name: "heartbeat" }, { name: "audit" }, { name: "vision" }, { name: "browser" }, { name: "cockpit" }],
   components: {
     securitySchemes: {
       bearerAuth: { type: "http", scheme: "bearer", bearerFormat: "axg_<client>_<secret>", description: "Dedicated integration token, shown once, stored hashed, revocable." },
@@ -2335,11 +2402,11 @@ export const OPENAPI = Object.freeze({
     "/ax/v1/browser/history": { get: { tags: ["browser"], operationId: "listBrowserHistory", summary: "Audited browser actions (navigation, clicks, parked approvals, refusals)", parameters: [{ name: "sessionId", in: "query", required: false, schema: { type: "string" } }, { name: "limit", in: "query", required: false, schema: { type: "integer", minimum: 1, maximum: 100 } }], responses: { 200: jsonResponse("Browser history", { ...OK_ENVELOPE, additionalProperties: true }), ...errorResponses({ 401: 1, 403: 1, 429: 1, 503: 1 }) } } },
     "/ax/v1/browser/sessions/{id}": { get: { tags: ["browser"], operationId: "getBrowserSession", summary: "One session with its captures and recent actions", parameters: [{ $ref: "#/components/parameters/missionId" }], responses: { 200: jsonResponse("Browser session", { ...OK_ENVELOPE, additionalProperties: true }), ...errorResponses({ 401: 1, 403: 1, 404: 1, 429: 1, 503: 1 }) } } },
     "/ax/v1/browser/sessions": { post: { tags: ["browser"], operationId: "createBrowserSession", summary: "Open an isolated browser session (desktop or mobile viewport, read-only)", parameters: [{ $ref: "#/components/parameters/nonce" }, { $ref: "#/components/parameters/timestamp" }], requestBody: { required: true, content: { "application/json": { schema: { type: "object", properties: { viewport: { type: "string", enum: ["desktop", "mobile"] }, allowlist: { type: "array", items: { type: "string" } } } } } } }, responses: { 200: jsonResponse("Session created", { ...OK_ENVELOPE, additionalProperties: true }), ...errorResponses({ 400: 1, 401: 1, 403: 1, 409: 1, 429: 1, 503: 1 }) } } },
-    "/ax/v1/browser/sessions/{id}/navigate": { post: { tags: ["browser"], operationId: "navigateBrowserSession", summary: "Navigate a session (domain allowlist and SSRF guard enforced)", parameters: [{ $ref: "#/components/parameters/missionId" }, { $ref: "#/components/parameters/nonce" }, { $ref: "#/components/parameters/timestamp" }], requestBody: { required: true, content: { "application/json": { schema: { type: "object", required: ["url"], properties: { url: { type: "string" } } } } } }, responses: { 200: jsonResponse("Observation", { ...OK_ENVELOPE, additionalProperties: true }), ...errorResponses({ 400: 1, 401: 1, 403: 1, 404: 1, 409: 1, 429: 1, 502: 1, 503: 1 }) } } },
-    "/ax/v1/browser/sessions/{id}/act": { post: { tags: ["browser"], operationId: "actInBrowserSession", summary: "Click, type, scroll or read; submit/send/purchase/publish are parked for owner approval", parameters: [{ $ref: "#/components/parameters/missionId" }, { $ref: "#/components/parameters/nonce" }, { $ref: "#/components/parameters/timestamp" }], requestBody: { required: true, content: { "application/json": { schema: { type: "object", required: ["kind"], properties: { kind: { type: "string", enum: ["click", "type", "scroll", "read", "snapshot", "submit", "send", "purchase", "publish"] }, selector: { type: "string" }, text: { type: "string" }, y: { type: "integer" }, consequential: { type: "boolean" } } } } } }, responses: { 200: jsonResponse("Observation or parked approval", { ...OK_ENVELOPE, additionalProperties: true }), ...errorResponses({ 400: 1, 401: 1, 403: 1, 404: 1, 409: 1, 429: 1, 502: 1, 503: 1 }) } } },
-    "/ax/v1/browser/sessions/{id}/capture": { post: { tags: ["browser"], operationId: "captureBrowserSession", summary: "Store a screenshot or DOM snapshot (redacted, bounded to 1.5 MB, 24 h retention)", parameters: [{ $ref: "#/components/parameters/missionId" }, { $ref: "#/components/parameters/nonce" }, { $ref: "#/components/parameters/timestamp" }], requestBody: { required: true, content: { "application/json": { schema: { type: "object", properties: { kind: { type: "string", enum: ["screenshot", "snapshot"] } } } } } }, responses: { 200: jsonResponse("Capture stored", { ...OK_ENVELOPE, additionalProperties: true }), ...errorResponses({ 400: 1, 401: 1, 403: 1, 404: 1, 409: 1, 429: 1, 502: 1, 503: 1 }) } } },
+    "/ax/v1/browser/sessions/{id}/navigate": { post: { tags: ["browser"], operationId: "navigateBrowserSession", summary: "Navigate a session (domain allowlist and SSRF guard enforced)", parameters: [{ name: "id", in: "path", required: true, schema: { type: "string" } }, { $ref: "#/components/parameters/nonce" }, { $ref: "#/components/parameters/timestamp" }], requestBody: { required: true, content: { "application/json": { schema: { type: "object", required: ["url"], properties: { url: { type: "string" } } } } } }, responses: { 200: jsonResponse("Observation", { ...OK_ENVELOPE, additionalProperties: true }), ...errorResponses({ 400: 1, 401: 1, 403: 1, 404: 1, 409: 1, 429: 1, 502: 1, 503: 1 }) } } },
+    "/ax/v1/browser/sessions/{id}/act": { post: { tags: ["browser"], operationId: "actInBrowserSession", summary: "Click, type, scroll or read; submit/send/purchase/publish are parked for owner approval", parameters: [{ name: "id", in: "path", required: true, schema: { type: "string" } }, { $ref: "#/components/parameters/nonce" }, { $ref: "#/components/parameters/timestamp" }], requestBody: { required: true, content: { "application/json": { schema: { type: "object", required: ["kind"], properties: { kind: { type: "string", enum: ["click", "type", "scroll", "read", "snapshot", "submit", "send", "purchase", "publish"] }, selector: { type: "string" }, text: { type: "string" }, y: { type: "integer" }, consequential: { type: "boolean" } } } } } }, responses: { 200: jsonResponse("Observation or parked approval", { ...OK_ENVELOPE, additionalProperties: true }), ...errorResponses({ 400: 1, 401: 1, 403: 1, 404: 1, 409: 1, 429: 1, 502: 1, 503: 1 }) } } },
+    "/ax/v1/browser/sessions/{id}/capture": { post: { tags: ["browser"], operationId: "captureBrowserSession", summary: "Store a screenshot or DOM snapshot (redacted, bounded to 1.5 MB, 24 h retention)", parameters: [{ name: "id", in: "path", required: true, schema: { type: "string" } }, { $ref: "#/components/parameters/nonce" }, { $ref: "#/components/parameters/timestamp" }], requestBody: { required: true, content: { "application/json": { schema: { type: "object", properties: { kind: { type: "string", enum: ["screenshot", "snapshot"] } } } } } }, responses: { 200: jsonResponse("Capture stored", { ...OK_ENVELOPE, additionalProperties: true }), ...errorResponses({ 400: 1, 401: 1, 403: 1, 404: 1, 409: 1, 429: 1, 502: 1, 503: 1 }) } } },
     "/ax/v1/browser/captures/{captureId}/screenshot": { get: { tags: ["browser"], operationId: "getBrowserScreenshot", summary: "The stored PNG for a capture", parameters: [{ name: "captureId", in: "path", required: true, schema: { type: "string" } }], responses: { 200: { description: "PNG screenshot", content: { "image/png": { schema: { type: "string", format: "binary" } } } }, ...errorResponses({ 401: 1, 403: 1, 404: 1, 429: 1, 503: 1 }) } } },
-    "/ax/v1/browser/actions/{id}/approve": { post: { tags: ["browser"], operationId: "approveBrowserAction", summary: "Approve one parked consequential action with a signed owner attestation", parameters: [{ $ref: "#/components/parameters/missionId" }, { $ref: "#/components/parameters/nonce" }, { $ref: "#/components/parameters/timestamp" }], requestBody: { required: true, content: { "application/json": { schema: { type: "object", required: ["attestation"], properties: { attestation: { type: "object" } } } } } }, responses: { 200: jsonResponse("Approved and executed", { ...OK_ENVELOPE, additionalProperties: true }), ...errorResponses({ 400: 1, 401: 1, 403: 1, 404: 1, 409: 1, 429: 1, 502: 1, 503: 1 }) } } },
+    "/ax/v1/browser/actions/{id}/approve": { post: { tags: ["browser"], operationId: "approveBrowserAction", summary: "Approve one parked consequential action with a signed owner attestation", parameters: [{ name: "id", in: "path", required: true, schema: { type: "string" } }, { $ref: "#/components/parameters/nonce" }, { $ref: "#/components/parameters/timestamp" }], requestBody: { required: true, content: { "application/json": { schema: { type: "object", required: ["attestation"], properties: { attestation: { type: "object" } } } } } }, responses: { 200: jsonResponse("Approved and executed", { ...OK_ENVELOPE, additionalProperties: true }), ...errorResponses({ 400: 1, 401: 1, 403: 1, 404: 1, 409: 1, 429: 1, 502: 1, 503: 1 }) } } },
     "/ax/v1/browser/sessions/{id}/close": { post: { tags: ["browser"], operationId: "closeBrowserSession", summary: "Close a session and release its Chromium context", parameters: [{ $ref: "#/components/parameters/missionId" }, { $ref: "#/components/parameters/nonce" }, { $ref: "#/components/parameters/timestamp" }], responses: { 200: jsonResponse("Session closed", { ...OK_ENVELOPE, additionalProperties: true }), ...errorResponses({ 401: 1, 403: 1, 404: 1, 429: 1, 503: 1 }) } } },
     "/ax/v1/vision/browser": { get: { tags: ["vision", "browser"], operationId: "getVisionBrowser", summary: "Browser sessions, captures and history as a Shared Vision observation", parameters: [{ name: "sessionId", in: "query", required: false, schema: { type: "string" } }], responses: { 200: jsonResponse("Browser observations", { ...OK_ENVELOPE, additionalProperties: true }), ...errorResponses({ 401: 1, 403: 1, 429: 1, 503: 1 }) } } },
     "/ax/v1/vision": { get: { tags: ["vision"], operationId: "getSharedVision", summary: "Read-only Shared Vision summary: demo evidence, staging health, lead and proposal counts, and the no-write policy", parameters: [{ name: "health", in: "query", required: false, description: "Set to false to skip the staging health probe.", schema: { type: "string", enum: ["true", "false"] } }], responses: { 200: jsonResponse("Vision summary", { ...OK_ENVELOPE, additionalProperties: true }), ...errorResponses({ 401: 1, 403: 1, 429: 1, 503: 1 }) } } },
@@ -2399,6 +2466,8 @@ export const OPENAPI = Object.freeze({
     "/ax/v1/workforce/reassignments": { get: { tags: ["workforce"], operationId: "listWorkforceReassignments", summary: "Reassignment and recovery decisions: from worker, to worker, reason and decision", parameters: [{ name: "missionId", in: "query", required: false, schema: { type: "string" } }, { name: "limit", in: "query", required: false, schema: { type: "integer", minimum: 1, maximum: 200 } }], responses: { 200: jsonResponse("Reassignments", { ...OK_ENVELOPE, additionalProperties: true }), ...errorResponses({ 401: 1, 429: 1, 503: 1 }) } } },
     "/ax/v1/cockpit": { get: { tags: ["cockpit"], operationId: "getCockpit", summary: "One read of AI provider readiness, supervision state and recent work sessions", responses: { 200: jsonResponse("Cockpit", { ...OK_ENVELOPE, additionalProperties: true }), ...errorResponses({ 401: 1, 403: 1, 429: 1, 503: 1 }) } } },
     "/ax/v1/github/events": { post: { tags: ["tasks"], operationId: "ingestGithubEvent", security: [], summary: "Accept a signed GitHub directive as one queued task", description: "Authenticated by X-Hub-Signature-256 over the exact request bytes; authorization comes only from the configured numeric actor id, repository and issue allowlists. Creates at most one task per X-GitHub-Delivery.", parameters: [{ name: "x-hub-signature-256", in: "header", required: true, schema: { type: "string" } }, { name: "x-github-delivery", in: "header", required: true, schema: { type: "string" } }, { name: "x-github-event", in: "header", required: true, schema: { type: "string" } }], requestBody: { required: true, content: { "application/json": { schema: { type: "object", additionalProperties: true } } } }, responses: { 202: jsonResponse("Queued or replayed", { ...OK_ENVELOPE, additionalProperties: true }), 400: jsonResponse("Missing signature, delivery id or raw body"), 401: jsonResponse("Signature invalid"), 403: jsonResponse("Actor, repository, issue or directive marker not allowed"), 503: jsonResponse("Intake not configured") } } },
+    "/ax/v1/tasks/{id}/recovery/approval": { post: { tags: ["tasks"], operationId: "approveTaskRecovery", summary: "Record a durable owner approval for one exact blocked ci.status task", description: "Requires the tasks:recover scope and a fresh owner HMAC attestation over task-recovery:v1:approve:<task>:<mission>:<commit>. The task must be pinned, blocked, attempts=1, without a live lease. An empty mission approvals list is never authorization. missionId and commit are optional and default to the pinned recovery mission and commit.", parameters: [{ name: "id", in: "path", required: true, schema: { type: "string" } }, { $ref: "#/components/parameters/nonce" }, { $ref: "#/components/parameters/timestamp" }], requestBody: { required: true, content: { "application/json": { schema: { type: "object", required: ["attestation"], properties: { missionId: { type: "string" }, commit: { type: "string", pattern: "^[0-9a-f]{40}$" }, attestation: { type: "object", required: ["v", "keyId", "issuedAt", "nonce", "mac"], properties: { v: { type: "integer" }, keyId: { type: "string" }, issuedAt: { type: "string" }, nonce: { type: "string" }, mac: { type: "string" } } } } } } } }, responses: { 200: jsonResponse("Existing durable approval replayed", { ...OK_ENVELOPE, additionalProperties: true }), 201: jsonResponse("Durable approval recorded", { ...OK_ENVELOPE, additionalProperties: true }), ...errorResponses({ 400: 1, 401: 1, 403: 1, 409: 1, 429: 1, 503: 1 }) } } },
+    "/ax/v1/tasks/{id}/recovery": { post: { tags: ["tasks"], operationId: "applyTaskRecovery", summary: "Apply one owner-approved, CI-verified recovery to the exact blocked task", description: "Requires tasks:recover, a fresh owner attestation over task-recovery:v1:apply:<task>:<mission>:<commit>:<approvalId>, an unexpired durable approval, and two matching server-side CI snapshots. The final task CAS also requires the exact task, mission, kind and directive, eligible mission status, a pending unexpired ledger row, and no other active delivery. It never claims, leases, requeues, changes attempts, or advances the mission. missionId and commit are optional and default to the pinned recovery mission and commit.", parameters: [{ name: "id", in: "path", required: true, schema: { type: "string" } }, { $ref: "#/components/parameters/nonce" }, { $ref: "#/components/parameters/timestamp" }], requestBody: { required: true, content: { "application/json": { schema: { type: "object", required: ["approvalId", "attestation"], properties: { missionId: { type: "string" }, commit: { type: "string", pattern: "^[0-9a-f]{40}$" }, approvalId: { type: "string", pattern: "^rcv_[0-9a-f]{18}$" }, attestation: { type: "object", required: ["v", "keyId", "issuedAt", "nonce", "mac"], properties: { v: { type: "integer" }, keyId: { type: "string" }, issuedAt: { type: "string" }, nonce: { type: "string" }, mac: { type: "string" } } } } } } } }, responses: { 200: jsonResponse("Applied or replayed recovery", { ...OK_ENVELOPE, additionalProperties: true }), ...errorResponses({ 400: 1, 401: 1, 403: 1, 409: 1, 429: 1, 503: 1 }) } } },
     "/ax/v1/tasks": { get: { tags: ["tasks"], operationId: "listTasks", summary: "List task deliveries with state filtering and pagination", description: "tasks:read returns only tasks the client owns (its leases, its standalone actor tasks and tasks of missions it submitted), filtered before pagination. Legacy tasks:write retains all-task readback for existing worker clients. Secrets and raw receipts are redacted.", parameters: [{ $ref: "#/components/parameters/nonce" }, { name: "state", in: "query", schema: { type: "string", enum: ["prepared", "queued", "delivered", "acknowledged", "dispatched", "running", "blocked", "completed", "failed", "timed_out"] } }, { name: "limit", in: "query", schema: { type: "integer", minimum: 1, maximum: 100 } }, { name: "offset", in: "query", schema: { type: "integer", minimum: 0, maximum: 1000000 } }], responses: { 200: jsonResponse("Tasks", { ...OK_ENVELOPE, additionalProperties: true }), 400: jsonResponse("Invalid state or query parameters"), 401: jsonResponse("Unauthenticated"), 403: jsonResponse("Missing tasks:read (legacy tasks:write read compatibility)") } } },
     "/ax/v1/tasks/claim-next": { post: { tags: ["tasks"], operationId: "claimNextTask", summary: "Atomically acknowledge the oldest queued or expired acknowledgment", parameters: [{ $ref: "#/components/parameters/nonce" }, { $ref: "#/components/parameters/timestamp" }], responses: { 200: jsonResponse("Claimed", { ...OK_ENVELOPE, additionalProperties: true }), 401: jsonResponse("Unauthenticated"), 403: jsonResponse("Missing tasks:write"), 404: jsonResponse("No claimable task") } } },
     "/ax/v1/tasks/{id}/start": { post: { tags: ["tasks"], operationId: "startTask", summary: "Start an acknowledged task under the same live authenticated lease", parameters: [{ $ref: "#/components/parameters/nonce" }, { $ref: "#/components/parameters/timestamp" }, { name: "id", in: "path", required: true, schema: { type: "string" } }], requestBody: { required: true, content: { "application/json": { schema: { type: "object", required: ["receipt", "leaseToken"], properties: { receipt: { type: "string" }, leaseToken: { type: "string", pattern: "^lease_[0-9a-f]{32}$" } } } } } }, responses: { 200: jsonResponse("Started", { ...OK_ENVELOPE, additionalProperties: true }), 401: jsonResponse("Unauthenticated"), 403: jsonResponse("Missing tasks:write"), 409: jsonResponse("Task is not acknowledged by this live lease owner") } } },

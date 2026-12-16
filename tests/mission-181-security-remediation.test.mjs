@@ -821,7 +821,7 @@ test("mission 181: F-08 migration 0039 is registered, ordered behind 0038 prereq
   }
 
   const workflow = readFileSync(new URL("../.github/workflows/staging-migrate.yml", import.meta.url), "utf8");
-  const exactScope = "0034_ax_acceptance_claims.sql,0035_ax_tick_run_capabilities.sql,0036_ax_lease_clock.sql,0037_ax_ack_reconciliations.sql,0038_ax_execution_bridge.sql,0039_ax_execution_bridge_hardening.sql,0040_ax_execution_bridge_escalation.sql";
+  const exactScope = "0034_ax_acceptance_claims.sql,0035_ax_tick_run_capabilities.sql,0036_ax_lease_clock.sql,0037_ax_ack_reconciliations.sql,0038_ax_execution_bridge.sql,0039_ax_execution_bridge_hardening.sql,0040_ax_execution_bridge_escalation.sql,0041_ax_task_recoveries.sql";
   assert.ok(workflow.includes("SCOPE_EXPECT: \"" + exactScope + "\""));
   assert.ok(workflow.includes("STAGING_MIGRATE_EXPECT: \"" + exactScope + "\""));
   assert.equal(/STAGING_MIGRATE_FROM: "0038"/.test(workflow), false, "no stale 0038-only dispatch path");

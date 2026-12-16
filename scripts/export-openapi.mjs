@@ -35,9 +35,26 @@ function validate(spec) {
   for (const [path, methods] of Object.entries(paths)) {
     if (!path.startsWith("/")) problems.push(path + " must start with /");
     if (!Object.keys(methods).length) problems.push(path + " has no operations");
+    const templates = [...path.matchAll(/\{([^}]+)\}/g)].map((match) => match[1]);
     for (const [method, operation] of Object.entries(methods)) {
       if (!operation.operationId) problems.push(method.toUpperCase() + " " + path + " has no operationId");
       if (!operation.responses || !Object.keys(operation.responses).length) problems.push(method.toUpperCase() + " " + path + " has no responses");
+      const pathParams = (operation.parameters || [])
+        .map((parameter) => parameter.$ref ? spec.components?.parameters?.[String(parameter.$ref).split("/").pop()] : parameter)
+        .filter((parameter) => parameter && parameter.in === "path");
+      const names = pathParams.map((parameter) => parameter.name);
+      if (names.length !== templates.length || new Set(names).size !== names.length) {
+        problems.push(method.toUpperCase() + " " + path + " must define exactly one path parameter per template variable");
+      }
+      for (const name of names) {
+        if (!templates.includes(name)) problems.push(method.toUpperCase() + " " + path + " declares unknown path parameter " + name);
+      }
+      for (const template of templates) {
+        if (!names.includes(template)) problems.push(method.toUpperCase() + " " + path + " is missing path parameter " + template);
+      }
+      for (const parameter of pathParams) {
+        if (parameter.required !== true) problems.push(method.toUpperCase() + " " + path + " path parameter " + parameter.name + " must be required");
+      }
     }
   }
   const required = ["/ax/v1/status", "/ax/v1/missions", "/ax/v1/missions/{id}", "/ax/v1/heartbeat", "/ax/v1/heartbeat/ack", "/ax/v1/recover"];
