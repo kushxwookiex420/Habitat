@@ -12,6 +12,7 @@ import { createMissionRuntime } from "../ax-mission-runtime.mjs";
 import { createMissionGraphRuntime } from "../ax-mission-graph-runtime.mjs";
 import { createMissionPipeline } from "../mission-pipeline.mjs";
 import { runningControls } from "./helpers/running-controls.mjs";
+import { forceMissionStatus } from "./helpers/mission-transition-fixture.mjs";
 import { objectiveDigest } from "../ax-mission-graph.mjs";
 import {
   MISSION_STATUSES, ACTIVE_MISSION_STATES, isCanonicalMissionStatus, validateExpectedVersion, validateMissionTransition
@@ -255,10 +256,16 @@ test("M191-05/06 direct engine execute refuses blocked, cancelled, superseded an
         const moved = await h.store.transition({ ...record, status: "blocked" }, 1, { type: "execute", actor: "fixture", reason: "blocked_fixture" });
         assert.equal(moved.ok, true);
       } else if (source === "rejected" || source === "completed") {
-        // Canonical terminal fixtures are created in their terminal state (there is no ordinary
-        // transition that produces rejected/completed without the proper authority/evidence path).
-        const created = await createMission(h.store, { status: source });
-        assert.equal(created.status, source);
+        // O-02 denies initial terminal creation. Use a canonical planned mission and a guarded
+        // fixture transition to represent a legacy terminal row, without inventing a bypass.
+        const denied = await h.store.create({
+          id: "msn_m191_denied_" + source, project: "habitat", objective: "O-02 denial", status: source, version: 1,
+          createdAt: AT, updatedAt: AT, acceptanceCriteria: [], approvals: [], tasks: []
+        });
+        assert.equal(denied.created, false);
+        assert.equal(denied.code, "mission_initial_status_not_allowed");
+        const created = await createMission(h.store);
+        forceMissionStatus(h.db, created.id, source, { bumpVersion: true });
       } else {
         const record = await createMission(h.store);
         let current = record;
@@ -371,7 +378,16 @@ test("M191-09 noncanonical statuses are rejected by repository, database and eng
         id, project: "habitat", objective: "Canonical probe", status, version: 1, createdAt: AT, updatedAt: AT,
         acceptanceCriteria: [{ statement: "canonical" }], approvals: [], tasks: []
       });
-      assert.equal(made.created, true, "canonical accepted " + status + " " + JSON.stringify(made));
+      if (["completed", "rejected"].includes(status)) {
+        assert.equal(made.created, false, "O-02 rejects initial " + status);
+        assert.equal(made.code, "mission_initial_status_not_allowed");
+        assert.throws(() => {
+          h.db.prepare("INSERT INTO habitat_ax_missions (id, project, status, version, record_json, created_at, updated_at) VALUES (?, 'habitat', ?, 1, ?, ?, ?)")
+            .run("raw_" + status, status, JSON.stringify({ id: "raw_" + status, status, version: 1 }), AT, AT);
+        }, /mission_initial_status_not_allowed/, "database rejects initial " + status);
+      } else {
+        assert.equal(made.created, true, "canonical accepted " + status + " " + JSON.stringify(made));
+      }
     }
     const after = snapshot(h.db);
     assert.equal(after.mission.status, before.mission.status);
@@ -614,18 +630,42 @@ test("M191-17 legitimate authorized transitions still succeed through the same b
     const repair = await h.store.transition({ ...r1.record, status: "running" }, 2, { type: "repair", actor: "mission-pipeline", reason: "bounded_repair", evidence: { attempt: 1 } });
     assert.equal(repair.ok, true, JSON.stringify(repair));
 
-    // Owner approval is a distinct transition requiring verified owner attestation authority.
-    await createMission(h.store, { id: "msn_m191_owner", status: "approval_required", tasks: [] });
+    // Owner approval is a distinct transition requiring a pending approval, a consumed nonce and
+    // verified owner attestation authority.
+    const ownerNonce = "a".repeat(24);
+    const ownerApproval = {
+      id: "apr_1", taskId: null, status: "pending", decision: null, action: "deploy release 9.0.0",
+      target: "production", params: { region: "iad" }, fingerprint: "fp_owner",
+      expiresAt: "2026-12-16T12:10:00.000Z"
+    };
+    const ownerCreate = await h.store.create({
+      id: "msn_m191_owner", project: "habitat", objective: "Owner approval probe", status: "approval_required", version: 1,
+      createdAt: AT, updatedAt: AT, acceptanceCriteria: [{ statement: "owner approval" }], approvals: [ownerApproval], tasks: []
+    });
+    assert.equal(ownerCreate.created, true, JSON.stringify(ownerCreate));
     const noAuthority = await h.store.transition({ ...(await h.store.get("msn_m191_owner")).record, status: "running" }, 1, {
       type: "owner_approval", actor: "owner", reason: "missing_authority"
     });
     assert.equal(noAuthority.ok, false);
     assert.equal(noAuthority.code, "owner_attestation_required");
-    const approved = await h.store.transition({ ...(await h.store.get("msn_m191_owner")).record, status: "running" }, 1, {
+    const consumed = await h.store.consumeNonce({
+      nonce: ownerNonce, keyId: "k1", missionId: "msn_m191_owner", approvalId: "apr_1", taskId: null,
+      decision: "approve", issuedAt: AT, expiresAt: ownerApproval.expiresAt
+    });
+    assert.equal(consumed.ok, true);
+    const currentOwner = (await h.store.get("msn_m191_owner")).record;
+    const nextOwner = {
+      ...currentOwner, status: "running",
+      approvals: [{
+        ...ownerApproval, status: "approved", decision: "approved", decidedAt: AT, decidedBy: "owner", grantedAt: AT,
+        signed: { v: 1, keyId: "k1", issuedAt: AT, nonce: ownerNonce, mac: "m".repeat(64), statement: "approve" }
+      }]
+    };
+    const approved = await h.store.transition(nextOwner, 1, {
       type: "owner_approval", actor: "owner", reason: "owner_approved",
-      authority: { kind: "owner_attestation", verified: true, actor: "owner", keyId: "k1", nonce: "n1", approvalId: "apr_1", statement: "approve" },
-      evidence: { approvalId: "apr_1", decision: "approve" },
-      event: { type: "mission.approved", payload: { by: "owner", approvalId: "apr_1" } }
+      authority: { kind: "owner_attestation", verified: true, actor: "owner", keyId: "k1", nonce: ownerNonce, approvalId: "apr_1", statement: "approve" },
+      evidence: { approvalId: "apr_1", decision: "approve", nonce: ownerNonce },
+      event: { type: "mission.approved", payload: { by: "owner", approvalId: "apr_1", nonce: ownerNonce } }
     });
     assert.equal(approved.ok, true, JSON.stringify(approved));
     assert.equal(approved.record.status, "running");

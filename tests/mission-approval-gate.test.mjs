@@ -86,10 +86,18 @@ async function mutate(env, missionId, change) {
   const loaded = await env.missions.get(missionId);
   const mission = loaded.record;
   change(mission);
-  // Simulate a hostile/legacy approval tamper that predates the migration 0042 metadata guard;
-  // the real guards are restored immediately and the execution gate is what must refuse it.
-  const saved = await withMissionMetadataGuardSuspended(env.db, () => env.missionStore.save(mission, loaded.version));
-  assert.equal(saved.ok, true, JSON.stringify(saved));
+  // Simulate a hostile/legacy approval tamper that predates the approval lifecycle guards by
+  // writing the record directly with the metadata guards suspended, then restoring them. The
+  // canonical repository save refuses approval changes, so the fixture uses raw SQL only to
+  // construct the legacy corrupt state whose execution-gate refusal is under test.
+  const next = { ...mission, version: loaded.version + 1 };
+  const at = new Date().toISOString();
+  withMissionMetadataGuardSuspended(env.db, () => {
+    env.db.prepare("UPDATE habitat_ax_missions SET version = ?, record_json = ?, updated_at = ? WHERE id = ? AND version = ?")
+      .run(next.version, JSON.stringify(next), at, missionId, loaded.version);
+  });
+  const saved = await env.missions.get(missionId);
+  assert.ok(saved, "legacy tamper fixture was written");
   return saved.record;
 }
 

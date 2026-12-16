@@ -7,18 +7,27 @@ const MIGRATION_0042 = readFileSync(
   new URL("../../migrations/0042_ax_mission_transition_security.sql", import.meta.url),
   "utf8"
 );
+const MIGRATION_0043 = readFileSync(
+  new URL("../../migrations/0043_ax_approval_lifecycle_integrity.sql", import.meta.url),
+  "utf8"
+);
 
 export function applyMissionTransitionMigration(db) {
   db.exec(MIGRATION_0042);
+  db.exec(MIGRATION_0043);
 }
 
 export function restoreMissionTransitionGuards(db) {
   db.exec(MIGRATION_0042);
+  db.exec(MIGRATION_0043);
 }
 
 /** Run a fixture write with the approval metadata guard suspended to simulate legacy/hostile tampering. */
 export async function withMissionMetadataGuardSuspended(db, fn) {
-  db.exec("DROP TRIGGER IF EXISTS habitat_ax_missions_metadata_guard;");
+  db.exec(
+    "DROP TRIGGER IF EXISTS habitat_ax_missions_metadata_guard;\n" +
+    "DROP TRIGGER IF EXISTS habitat_ax_missions_metadata_audit;"
+  );
   try {
     return await fn();
   } finally {

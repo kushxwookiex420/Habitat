@@ -6,6 +6,7 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { createOwnerAttestation } from "../ax-owner-attestation.mjs";
 import { approvalSigningFields } from "../ax-mission-policy.mjs";
 import { buildMissionEnvironment } from "../mission-harness.mjs";
+import { withMissionMetadataGuardSuspended } from "./helpers/mission-transition-fixture.mjs";
 
 /**
  * Cryptographic approval binding, exercised through the real engine with a real HMAC verifier. Every refusal
@@ -208,10 +209,17 @@ test("crypto: an expired attestation and an expired approval are both refused", 
     assert.equal(stale.code, "owner_attestation_expired");
 
     // A fresh signature over an approval whose stored expiry has passed is still refused.
+    // Generic save refuses approval metadata changes, so this legacy expiry tamper uses raw SQL
+    // with the approval metadata guards suspended and restored, then tests the execution gate.
     const loaded = await env.missions.get(missionId);
     const expiredApproval = loaded.record.approvals.find((item) => item.taskId === "t2");
     expiredApproval.expiresAt = "2020-01-01T00:00:00.000Z";
-    assert.equal((await env.missionStore.save(loaded.record, loaded.version)).ok, true);
+    const tampered = { ...loaded.record, version: loaded.version + 1 };
+    const tamperedAt = new Date().toISOString();
+    withMissionMetadataGuardSuspended(env.db, () => {
+      env.db.prepare("UPDATE habitat_ax_missions SET version = ?, record_json = ?, updated_at = ? WHERE id = ? AND version = ?")
+        .run(tampered.version, JSON.stringify(tampered), tamperedAt, missionId, loaded.version);
+    });
     const persisted = await missionRecord(env, missionId);
     const fresh = owner.sign(approvalSigningFields({
       mission: persisted,

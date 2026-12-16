@@ -24,6 +24,7 @@ const OWNER_SECRET = "m193-owner-attestation-secret-0123456789";
 const ALL_MIGRATIONS = readdirSync(new URL("../migrations/", import.meta.url))
   .filter((name) => name.endsWith(".sql")).sort();
 const MIGRATION_0042 = readFileSync(new URL("../migrations/0042_ax_mission_transition_security.sql", import.meta.url), "utf8");
+const MIGRATION_0043 = readFileSync(new URL("../migrations/0043_ax_approval_lifecycle_integrity.sql", import.meta.url), "utf8");
 
 function execQuery(db, sql, params = []) {
   const statement = db.prepare(String(sql));
@@ -44,7 +45,12 @@ function fullDb() {
 }
 
 function legacyDb() {
-  return makeDb(ALL_MIGRATIONS.filter((name) => !name.startsWith("0042")));
+  return makeDb(ALL_MIGRATIONS.filter((name) => !name.startsWith("0042") && !name.startsWith("0043")));
+}
+
+function applyTransitionMigrations(db) {
+  db.exec(MIGRATION_0042);
+  db.exec(MIGRATION_0043);
 }
 
 function missionRecord(id, status = "planned", {
@@ -170,8 +176,8 @@ test("M193-F01 legacy schema fails closed for runtime and transitions, and upgra
     assert.equal(intake.code, "missions_schema_incomplete");
     assert.equal(rowOf(db, record.id).status, "planned");
 
-    // Upgrade from the 41-migration schema by applying the real 0042 SQL, then verify atomic completion.
-    db.exec(MIGRATION_0042);
+    // Upgrade from the 41-migration schema by applying the real 0042 and 0043 SQL, then verify atomic completion.
+    applyTransitionMigrations(db);
     const upgraded = createMissionRepository({ query, now: () => AT });
     const upgradedSchema = await upgraded.verifySchema();
     assert.equal(upgradedSchema.ok, true);
@@ -217,9 +223,11 @@ test("M193-F01 partial migration, weak trigger capability, rollback and idempote
     const store = createMissionRepository({ query, now: () => AT });
     const record = missionRecord("msn_m193_partial");
     await store.create(record);
-    // Re-applying the real 0042 migration is idempotent and keeps all nine guards.
+    // Re-applying the real 0042 and 0043 migrations is idempotent and keeps all nine hardened guards.
     assert.doesNotThrow(() => db.exec(MIGRATION_0042));
+    assert.doesNotThrow(() => db.exec(MIGRATION_0043));
     assert.doesNotThrow(() => db.exec(MIGRATION_0042));
+    assert.doesNotThrow(() => db.exec(MIGRATION_0043));
     const schema = await store.verifySchema();
     assert.equal(schema.ok, true);
     assert.equal(countOf(db, "sqlite_master", "type = 'trigger' AND tbl_name IN ('habitat_ax_missions','habitat_ax_mission_transitions')", []), 9);
@@ -240,7 +248,7 @@ test("M193-F01 partial migration, weak trigger capability, rollback and idempote
     assert.deepEqual(snapshot(db, record.id), before);
 
     // Same trigger name with weakened SQL cannot satisfy the capability check.
-    db.exec(MIGRATION_0042);
+    applyTransitionMigrations(db);
     db.exec("DROP TRIGGER habitat_ax_missions_delete_guard");
     db.exec("CREATE TRIGGER habitat_ax_missions_delete_guard BEFORE DELETE ON habitat_ax_missions BEGIN SELECT RAISE(IGNORE); END");
     const weakStore = createMissionRepository({ query, now: () => AT });
@@ -279,6 +287,8 @@ test("M193-F01 partial migration, weak trigger capability, rollback and idempote
       "DROP TRIGGER IF EXISTS habitat_ax_missions_insert_guard",
       "DROP TRIGGER IF EXISTS habitat_ax_mission_transitions_delete_guard",
       "DROP TRIGGER IF EXISTS habitat_ax_mission_transitions_update_guard",
+      "DROP INDEX IF EXISTS habitat_ax_mission_outbox_mission",
+      "DROP TABLE IF EXISTS habitat_ax_mission_outbox",
       "DROP INDEX IF EXISTS habitat_ax_mission_transitions_status",
       "DROP TABLE IF EXISTS habitat_ax_mission_transitions"
     ];
@@ -301,7 +311,7 @@ test("M193-F01 partial migration, weak trigger capability, rollback and idempote
     assert.equal(rowOf(rollbackDb, record.id).status, "running");
     assert.equal(rowOf(rollbackDb, record.id).version, 2);
 
-    rollbackDb.exec(MIGRATION_0042);
+    applyTransitionMigrations(rollbackDb);
     const reapplied = createMissionRepository({ query, now: () => AT });
     const reappliedSchema = await reapplied.verifySchema();
     assert.equal(reappliedSchema.ok, true);
@@ -809,15 +819,24 @@ test("M193 terminal and inactive states remain protected through the canonical b
     for (const status of ["completed", "rejected"]) {
       const id = "msn_m193_terminal_" + status;
       const terminal = missionRecord(id, status);
-      const created = await store.create(terminal);
-      assert.equal(created.created, true, JSON.stringify(created));
-      const before = snapshot(db, id);
-      const escape = await store.transition({ ...terminal, status: "running" }, 1, {
+      const rejectedCreate = await store.create(terminal);
+      assert.equal(rejectedCreate.created, false, "O-02 denies initial " + status + " creation");
+      assert.equal(rejectedCreate.code, "mission_initial_status_not_allowed");
+      assert.equal(rowOf(db, id), null);
+      assert.throws(() => db.prepare(
+        "INSERT INTO habitat_ax_missions (id, project, status, version, record_json, created_at, updated_at) VALUES (?, 'habitat', ?, 1, ?, ?, ?)"
+      ).run(id, status, JSON.stringify({ ...terminal, status, version: 1 }), AT, AT), /mission_initial_status_not_allowed/);
+      // Reaching a terminal status through the canonical boundary still protects against escape.
+      const base = missionRecord("msn_m193_terminal_base_" + status);
+      assert.equal((await store.create(base)).created, true);
+      forceMissionStatus(db, base.id, status, { bumpVersion: true });
+      const before = snapshot(db, base.id);
+      const escape = await store.transition({ ...base, status: "running" }, 2, {
         type: "execute", actor: "m193", reason: "terminal_escape"
       });
       assert.equal(escape.ok, false);
       assert.equal(escape.code, "mission_not_active", status + " " + JSON.stringify(escape));
-      assert.deepEqual(snapshot(db, id), before);
+      assert.deepEqual(snapshot(db, base.id), before);
     }
     for (const status of ["cancelled", "superseded", "approved"]) {
       assert.throws(() => db.prepare(

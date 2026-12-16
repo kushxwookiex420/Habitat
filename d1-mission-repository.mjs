@@ -8,6 +8,15 @@ import {
   validateExpectedVersion,
   validateMissionTransition
 } from "./ax-mission-transition-policy.mjs";
+import {
+  APPROVAL_EVENT_TYPES,
+  approvalDiff,
+  canonicalApprovalJson,
+  validateApprovalMetadataChange,
+  validateInitialMissionApprovals,
+  validateInitialMissionStatus,
+  validateOwnerApprovalTransition
+} from "./ax-approval-lifecycle.mjs";
 
 /**
  * Durable mission store.
@@ -57,25 +66,30 @@ const MISSION_TRANSITION_COLUMNS = Object.freeze([
 // prevents an older or partial migration with the same trigger names from being reported ready.
 const MISSION_TRANSITION_CAPABILITIES = Object.freeze({
   "habitat_ax_missions_insert_guard": Object.freeze([
-    "mission_identity_conflict", "mission_version_invalid", "9007199254740991", "mission_record_mismatch"
+    "mission_identity_conflict", "mission_version_invalid", "9007199254740991", "mission_record_mismatch",
+    "mission_initial_status_not_allowed", "mission_initial_approval_not_pending", "mission_planned_event_not_durable", "habitat_ax_mission_outbox"
   ]),
   "habitat_ax_missions_metadata_guard": Object.freeze([
-    "mission_identity_immutable", "mission_version_invalid", "9007199254740991", "mission_approval_event_authorization_required"
+    "mission_identity_immutable", "mission_version_invalid", "9007199254740991", "mission_approval_event_authorization_required",
+    "mission_approval_transition_denied", "mission_approval_metadata_immutable"
   ]),
   "habitat_ax_missions_metadata_audit": Object.freeze([
-    "mission.approved", "habitat_ax_approval_nonces", "habitat_ax_mission_events"
+    "mission.approved", "mission.approval_revoked", "habitat_ax_approval_nonces", "habitat_ax_mission_events",
+    "mission_approval_event_not_durable", "changes() = 0"
   ]),
-      "habitat_ax_missions_transition_guard": Object.freeze([
-    "mission_identity_immutable", "mission_transition_denied", "mission_approval_event_required", "mission_completion_event_required", "9007199254740991"
+  "habitat_ax_missions_transition_guard": Object.freeze([
+    "mission_identity_immutable", "mission_transition_denied", "mission_approval_event_required", "mission_completion_event_required", "9007199254740991",
+    "mission_approval_metadata_immutable", "mission_approval_transition_denied"
   ]),
   "habitat_ax_missions_transition_audit": Object.freeze([
-    "consumed_version", "habitat_ax_mission_events"
+    "consumed_version", "habitat_ax_mission_events", "mission_transition_event_not_durable", "changes() = 0"
   ]),
   "habitat_ax_missions_delete_guard": Object.freeze([
     "mission_delete_forbidden"
   ]),
   "habitat_ax_mission_transitions_insert_guard": Object.freeze([
-    "mission_transition_mission_mismatch", "mission_transition_must_be_pending"
+    "mission_transition_mission_mismatch", "mission_transition_must_be_pending", "mission_approval_event_authorization_required",
+    "mission_transition_denied"
   ]),
   "habitat_ax_mission_transitions_update_guard": Object.freeze([
     "mission_transition_immutable"
@@ -84,6 +98,7 @@ const MISSION_TRANSITION_CAPABILITIES = Object.freeze({
     "mission_transition_audit_immutable"
   ])
 });
+export const MISSION_OUTBOX_TABLE = "habitat_ax_mission_outbox";
 
 export const NONCE_TABLE = "habitat_ax_approval_nonces";
 
@@ -234,14 +249,18 @@ function transitionErrorCode(error, targetStatus = null) {
   if (/mission_status_invalid/.test(message)) return "mission_status_invalid";
   if (/mission_version_invalid|mission_transition_must_be_pending|CHECK constraint failed: (typeof|expected_version|next_version|consumed_version)/.test(message)) return "mission_version_invalid";
   if (/mission_record_mismatch/.test(message)) return "mission_record_mismatch";
+  if (/mission_initial_status_not_allowed/.test(message)) return "mission_initial_status_not_allowed";
+  if (/mission_initial_approval_not_pending/.test(message)) return "mission_initial_approval_not_pending";
   if (/mission_identity_conflict|mission_identity_immutable/.test(message)) return "mission_identity_immutable";
   if (/mission_delete_forbidden/.test(message)) return "mission_delete_forbidden";
   if (/mission_completion_event_required/.test(message)) return "mission_completion_event_required";
   if (/mission_approval_event_authorization_required/.test(message)) return "mission_approval_event_authorization_required";
   if (/mission_approval_event_required/.test(message)) return "mission_approval_event_required";
+  if (/mission_approval_transition_denied/.test(message)) return "mission_approval_transition_denied";
+  if (/mission_approval_metadata_immutable/.test(message)) return "mission_approval_metadata_immutable";
   if (/mission_transition_mission_mismatch/.test(message)) return "mission_transition_conflict";
   if (/mission_transition_denied|mission_transition_immutable|mission_transition_audit_immutable/.test(message)) return "mission_transition_denied";
-  if (/mission_event|event_failure|habitat_ax_mission_events/i.test(message)) {
+  if (/mission_event|event_failure|habitat_ax_mission_events|mission_approval_event_not_durable|mission_planned_event_not_durable|mission_transition_event_not_durable/i.test(message)) {
     return targetStatus === "completed" ? "mission_completion_event_not_durable" : "mission_event_not_durable";
   }
   if (targetStatus === "completed") return "mission_completion_event_not_durable";
@@ -253,12 +272,12 @@ function normalizeSql(value) {
 }
 
 function eventSql(event) {
-  if (!event) return { type: null, payload: null };
+  if (!event) return { type: null, payload: null, payloadObject: null };
   if (typeof event !== "object" || Array.isArray(event) || typeof event.type !== "string" || !event.type.trim()) {
     return { invalid: true };
   }
   const payload = event.payload && typeof event.payload === "object" && !Array.isArray(event.payload) ? event.payload : {};
-  return { type: event.type.trim().slice(0, 120), payload: JSON.stringify(payload) };
+  return { type: event.type.trim().slice(0, 120), payload: JSON.stringify(payload), payloadObject: payload };
 }
 
 function normalizeNewRecord(record) {
@@ -266,6 +285,10 @@ function normalizeNewRecord(record) {
   if (typeof record.id !== "string" || !record.id.trim()) return { ok: false, code: "mission_id_required" };
   if (typeof record.project !== "string" || !record.project.trim()) return { ok: false, code: "mission_project_required" };
   if (!isCanonicalMissionStatus(record.status)) return { ok: false, code: "mission_status_invalid" };
+  const initialStatus = validateInitialMissionStatus(record.status);
+  if (!initialStatus.ok) return initialStatus;
+  const initialApprovals = validateInitialMissionApprovals(record);
+  if (!initialApprovals.ok) return initialApprovals;
   const checkedVersion = record.version === undefined ? { ok: true, version: 1 } : validateExpectedVersion(record.version);
   if (!checkedVersion.ok) return checkedVersion;
   const stored = { ...record, status: record.status, version: checkedVersion.version };
@@ -280,6 +303,19 @@ export function createMissionRepository({ query, now = () => new Date().toISOStr
   async function transitionSchemaState() {
     if (transitionSchemaCache) return transitionSchemaCache;
     const missing = [];
+    const outboxRows = await query(
+      "SELECT name, sql FROM sqlite_master WHERE type = 'table' AND name = ?",
+      [MISSION_OUTBOX_TABLE]
+    );
+    if (!Array.isArray(outboxRows) || outboxRows.length === 0) {
+      missing.push("table:" + MISSION_OUTBOX_TABLE);
+    } else {
+      try {
+        await query("SELECT operation_id, mission_id, event_type, payload_json, state, created_at, emitted_at FROM " + MISSION_OUTBOX_TABLE + " LIMIT 0");
+      } catch {
+        missing.push("table:" + MISSION_OUTBOX_TABLE + ":columns");
+      }
+    }
     const tableRows = await query(
       "SELECT name, sql FROM sqlite_master WHERE type = 'table' AND name = ?",
       [MISSION_TRANSITION_TABLE]
@@ -348,6 +384,50 @@ export function createMissionRepository({ query, now = () => new Date().toISOStr
     }
   }
 
+  async function maxEventSeq(missionId) {
+    const rows = await query(
+      "SELECT COALESCE(MAX(seq), 0) AS max_seq FROM habitat_ax_mission_events WHERE mission_id = ?",
+      [String(missionId)]
+    );
+    return Number(rows?.[0]?.max_seq || 0);
+  }
+
+  async function eventsAfter(missionId, seq) {
+    const rows = await query(
+      "SELECT seq, type, payload_json FROM habitat_ax_mission_events WHERE mission_id = ? AND seq > ? ORDER BY seq ASC",
+      [String(missionId), Number(seq)]
+    );
+    return (rows || []).map(row => ({ seq: Number(row.seq), type: row.type, payload: parse(row.payload_json) || {} }));
+  }
+
+  function metadataEventDurable(events, event, lifecycle) {
+    if (event.type === APPROVAL_EVENT_TYPES.approved || event.type === APPROVAL_EVENT_TYPES.rejected) {
+      return events.some(item => item.type === event.type &&
+        String(item.payload?.approvalId || "") === String(lifecycle.approvalId) &&
+        String(item.payload?.nonce || "") === String(lifecycle.nonce));
+    }
+    if (event.type === APPROVAL_EVENT_TYPES.revoked) {
+      return lifecycle.approvalIds.every(id => events.some(item => item.type === event.type &&
+        String(item.payload?.approvalId || "") === String(id)));
+    }
+    return false;
+  }
+
+  function transitionEventsDurable(events, primaryEvent, extraEvent, targetStatus, ownerCheck) {
+    const expected = [primaryEvent, extraEvent].filter(item => item && item.type);
+    for (const item of expected) {
+      if (ownerCheck && item.type === APPROVAL_EVENT_TYPES.approved && item === primaryEvent) {
+        const found = events.some(event => event.type === item.type &&
+          String(event.payload?.approvalId || "") === String(ownerCheck.approvalId) &&
+          String(event.payload?.nonce || "") === String(ownerCheck.nonce));
+        if (!found) return { ok: false, type: item.type };
+      } else if (!events.some(event => event.type === item.type)) {
+        return { ok: false, type: item.type };
+      }
+    }
+    return { ok: true };
+  }
+
   async function persistMetadata(record, expectedVersion, options = {}, withEvent = false) {
     if (options && Object.prototype.hasOwnProperty.call(options, "allowedStatuses")) {
       return { ok: false, code: "mission_transition_required", detail: "allowedStatuses_removed" };
@@ -360,18 +440,14 @@ export function createMissionRepository({ query, now = () => new Date().toISOStr
     if (!isCanonicalMissionStatus(record.status)) return { ok: false, code: "mission_status_invalid", status: record.status ?? null };
     const event = withEvent ? eventSql(options?.event) : null;
     if (withEvent) {
-      if (!event || event.invalid || !["mission.approved", "mission.rejected"].includes(event.type)) {
+      if (!event || event.invalid || ![APPROVAL_EVENT_TYPES.approved, APPROVAL_EVENT_TYPES.rejected, APPROVAL_EVENT_TYPES.revoked].includes(event.type)) {
         return { ok: false, code: "mission_approval_event_invalid" };
       }
-      if (event.type === "mission.approved" && record.status !== "running") {
+      if (event.type === APPROVAL_EVENT_TYPES.approved && record.status !== "running") {
         return { ok: false, code: "mission_approval_event_invalid", status: record.status };
       }
-      if (event.type === "mission.rejected" && record.status !== "rejected") {
+      if (event.type === APPROVAL_EVENT_TYPES.rejected && record.status !== "rejected") {
         return { ok: false, code: "mission_approval_event_invalid", status: record.status };
-      }
-      const schema = await transitionSchemaState();
-      if (!schema.ready) {
-        return { ok: false, code: "mission_transition_schema_unavailable", missing: schema.missing };
       }
     }
     const version = checkedVersion.version;
@@ -387,10 +463,65 @@ export function createMissionRepository({ query, now = () => new Date().toISOStr
     if (current.version !== version) {
       return { ok: false, code: "mission_conflict", current, currentStatus };
     }
+    const diff = approvalDiff(current.record, record);
+    let lifecycle = null;
+    if (withEvent || diff.hasChanges) {
+      const schema = await transitionSchemaState();
+      if (!schema.ready) {
+        return { ok: false, code: "mission_transition_schema_unavailable", missing: schema.missing, committed: false, provenRollback: true };
+      }
+    }
+    if (!withEvent && diff.hasChanges) {
+      return {
+        ok: false,
+        code: "mission_approval_event_authorization_required",
+        detail: "approval_mutation_requires_canonical_lifecycle",
+        current,
+        currentStatus,
+        committed: false,
+        provenRollback: true
+      };
+    }
+    if (withEvent) {
+      lifecycle = validateApprovalMetadataChange({
+        currentRecord: current.record,
+        nextRecord: record,
+        event: { type: event.type, payload: event.payloadObject }
+      });
+      if (!lifecycle.ok) {
+        return { ...lifecycle, current, currentStatus, committed: false, provenRollback: true };
+      }
+      if (event.type === APPROVAL_EVENT_TYPES.approved || event.type === APPROVAL_EVENT_TYPES.rejected) {
+        const decision = event.type === APPROVAL_EVENT_TYPES.rejected ? "reject" : "approve";
+        const nonceRows = await query(
+          "SELECT nonce FROM habitat_ax_approval_nonces WHERE nonce = ? AND mission_id = ? AND approval_id = ? AND status = 'consumed' AND decision = ? LIMIT 1",
+          [lifecycle.nonce, record.id, lifecycle.approvalId, decision]
+        );
+        if (!(nonceRows || []).length) {
+          return {
+            ok: false,
+            code: "mission_approval_event_authorization_required",
+            detail: "consumed_nonce_required",
+            current,
+            currentStatus,
+            committed: false,
+            provenRollback: true
+          };
+        }
+      }
+    }
     const at = now();
     const nextVersion = version + 1;
     const nextRecord = { ...record, status: currentStatus, version: nextVersion, updatedAt: at };
     const recordJson = JSON.stringify(nextRecord);
+    let baselineSeq = 0;
+    if (withEvent) {
+      try {
+        baselineSeq = await maxEventSeq(record.id);
+      } catch (error) {
+        return { ok: false, code: "mission_save_failed", error: String(error?.message || error).slice(0, 200), committed: false, provenRollback: true };
+      }
+    }
     let rows;
     try {
       rows = await query(
@@ -399,12 +530,48 @@ export function createMissionRepository({ query, now = () => new Date().toISOStr
         [currentStatus, nextVersion, recordJson, at, record.id, version, currentStatus]
       );
     } catch (error) {
-      return { ok: false, code: transitionErrorCode(error, currentStatus), error: String(error?.message || error).slice(0, 200) };
+      return await reconcileMetadataFailure({
+        error, recordId: record.id, version, currentStatus, nextVersion, nextRecord, at,
+        baselineSeq, withEvent, event, lifecycle, current, originalRecord: current.record
+      });
     }
     if ((rows || []).length === 1) {
+      if (!withEvent) return { ok: true, version: nextVersion, record: nextRecord };
+      let verified;
+      try {
+        verified = metadataEventDurable(await eventsAfter(record.id, baselineSeq), event, lifecycle);
+      } catch (error) {
+        return {
+          ok: false,
+          code: "mission_commit_unknown",
+          uncertain: true,
+          pending: true,
+          committed: true,
+          operationId: lifecycle.nonce || `metadata:${record.id}:${nextVersion}`,
+          provenRollback: false,
+          error: String(error?.message || error).slice(0, 200),
+          version: nextVersion,
+          currentStatus
+        };
+      }
+      if (!verified) {
+        return {
+          ok: false,
+          code: "mission_approval_event_not_durable",
+          committed: true,
+          uncertain: false,
+          provenRollback: false,
+          operationId: lifecycle.nonce || `metadata:${record.id}:${nextVersion}`,
+          current: { record: nextRecord, version: nextVersion },
+          currentStatus
+        };
+      }
       return {
-        ok: true, version: nextVersion, record: nextRecord,
-        ...(withEvent ? { event: { type: event.type, payload: JSON.parse(event.payload) } } : {})
+        ok: true,
+        version: nextVersion,
+        record: nextRecord,
+        event: { type: event.type, payload: JSON.parse(event.payload) },
+        operationId: lifecycle.nonce || `metadata:${record.id}:${nextVersion}`
       };
     }
     const latest = await getStored(record.id);
@@ -413,6 +580,228 @@ export function createMissionRepository({ query, now = () => new Date().toISOStr
     if (!isCanonicalMissionStatus(latestStatus)) return { ok: false, code: "mission_status_invalid", current: latest, currentStatus: latestStatus };
     if (latestStatus !== currentStatus) return { ok: false, code: "mission_not_active", current: latest, currentStatus: latestStatus };
     return { ok: false, code: latest.version !== version ? "mission_conflict" : "mission_status_conflict", current: latest, currentStatus: latestStatus };
+  }
+
+  async function reconcileMetadataFailure({
+    error, recordId, version, currentStatus, nextVersion, nextRecord, at,
+    baselineSeq, withEvent, event, lifecycle, current
+  }) {
+    const operationId = lifecycle?.nonce || `metadata:${recordId}:${nextVersion}`;
+    let latest = null;
+    try {
+      latest = await getStored(recordId);
+    } catch (readError) {
+      return {
+        ok: false,
+        code: "mission_commit_unknown",
+        uncertain: true,
+        pending: true,
+        committed: null,
+        operationId,
+        provenRollback: false,
+        error: String(error?.message || error).slice(0, 200),
+        readError: String(readError?.message || readError).slice(0, 120)
+      };
+    }
+    if (!latest) {
+      return {
+        ok: false,
+        code: "mission_commit_unknown",
+        uncertain: true,
+        pending: true,
+        committed: null,
+        operationId,
+        provenRollback: false,
+        error: String(error?.message || error).slice(0, 200)
+      };
+    }
+    const matchesNext = latest.version === nextVersion &&
+      latest.record?.status === currentStatus &&
+      latest.record?.updatedAt === at &&
+      canonicalApprovalJson(latest.record?.approvals) === canonicalApprovalJson(nextRecord.approvals);
+    if (matchesNext) {
+      if (!withEvent) return { ok: true, version: nextVersion, record: latest.record, recovered: true, reconciled: true, operationId };
+      let verified;
+      try {
+        verified = metadataEventDurable(await eventsAfter(recordId, baselineSeq), event, lifecycle);
+      } catch (verifyError) {
+        return {
+          ok: false,
+          code: "mission_commit_unknown",
+          uncertain: true,
+          pending: true,
+          committed: true,
+          operationId,
+          provenRollback: false,
+          error: String(error?.message || error).slice(0, 200),
+          readError: String(verifyError?.message || verifyError).slice(0, 120),
+          version: nextVersion,
+          currentStatus
+        };
+      }
+      if (!verified) {
+        return {
+          ok: false,
+          code: "mission_approval_event_not_durable",
+          committed: true,
+          uncertain: false,
+          provenRollback: false,
+          operationId,
+          current: latest,
+          currentStatus
+        };
+      }
+      return {
+        ok: true,
+        version: nextVersion,
+        record: latest.record,
+        recovered: true,
+        reconciled: true,
+        operationId,
+        event: { type: event.type, payload: JSON.parse(event.payload) }
+      };
+    }
+    const matchesCurrent = latest.version === version &&
+      latest.record?.status === currentStatus &&
+      canonicalApprovalJson(latest.record?.approvals) === canonicalApprovalJson(current.record?.approvals);
+    if (matchesCurrent) {
+      return {
+        ok: false,
+        code: transitionErrorCode(error, currentStatus),
+        error: String(error?.message || error).slice(0, 200),
+        current: latest,
+        currentStatus,
+        committed: false,
+        provenRollback: true,
+        operationId
+      };
+    }
+    return {
+      ok: false,
+      code: "mission_commit_unknown",
+      uncertain: true,
+      pending: true,
+      committed: null,
+      operationId,
+      provenRollback: false,
+      error: String(error?.message || error).slice(0, 200)
+    };
+  }
+
+  async function reconcileTransitionFailure({
+    error, record, version, currentStatus, nextVersion, at, transitionId,
+    eventBaselineSeq, primaryEvent, extraEvent, ownerApprovalCheck, type
+  }) {
+    let stored = null;
+    try {
+      stored = await getStored(record.id);
+    } catch (readError) {
+      return {
+        ok: false,
+        code: "mission_commit_unknown",
+        uncertain: true,
+        pending: true,
+        committed: null,
+        operationId: transitionId,
+        provenRollback: false,
+        error: String(error?.message || error).slice(0, 200),
+        readError: String(readError?.message || readError).slice(0, 120)
+      };
+    }
+    if (!stored) {
+      return {
+        ok: false,
+        code: "mission_commit_unknown",
+        uncertain: true,
+        pending: true,
+        committed: null,
+        operationId: transitionId,
+        provenRollback: false,
+        error: String(error?.message || error).slice(0, 200)
+      };
+    }
+    const matchesNext = stored.version === nextVersion &&
+      stored.record?.status === record.status &&
+      stored.record?.updatedAt === at;
+    if (matchesNext) {
+      try {
+        const ledgerRows = await query(
+          "SELECT consumed_at, consumed_version FROM " + MISSION_TRANSITION_TABLE +
+            " WHERE mission_id = ? AND expected_version = ? AND transition_id = ? LIMIT 1",
+          [record.id, version, transitionId]
+        );
+        const ledger = ledgerRows?.[0];
+        const ledgerOk = ledger && ledger.consumed_at !== null && ledger.consumed_at !== undefined &&
+          Number(ledger.consumed_version) === nextVersion;
+        const verified = transitionEventsDurable(
+          await eventsAfter(record.id, eventBaselineSeq), primaryEvent, extraEvent, record.status, ownerApprovalCheck
+        );
+        if (ledgerOk && verified.ok) {
+          return { ok: true, version: nextVersion, record: stored.record, recovered: true, reconciled: true, operationId: transitionId };
+        }
+        return {
+          ok: false,
+          code: record.status === "completed" ? "mission_completion_event_not_durable" : "mission_event_not_durable",
+          committed: true,
+          uncertain: false,
+          provenRollback: false,
+          operationId: transitionId,
+          version: nextVersion,
+          current: stored,
+          currentStatus: stored.record?.status ?? null
+        };
+      } catch (verifyError) {
+        return {
+          ok: false,
+          code: "mission_commit_unknown",
+          uncertain: true,
+          pending: true,
+          committed: true,
+          operationId: transitionId,
+          provenRollback: false,
+          error: String(error?.message || error).slice(0, 200),
+          readError: String(verifyError?.message || verifyError).slice(0, 120),
+          version: nextVersion
+        };
+      }
+    }
+    const matchesCurrent = stored.version === version && stored.record?.status === currentStatus;
+    if (matchesCurrent) {
+      const cleanup = type === "owner_approval"
+        ? await discardPendingTransition(record.id, version, transitionId)
+        : { ok: true };
+      return {
+        ok: false,
+        code: transitionErrorCode(error, record.status),
+        error: String(error?.message || error).slice(0, 200),
+        committed: false,
+        provenRollback: true,
+        operationId: transitionId,
+        ...(cleanup.ok ? {} : { cleanupFailed: true })
+      };
+    }
+    return {
+      ok: false,
+      code: "mission_commit_unknown",
+      uncertain: true,
+      pending: true,
+      committed: null,
+      operationId: transitionId,
+      provenRollback: false,
+      error: String(error?.message || error).slice(0, 200)
+    };
+  }
+
+  async function removePendingOutbox(missionId, eventType) {
+    try {
+      await query(
+        "DELETE FROM " + MISSION_OUTBOX_TABLE + " WHERE mission_id = ? AND event_type = ? AND state = 'pending'",
+        [String(missionId), String(eventType)]
+      );
+      return { ok: true };
+    } catch {
+      return { ok: false };
+    }
   }
 
   return Object.freeze({
@@ -524,6 +913,243 @@ export function createMissionRepository({ query, now = () => new Date().toISOStr
       return { created: false, code: "mission_create_failed" };
     },
 
+    /**
+     * Atomic mission intake with durable planned-event outbox. The outbox row is written before
+     * the mission insert; the insert trigger emits mission.planned and marks the row emitted in
+     * the same statement transaction. If the trigger fails, the mission insert rolls back and
+     * the pending outbox row remains for a deterministic retry.
+     */
+    async createIntake(record, options = {}) {
+      const normalized = normalizeNewRecord(record);
+      if (!normalized.ok) return { created: false, code: normalized.code, record: null, version: null };
+      const storedRecord = normalized.record;
+      const event = options?.event && typeof options.event === "object"
+        ? { type: String(options.event.type || ""), payload: options.event.payload && typeof options.event.payload === "object" && !Array.isArray(options.event.payload) ? options.event.payload : {} }
+        : { type: "", payload: {} };
+      if (event.type !== "mission.planned") {
+        return { created: false, code: "mission_intake_event_invalid", record: null, version: null };
+      }
+      const schema = await transitionSchemaState();
+      if (!schema.ready) {
+        return { created: false, code: "mission_transition_schema_unavailable", missing: schema.missing, record: null, version: null };
+      }
+      const claim = options?.claim || null;
+      let claimKey = "";
+      let claimToken = "";
+      let generation = NaN;
+      if (claim) {
+        claimKey = String(claim.claimKey || "");
+        claimToken = String(claim.claimToken || "");
+        generation = Number(claim.generation);
+        const clientId = String(claim.clientId || "");
+        const idempotencyKey = String(claim.idempotencyKey || "");
+        if (!claimKey || !claimToken || !Number.isInteger(generation) || !clientId || !idempotencyKey) {
+          return { created: false, code: "acceptance_claim_arguments_required", record: null, version: null };
+        }
+        if (String(claim.missionId || "") !== String(storedRecord.id)) {
+          return { created: false, code: "acceptance_claim_mismatch", record: null, version: null };
+        }
+      }
+      const existing = await getStored(storedRecord.id);
+      if (existing) {
+        let priorEvents = [];
+        try {
+          priorEvents = await eventsAfter(storedRecord.id, 0);
+        } catch (error) {
+          return {
+            created: false, code: "mission_commit_unknown", uncertain: true, committed: null,
+            operationId: String(options.operationId || `intake:${storedRecord.id}:${event.type}`),
+            record: null, version: null,
+            error: String(error?.message || error).slice(0, 200)
+          };
+        }
+        if (!priorEvents.some(item => item.type === "mission.planned")) {
+          return {
+            created: false, replay: true, code: "mission_event_not_durable", committed: true,
+            operationId: String(options.operationId || `intake:${storedRecord.id}:${event.type}`),
+            record: existing.record, version: existing.version
+          };
+        }
+        return { created: false, replay: true, record: existing.record, version: existing.version };
+      }
+      const at = now();
+      const operationId = String(options.operationId || `intake:${storedRecord.id}:${event.type}`);
+      const payloadJson = JSON.stringify(event.payload);
+      try {
+        await query(
+          "INSERT OR IGNORE INTO " + MISSION_OUTBOX_TABLE +
+            " (operation_id, mission_id, event_type, payload_json, state, created_at) VALUES (?, ?, ?, ?, 'pending', ?)",
+          [operationId, storedRecord.id, event.type, payloadJson, at]
+        );
+        const outboxRows = await query(
+          "SELECT state FROM " + MISSION_OUTBOX_TABLE + " WHERE mission_id = ? AND event_type = ? LIMIT 1",
+          [storedRecord.id, event.type]
+        );
+        if (!(outboxRows || []).length || outboxRows[0].state !== "pending") {
+          return { created: false, code: "mission_outbox_inconsistent", record: null, version: null };
+        }
+      } catch (error) {
+        return { created: false, code: "mission_save_failed", error: String(error?.message || error).slice(0, 200), record: null, version: null };
+      }
+      const insertParams = [
+        storedRecord.id, storedRecord.project, storedRecord.status, normalized.version, JSON.stringify(storedRecord),
+        storedRecord.createdAt || at, storedRecord.updatedAt || at
+      ];
+      try {
+        if (claim) {
+          insertParams.push(claimKey, claimToken, generation, storedRecord.id, String(claim.clientId || ""), String(claim.idempotencyKey || ""));
+          const rows = await query(
+            "INSERT INTO habitat_ax_missions (id, project, status, version, record_json, created_at, updated_at) " +
+              "SELECT ?, ?, ?, ?, ?, ?, ? WHERE EXISTS (" +
+              "SELECT 1 FROM habitat_ax_acceptance_claims WHERE claim_key = ? AND claim_token = ? AND generation = ? " +
+              "AND mission_id = ? AND client_id = ? AND idempotency_key = ?) RETURNING id",
+            insertParams
+          );
+          if (!Array.isArray(rows) || rows.length !== 1) {
+            await removePendingOutbox(storedRecord.id, event.type);
+            if (await this.claimLost(claimKey, claimToken, generation)) {
+              return { created: false, claimLost: true, code: "acceptance_claim_lost", record: null, version: null };
+            }
+            const stored = await getStored(storedRecord.id);
+            if (stored) return { created: false, replay: true, record: stored.record, version: stored.version };
+            return { created: false, code: "mission_create_failed", record: null, version: null };
+          }
+        } else {
+          await query(
+            "INSERT INTO habitat_ax_missions (id, project, status, version, record_json, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+            insertParams
+          );
+        }
+      } catch (error) {
+        let stored = null;
+        try {
+          stored = await getStored(storedRecord.id);
+        } catch (readError) {
+          return {
+            created: false, code: "mission_commit_unknown", uncertain: true, pending: true, committed: null,
+            operationId, provenRollback: false, record: null, version: null,
+            error: String(error?.message || error).slice(0, 200),
+            readError: String(readError?.message || readError).slice(0, 120)
+          };
+        }
+        if (stored) {
+          if (claim) {
+            const lost = await this.claimLost(claimKey, claimToken, generation);
+            if (lost) {
+              await removePendingOutbox(storedRecord.id, event.type);
+              return { created: false, claimLost: true, code: "acceptance_claim_lost", record: null, version: null };
+            }
+          }
+          if (/UNIQUE|PRIMARY|mission_identity_conflict/i.test(String(error?.message || error))) {
+            await removePendingOutbox(storedRecord.id, event.type);
+            return { created: false, replay: true, record: stored.record, version: stored.version };
+          }
+          try {
+            const events = await eventsAfter(storedRecord.id, 0);
+            if (events.some(item => item.type === "mission.planned")) {
+              return { created: true, recovered: true, reconciled: true, record: stored.record, version: stored.version, operationId };
+            }
+            return {
+              created: false, code: "mission_event_not_durable", committed: true, uncertain: false, provenRollback: false,
+              operationId, record: stored.record, version: stored.version
+            };
+          } catch (verifyError) {
+            return {
+              created: false, code: "mission_commit_unknown", uncertain: true, pending: true, committed: true,
+              operationId, provenRollback: false, record: null, version: null,
+              error: String(error?.message || error).slice(0, 200)
+            };
+          }
+        }
+        return {
+          created: false,
+          code: transitionErrorCode(error, null) === "mission_event_not_durable" ? "mission_event_not_durable" : transitionErrorCode(error, null),
+          error: String(error?.message || error).slice(0, 200),
+          operationId,
+          committed: false,
+          provenRollback: true,
+          record: null,
+          version: null
+        };
+      }
+      let stored = null;
+      try {
+        stored = await getStored(storedRecord.id);
+      } catch (error) {
+        return {
+          created: false, code: "mission_commit_unknown", uncertain: true, pending: true, committed: true,
+          operationId, provenRollback: false, record: null, version: null,
+          error: String(error?.message || error).slice(0, 200)
+        };
+      }
+      if (!stored) return { created: false, code: "mission_commit_unknown", uncertain: true, pending: true, committed: null, operationId, provenRollback: false, record: null, version: null };
+      try {
+        const events = await eventsAfter(storedRecord.id, 0);
+        if (!events.some(item => item.type === "mission.planned")) {
+          return { created: false, code: "mission_event_not_durable", committed: true, uncertain: false, provenRollback: false, operationId, record: stored.record, version: stored.version };
+        }
+      } catch (error) {
+        return {
+          created: false, code: "mission_commit_unknown", uncertain: true, pending: true, committed: true,
+          operationId, provenRollback: false, record: stored.record, version: stored.version,
+          error: String(error?.message || error).slice(0, 200)
+        };
+      }
+      return { created: true, record: stored.record, version: stored.version, event: { type: event.type, payload: event.payload }, operationId };
+    },
+
+    /** Read-only reconciliation for approval/nonce/event state after an ambiguous outcome. */
+    async reconcileApproval({ missionId, approvalId = null, nonce = null, decision = null } = {}) {
+      if (!missionId) return { ok: false, code: "mission_record_invalid" };
+      let loaded = null;
+      try {
+        loaded = await getStored(missionId);
+      } catch (error) {
+        return { ok: false, code: "mission_commit_unknown", uncertain: true, error: String(error?.message || error).slice(0, 200) };
+      }
+      if (!loaded) return { ok: false, code: "mission_missing" };
+      let nonceRecord = null;
+      if (nonce) {
+        try {
+          const rows = await query(
+            "SELECT nonce, approval_id, status, decision FROM habitat_ax_approval_nonces WHERE nonce = ? LIMIT 1",
+            [String(nonce)]
+          );
+          nonceRecord = rows?.[0] || null;
+        } catch (error) {
+          return { ok: false, code: "mission_commit_unknown", uncertain: true, error: String(error?.message || error).slice(0, 200) };
+        }
+      }
+      const approvals = Array.isArray(loaded.record?.approvals) ? loaded.record.approvals : [];
+      let approval = approvalId ? approvals.find(item => item.id === approvalId) : null;
+      if (!approval && nonceRecord?.approval_id) approval = approvals.find(item => item.id === nonceRecord.approval_id) || null;
+      let events = [];
+      try {
+        events = await eventsAfter(missionId, 0);
+      } catch (error) {
+        return { ok: false, code: "mission_commit_unknown", uncertain: true, error: String(error?.message || error).slice(0, 200) };
+      }
+      const targetApprovalId = approval?.id || approvalId || nonceRecord?.approval_id || null;
+      const approvalEvents = events.filter(item =>
+        [APPROVAL_EVENT_TYPES.approved, APPROVAL_EVENT_TYPES.rejected, APPROVAL_EVENT_TYPES.revoked].includes(item.type) &&
+        (!targetApprovalId || String(item.payload?.approvalId || "") === String(targetApprovalId))
+      );
+      const expectedStatus = decision === "approve" ? "approved" : decision === "reject" ? "rejected" : decision === "revoke" ? "revoked" : null;
+      const status = approval?.status || null;
+      return {
+        ok: true,
+        missionId,
+        approvalId: targetApprovalId,
+        status,
+        missionStatus: loaded.record?.status ?? null,
+        version: loaded.version,
+        nonceStatus: nonceRecord?.status || null,
+        eventTypes: approvalEvents.map(item => item.type),
+        committed: expectedStatus ? status === expectedStatus : null,
+        resolved: expectedStatus ? status === expectedStatus : true
+      };
+    },
+
     async claimLost(claimKey, claimToken, generation) {
       const rows = await query(
         "SELECT claim_token, generation FROM habitat_ax_acceptance_claims WHERE claim_key = ? LIMIT 1",
@@ -609,6 +1235,46 @@ export function createMissionRepository({ query, now = () => new Date().toISOStr
       const at = now();
       const nextVersion = version + 1;
       const nextRecord = { ...record, status: record.status, version: nextVersion, updatedAt: at };
+      let ownerApprovalCheck = null;
+      if (type === "owner_approval") {
+        ownerApprovalCheck = validateOwnerApprovalTransition({
+          currentRecord: current.record,
+          nextRecord,
+          events: [{ type: primaryEvent.type, payloadObject: primaryEvent.payloadObject }, { type: extraEvent.type, payloadObject: extraEvent.payloadObject }],
+          authority
+        });
+        if (!ownerApprovalCheck.ok) {
+          return { ...ownerApprovalCheck, current, currentStatus, committed: false, provenRollback: true };
+        }
+        const decision = ownerApprovalCheck.decision === "reject" ? "reject" : "approve";
+        const nonceRows = await query(
+          "SELECT nonce FROM habitat_ax_approval_nonces WHERE nonce = ? AND mission_id = ? AND approval_id = ? AND status = 'consumed' AND decision = ? LIMIT 1",
+          [ownerApprovalCheck.nonce, record.id, ownerApprovalCheck.approvalId, decision]
+        );
+        if (!(nonceRows || []).length) {
+          return {
+            ok: false,
+            code: "mission_approval_event_authorization_required",
+            detail: "consumed_nonce_required",
+            current,
+            currentStatus,
+            committed: false,
+            provenRollback: true
+          };
+        }
+      } else {
+        const approvalChange = approvalDiff(current.record, record);
+        if (approvalChange.hasChanges) {
+          return {
+            ok: false,
+            code: "mission_approval_metadata_immutable",
+            current,
+            currentStatus,
+            committed: false,
+            provenRollback: true
+          };
+        }
+      }
       const recordJson = JSON.stringify(nextRecord);
       const transitionId = "mt_" + createHash("sha256")
         .update([record.id, version, currentStatus, record.status, type].join("|"))
@@ -655,6 +1321,14 @@ export function createMissionRepository({ query, now = () => new Date().toISOStr
             (existing.extra_event_payload_json ?? null) === (extraEvent.payload ?? null);
           if (!matches) return { ok: false, code: "mission_transition_conflict", current, currentStatus };
         }
+        let eventBaselineSeq = 0;
+        if (primaryEvent.type || extraEvent.type) {
+          try {
+            eventBaselineSeq = await maxEventSeq(record.id);
+          } catch (error) {
+            return { ok: false, code: "mission_save_failed", error: String(error?.message || error).slice(0, 200), committed: false, provenRollback: true };
+          }
+        }
         let rows;
         try {
           rows = await query(
@@ -663,19 +1337,41 @@ export function createMissionRepository({ query, now = () => new Date().toISOStr
             [record.status, nextVersion, recordJson, at, record.id, version, currentStatus]
           );
         } catch (error) {
-          // Owner approvals retry with a fresh signed nonce, so a failed statement must not leave
-          // its superseded pending authorization row behind. Other transitions keep their pending
-          // row for the deterministic same-request retry covered by the Mission 191 suite.
-          const cleanup = type === "owner_approval"
-            ? await discardPendingTransition(record.id, version, transitionId)
-            : { ok: true };
-          return {
-            ok: false, code: transitionErrorCode(error, record.status),
-            error: String(error?.message || error).slice(0, 200),
-            ...(cleanup.ok ? {} : { cleanupFailed: true })
-          };
+          return await reconcileTransitionFailure({
+            error, record, version, currentStatus, nextVersion, at, transitionId,
+            eventBaselineSeq, primaryEvent, extraEvent, ownerApprovalCheck, type
+          });
         }
         if ((rows || []).length === 1) {
+          if (primaryEvent.type || extraEvent.type) {
+            let verified;
+            try {
+              verified = transitionEventsDurable(await eventsAfter(record.id, eventBaselineSeq), primaryEvent, extraEvent, record.status, ownerApprovalCheck);
+            } catch (error) {
+              return {
+                ok: false,
+                code: "mission_commit_unknown",
+                uncertain: true,
+                pending: true,
+                committed: true,
+                operationId: transitionId,
+                provenRollback: false,
+                error: String(error?.message || error).slice(0, 200),
+                version: nextVersion
+              };
+            }
+            if (!verified.ok) {
+              return {
+                ok: false,
+                code: record.status === "completed" ? "mission_completion_event_not_durable" : "mission_event_not_durable",
+                committed: true,
+                uncertain: false,
+                provenRollback: false,
+                operationId: transitionId,
+                version: nextVersion
+              };
+            }
+          }
           return { ok: true, version: nextVersion, record: nextRecord };
         }
         const cleanup = type === "owner_approval"

@@ -30,7 +30,8 @@ const MIGRATIONS = [
   "0039_ax_execution_bridge_hardening.sql",
   "0040_ax_execution_bridge_escalation.sql",
   "0041_ax_task_recoveries.sql",
-  "0042_ax_mission_transition_security.sql"
+  "0042_ax_mission_transition_security.sql",
+  "0043_ax_approval_lifecycle_integrity.sql"
 ];
 
 function queryFrom(db) {

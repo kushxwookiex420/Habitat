@@ -96,7 +96,8 @@ export async function runMigrationChecks() {
       "habitat_ax_task_escalations",
       "habitat_ax_task_leases",
       "habitat_ax_task_execution_attempts",
-      "habitat_ax_mission_transitions"
+      "habitat_ax_mission_transitions",
+      "habitat_ax_mission_outbox"
     ]) {
       check("fresh table " + name, freshTables.includes(name));
     }
@@ -150,7 +151,8 @@ export async function runMigrationChecks() {
       "habitat_ax_task_escalations_delivery",
       "habitat_ax_task_escalations_status",
       "habitat_ax_task_execution_attempts_delivery",
-      "habitat_ax_mission_transitions_status"
+      "habitat_ax_mission_transitions_status",
+      "habitat_ax_mission_outbox_mission"
     ]) {
       check("fresh index " + name, freshIndexes.includes(name));
     }
