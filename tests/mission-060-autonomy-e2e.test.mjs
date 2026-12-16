@@ -1,6 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { runningControls } from "./helpers/running-controls.mjs";
+import { applyMissionTransitionMigration } from "./helpers/mission-transition-fixture.mjs";
 import { DatabaseSync } from "node:sqlite";
 import { cp, mkdtemp, rm } from "node:fs/promises";
 import os from "node:os";
@@ -47,6 +48,7 @@ async function harness({ withLeases = true } = {}) {
   const query = queryFrom(db);
   await createWorkforceRepository({ query, now: () => new Date(NOW).toISOString() }).initialize();
   await createMissionRepository({ query, now: () => new Date(NOW).toISOString() }).initialize();
+  applyMissionTransitionMigration(db);
   if (withLeases) await createWorkforceV1Repository({ query, now: () => new Date(NOW).toISOString() }).initialize();
 
   const runtime = createWorkforceRuntime({

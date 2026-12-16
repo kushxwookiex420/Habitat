@@ -31,6 +31,7 @@ export async function createMission020Stack({ ciVerifier = null, advanceFailure 
 
   const missionStore = createMissionRepository({ query, now });
   await missionStore.initialize();
+  db.exec(readFileSync(new URL("../../migrations/0042_ax_mission_transition_security.sql", import.meta.url), "utf8"));
   const workforceRepo = createWorkforceRepository({ query, now });
   const workforce = createDurableWorkforce({
     repository: workforceRepo,

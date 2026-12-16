@@ -10,6 +10,7 @@ import { createMissionRepository } from "../d1-mission-repository.mjs";
 import { createMissionEngine } from "../ax-mission-engine.mjs";
 import { createMissionRuntime } from "../ax-mission-runtime.mjs";
 import { createOwnerAttestation } from "../ax-owner-attestation.mjs";
+import { forceDeleteMission, forceMissionStatus } from "./helpers/mission-transition-fixture.mjs";
 
 // Mission 189: atomic mission advancement regression suite. Uses the real migration chain,
 // real SQLite repository and real mission runtime/engine. Deterministic query hooks replace sleeps.
@@ -26,13 +27,15 @@ const MIGRATIONS = [
   "0011_ax_missions.sql",
   "0012_ax_gateway.sql",
   "0014_ax_gateway_rate_limits.sql",
+  "0017_ax_approval_nonces.sql",
   "0025_ax_task_deliveries.sql",
   "0036_ax_lease_clock.sql",
   "0037_ax_ack_reconciliations.sql",
   "0038_ax_execution_bridge.sql",
   "0039_ax_execution_bridge_hardening.sql",
   "0040_ax_execution_bridge_escalation.sql",
-  "0041_ax_task_recoveries.sql"
+  "0041_ax_task_recoveries.sql",
+  "0042_ax_mission_transition_security.sql"
 ];
 
 process.env.HABITAT_OWNER_ATTESTATION_KEY = OWNER_SECRET;
@@ -93,17 +96,7 @@ function leaseRow(db, taskId) {
 }
 
 function setMissionStatus(db, status, { bumpVersion = false } = {}) {
-  const at = new Date(Date.now() + 5).toISOString();
-  if (bumpVersion) {
-    db.prepare(
-      "UPDATE habitat_ax_missions SET status = ?, version = version + 1, " +
-        "record_json = json_set(record_json, '$.status', ?, '$.version', version + 1, '$.updatedAt', ?), updated_at = ? WHERE id = ?"
-    ).run(status, status, at, at, MISSION_ID);
-  } else {
-    db.prepare(
-      "UPDATE habitat_ax_missions SET status = ?, record_json = json_set(record_json, '$.status', ?, '$.updatedAt', ?), updated_at = ? WHERE id = ?"
-    ).run(status, status, at, at, MISSION_ID);
-  }
+  forceMissionStatus(db, MISSION_ID, status, { bumpVersion, at: new Date(Date.now() + 5).toISOString() });
 }
 
 function createDoubleRuntime(db) {
@@ -284,6 +277,7 @@ function wrapStore(store, hooks = {}) {
       return value;
     },
     async save(record, expectedVersion, options) { return store.save(record, expectedVersion, options); },
+    async transition(record, expectedVersion, options) { return store.transition(record, expectedVersion, options); },
     async appendEvent(missionId, type, payload) { return store.appendEvent(missionId, type, payload); }
   };
 }
@@ -426,12 +420,26 @@ test("M189-06 completion and cancellation races with blocking serialize against 
       await entered.promise;
       const loaded = await h.store.get(MISSION_ID);
       assert.equal(loaded.version, 1);
-      const blockedSave = await h.store.save({ ...loaded.record, status }, loaded.version);
+      let blockedSave;
+      if (status === "blocked") {
+        // Blocking an active mission is a valid transition through the explicit boundary.
+        blockedSave = await h.store.transition({ ...loaded.record, status }, loaded.version, {
+          type: "execute", actor: "test", reason: "race_fixture", evidence: { fixture: true }
+        });
+      } else {
+        // Legacy noncanonical rows cannot be created through the transition policy. Simulate a corrupt
+        // historical row directly, as an attacker with raw SQL could have done before migration 0042.
+        setMissionStatus(h.db, status, { bumpVersion: true });
+        blockedSave = { ok: true };
+      }
       assert.equal(blockedSave.ok, true, JSON.stringify(blockedSave));
       release.resolve();
       const result = await pending;
       assert.equal(result.ok, false, status);
-      assert.equal(result.code, "mission_not_active", status + " " + JSON.stringify(result));
+      assert.ok(
+        status === "blocked" ? result.code === "mission_not_active" : ["mission_not_active", "mission_status_invalid"].includes(result.code),
+        status + " " + JSON.stringify(result)
+      );
       const row = missionRow(h.db);
       assert.equal(row.status, status);
       assert.equal(row.version, 2, status + " newer version preserved");
@@ -480,7 +488,7 @@ test("M189-09 missing mission refuses fresh completion and leaves the task runni
   const h = await setup();
   try {
     const run = await h.startWorker("tsk_m189_missing");
-    h.db.prepare("DELETE FROM habitat_ax_missions WHERE id = ?").run(MISSION_ID);
+    forceDeleteMission(h.db, MISSION_ID);
     const res = await h.complete(run);
     assert.equal(res.status, 409, JSON.stringify(res.body));
     assert.equal(res.body.code, "mission_not_found");

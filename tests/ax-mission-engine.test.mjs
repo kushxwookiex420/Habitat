@@ -11,6 +11,7 @@ import { createDurableWorkforce } from "../ax-durable-workforce.mjs";
 import { createOwnerAttestation } from "../ax-owner-attestation.mjs";
 import { approvalSigningFields } from "../ax-mission-policy.mjs";
 import { runningControls } from "./helpers/running-controls.mjs";
+import { applyMissionTransitionMigration } from "./helpers/mission-transition-fixture.mjs";
 
 const quiet = { log() {}, warn() {}, error() {} };
 const NOW = "2026-11-24T15:00:00.000Z";
@@ -36,6 +37,7 @@ async function setup({ ownerVerifier = null } = {}) {
   const query = queryFrom(db);
   const missionStore = createMissionRepository({ query, now });
   await missionStore.initialize();
+  applyMissionTransitionMigration(db);
   const workforceRepo = createWorkforceRepository({ query, now });
   await workforceRepo.initialize();
   const workforce = createDurableWorkforce({ repository: workforceRepo, adapters: adapters(), now, log: quiet });
@@ -175,7 +177,7 @@ test("a transient provider failure is retried and then verified", async () => {
   db.close();
 });
 
-test("worker loss blocks the mission and the same mission finishes once a worker returns", async () => {
+test("worker loss blocks the mission and ordinary execute does not reactivate it", async () => {
   const { engine, missionStore, workforce, db } = await setup();
   const intake = await engine.intake(spec());
   await workforce.removeAgent("coder.one");
@@ -190,8 +192,11 @@ test("worker loss blocks the mission and the same mission finishes once a worker
     capabilities: ["coding", "tests"], permissions: { allowed: ["coding", "tests"], denied: [] },
     availability: { maxConcurrent: 2 }
   });
-  const resumed = await engine2.execute(intake.missionId);
-  assert.equal(resumed.status, "completed");
+  const refused = await engine2.execute(intake.missionId);
+  assert.equal(refused.ok, false);
+  assert.equal(refused.code, "mission_not_active");
+  assert.equal(refused.status, "blocked");
+  assert.equal((await missionStore.get(intake.missionId)).record.status, "blocked");
   db.close();
 });
 
@@ -207,8 +212,10 @@ test("a mission assigned before a restart recovers without a duplicate assignmen
   loaded.tasks[0].assignmentId = assigned.assignmentId;
   loaded.tasks[0].agentId = "coder.one";
   loaded.tasks[0].attempts = 1;
-  loaded.status = "running";
-  await missionStore.save(loaded, loaded.version);
+  const moved = await missionStore.transition({ ...loaded, status: "running" }, loaded.version, {
+    type: "execute", actor: "test", reason: "restart_fixture", evidence: { fixture: true }
+  });
+  assert.equal(moved.ok, true, JSON.stringify(moved));
 
   // New process: new store, new workforce, same database.
   const store2 = createMissionRepository({ query, now });
@@ -630,7 +637,8 @@ test("advance refuses to execute when the initial mission CAS save fails", async
   let executions = 0;
   const failingStore = {
     ...missionStore,
-    async save() { return { ok: false, code: "mission_conflict" }; }
+    async save() { return { ok: false, code: "mission_conflict" }; },
+    async transition() { return { ok: false, code: "mission_conflict" }; }
   };
   const engine2 = createMissionEngine({
     controls: runningControls(),

@@ -24,7 +24,9 @@ function serviceHarness() {
       async get() { return null; },
       async approve() { return { ok: true }; }
     },
-    store: {},
+    // Operations-coordinator wiring stub: the runtime must still see a store with schema
+    // verification capability. This is not a schema proof; real schema tests use SQLite.
+    store: { verifySchema: async () => ({ ok: true, missing: [], expected: 3, transitionReady: true, transitionTriggersReady: true, enforcementReady: true, transitionMissing: [] }) },
     workforce: {},
     async operationsStatus() { calls.push("status"); return { ok: true, workOrders: { total: 2 } }; },
     async intakeOperations(spec, options) { calls.push(["intake", spec, options]); return { ok: true, missionId: "mission-1" }; },

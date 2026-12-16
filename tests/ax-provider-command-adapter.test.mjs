@@ -275,6 +275,7 @@ test("the graph runtime routes tasks to the provider adapter and keeps contained
   const missions = {
     async get() { return { record: { id: "msn_1", objective: "objective", status: "planned" }, version: 1 }; },
     async save(record, version) { return { ok: true, version: version + 1 }; },
+    async transition(record, version) { return { ok: true, version: version + 1, record: { ...record, version: version + 1 } }; },
     async appendEvent() {},
     async list() { return []; }
   };

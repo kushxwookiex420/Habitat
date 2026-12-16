@@ -13,6 +13,7 @@ import { createImprovementMonitor } from "../ax-improvement.mjs";
 import { buildSystemStatus } from "../system-status.mjs";
 import { summarizeWorkforce } from "../ax-workforce-status.mjs";
 import { runningControls } from "./helpers/running-controls.mjs";
+import { applyMissionTransitionMigration } from "./helpers/mission-transition-fixture.mjs";
 
 const NOW = Date.parse("2026-11-24T12:00:00.000Z");
 const now = () => new Date(NOW).toISOString();
@@ -51,6 +52,7 @@ async function preparedDatabase() {
   await createWorkforceRepository({ query, now }).initialize();
   // Migration 0011 is an operator-applied prerequisite for the workforce mission service.
   await createMissionRepository({ query, now }).initialize();
+  applyMissionTransitionMigration(db);
   return { db, query };
 }
 
@@ -310,6 +312,7 @@ test("mission startup writes one row per agent and stays inside the startup wind
   const base = queryFrom(db);
   await createWorkforceRepository({ query: base, now }).initialize();
   await createMissionRepository({ query: base, now }).initialize();
+  applyMissionTransitionMigration(db);
   let agentWrites = 0;
   // Deterministic D1 latency. Before the fix each registration rewrote the whole registry, so seven
   // agents produced 42 writes and the mission service exceeded the startup budget.
@@ -555,6 +558,7 @@ test("a stalled mission artifact probe is bounded and does not block the mission
   const query = queryFrom(db);
   await createWorkforceRepository({ query, now }).initialize();
   await createMissionRepository({ query, now }).initialize();
+  applyMissionTransitionMigration(db);
   const workforce = createDurableWorkforce({ repository: createWorkforceRepository({ query, now }), adapters: [], now, log: quiet });
   await workforce.hydrate();
   const service = await createMissionService({

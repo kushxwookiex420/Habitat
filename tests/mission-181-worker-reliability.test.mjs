@@ -131,9 +131,7 @@ test("mission 181: F-03 renewal fails after mission blocking and cannot extend o
         const beforeBlock = await args.readTask();
         expiryAfterSuccess = beforeBlock.task.lease_expires_at;
         assert.ok(Date.parse(expiryAfterSuccess) > NOW + 45000, "successful renewal extended the lease");
-        await stack.query("UPDATE habitat_ax_missions SET status = 'blocked', record_json = ? WHERE id = ?", [
-          JSON.stringify({ id: task.missionId, status: "blocked", approvals: [] }), task.missionId
-        ]);
+        stack.forceMissionStatus(task.missionId, "blocked");
         failedRenew = await beats[0]();
         assert.equal(failedRenew.ok, false);
         assert.equal(failedRenew.code, "mission_not_active");

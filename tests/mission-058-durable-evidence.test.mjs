@@ -1,6 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { runningControls } from "./helpers/running-controls.mjs";
+import { applyMissionTransitionMigration, forceMissionRecordJson } from "./helpers/mission-transition-fixture.mjs";
 import { DatabaseSync } from "node:sqlite";
 import { cp, mkdtemp, rm, mkdir } from "node:fs/promises";
 import os from "node:os";
@@ -45,6 +46,7 @@ async function completedMission() {
   const query = queryFrom(db);
   await createWorkforceRepository({ query, now }).initialize();
   await createMissionRepository({ query, now }).initialize();
+  applyMissionTransitionMigration(db);
   const runtime = createWorkforceRuntime({
     controls: runningControls(),
     env: { HABITAT_WORKFORCE_ENABLED: "true", HABITAT_REPO_ROOT: dir, ...CREDENTIALS },
@@ -87,7 +89,8 @@ function storedEvents(db, missionId) {
 }
 
 function writeRecord(db, missionId, record) {
-  db.prepare("UPDATE habitat_ax_missions SET record_json = ? WHERE id = ?").run(JSON.stringify(record), missionId);
+  // Tamper directly as a legacy/corrupt writer would; migration 0042 guards are restored immediately.
+  forceMissionRecordJson(db, missionId, JSON.stringify(record));
 }
 
 async function audit(fixture) {

@@ -9,6 +9,7 @@ import { createMissionEngine } from "../ax-mission-engine.mjs";
 import { createWorkOrderStore, WORK_ORDER_MIGRATION } from "../ax-work-order.mjs";
 import { createOperationsCoordinator, createWorkOrderSupervisor } from "../ax-operations.mjs";
 import { runningControls } from "./helpers/running-controls.mjs";
+import { applyMissionTransitionMigration } from "./helpers/mission-transition-fixture.mjs";
 
 const quiet = { log() {}, warn() {}, error() {} };
 const NOW = "2026-12-05T21:00:00.000Z";
@@ -60,6 +61,7 @@ async function harness() {
   db.exec(readFileSync(new URL("../migrations/" + WORK_ORDER_MIGRATION + ".sql", import.meta.url), "utf8"));
   const missionStore = createMissionRepository({ query, now });
   await missionStore.initialize();
+  applyMissionTransitionMigration(db);
   const workforceRepo = createWorkforceRepository({ query, now });
   await workforceRepo.initialize();
   const workforce = createDurableWorkforce({ repository: workforceRepo, adapters: adapters(), now, log: quiet });

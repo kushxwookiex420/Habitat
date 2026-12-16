@@ -36,7 +36,7 @@ const MODE = String(process.argv[2] || "run").replace(/^--/, "");
 const ACCOUNT = "0123456789abcdef0123456789abcdef";
 const DATABASE = "11111111-2222-4333-8444-555555555555";
 const TOKEN = "local-shim-not-a-credential";
-const MIGRATIONS = ["0002_habitat_command_tasks.sql", "0011_ax_missions.sql", "0028_ax_tick_runs.sql", "0030_ax_mission_graph.sql", "0033_ax_scheduler_fencing.sql"];
+const MIGRATIONS = ["0002_habitat_command_tasks.sql", "0011_ax_missions.sql", "0017_ax_approval_nonces.sql", "0028_ax_tick_runs.sql", "0030_ax_mission_graph.sql", "0033_ax_scheduler_fencing.sql", "0042_ax_mission_transition_security.sql"];
 const QUIET = { warn() {}, error() {}, info() {}, log() {} };
 
 function openDb(dbPath) {
@@ -240,12 +240,12 @@ async function run() {
     let injected = false;
     const faulty = {
       ...base.missions,
-      save: async (record, version) => {
+      transition: async (record, version, options) => {
         if (!injected) {
           injected = true;
           return { ok: false, code: "mission_conflict", current: null };
         }
-        return base.missions.save(record, version);
+        return base.missions.transition(record, version, options);
       }
     };
     const app = await stack({ ...s, missions: faulty, missionRetries: 2 });

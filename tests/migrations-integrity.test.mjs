@@ -48,7 +48,8 @@ test("a fresh database installs every migration with the expected tables and lea
     "habitat_ax_provider_executions",
     "habitat_ax_artifact_objects", "habitat_ax_artifact_chunks", "habitat_ax_artifact_manifests",
     "habitat_ax_artifact_verifications",
-    "habitat_ax_task_recoveries"
+    "habitat_ax_task_recoveries",
+    "habitat_ax_mission_transitions"
   ]) {
     assert.ok(present.includes(table), "missing table " + table);
   }

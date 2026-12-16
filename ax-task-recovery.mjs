@@ -25,6 +25,7 @@
 import { createHash, randomBytes } from "node:crypto";
 import { ownerVerifierFromEnv } from "./ax-owner-attestation.mjs";
 import { createGithubCiVerifier } from "./ax-ci-verifier.mjs";
+import { ACTIVE_MISSION_STATES, activeMissionStatusSqlList } from "./ax-mission-transition-policy.mjs";
 
 // Capture time primitives once. Replacing Date.now or Date.parse after this module loads cannot
 // move production expiry or reinterpret a stored instant. The remaining assumption is in-process
@@ -43,7 +44,8 @@ export const RECOVERY_APPROVAL_TTL_MS = 15 * 60_000;
 // A pending row left by a crash may be retried only after this window. Before it, a second caller
 // is refused: pending is not an invitation to execute.
 export const RECOVERY_PENDING_STALE_MS = 5 * 60_000;
-export const RECOVERY_ALLOWED_MISSION_STATES = Object.freeze(["planned", "approved", "running"]);
+export const RECOVERY_ALLOWED_MISSION_STATES = ACTIVE_MISSION_STATES;
+const ACTIVE_MISSION_SQL = activeMissionStatusSqlList();
 // This task's run set: both workflows ran for the pinned commit and both are allowlisted.
 // build.yml is optional; if present it is also checked by the verifier.
 export const RECOVERY_REQUIRED_WORKFLOWS = Object.freeze([
@@ -1205,7 +1207,7 @@ function createD1TaskRecoveryStorage({ query } = {}) {
         "UPDATE habitat_ax_task_deliveries SET state = 'completed', last_error = ?, updated_at = ? " +
         "WHERE delivery_id = ? AND state = 'blocked' AND attempts = 1 " +
         "AND mission_id = ? AND kind = ? AND directive = ? " +
-        "AND EXISTS (SELECT 1 FROM habitat_ax_missions WHERE id = ? AND status IN ('planned','approved','running')) " +
+        "AND EXISTS (SELECT 1 FROM habitat_ax_missions WHERE id = ? AND status IN (" + ACTIVE_MISSION_SQL + ")) " +
         "AND EXISTS (SELECT 1 FROM habitat_ax_task_recoveries WHERE delivery_id = ? AND approval_id = ? AND status = 'pending' AND " + unexpiredTimestamp("approval_expires_at") + ") " +
         "AND NOT EXISTS (SELECT 1 FROM habitat_ax_task_deliveries WHERE delivery_id <> ? AND state IN ('prepared','queued','acknowledged','dispatched','running','blocked')) " +
         "RETURNING delivery_id, state, attempts",

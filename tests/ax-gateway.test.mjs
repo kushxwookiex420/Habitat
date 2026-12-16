@@ -1,6 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { runningControls } from "./helpers/running-controls.mjs";
+import { applyMissionTransitionMigration } from "./helpers/mission-transition-fixture.mjs";
 import { DatabaseSync } from "node:sqlite";
 import { readFileSync } from "node:fs";
 import express from "express";
@@ -42,6 +43,7 @@ async function harness({ gatewayEnabled = true, rateLimit = { windowMs: 60_000, 
   const query = queryFrom(db);
   const missionStore = createMissionRepository({ query, now });
   await missionStore.initialize();
+  applyMissionTransitionMigration(db);
   const workforceRepo = createWorkforceRepository({ query, now });
   const workforce = createDurableWorkforce({
     repository: workforceRepo,
@@ -911,10 +913,20 @@ test("a rejected mission never queues work on replay", async () => {
     assert.equal(first.delivery.state, "blocked");
 
     const loaded = await h.missionStore.get(first.missionId);
-    const record = loaded.record;
-    record.status = "rejected";
+    const waiting = await h.missionStore.transition({ ...loaded.record, status: "approval_required" }, loaded.version, {
+      type: "execute", actor: "gateway", reason: "approval_required"
+    });
+    assert.equal(waiting.ok, true, JSON.stringify(waiting));
+    const pending = await h.missionStore.get(first.missionId);
+    const record = pending.record;
     for (const approval of record.approvals) approval.status = "rejected";
-    assert.equal((await h.missionStore.save(record, loaded.version)).ok, true);
+    const moved = await h.missionStore.transition({ ...record, status: "rejected" }, pending.version, {
+      type: "owner_approval", actor: "owner", reason: "owner_rejected",
+      authority: { kind: "owner_attestation", verified: true, actor: "owner" },
+      evidence: { approvalIds: record.approvals.map(item => item.id) },
+      event: { type: "mission.rejected", payload: { by: "owner", approvalIds: record.approvals.map(item => item.id) } }
+    });
+    assert.equal(moved.ok, true, JSON.stringify(moved));
 
     const replay = await (await postChatgpt(h, issued.token, body)).json();
     assert.equal(replay.taskId, first.taskId);
@@ -938,10 +950,29 @@ test("an approved mission queues its blocked task on replay", async () => {
     assert.equal(first.delivery.state, "blocked");
 
     const loaded = await h.missionStore.get(first.missionId);
-    const record = loaded.record;
-    record.status = "running";
-    for (const approval of record.approvals) approval.status = "approved";
-    assert.equal((await h.missionStore.save(record, loaded.version)).ok, true);
+    const waiting = await h.missionStore.transition({ ...loaded.record, status: "approval_required" }, loaded.version, {
+      type: "execute", actor: "gateway", reason: "approval_required"
+    });
+    assert.equal(waiting.ok, true, JSON.stringify(waiting));
+    const pending = await h.missionStore.get(first.missionId);
+    const record = pending.record;
+    for (const approval of record.approvals) {
+      const nonceValue = "gw-approve-" + approval.id;
+      approval.status = "approved";
+      approval.decision = "approved";
+      approval.decidedBy = "owner";
+      approval.signed = { nonce: nonceValue };
+      h.db.prepare(
+        "INSERT INTO habitat_ax_approval_nonces (nonce, mission_id, approval_id, decision, consumed_at, status) VALUES (?, ?, ?, 'approve', ?, 'consumed')"
+      ).run(nonceValue, first.missionId, approval.id, new Date(NOW).toISOString());
+    }
+    const moved = await h.missionStore.transition({ ...record, status: "running" }, pending.version, {
+      type: "owner_approval", actor: "owner", reason: "owner_approved",
+      authority: { kind: "owner_attestation", verified: true, actor: "owner" },
+      evidence: { approvalIds: record.approvals.map(item => item.id) },
+      event: { type: "mission.approved", payload: { by: "owner", approvalIds: record.approvals.map(item => item.id) } }
+    });
+    assert.equal(moved.ok, true, JSON.stringify(moved));
 
     const replay = await (await postChatgpt(h, issued.token, body)).json();
     assert.equal(replay.taskId, first.taskId);
@@ -960,7 +991,7 @@ test("the reconciler promotes a prepared task once its mission is executable", a
     const at = new Date(NOW).toISOString();
     await h.query(
       "INSERT INTO habitat_ax_missions (id, project, status, version, record_json, created_at, updated_at) VALUES ('msn_ready', 'habitat', 'planned', 1, ?, ?, ?)",
-      [JSON.stringify({ id: "msn_ready", status: "planned", approvals: [{ status: "approved" }] }), at, at]
+      [JSON.stringify({ id: "msn_ready", status: "planned", version: 1, approvals: [{ status: "approved" }] }), at, at]
     );
     await h.query(
       "INSERT INTO habitat_ax_task_deliveries (delivery_id, source, github_delivery_id, actor_id, issue_number, kind, directive, state, mission_id, created_at, updated_at) " +

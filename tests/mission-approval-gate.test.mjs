@@ -4,6 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import { mkdtemp, rm } from "node:fs/promises";
 import { buildMissionEnvironment } from "../mission-harness.mjs";
+import { withMissionMetadataGuardSuspended } from "./helpers/mission-transition-fixture.mjs";
 
 /**
  * Execution-bound approval gate.
@@ -85,14 +86,32 @@ async function mutate(env, missionId, change) {
   const loaded = await env.missions.get(missionId);
   const mission = loaded.record;
   change(mission);
-  const saved = await env.missionStore.save(mission, loaded.version);
+  // Simulate a hostile/legacy approval tamper that predates the migration 0042 metadata guard;
+  // the real guards are restored immediately and the execution gate is what must refuse it.
+  const saved = await withMissionMetadataGuardSuspended(env.db, () => env.missionStore.save(mission, loaded.version));
   assert.equal(saved.ok, true, JSON.stringify(saved));
   return saved.record;
 }
 
+let attestationCounter = 0;
+function testAttestation() {
+  attestationCounter += 1;
+  return {
+    v: 1,
+    keyId: "approval-gate-test-key",
+    issuedAt: new Date().toISOString(),
+    nonce: "approval-gate-nonce-" + attestationCounter,
+    mac: "test-mac"
+  };
+}
+
+function approve(service, args) {
+  return service.approve({ ...args, attestation: testAttestation() });
+}
+
 async function approveSignal(env, missionId) {
   // Mission-scope and task-scope are separate authorizations, so each needs its own decision.
-  const signal = await env.missions.approve({ missionId, decision: "approve", reason: "mission reviewed" });
+  const signal = await approve(env.missions, { missionId, decision: "approve", reason: "mission reviewed" });
   assert.equal(signal.ok, true, JSON.stringify(signal));
   return signal;
 }
@@ -101,7 +120,7 @@ async function parkAndApprove({ env, missionId, taskId = "t2" }) {
   const first = await env.pipeline.run(missionId, { maxRounds: 1 });
   assert.equal(first.status, "approval_required", JSON.stringify(first));
   await approveSignal(env, missionId);
-  const approved = await env.missions.approve({ missionId, taskId, decision: "approve", reason: "release window agreed" });
+  const approved = await approve(env.missions, { missionId, taskId, decision: "approve", reason: "release window agreed" });
   assert.equal(approved.ok, true, JSON.stringify(approved));
   return approved;
 }
@@ -147,7 +166,7 @@ test("gate: a rejected approval is refused at execution", async () => {
     const missionId = await submit(env);
     const first = await env.pipeline.run(missionId, { maxRounds: 1 });
     assert.equal(first.status, "approval_required");
-    const rejected = await env.missions.approve({ missionId, taskId: "t2", decision: "reject" });
+    const rejected = await approve(env.missions, { missionId, taskId: "t2", decision: "reject" });
     assert.equal(rejected.ok, true, JSON.stringify(rejected));
     const after = await env.pipeline.run(missionId, { maxRounds: 1 });
     assert.equal(calls.compute, 1, "the rejected action never reached an executor");
@@ -296,7 +315,7 @@ test("gate: one task signature does not authorise an unrelated consequential tas
     assert.equal(calls.compute, 0, "neither consequential task ran before a decision");
 
     await approveSignal(env, missionId);
-    const approved = await env.missions.approve({ missionId, taskId: "d1", decision: "approve" });
+    const approved = await approve(env.missions, { missionId, taskId: "d1", decision: "approve" });
     assert.equal(approved.ok, true, JSON.stringify(approved));
     const after = await env.pipeline.run(missionId, { maxRounds: 1 });
     const mission = await load(env, missionId);
@@ -355,9 +374,9 @@ test("gate: an approval expires across a database restart", async () => {
     assert.equal(outcome.ok, true, JSON.stringify(outcome));
     missionId = outcome.missionId;
     assert.equal((await first.pipeline.run(missionId, { maxRounds: 1 })).status, "approval_required");
-    const signal = await first.missions.approve({ missionId, decision: "approve" });
+    const signal = await approve(first.missions, { missionId, decision: "approve" });
     assert.equal(signal.ok, true, JSON.stringify(signal));
-    const approved = await first.missions.approve({ missionId, taskId: "t2", decision: "approve" });
+    const approved = await approve(first.missions, { missionId, taskId: "t2", decision: "approve" });
     assert.equal(approved.ok, true, JSON.stringify(approved));
     assert.equal(calls.byTask.t2 || 0, 0);
   } finally {
@@ -398,7 +417,7 @@ test("gate: prohibited work stays blocked even with a valid approval", async () 
     const missionId = intake.missionId;
     await env.pipeline.run(missionId, { maxRounds: 1 });
     await approveSignal(env, missionId);
-    const approved = await env.missions.approve({ missionId, taskId: "p1", decision: "approve" });
+    const approved = await approve(env.missions, { missionId, taskId: "p1", decision: "approve" });
     assert.equal(approved.ok, true, JSON.stringify(approved));
     await env.pipeline.run(missionId, { maxRounds: 1 });
     assert.equal(calls.byTask.p1 || 0, 0, "prohibited work never executes, approval or not");
@@ -420,7 +439,7 @@ test("gate: execute, recover and the pipeline all converge on the same refusal",
       const missionId = outcome.missionId;
       await env.pipeline.run(missionId, { maxRounds: 1 });
       await approveSignal(env, missionId);
-      await env.missions.approve({ missionId, taskId: "t2", decision: "approve" });
+      await approve(env.missions, { missionId, taskId: "t2", decision: "approve" });
       await mutate(env, missionId, (mission) => {
         mission.tasks.find((task) => task.id === "t2").params = { region: "iad", replicas: 9 };
       });

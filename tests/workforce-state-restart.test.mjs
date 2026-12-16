@@ -1,6 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { runningControls } from "./helpers/running-controls.mjs";
+import { applyMissionTransitionMigration } from "./helpers/mission-transition-fixture.mjs";
 import { DatabaseSync } from "node:sqlite";
 import { mkdtemp, rm } from "node:fs/promises";
 import os from "node:os";
@@ -40,6 +41,7 @@ async function preparedDatabase({ db = null, tick = clock() } = {}) {
   const query = queryFrom(database);
   await createWorkforceRepository({ query, now: tick.iso }).initialize();
   await createMissionRepository({ query, now: tick.iso }).initialize();
+  applyMissionTransitionMigration(database);
   await createWorkforceV1Repository({ query, now: tick.iso }).initialize();
   return { db: database, query };
 }

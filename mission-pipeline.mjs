@@ -252,6 +252,7 @@ export function createMissionPipeline({
     let last = null;
     let repairs = 0;
     let stopReason = null;
+    let repairRefused = false;
     for (let round = 1; round <= Math.max(1, maxRounds); round += 1) {
       // Owner control and budget are checked before any work starts, never after it has already run.
       const current = await missions.get(missionId);
@@ -289,8 +290,24 @@ export function createMissionPipeline({
         task.assignmentId = null;
         task.attempts += 1;
       }
+      const repairedStatus = mission.status;
       mission.status = "running";
-      await store.save(mission, mission.version);
+      if (typeof store?.transition !== "function") {
+        repairRefused = true;
+        stopReason = stopReason || "mission_repair_unavailable";
+        break;
+      }
+      const repaired = await store.transition(mission, mission.version, {
+        type: "repair",
+        actor: "mission-pipeline",
+        reason: "bounded_repair",
+        evidence: { from: repairedStatus, to: "running", attempt: repairs, tasks: retryable.map((task) => task.id) }
+      });
+      if (!repaired.ok) {
+        repairRefused = true;
+        stopReason = stopReason || repaired.code || "mission_repair_refused";
+        break;
+      }
       rounds[rounds.length - 1].repair = { requeued: retryable.map((task) => task.id), attempt: repairs, retryDelayMs };
     }
     const final = await missions.get(missionId);
@@ -322,7 +339,7 @@ export function createMissionPipeline({
     };
 
     // Anything not completed after the budget is escalated with the specific reason, once.
-    if (result.status && !["completed", "approval_required", "rejected"].includes(result.status)) {
+    if (result.status && !repairRefused && !["completed", "approval_required", "rejected"].includes(result.status)) {
       const event = {
         missionId,
         code: result.status === "verification_failed" ? "verification_incomplete" : result.status,

@@ -26,6 +26,7 @@
 // composes either from process configuration, so it imports neither composition module. The
 // production constructor owns that work; see `ax-recovery-constructor-contract.test.mjs`.
 import { createHash, randomBytes } from "node:crypto";
+import { ACTIVE_MISSION_STATES, activeMissionStatusSqlList } from "../../ax-mission-transition-policy.mjs";
 
 export const RECOVERY_TASK_ID = "tsk_54cdfeb5-3bba-4f9a-ac52-0f971578c810";
 export const RECOVERY_MISSION_ID = "msn_18f69f41d544628896237746";
@@ -36,7 +37,8 @@ export const RECOVERY_APPROVAL_TTL_MS = 15 * 60_000;
 // A pending row left by a crash may be retried only after this window. Before it, a second caller
 // is refused: pending is not an invitation to execute.
 export const RECOVERY_PENDING_STALE_MS = 5 * 60_000;
-export const RECOVERY_ALLOWED_MISSION_STATES = Object.freeze(["planned", "approved", "running"]);
+export const RECOVERY_ALLOWED_MISSION_STATES = ACTIVE_MISSION_STATES;
+const ACTIVE_MISSION_SQL = activeMissionStatusSqlList();
 // This task's run set: both workflows ran for the pinned commit and both are allowlisted.
 // build.yml is optional; if present it is also checked by the verifier.
 export const RECOVERY_REQUIRED_WORKFLOWS = Object.freeze([

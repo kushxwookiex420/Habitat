@@ -42,7 +42,10 @@ test("runtime mission service verifies migration 0011 and never creates DDL", as
     }),
     /schema is incomplete/
   );
-  assert.equal(statements.length, 1);
+  // Startup verifies the base mission tables and the migration 0042 transition enforcement
+  // capabilities (ledger table and triggers) by inspection only.
+  assert.equal(statements.length, 3);
+  assert.ok(statements.every(sql => /^SELECT /i.test(sql)), JSON.stringify(statements));
   assert.match(statements[0], /^SELECT name FROM sqlite_master/);
   assert.equal(statements.some(sql => /^CREATE TABLE/i.test(sql)), false);
 });

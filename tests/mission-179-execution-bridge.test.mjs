@@ -481,7 +481,8 @@ test("mission 179: mission gate blocks delivery, progress, completion and expire
     const row = await stack.query("SELECT record_json FROM habitat_ax_missions WHERE id = ?", [missionId]);
     const record = JSON.parse(row[0].record_json);
     record.approvals = [];
-    await stack.query("UPDATE habitat_ax_missions SET status = 'approval_required', record_json = ? WHERE id = ?", [JSON.stringify(record), missionId]);
+    record.status = "approval_required";
+    stack.forceMissionRecord(missionId, record);
     const deliverBlocked = await deliverExpectedTask({ query: stack.query, taskId, owner: "worker.blocked", leaseMs: 30000, now: stack.now() });
     assert.equal(deliverBlocked.ok, false);
     assert.equal(deliverBlocked.code, "mission_not_active");
@@ -491,14 +492,15 @@ test("mission 179: mission gate blocks delivery, progress, completion and expire
     assert.equal(afterBlocked.lifecycle, null, "no delivery lifecycle row is created for refused delivery");
 
     // An active mission allows delivery and start, then losing executable status stops every write.
-    await stack.query("UPDATE habitat_ax_missions SET status = 'planned', record_json = ? WHERE id = ?", [JSON.stringify(record), missionId]);
+    record.status = "planned";
+    stack.forceMissionRecord(missionId, record);
     const delivered = await deliverExpectedTask({ query: stack.query, taskId, owner: "worker.live", leaseMs: 30000, now: stack.now() });
     assert.equal(delivered.ok, true, JSON.stringify(delivered));
     const acked = await acknowledgeTask({ query: stack.query, taskId, owner: "worker.live", receipt: delivered.receipt, leaseToken: delivered.leaseToken, leaseMs: 45000, now: stack.now() });
     assert.equal(acked.ok, true);
     const started = await acknowledgeExecutionStart({ query: stack.query, taskId, owner: "worker.live", receipt: delivered.receipt, leaseToken: acked.leaseToken, now: stack.now() });
     assert.equal(started.ok, true);
-    await stack.query("UPDATE habitat_ax_missions SET status = 'blocked' WHERE id = ?", [missionId]);
+    stack.forceMissionStatus(missionId, "blocked");
     const progressBlocked = await reportProgress({ query: stack.query, taskId, owner: "worker.live", note: "should fail", leaseToken: started.leaseToken, now: stack.now() });
     assert.equal(progressBlocked.ok, false);
     assert.equal(progressBlocked.code, "mission_not_active");

@@ -696,7 +696,7 @@ export function registerAxGateway(app, {
     const found = await missionRuntime.mission(req.params.id);
     if (!found.ok) return fail(res, req, found.code === "mission_not_found" ? 404 : 503, found.code || "mission_unavailable");
     const mission = found.mission;
-    const verified = mission.status === "completed";
+    const verified = mission.status === "completed" && !mission.completionEventPending;
     return ok(res, req, {
       mission,
       summary: summarizeMission(mission),
@@ -1149,8 +1149,14 @@ export function registerAxGateway(app, {
     // Mission 183: completion is always token-bound under the bridge, including replay paths and
     // before any CI verifier or mission advancement runs. Missing, empty and malformed tokens fail
     // here; stale tokens are checked atomically by completeTask and again on every replay path.
-    if (await taskBridgeAvailable(repository.query)) {
+          if (await taskBridgeAvailable(repository.query)) {
       const tokenGate = validateLeaseToken(body.leaseToken);
+      // Mission 191: an explicitly supplied fencing generation must be a strict integer. Null,
+      // strings, booleans, fractions and negatives are refused before any task write.
+      if (Object.prototype.hasOwnProperty.call(body, "fencingVersion") &&
+          (typeof body.fencingVersion !== "number" || !Number.isInteger(body.fencingVersion) || body.fencingVersion < 0)) {
+        return fail(res, req, 409, "fencing_version_invalid", { state: existing.task?.state || null, retryable: false });
+      }
       if (!tokenGate.ok) {
         if (existing.task.mission_id !== null && existing.task.mission_id !== undefined) {
           const mission = await taskMissionActive({ query: repository.query, missionId: existing.task.mission_id });
@@ -1528,7 +1534,7 @@ export function registerAxGateway(app, {
     // replay. The mission stays linked to its prepared task, and the task stays unclaimable.
     const approvals = mission?.approvals || submitted.approvals || [];
     const blockedApprovals = approvals.filter(item => item.status !== "approved");
-    const executableStatus = ["planned", "approved", "running"].includes(String(mission?.status || ""));
+    const executableStatus = isActiveMissionStatus(mission?.status);
     if (blockedApprovals.length || !executableStatus) {
       const blocked = await blockMissionTask({
         query: repository.query,
@@ -1600,6 +1606,15 @@ export function registerAxGateway(app, {
     // Even a refused pass reports what the bounded delivery reconciliation found, so the owner can
     // tell a stranded delivery from an unrelated mission-pass failure.
     if (!recovered.ok) return fail(res, req, 503, recovered.code || "recovery_failed", { deliveryRecovery: recovered.deliveryRecovery || null });
+    // A stranded delivery reconciliation is not a clean recovery success. Report the failure with the
+    // durable detail; the mission itself was not reactivated by this bounded pass.
+    if (recovered.deliveryRecovery && recovered.deliveryRecovery.ok === false) {
+      return fail(res, req, 409, recovered.deliveryRecovery.code || "delivery_recovery_stranded", {
+        recovered: recovered.recovered || 0,
+        results: recovered.results || [],
+        deliveryRecovery: recovered.deliveryRecovery
+      });
+    }
     // The bounded delivery reconciliation rides in the same report: stranded advancements and
     // reconciled permanent failures are returned here, so the owner sees what this call repaired.
     return ok(res, req, {

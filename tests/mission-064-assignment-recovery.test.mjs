@@ -7,6 +7,7 @@ import { createMissionEngine } from "../ax-mission-engine.mjs";
 import { createWorkforceRepository } from "../d1-workforce-repository.mjs";
 import { createMissionRepository } from "../d1-mission-repository.mjs";
 import { runningControls } from "./helpers/running-controls.mjs";
+import { applyMissionTransitionMigration } from "./helpers/mission-transition-fixture.mjs";
 
 /**
  * Mission 064 — assignment recovery on the real engine and durable workforce.
@@ -51,6 +52,7 @@ async function harness({ executors = workingExecutors(), leases = null, maxAttem
   const baseWorkforceRepository = createWorkforceRepository({ query, now });
   const workforceRepository = wrapRepository ? wrapRepository(baseWorkforceRepository) : baseWorkforceRepository;
   await missionStore.initialize();
+  applyMissionTransitionMigration(db);
   await workforceRepository.initialize();
 
   let workforce = createDurableWorkforce({ repository: workforceRepository, adapters: [], now, log: quiet });
@@ -290,7 +292,7 @@ test("assignment-persist failure releases the already-created assignment", async
   } finally { h.db.close(); }
 });
 
-test("a failed release is durable, blocks the mission and is reconciled on the next advance", async () => {
+test("a failed release is durable, blocks the mission and is not auto-resumed by the next advance", async () => {
   let failRelease = true;
   const h = await harness({
     withVerifier: false,
@@ -315,49 +317,52 @@ test("a failed release is durable, blocks the mission and is reconciled on the n
     assert.equal((await h.engine.events(missionId)).some(e => e.type === "task.assignment_release_failed"), true);
     assert.equal((await active(h.workforceRepository)).length, 1, "the failed release must be visible as a live slot");
 
-    await h.engine.advance({ missionId, limit: 5 });
+    const refused = await h.engine.execute(missionId);
+    assert.equal(refused.ok, false);
+    assert.equal(refused.code, "mission_not_active");
     const recovered = (await h.engine.get(missionId)).record;
-    assert.equal(recovered.status, "failed");
-    assert.equal(recovered.tasks[0].assignmentReleasePending, undefined);
-    assert.deepEqual(await active(h.workforceRepository), []);
-    assert.equal((await h.engine.events(missionId)).some(e => e.type === "task.assignment_released"), true);
-    await assertCapacity(h);
+    assert.equal(recovered.status, "blocked");
+    assert.ok(recovered.tasks[0].assignmentReleasePending?.assignmentId, "the pending marker is preserved");
+    assert.equal((await active(h.workforceRepository)).length, 1, "blocked ordinary execution releases nothing");
+    assert.equal((await h.engine.events(missionId)).some(e => e.type === "task.assignment_released"), false);
   } finally { h.db.close(); }
 });
 
-test("a failed completion event is surfaced and re-emitted on the next run", async () => {
+test("a failed completion-event transition is surfaced and retried without a duplicate event", async () => {
   let failures = 1;
   const h = await harness({
     wrapStore: (store) => ({
       ...store,
-      async appendEvent(missionId, type, payload) {
-        if (type === "mission.completed" && failures > 0) {
+      async transition(record, version, options = {}) {
+        if (options.event?.type === "mission.completed" && failures > 0) {
           failures -= 1;
-          throw new Error("event store unavailable");
+          return {
+            ok: false,
+            code: "mission_completion_event_not_durable",
+            error: "event store unavailable",
+            current: { record, version },
+            currentStatus: record.status
+          };
         }
-        return store.appendEvent(missionId, type, payload);
+        return store.transition(record, version, options);
       }
     })
   });
   const missionId = await submit(h.engine, "m064-completion-event-fail");
   const first = await h.engine.advance({ missionId, limit: 6 });
   assert.equal(first.ok, false);
-  assert.equal(first.code, "mission_event_not_durable");
-  assert.equal(first.results[0].status, "blocked");
-  assert.equal(first.results[0].statePersisted, true);
+  assert.equal(first.results[0].code, "mission_event_not_durable");
+  assert.equal(first.results[0].statePersisted, false);
+  const afterFailure = (await h.engine.get(missionId)).record;
+  assert.notEqual(afterFailure.status, "completed", "a failed event is never reported complete");
+  assert.equal((await h.missionStore.events(missionId)).filter((event) => event.type === "mission.completed").length, 0);
 
-  const pending = (await h.engine.get(missionId)).record;
-  assert.equal(pending.status, "blocked");
-  assert.equal(pending.completionEventPending.tasks, 1);
-
-  const retried = await h.engine.advance({ missionId, limit: 1 });
-  assert.equal(retried.ok, true);
-  assert.equal(retried.results[0].skipped, true);
+  const retried = await h.engine.advance({ missionId, limit: 6 });
+  assert.equal(retried.ok, true, JSON.stringify(retried).slice(0, 300));
   const completed = (await h.engine.get(missionId)).record;
   assert.equal(completed.status, "completed");
-  assert.equal(completed.completionEventPending, undefined);
   const events = await h.missionStore.events(missionId);
-  assert.equal(events.filter((event) => event.type === "mission.completed").length, 1);
+  assert.equal(events.filter((event) => event.type === "mission.completed").length, 1, "retry emits exactly one completion event");
 });
 
 test("a successful task keeps its completed assignment and repeated release is idempotent", async () => {
@@ -503,23 +508,26 @@ test("in-memory release followed by durable write failure cannot free capacity",
     assert.equal((await active(h.workforceRepository)).find(item => item.id === unrelated.assignmentId)?.state, "active", "unrelated work must remain active");
 
     failRelease = false;
-    await h.engine.advance({ missionId, limit: 5 });
+    const refused = await h.engine.execute(missionId);
+    assert.equal(refused.ok, false);
+    assert.equal(refused.code, "mission_not_active");
     const recovered = (await h.engine.get(missionId)).record;
-    assert.equal(recovered.status, "failed");
-    assert.equal(recovered.tasks[0].assignmentReleasePending, undefined);
-    assert.equal(directAssignment(h.db, assignmentId).state, "released");
-    assert.equal((await h.engine.events(missionId)).some(event => event.type === "task.assignment_released"), true);
+    assert.equal(recovered.status, "blocked");
+    assert.ok(recovered.tasks[0].assignmentReleasePending?.assignmentId, "the pending marker survives the block");
+    assert.equal(directAssignment(h.db, assignmentId).state, "active", "ordinary execution cannot reconcile blocked work");
+    assert.equal((await h.engine.events(missionId)).some(event => event.type === "task.assignment_released"), false);
 
-    // A fresh process must see the same durable release, not a cache-only success.
+    // A fresh process sees the same durable active row, not a cache-only success.
     const fresh = createDurableWorkforce({ repository: h.workforceRepository, adapters: [], now, log: quiet });
     await fresh.hydrate();
     const hydrated = fresh.assignments().find(item => item.id === assignmentId);
-    assert.equal(hydrated.state, "released");
-    assert.equal(directAssignment(h.db, assignmentId).state, "released");
+    assert.equal(hydrated.state, "active");
+    assert.equal(directAssignment(h.db, assignmentId).state, "active");
 
     const repeated = await fresh.reconcileRelease({ assignmentId, taskId: missionId + ".t1" });
     assert.equal(repeated.ok, true, JSON.stringify(repeated));
     assert.equal(repeated.state, "released");
+    assert.equal(directAssignment(h.db, assignmentId).state, "released");
     const repeatedAgain = await fresh.reconcileRelease({ assignmentId, taskId: missionId + ".t1" });
     assert.equal(repeatedAgain.ok, true, JSON.stringify(repeatedAgain));
     assert.equal(directAssignment(h.db, assignmentId).state, "released");
@@ -593,10 +601,13 @@ test("a durable read failure keeps the pending marker and does not clear on a st
     assert.equal(directAssignment(h.db, assignmentId).state, "active");
 
     failRead = false;
-    await h.engine.advance({ missionId, limit: 5 });
+    const refused = await h.engine.execute(missionId);
+    assert.equal(refused.ok, false);
+    assert.equal(refused.code, "mission_not_active");
     const recovered = (await h.engine.get(missionId)).record;
-    assert.equal(recovered.tasks[0].assignmentReleasePending, undefined);
-    assert.equal(directAssignment(h.db, assignmentId).state, "released");
+    assert.equal(recovered.status, "blocked");
+    assert.ok(recovered.tasks[0].assignmentReleasePending?.assignmentId, "the marker is not cleared on a stale answer");
+    assert.equal(directAssignment(h.db, assignmentId).state, "active", "blocked ordinary execution changes nothing");
   } finally { h.db.close(); }
 });
 
