@@ -495,6 +495,42 @@ export function bridgeRollbackStatements() {
   ];
 }
 
+/** 0039 execution bridge hardening over 0038: lease fencing, attempts and atomic lifecycle triggers. */
+export const BRIDGE_HARDENING_TABLES = Object.freeze([
+  "habitat_ax_task_execution_attempts",
+  "habitat_ax_task_leases"
+]);
+export const BRIDGE_HARDENING_INDEXES = Object.freeze(["habitat_ax_task_execution_attempts_delivery"]);
+export const BRIDGE_HARDENING_TRIGGERS = Object.freeze([
+  "habitat_ax_task_bridge_renewed",
+  "habitat_ax_task_bridge_progress",
+  "habitat_ax_task_bridge_running_uncertain",
+  "habitat_ax_task_bridge_blocked_reported",
+  "habitat_ax_task_bridge_completed",
+  "habitat_ax_task_bridge_running_timeout",
+  "habitat_ax_task_bridge_delivery_timeout_requeue",
+  "habitat_ax_task_bridge_delivery_timeout_terminal",
+  "habitat_ax_task_bridge_ack_timeout_requeue",
+  "habitat_ax_task_bridge_ack_timeout_terminal",
+  "habitat_ax_task_bridge_manual_recovery",
+  "habitat_ax_task_bridge_promoted",
+  "habitat_ax_task_bridge_blocked_for_unavailable_adapter",
+  "habitat_ax_task_bridge_blocked_by_policy",
+  "habitat_ax_task_bridge_delivered",
+  "habitat_ax_task_bridge_acknowledged",
+  "habitat_ax_task_bridge_started",
+  "habitat_ax_task_bridge_insert",
+  "habitat_ax_task_deliveries_blocked_recovery_guard",
+  "habitat_ax_task_deliveries_mission_immutable"
+]);
+export function bridgeHardeningRollbackStatements() {
+  return [
+    ...BRIDGE_HARDENING_TRIGGERS.map(name => "DROP TRIGGER IF EXISTS " + name),
+    ...BRIDGE_HARDENING_INDEXES.map(name => "DROP INDEX IF EXISTS " + name),
+    ...BRIDGE_HARDENING_TABLES.map(name => "DROP TABLE IF EXISTS " + name)
+  ];
+}
+
 /** 0034 cross-client commit claim: additive, dropped in the 0030+ group. */
 export function acceptanceClaimRollbackStatements() {
   return [
@@ -551,6 +587,10 @@ export async function runRollbackChecks() {
       BRIDGE_TABLES.every(name => tables(db).includes(name)) &&
       BRIDGE_INDEXES.every(name => objects(db).includes("index:" + name)) &&
       BRIDGE_TRIGGERS.every(name => objects(db).includes("trigger:" + name)));
+    check("0039 creates lease fencing, execution attempts and atomic lifecycle triggers",
+      BRIDGE_HARDENING_TABLES.every(name => tables(db).includes(name)) &&
+      BRIDGE_HARDENING_INDEXES.every(name => objects(db).includes("index:" + name)) &&
+      BRIDGE_HARDENING_TRIGGERS.every(name => objects(db).includes("trigger:" + name)));
     check("0011 creates every mission table", MISSION_TABLES.every(name => tables(db).includes(name)));
     check("0012 creates every gateway table", GATEWAY_TABLES.every(name => tables(db).includes(name)));
     check("0013 creates every heartbeat table", HEARTBEAT_TABLES.every(name => tables(db).includes(name)));
@@ -644,6 +684,11 @@ export async function runRollbackChecks() {
     check("0026 rollback leaves the task delivery ledger intact", TASK_DELIVERY_TABLES.every(name => tables(db).includes(name)));
     check("0026 and 0027 are additive: the ChatGPT and work-order tables are untouched",
       CHATGPT_TABLES.every(name => tables(db).includes(name)) && WORK_ORDER_TABLES.every(name => tables(db).includes(name)));
+    for (const statement of bridgeHardeningRollbackStatements()) db.exec(statement);
+    check("0039 rollback removes lease fencing, execution attempts and hardening triggers",
+      BRIDGE_HARDENING_TABLES.every(name => !tables(db).includes(name)) &&
+      BRIDGE_HARDENING_INDEXES.every(name => objects(db).every(item => item !== "index:" + name)) &&
+      BRIDGE_HARDENING_TRIGGERS.every(name => objects(db).every(item => item !== "trigger:" + name)));
     for (const statement of bridgeRollbackStatements()) db.exec(statement);
     check("0038 rollback removes the bridge lifecycle, history, escalation objects and triggers",
       BRIDGE_TABLES.every(name => !tables(db).includes(name)) &&
@@ -742,6 +787,10 @@ export async function runRollbackChecks() {
       BRIDGE_TABLES.every(name => tables(db).includes(name)) &&
       BRIDGE_INDEXES.every(name => objects(db).includes("index:" + name)) &&
       BRIDGE_TRIGGERS.every(name => objects(db).includes("trigger:" + name)));
+    check("lease fencing, execution attempts and hardening triggers can be recreated after rollback",
+      BRIDGE_HARDENING_TABLES.every(name => tables(db).includes(name)) &&
+      BRIDGE_HARDENING_INDEXES.every(name => objects(db).includes("index:" + name)) &&
+      BRIDGE_HARDENING_TRIGGERS.every(name => objects(db).includes("trigger:" + name)));
     check("heartbeat tables can be recreated after rollback", HEARTBEAT_TABLES.every(name => tables(db).includes(name)));
     check("rate-limit table can be recreated after rollback", RATE_LIMIT_TABLES.every(name => tables(db).includes(name)));
     check("MCP events tables can be recreated after rollback", MCP_TABLES.every(name => tables(db).includes(name)));

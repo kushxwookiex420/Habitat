@@ -45,6 +45,8 @@ export const EXPECTED_TABLES = Object.freeze([
   "habitat_ax_ack_reconciliations",
   // 0038 provider-neutral execution bridge lifecycle, append-only history and escalations
   "habitat_ax_task_lifecycle", "habitat_ax_task_lifecycle_events", "habitat_ax_task_escalations",
+  // 0039 execution bridge hardening: lease fencing tokens and durable execution attempts
+  "habitat_ax_task_leases", "habitat_ax_task_execution_attempts",
   // 0025 GitHub task delivery ledger
   "habitat_ax_task_deliveries",
   // 0026 durable run checkpoints
@@ -81,6 +83,7 @@ export const EXPECTED_INDEXES = Object.freeze([
   "habitat_ax_ack_reconciliations_delivery",
   "habitat_ax_task_lifecycle_due", "habitat_ax_task_lifecycle_events_delivery",
   "habitat_ax_task_escalations_delivery", "habitat_ax_task_escalations_status",
+  "habitat_ax_task_execution_attempts_delivery",
   "habitat_ax_task_deliveries_due", "habitat_ax_task_deliveries_mission",
   "habitat_ax_run_checkpoints_thread",
   "habitat_ax_wake_admissions_agent", "habitat_ax_wake_admissions_task",
@@ -107,7 +110,9 @@ export const REQUIRED_PREMIGRATION_TABLES = Object.freeze(
     "habitat_ax_ack_reconciliations",
     "habitat_ax_task_lifecycle",
     "habitat_ax_task_lifecycle_events",
-    "habitat_ax_task_escalations"
+    "habitat_ax_task_escalations",
+    "habitat_ax_task_leases",
+    "habitat_ax_task_execution_attempts"
   ].includes(name))
 );
 export const REQUIRED_PREMIGRATION_INDEXES = Object.freeze(
@@ -150,6 +155,10 @@ export const MIGRATION_CREATES = Object.freeze({
   "0038_ax_execution_bridge.sql": Object.freeze({
     tables: Object.freeze(["habitat_ax_task_lifecycle", "habitat_ax_task_lifecycle_events", "habitat_ax_task_escalations"]),
     indexes: Object.freeze(["habitat_ax_task_lifecycle_due", "habitat_ax_task_lifecycle_events_delivery", "habitat_ax_task_escalations_delivery", "habitat_ax_task_escalations_status"])
+  }),
+  "0039_ax_execution_bridge_hardening.sql": Object.freeze({
+    tables: Object.freeze(["habitat_ax_task_leases", "habitat_ax_task_execution_attempts"]),
+    indexes: Object.freeze(["habitat_ax_task_execution_attempts_delivery"])
   }),
   "0025_ax_task_deliveries.sql": Object.freeze({
     tables: Object.freeze(["habitat_ax_task_deliveries"]),
@@ -209,8 +218,18 @@ export const MIGRATION_REQUIRES = Object.freeze({
     indexes: Object.freeze([])
   }),
   "0038_ax_execution_bridge.sql": Object.freeze({
-    tables: Object.freeze(["habitat_ax_task_deliveries"]),
-    indexes: Object.freeze([])
+    tables: Object.freeze(["habitat_ax_task_deliveries", "habitat_ax_lease_clock", "habitat_ax_ack_reconciliations"]),
+    indexes: Object.freeze(["habitat_ax_ack_reconciliations_delivery"])
+  }),
+  "0039_ax_execution_bridge_hardening.sql": Object.freeze({
+    tables: Object.freeze([
+      "habitat_ax_task_deliveries", "habitat_ax_task_lifecycle",
+      "habitat_ax_task_lifecycle_events", "habitat_ax_task_escalations"
+    ]),
+    indexes: Object.freeze([
+      "habitat_ax_task_lifecycle_events_delivery",
+      "habitat_ax_task_escalations_delivery"
+    ])
   })
 });
 
@@ -318,14 +337,15 @@ export async function runStagingMigration({ env = process.env, fetchImpl = fetch
   const expected = trimmed(env.STAGING_MIGRATE_EXPECT)
     ? trimmed(env.STAGING_MIGRATE_EXPECT).split(",").map((name) => name.trim()).filter(Boolean)
     : null;
-  // 0034 through 0038 are exact-scope approvals: the operator must state every file the approval
+  // 0034 through 0039 are exact-scope approvals: the operator must state every file the approval
   // covers. Refuse an unstated scope rather than applying every later file that happens to exist.
   const exactScopes = {
-    "0034": "0034_ax_acceptance_claims.sql,0035_ax_tick_run_capabilities.sql,0036_ax_lease_clock.sql,0037_ax_ack_reconciliations.sql,0038_ax_execution_bridge.sql",
-    "0035": "0035_ax_tick_run_capabilities.sql,0036_ax_lease_clock.sql,0037_ax_ack_reconciliations.sql,0038_ax_execution_bridge.sql",
-    "0036": "0036_ax_lease_clock.sql,0037_ax_ack_reconciliations.sql,0038_ax_execution_bridge.sql",
-    "0037": "0037_ax_ack_reconciliations.sql,0038_ax_execution_bridge.sql",
-    "0038": "0038_ax_execution_bridge.sql"
+    "0034": "0034_ax_acceptance_claims.sql,0035_ax_tick_run_capabilities.sql,0036_ax_lease_clock.sql,0037_ax_ack_reconciliations.sql,0038_ax_execution_bridge.sql,0039_ax_execution_bridge_hardening.sql",
+    "0035": "0035_ax_tick_run_capabilities.sql,0036_ax_lease_clock.sql,0037_ax_ack_reconciliations.sql,0038_ax_execution_bridge.sql,0039_ax_execution_bridge_hardening.sql",
+    "0036": "0036_ax_lease_clock.sql,0037_ax_ack_reconciliations.sql,0038_ax_execution_bridge.sql,0039_ax_execution_bridge_hardening.sql",
+    "0037": "0037_ax_ack_reconciliations.sql,0038_ax_execution_bridge.sql,0039_ax_execution_bridge_hardening.sql",
+    "0038": "0038_ax_execution_bridge.sql,0039_ax_execution_bridge_hardening.sql",
+    "0039": "0039_ax_execution_bridge_hardening.sql"
   };
   const exactRequired = exactScopes[from];
   if (exactRequired && !expected) {

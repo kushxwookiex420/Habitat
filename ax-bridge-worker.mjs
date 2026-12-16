@@ -5,12 +5,12 @@
  *   - name
  *   - validateTask({ task, workerId, receipt }) -> { ok, code? }
  *   - execute({ task, workerId, receipt, context, reportProgress, reportBlocker,
- *               assertLeaseLive, readTask }) -> { ok, evidence } or { ok:false, ... }
+ *               assertLeaseLive, renewLease, readTask }) -> { ok, evidence } or { ok:false, ... }
  *
  * The runtime owns the durable sequence: deliver -> verify receipt -> acknowledge receipt ->
  * acknowledge execution start -> run adapter -> verify lease -> record authenticated completion.
- * Expired or superseded leases are refused before and after the adapter runs. Provider-specific
- * execution stays behind the adapter; no adapter is operational until a real execution test passes.
+ * Mission 181 adds bounded lease renewal, server-authoritative lease checks, a stable idempotency
+ * key, and an explicit uncertain/blocked outcome instead of automatic retry after a crash.
  */
 import { randomUUID } from "node:crypto";
 import { renewLease } from "./ax-task-deliveries.mjs";
@@ -20,8 +20,10 @@ import {
   completeTask,
   deliverExpectedTask,
   deliverNextTask,
+  parkUndeliverableTask,
   readTaskHistory,
   reportBlocker,
+  reportExecutionUncertain,
   reportProgress,
   sweepExpiredLeases,
   verifyTaskLease
@@ -42,6 +44,7 @@ export function createProbeAdapter({ now = () => new Date().toISOString(), simul
   return {
     name: "bridge-probe",
     kind: "bridge.probe",
+    idempotent: true,
     validateTask({ task } = {}) {
       const parsed = parseBridgeDirective(task?.directive);
       if (parsed.kind !== "bridge.probe") return { ok: false, code: "unsupported_task_kind" };
@@ -74,6 +77,11 @@ export function createProbeAdapter({ now = () => new Date().toISOString(), simul
   };
 }
 
+function taskKindOf(task) {
+  const parsed = parseBridgeDirective(task?.directive);
+  return String(task?.kind || parsed.kind || "");
+}
+
 export function createBridgeWorker({
   query, workerId, adapter, now = null, leaseMs = 30000, ackLeaseMs = 45000,
   renewEveryMs = 10000, autoSweep = true
@@ -100,9 +108,13 @@ export function createBridgeWorker({
     }
     const id = String(delivered.taskId);
     const receipt = delivered.receipt;
-    const context = { taskId: id, deliveryAttempt: delivered.deliveryAttempts, missionId: delivered.missionId || null };
+    let leaseToken = delivered.leaseToken || null;
+    const context = {
+      taskId: id, deliveryAttempt: delivered.deliveryAttempts, missionId: delivered.missionId || null,
+      leaseToken
+    };
 
-    const before = await readTaskHistory({ query, taskId: id });
+    const before = await readTaskHistory({ query, taskId: id, owner: workerId, now: currentNow });
     if (!before.ok) return { ok: false, status: "recovering", code: before.code || "history_unavailable", taskId: id };
     if (String(before.task.delivery_id) !== id || before.task.state !== "delivered" ||
         String(before.task.lease_owner || "") !== String(workerId) || !before.lifecycle?.receipt_recorded) {
@@ -117,49 +129,89 @@ export function createBridgeWorker({
         validation = { ok: false, code: error?.code || "task_validation_failed" };
       }
       if (!validation || validation.ok !== true) {
-        return { ok: false, status: "rejected", code: validation?.code || "task_rejected", taskId: id };
+        const code = validation?.code || "task_rejected";
+        if (taskKindOf(before.task) !== "bridge.probe" && taskKindOf(before.task) === "ci.status") {
+          const parked = await parkUndeliverableTask({
+            query, taskId: id, owner: workerId, receipt, reason: code, leaseToken, now: currentNow
+          });
+          if (parked.ok) {
+            return { ok: false, status: "blocked", code: "execution_adapter_unavailable", taskId: id, reason: code };
+          }
+          return { ok: false, status: "recovering", code: parked.code || "adapter_unavailable_not_recorded", taskId: id };
+        }
+        return { ok: false, status: "rejected", code, taskId: id };
       }
     }
 
     const acknowledged = await acknowledgeTask({
-      query, taskId: id, owner: workerId, receipt, leaseMs: ackLeaseMs, now: currentNow
+      query, taskId: id, owner: workerId, receipt, leaseMs: ackLeaseMs, leaseToken, now: currentNow
     });
     if (!acknowledged.ok) return { ok: false, status: "recovering", code: acknowledged.code || "acknowledgement_refused", taskId: id };
+    if (acknowledged.leaseToken) leaseToken = acknowledged.leaseToken;
 
     const started = await acknowledgeExecutionStart({
-      query, taskId: id, owner: workerId, receipt, now: currentNow
+      query, taskId: id, owner: workerId, receipt, leaseToken, now: currentNow
     });
     if (!started.ok) return { ok: false, status: "recovering", code: started.code || "start_refused", taskId: id };
+    if (started.leaseToken) leaseToken = started.leaseToken;
+    context.leaseToken = leaseToken;
+    context.idempotencyKey = started.idempotencyKey || ("ax-task-" + id);
+    context.executionAttempt = started.executionAttempt || null;
 
     let leaseLost = false;
+    const abort = new AbortController();
     let timer = null;
+    const renewNow = async () => {
+      if (leaseLost) return { ok: false, code: "lease_lost" };
+      try {
+        const renewed = await renewLease({
+          query, taskId: id, owner: workerId, leaseToken, leaseMs, now: currentNow
+        });
+        if (!renewed || renewed.ok !== true) {
+          leaseLost = true;
+          abort.abort();
+          return renewed || { ok: false, code: "lease_lost" };
+        }
+        if (renewed.leaseToken) leaseToken = renewed.leaseToken;
+        context.leaseToken = leaseToken;
+        return renewed;
+      } catch {
+        leaseLost = true;
+        abort.abort();
+        return { ok: false, code: "lease_lost" };
+      }
+    };
     if (renewEveryMs > 0) {
-      timer = setInterval(async () => {
-        try {
-          const renewed = await renewLease({ query, taskId: id, owner: workerId, leaseMs, now: currentNow });
-          if (!renewed || renewed.ok !== true) leaseLost = true;
-        } catch { leaseLost = true; }
-      }, Math.max(100, Number(renewEveryMs) || 10000));
+      timer = setInterval(async () => { await renewNow(); }, Math.max(100, Number(renewEveryMs) || 10000));
       if (typeof timer.unref === "function") timer.unref();
     }
     const stopTimer = () => { if (timer) clearInterval(timer); timer = null; };
 
     const assertLeaseLive = async () => {
       if (leaseLost) return { ok: false, code: "lease_lost" };
-      const verified = await verifyTaskLease({ query, taskId: id, owner: workerId, now: currentNow });
-      if (!verified.ok) leaseLost = true;
+      const verified = await verifyTaskLease({ query, taskId: id, owner: workerId, leaseToken, now: currentNow });
+      if (!verified.ok) {
+        leaseLost = true;
+        abort.abort();
+      }
       return verified;
     };
     const report = async ({ note, blocked = false } = {}) => {
       if (leaseLost) return { ok: false, code: "lease_lost" };
       const clean = String(note || "").trim().slice(0, 500) || "worker progress";
       const result = blocked
-        ? await reportBlocker({ query, taskId: id, owner: workerId, note: clean, now: currentNow })
-        : await reportProgress({ query, taskId: id, owner: workerId, note: clean, now: currentNow });
-      if (!result.ok && ["lease_not_held", "lease_expired", "task_not_running", "mission_not_active"].includes(result.code)) {
-        leaseLost = true;
+        ? await reportBlocker({ query, taskId: id, owner: workerId, note: clean, leaseToken, now: currentNow })
+        : await reportProgress({ query, taskId: id, owner: workerId, note: clean, leaseToken, now: currentNow });
+      if (!result.ok && ["lease_not_held", "lease_expired", "task_not_running", "mission_not_active", "blocker_requires_owner_recovery"].includes(result.code)) {
+        if (result.code !== "blocker_requires_owner_recovery") leaseLost = true;
       }
       return result;
+    };
+    const parkUncertain = async (reason) => {
+      const parked = await reportExecutionUncertain({
+        query, taskId: id, owner: workerId, note: reason, leaseToken, now: currentNow
+      });
+      return parked;
     };
 
     let result;
@@ -169,15 +221,19 @@ export function createBridgeWorker({
         workerId,
         receipt,
         context,
+        signal: abort.signal,
         assertLeaseLive,
+        renewLease: renewNow,
         readTask: () => readTaskHistory({ query, taskId: id }),
         reportProgress: async (arg) => report({ note: typeof arg === "string" ? arg : arg?.note }),
         reportBlocker: async (arg) => report({ note: typeof arg === "string" ? arg : arg?.note, blocked: true })
       });
     } catch (error) {
       stopTimer();
-      const live = await verifyTaskLease({ query, taskId: id, owner: workerId, now: currentNow });
+      const live = await verifyTaskLease({ query, taskId: id, owner: workerId, leaseToken, now: currentNow });
       if (!live.ok) return { ok: false, status: "recovering", code: live.code || "lease_lost", taskId: id };
+      const parked = await parkUncertain(error?.code || "adapter_failed");
+      if (parked.ok) return { ok: false, status: "blocked", code: "execution_outcome_uncertain", taskId: id };
       return { ok: false, status: "recovering", code: error?.code || "adapter_failed", taskId: id };
     }
 
@@ -191,13 +247,16 @@ export function createBridgeWorker({
           return { ok: false, status: "blocked", code: result.code || "adapter_blocked", taskId: id };
         }
         if (result?.retry === true) {
-          return { ok: false, status: "recovering", code: result.code || "adapter_retry", taskId: id };
+          const parked = await parkUncertain(result.code || "adapter_retry");
+          return parked.ok
+            ? { ok: false, status: "blocked", code: "execution_outcome_uncertain", taskId: id }
+            : { ok: false, status: "recovering", code: result.code || "adapter_retry", taskId: id };
         }
         const live = await assertLeaseLive();
         if (!live.ok) return { ok: false, status: "recovering", code: live.code || "lease_lost", taskId: id };
         stopTimer();
         const failed = await completeTask({
-          query, taskId: id, owner: workerId, state: "failed",
+          query, taskId: id, owner: workerId, state: "failed", leaseToken,
           evidence: String(result?.reason || result?.code || "adapter failed").slice(0, 480), now: currentNow
         });
         if (!failed.ok) return { ok: false, status: "recovering", code: failed.code || "completion_refused", taskId: id };
@@ -210,7 +269,7 @@ export function createBridgeWorker({
       if (evidence === null || evidence === undefined || evidence === "") {
         stopTimer();
         const failed = await completeTask({
-          query, taskId: id, owner: workerId, state: "failed",
+          query, taskId: id, owner: workerId, state: "failed", leaseToken,
           evidence: "completion_evidence_missing", now: currentNow
         });
         if (!failed.ok) return { ok: false, status: "recovering", code: failed.code || "completion_refused", taskId: id };
@@ -219,10 +278,10 @@ export function createBridgeWorker({
       stopTimer();
       const evidenceText = typeof evidence === "string" ? evidence : JSON.stringify(evidence);
       const completed = await completeTask({
-        query, taskId: id, owner: workerId, state: "completed", evidence: evidenceText, now: currentNow
+        query, taskId: id, owner: workerId, state: "completed", evidence: evidenceText, leaseToken, now: currentNow
       });
       if (!completed.ok) return { ok: false, status: "recovering", code: completed.code || "completion_refused", taskId: id };
-      const history = await readTaskHistory({ query, taskId: id });
+      const history = await readTaskHistory({ query, taskId: id, owner: workerId, now: currentNow });
       return {
         ok: true, status: "completed", taskId: id, receiptVerified: true,
         evidence: history.ok ? (history.task.evidence ?? evidence) : evidence,
@@ -239,13 +298,14 @@ export function createBridgeWorker({
 /**
  * Durable host worker over the authenticated gateway API. This is the activation surface for a
  * continuously running worker or a scheduled/queue-triggered worker: the process holds a client
- * token with tasks:write and never talks to the database directly. Provider-specific execution
- * stays inside the adapter; the HTTP lifecycle owns delivery, receipt acknowledgment, separate
- * execution start, progress, lease checks and authenticated completion (including mission advance).
+ * token with tasks:write and never talks to the database directly. Mission 181 adds bounded lease
+ * renewal, server-authoritative lease checks, lease tokens and an explicit parked result for
+ * accepted kinds that have no supported bridge adapter.
  */
 export function createHttpBridgeWorker({
   baseUrl, token, workerId, adapter, now = () => new Date().toISOString(),
-  fetchImpl = fetch, nonce = () => randomUUID(), requestTimeoutMs = 15000
+  fetchImpl = fetch, nonce = () => randomUUID(), requestTimeoutMs = 15000,
+  leaseMs = 30000, ackLeaseMs = 45000, renewEveryMs = 10000, scheduleRenewal = null
 } = {}) {
   if (!baseUrl || !token) throw new Error("http bridge worker needs a gateway URL and client token");
   if (!workerId) throw new Error("http bridge worker needs an authenticated worker id");
@@ -286,8 +346,8 @@ export function createHttpBridgeWorker({
 
   const runOnce = async ({ taskId = null } = {}) => {
     const delivered = taskId
-      ? await request("POST", "/ax/v1/tasks/" + encodeURIComponent(String(taskId)) + "/deliver", {})
-      : await request("POST", "/ax/v1/tasks/next-delivery", {});
+      ? await request("POST", "/ax/v1/tasks/" + encodeURIComponent(String(taskId)) + "/deliver", { leaseMs })
+      : await request("POST", "/ax/v1/tasks/next-delivery", { leaseMs });
     if (!delivered.ok) {
       if (delivered.code === "no_deliverable_task") return { ok: true, status: "idle", code: delivered.code };
       return {
@@ -297,11 +357,13 @@ export function createHttpBridgeWorker({
     }
     const id = String(delivered.taskId);
     const receipt = delivered.receipt;
-    // The gateway authenticates the client token; its client id is the lease owner and the only
-    // identity authorized to acknowledge, start and complete. The local label never overrides it.
     const authenticatedWorkerId = String(delivered.leaseOwner || workerId);
     const basePath = "/ax/v1/tasks/" + encodeURIComponent(id);
-    const context = { taskId: id, deliveryAttempt: delivered.deliveryAttempts, missionId: delivered.missionId || null };
+    let leaseToken = delivered.leaseToken || null;
+    const context = {
+      taskId: id, deliveryAttempt: delivered.deliveryAttempts, missionId: delivered.missionId || null,
+      leaseToken
+    };
 
     const before = await request("GET", basePath + "/history");
     if (!before.ok) return { ok: false, status: "recovering", code: before.code || "history_unavailable", taskId: id };
@@ -318,85 +380,144 @@ export function createHttpBridgeWorker({
         validation = { ok: false, code: error?.code || "task_validation_failed" };
       }
       if (!validation || validation.ok !== true) {
-        return { ok: false, status: "rejected", code: validation?.code || "task_rejected", taskId: id };
+        const code = validation?.code || "task_rejected";
+        if (taskKindOf(before.task) === "ci.status") {
+          const parked = await request("POST", basePath + "/adapter-unavailable", {
+            receipt, reason: code, leaseToken
+          });
+          if (parked.ok) {
+            return { ok: false, status: "blocked", code: "execution_adapter_unavailable", taskId: id, reason: code };
+          }
+          return { ok: false, status: "recovering", code: parked.code || "adapter_unavailable_not_recorded", taskId: id };
+        }
+        return { ok: false, status: "rejected", code, taskId: id };
       }
     }
 
-    const acknowledged = await request("POST", basePath + "/acknowledge", { receipt });
+    const acknowledged = await request("POST", basePath + "/acknowledge", { receipt, leaseToken, leaseMs: ackLeaseMs });
     if (!acknowledged.ok) return { ok: false, status: "recovering", code: acknowledged.code || "acknowledgement_refused", taskId: id };
-    const started = await request("POST", basePath + "/acknowledge-start", { receipt });
-    if (!started.ok) return { ok: false, status: "recovering", code: started.code || "start_refused", taskId: id };
+    if (acknowledged.leaseToken) leaseToken = acknowledged.leaseToken;
 
+    const started = await request("POST", basePath + "/acknowledge-start", { receipt, leaseToken });
+    if (!started.ok) return { ok: false, status: "recovering", code: started.code || "start_refused", taskId: id };
+    if (started.leaseToken) leaseToken = started.leaseToken;
+    context.leaseToken = leaseToken;
+    context.idempotencyKey = started.idempotencyKey || ("ax-task-" + id);
+    context.executionAttempt = started.executionAttempt || null;
+
+    let leaseLost = false;
+    const abort = new AbortController();
+    let stopTimer = () => {};
+    const renewNow = async () => {
+      if (leaseLost) return { ok: false, code: "lease_lost" };
+      const renewed = await request("POST", basePath + "/renew", { leaseToken, leaseMs: ackLeaseMs });
+      if (renewed.ok) {
+        if (renewed.leaseToken) leaseToken = renewed.leaseToken;
+        context.leaseToken = leaseToken;
+        return renewed;
+      }
+      leaseLost = true;
+      abort.abort();
+      return renewed;
+    };
+    if (renewEveryMs > 0) {
+      const beat = () => renewNow();
+      if (typeof scheduleRenewal === "function") {
+        stopTimer = scheduleRenewal(beat, Math.max(100, Number(renewEveryMs) || 10000)) || (() => {});
+      } else {
+        const timer = setInterval(beat, Math.max(100, Number(renewEveryMs) || 10000));
+        if (typeof timer.unref === "function") timer.unref();
+        stopTimer = () => clearInterval(timer);
+      }
+    }
     const assertLeaseLive = async () => {
+      if (leaseLost) return { ok: false, code: "lease_lost" };
       const current = await request("GET", basePath + "/history");
       if (!current.ok) return { ok: false, code: current.code || "lease_check_failed" };
-      const task = current.task || {};
-      if (String(task.lease_owner || "") !== authenticatedWorkerId) return { ok: false, code: "lease_not_held", state: task.state };
-      if (task.state !== "running") return { ok: false, code: "task_not_running", state: task.state };
-      const at = Date.parse(now());
-      if (!Number.isFinite(at) || !task.lease_expires_at || Date.parse(task.lease_expires_at) <= at) {
-        return { ok: false, code: "lease_expired", state: task.state };
+      const lease = current.lease || null;
+      if (!lease) return { ok: false, code: "server_lease_state_missing" };
+      if (!lease.live) {
+        leaseLost = true;
+        abort.abort();
+        return { ok: false, code: lease.code || "lease_lost", state: current.task?.state || null };
       }
-      return { ok: true, state: task.state, leaseExpiresAt: task.lease_expires_at };
+      if (String(current.task?.lease_owner || "") !== authenticatedWorkerId) return { ok: false, code: "lease_not_held", state: current.task?.state };
+      return { ok: true, state: current.task?.state, leaseExpiresAt: lease.expiresAt || null, serverTime: lease.serverTime || null };
     };
     const report = async ({ note, blocked = false } = {}) => {
       const clean = String(note || "").trim().slice(0, 500) || "worker progress";
-      return request("POST", basePath + "/progress", { note: clean, ...(blocked ? { blocked: true } : {}) });
+      return request("POST", basePath + "/progress", { note: clean, ...(blocked ? { blocked: true } : {}), leaseToken });
+    };
+    const parkUncertain = async (reason) => {
+      return request("POST", basePath + "/uncertain", { reason: String(reason || "execution_outcome_uncertain").slice(0, 200), leaseToken });
     };
 
     let result;
     try {
       result = await adapter.execute({
-        task: started.task || before.task, workerId: authenticatedWorkerId, receipt, context, assertLeaseLive,
+        task: started.task || before.task, workerId: authenticatedWorkerId, receipt, context,
+        signal: abort.signal, assertLeaseLive, renewLease: renewNow,
         readTask: () => request("GET", basePath + "/history"),
         reportProgress: async (arg) => report({ note: typeof arg === "string" ? arg : arg?.note }),
         reportBlocker: async (arg) => report({ note: typeof arg === "string" ? arg : arg?.note, blocked: true })
       });
     } catch (error) {
+      stopTimer();
       const live = await assertLeaseLive();
       if (!live.ok) return { ok: false, status: "recovering", code: live.code || "lease_lost", taskId: id };
+      const parked = await parkUncertain(error?.code || "adapter_failed");
+      if (parked.ok) return { ok: false, status: "blocked", code: "execution_outcome_uncertain", taskId: id };
       return { ok: false, status: "recovering", code: error?.code || "adapter_failed", taskId: id };
     }
 
-    if (!result || result.ok !== true) {
-      if (result?.blocker === true) {
-        if (!result.blockerReported) {
-          const blocked = await report({ note: result.reason || "adapter blocked", blocked: true });
-          if (!blocked.ok) return { ok: false, status: "recovering", code: blocked.code || "blocker_not_recorded", taskId: id };
+    try {
+      if (!result || result.ok !== true) {
+        if (result?.blocker === true) {
+          if (!result.blockerReported) {
+            const blocked = await report({ note: result.reason || "adapter blocked", blocked: true });
+            if (!blocked.ok) return { ok: false, status: "recovering", code: blocked.code || "blocker_not_recorded", taskId: id };
+          }
+          return { ok: false, status: "blocked", code: result.code || "adapter_blocked", taskId: id };
         }
-        return { ok: false, status: "blocked", code: result.code || "adapter_blocked", taskId: id };
+        if (result?.retry === true) {
+          const parked = await parkUncertain(result.code || "adapter_retry");
+          return parked.ok
+            ? { ok: false, status: "blocked", code: "execution_outcome_uncertain", taskId: id }
+            : { ok: false, status: "recovering", code: result.code || "adapter_retry", taskId: id };
+        }
+        const live = await assertLeaseLive();
+        if (!live.ok) return { ok: false, status: "recovering", code: live.code || "lease_lost", taskId: id };
+        const failed = await request("POST", basePath + "/complete", {
+          outcome: "failed", leaseToken,
+          evidence: String(result?.reason || result?.code || "adapter failed").slice(0, 480)
+        });
+        if (!failed.ok && failed.code !== "task_not_completable") {
+          return { ok: false, status: "recovering", code: failed.code || "completion_refused", taskId: id };
+        }
+        return { ok: false, status: "failed", code: result?.code || "adapter_failed", taskId: id };
       }
-      if (result?.retry === true) return { ok: false, status: "recovering", code: result.code || "adapter_retry", taskId: id };
+
       const live = await assertLeaseLive();
       if (!live.ok) return { ok: false, status: "recovering", code: live.code || "lease_lost", taskId: id };
-      const failed = await request("POST", basePath + "/complete", {
-        outcome: "failed",
-        evidence: String(result?.reason || result?.code || "adapter failed").slice(0, 480)
-      });
-      if (!failed.ok && failed.code !== "task_not_completable") {
-        return { ok: false, status: "recovering", code: failed.code || "completion_refused", taskId: id };
+      const evidence = result.evidence;
+      if (evidence === null || evidence === undefined || evidence === "") {
+        return { ok: false, status: "recovering", code: "completion_evidence_missing", taskId: id };
       }
-      return { ok: false, status: "failed", code: result?.code || "adapter_failed", taskId: id };
+      const completed = await request("POST", basePath + "/complete", {
+        outcome: "completed", leaseToken,
+        evidence: typeof evidence === "string" ? evidence : evidence
+      });
+      if (!completed.ok) return { ok: false, status: "recovering", code: completed.code || "completion_refused", taskId: id };
+      const history = await request("GET", basePath + "/history");
+      return {
+        ok: true, status: "completed", taskId: id, receiptVerified: true,
+        missionId: completed.missionId || null, missionStatus: completed.missionStatus || null,
+        evidence: history.ok ? (history.task?.evidence ?? evidence) : evidence,
+        history: history.ok ? history : null
+      };
+    } finally {
+      stopTimer();
     }
-
-    const live = await assertLeaseLive();
-    if (!live.ok) return { ok: false, status: "recovering", code: live.code || "lease_lost", taskId: id };
-    const evidence = result.evidence;
-    if (evidence === null || evidence === undefined || evidence === "") {
-      return { ok: false, status: "recovering", code: "completion_evidence_missing", taskId: id };
-    }
-    const completed = await request("POST", basePath + "/complete", {
-      outcome: "completed",
-      evidence: typeof evidence === "string" ? evidence : evidence
-    });
-    if (!completed.ok) return { ok: false, status: "recovering", code: completed.code || "completion_refused", taskId: id };
-    const history = await request("GET", basePath + "/history");
-    return {
-      ok: true, status: "completed", taskId: id, receiptVerified: true,
-      missionId: completed.missionId || null, missionStatus: completed.missionStatus || null,
-      evidence: history.ok ? (history.task?.evidence ?? evidence) : evidence,
-      history: history.ok ? history : null
-    };
   };
 
   return { workerId: String(workerId), adapter: adapter.name, runOnce, tick: runOnce };

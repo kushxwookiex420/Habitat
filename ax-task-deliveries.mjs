@@ -47,10 +47,10 @@ export async function missionTableAvailable(query) {
 export function missionGateSql(missionsAvailable, column = "mission_id") {
   const expression = String(column);
   if (!missionsAvailable) return " AND " + expression + " IS NULL";
-  // A mission row that exists with a non-executable status blocks the task. A delivery whose named
-  // mission row is missing stays outside this predicate and fails closed at mission advancement.
-  return " AND NOT EXISTS (SELECT 1 FROM habitat_ax_missions m WHERE m.id = " + expression +
-    " AND m.status NOT IN (" + ACTIVE_MISSION_SQL + "))";
+  // A non-null mission must exist AND be executable. A missing mission row fails closed; it is not
+  // treated as "no gate". Missionless legacy rows remain governed by their explicit NULL link.
+  return " AND (" + expression + " IS NULL OR EXISTS (SELECT 1 FROM habitat_ax_missions m WHERE m.id = " + expression +
+    " AND m.status IN (" + ACTIVE_MISSION_SQL + ")))";
 }
 
 /** Resolve whether a task's linked mission is currently authorized to execute. */
@@ -63,7 +63,7 @@ export async function taskMissionActive({ query, missionId } = {}) {
   }
   const rows = await query("SELECT status FROM habitat_ax_missions WHERE id = ? LIMIT 1", [String(missionId)]);
   if (!rows || rows.length === 0) {
-    return { ok: true, active: true, found: false, missionId: String(missionId), status: null };
+    return { ok: false, active: false, found: false, code: "mission_not_found", missionId: String(missionId), status: null };
   }
   const status = rows[0].status ?? null;
   if (!isActiveMissionStatus(status)) {
@@ -76,7 +76,7 @@ export async function missionGateRefusal(query, task, states) {
   if (!task || task.mission_id === null || task.mission_id === undefined) return null;
   if (Array.isArray(states) && !states.includes(String(task.state))) return null;
   const active = await taskMissionActive({ query, missionId: task.mission_id });
-  return active.ok ? null : { ok: false, code: "mission_not_active", state: task.state };
+  return active.ok ? null : { ok: false, code: active.code || "mission_not_active", state: task.state };
 }
 
 /**
@@ -89,10 +89,13 @@ export async function taskBridgeAvailable(query) {
   if (typeof query !== "function") return false;
   try {
     const rows = await query(
-      "SELECT name FROM sqlite_master WHERE type = 'table' AND name IN (?, ?, ?)",
-      ["habitat_ax_task_lifecycle", "habitat_ax_task_lifecycle_events", "habitat_ax_task_escalations"]
+      "SELECT name FROM sqlite_master WHERE type = 'table' AND name IN (?, ?, ?, ?, ?)",
+      ["habitat_ax_task_lifecycle", "habitat_ax_task_lifecycle_events", "habitat_ax_task_escalations",
+        "habitat_ax_task_leases", "habitat_ax_task_execution_attempts"]
     );
-    return new Set((rows || []).map((row) => String(row.name))).size === 3;
+    // 0039 is required with 0038: without lease fencing and the execution-attempt ledger the bridge
+    // must fail closed rather than run a transition with incomplete durability guarantees.
+    return new Set((rows || []).map((row) => String(row.name))).size === 5;
   } catch {
     return false;
   }
@@ -104,6 +107,57 @@ async function ensureTaskLifecycleRow(query, taskId, iso = new Date().toISOStrin
       "ON CONFLICT(delivery_id) DO NOTHING",
     [String(taskId), iso]
   );
+}
+
+/** Internal lease grant used by the worker and gateway; never logs or exposes credentials. */
+export async function readLeaseGrant({ query, taskId } = {}) {
+  if (!taskId) return { ok: false, code: "task_id_required" };
+  try {
+    const rows = await query(
+      "SELECT lease_token, fencing_version, updated_at FROM habitat_ax_task_leases WHERE delivery_id = ? LIMIT 1",
+      [String(taskId)]
+    );
+    const row = rows?.[0];
+    if (!row) return { ok: false, code: "lease_grant_missing" };
+    return {
+      ok: true,
+      leaseToken: String(row.lease_token),
+      fencingVersion: Number(row.fencing_version || 0),
+      updatedAt: row.updated_at || null
+    };
+  } catch {
+    return { ok: false, code: "lease_grant_unavailable" };
+  }
+}
+
+/** Controlled transition errors: a rollback returns a stable code, never an uncaught SQL exception. */
+function transitionFailure(error, fallbackCode = "atomic_transition_failed") {
+  const message = String(error?.message || error || "");
+  if (/task_mission_identity_immutable/.test(message)) return { ok: false, code: "mission_identity_mismatch" };
+  if (/blocker_requires_owner_recovery/.test(message)) return { ok: false, code: "blocker_requires_owner_recovery", state: "blocked" };
+  if (/execution_receipt_exists/.test(message)) return { ok: false, code: "execution_receipt_exists" };
+  if (/execution_adapter_unavailable/.test(message)) return { ok: false, code: "execution_adapter_unavailable" };
+  return { ok: false, code: fallbackCode, retryable: false };
+}
+
+function leaseGrantWhere(alias, { leaseToken = null, fencingVersion = null } = {}) {
+  const clauses = [];
+  const params = [];
+  if (leaseToken !== null && leaseToken !== undefined) {
+    clauses.push("EXISTS (SELECT 1 FROM habitat_ax_task_leases l WHERE l.delivery_id = " + alias + ".delivery_id AND l.lease_token = ?");
+    params.push(String(leaseToken));
+    if (fencingVersion !== null && fencingVersion !== undefined) {
+      clauses.push("AND l.fencing_version = ?");
+      params.push(Number(fencingVersion));
+    }
+    clauses.push(")");
+  }
+  return { sql: clauses.length ? " AND " + clauses.join(" ") : "", params };
+}
+
+function requestedMissionMismatch(requestedMissionId, persistedMissionId) {
+  if (requestedMissionId === null || requestedMissionId === undefined) return false;
+  return String(persistedMissionId ?? "") !== String(requestedMissionId);
 }
 
 export async function appendTaskLifecycleEvent({
@@ -359,7 +413,8 @@ export async function prepareMissionTask({
   const key = String(idempotencyKey || "").trim();
   const sha = String(commit || "").trim().toLowerCase();
   const taskKind = String(kind || "ci.status").trim();
-  if (!owner || !key || !sha) return { ok: false, code: "mission_task_arguments_required" };
+  const parentMissionId = String(missionId || "").trim();
+  if (!owner || !key || !sha || !parentMissionId) return { ok: false, code: "mission_task_arguments_required" };
   if (!/^[0-9a-f]{7,40}$/.test(sha)) return { ok: false, code: "delivery_commit_invalid" };
   if (!SUPPORTED_DELIVERY_KINDS.includes(taskKind)) return { ok: false, code: "delivery_kind_unsupported" };
 
@@ -372,45 +427,63 @@ export async function prepareMissionTask({
       "(delivery_id, source, github_delivery_id, actor_id, issue_number, kind, directive, state, mission_id, created_at, updated_at) " +
       "VALUES (?, ?, ?, ?, NULL, ?, ?, 'prepared', ?, ?, ?) " +
       "ON CONFLICT (source, github_delivery_id) DO NOTHING RETURNING delivery_id",
-    [taskId, source, externalId, owner, taskKind, DIRECTIVE_MARKER + " " + taskKind + " " + sha, missionId ? String(missionId) : null, at, at]
+    [taskId, source, externalId, owner, taskKind, DIRECTIVE_MARKER + " " + taskKind + " " + sha, parentMissionId, at, at]
   );
-  if (Array.isArray(inserted) && inserted.length === 1) return { ok: true, taskId, state: "prepared", replay: false };
+  if (Array.isArray(inserted) && inserted.length === 1) return { ok: true, taskId, state: "prepared", replay: false, missionId: parentMissionId };
   const rows = await query(
     "SELECT delivery_id, state, mission_id FROM habitat_ax_task_deliveries WHERE source = ? AND github_delivery_id = ? LIMIT 1",
     [source, externalId]
   );
   const row = rows?.[0];
   if (!row) return { ok: false, code: "delivery_unavailable" };
-  return { ok: true, taskId: row.delivery_id, state: row.state, missionId: row.mission_id || null, replay: true };
+  if (row.mission_id && String(row.mission_id) !== parentMissionId) return { ok: false, code: "delivery_mission_mismatch" };
+  return { ok: true, taskId: row.delivery_id, state: row.state, missionId: row.mission_id || parentMissionId, replay: true };
 }
 
 /** Promote prepared intent to a claimable queued task and bind its durable mission id. */
 export async function promoteMissionTask({ query, taskId, missionId, now = () => new Date().toISOString() } = {}) {
   if (!taskId || !missionId) return { ok: false, code: "mission_task_arguments_required" };
-  const updated = await query(
-    "UPDATE habitat_ax_task_deliveries SET state = 'queued', mission_id = ?, updated_at = ?, last_error = NULL " +
-    "WHERE delivery_id = ? AND state IN ('prepared', 'blocked') RETURNING delivery_id",
-    [String(missionId), now(), String(taskId)]
-  );
-  if (Array.isArray(updated) && updated.length === 1) return { ok: true, taskId, missionId, state: "queued" };
+  const parentMissionId = String(missionId);
+  try {
+    const updated = await query(
+      "UPDATE habitat_ax_task_deliveries SET state = 'queued', mission_id = COALESCE(mission_id, ?), updated_at = ?, last_error = NULL " +
+      "WHERE delivery_id = ? AND state IN ('prepared', 'blocked') AND (mission_id IS NULL OR mission_id = ?) RETURNING delivery_id",
+      [parentMissionId, now(), String(taskId), parentMissionId]
+    );
+    if (Array.isArray(updated) && updated.length === 1) return { ok: true, taskId, missionId: parentMissionId, state: "queued" };
+  } catch (error) {
+    const failure = transitionFailure(error);
+    if (failure.code === "mission_identity_mismatch") return { ok: false, code: "delivery_mission_mismatch" };
+    return failure;
+  }
   const rows = await query("SELECT state, mission_id FROM habitat_ax_task_deliveries WHERE delivery_id = ? LIMIT 1", [String(taskId)]);
   const row = rows?.[0];
   if (!row) return { ok: false, code: "task_not_found" };
-  if (row.mission_id && String(row.mission_id) !== String(missionId)) return { ok: false, code: "delivery_mission_mismatch" };
-  return { ok: true, taskId, missionId, state: row.state, promoted: false };
+  if (row.mission_id && String(row.mission_id) !== parentMissionId) return { ok: false, code: "delivery_mission_mismatch" };
+  return { ok: true, taskId, missionId: parentMissionId, state: row.state, promoted: false };
 }
 
 /** Keep a policy-blocked mission linked to its task, but never claimable. */
 export async function blockMissionTask({ query, taskId, missionId, reason, now = () => new Date().toISOString() } = {}) {
   if (!taskId || !missionId) return { ok: false, code: "mission_task_arguments_required" };
-  const updated = await query(
-    "UPDATE habitat_ax_task_deliveries SET state = 'blocked', mission_id = ?, last_error = ?, updated_at = ? " +
-    "WHERE delivery_id = ? AND state IN ('prepared', 'queued') RETURNING delivery_id",
-    [String(missionId), String(reason || "approval_required").slice(0, 120), now(), String(taskId)]
-  );
-  if (Array.isArray(updated) && updated.length === 1) return { ok: true, taskId, missionId, state: "blocked" };
-  const rows = await query("SELECT state FROM habitat_ax_task_deliveries WHERE delivery_id = ? LIMIT 1", [String(taskId)]);
-  return rows?.[0] ? { ok: true, taskId, missionId, state: rows[0].state, blocked: false } : { ok: false, code: "task_not_found" };
+  const parentMissionId = String(missionId);
+  try {
+    const updated = await query(
+      "UPDATE habitat_ax_task_deliveries SET state = 'blocked', mission_id = COALESCE(mission_id, ?), last_error = ?, updated_at = ? " +
+      "WHERE delivery_id = ? AND state IN ('prepared', 'queued') AND (mission_id IS NULL OR mission_id = ?) RETURNING delivery_id",
+      [parentMissionId, String(reason || "approval_required").slice(0, 120), now(), String(taskId), parentMissionId]
+    );
+    if (Array.isArray(updated) && updated.length === 1) return { ok: true, taskId, missionId: parentMissionId, state: "blocked" };
+  } catch (error) {
+    const failure = transitionFailure(error);
+    if (failure.code === "mission_identity_mismatch") return { ok: false, code: "delivery_mission_mismatch" };
+    return failure;
+  }
+  const rows = await query("SELECT state, mission_id FROM habitat_ax_task_deliveries WHERE delivery_id = ? LIMIT 1", [String(taskId)]);
+  const row = rows?.[0];
+  if (!row) return { ok: false, code: "task_not_found" };
+  if (row.mission_id && String(row.mission_id) !== parentMissionId) return { ok: false, code: "delivery_mission_mismatch" };
+  return { ok: true, taskId, missionId: parentMissionId, state: row.state, blocked: false };
 }
 
 /**
@@ -560,44 +633,58 @@ export async function claimExpectedTask({
   return { ok: false, code: "task_not_claimable", state: task.state };
 }
 
-/** Progress is a durable write while running; it can also park a task in `blocked`. */
-export async function recordProgress({ query, taskId, owner, state = "running", note, missionId, now = null } = {}) {
+/**
+ * Progress is a durable write while running; it can park a running task in `blocked`. A blocked task
+ * never resumes through progress: only an explicit owner-authorized recovery requeues it.
+ */
+export async function recordProgress({
+  query, taskId, owner, state = "running", note, missionId, leaseToken = null, now = null
+} = {}) {
   if (!taskId || !owner) return { ok: false, code: "progress_arguments_required" };
   if (!["running", "blocked"].includes(state)) return { ok: false, code: "progress_state_invalid" };
   const clock = await taskLeaseClock(query, now);
   if (!clock.ok) return clockFailure(clock);
   const nowIso = clock.iso;
   const missionsAvailable = await missionTableAvailable(query);
-  const missionGate = missionGateSql(missionsAvailable, "COALESCE(?, habitat_ax_task_deliveries.mission_id)");
+  const requestedMission = missionId === undefined || missionId === null ? null : String(missionId);
   const storedNote = note ? String(note).slice(0, 500) : null;
-  const updated = await query(
-    "UPDATE habitat_ax_task_deliveries SET state = ?, last_error = ?, mission_id = COALESCE(?, mission_id), updated_at = ? " +
-    "WHERE delivery_id = ? AND lease_owner = ? AND state IN ('running', 'blocked') " +
-    "AND lease_expires_at > ?" + missionGate + " RETURNING delivery_id",
-    [state, storedNote, missionId || null, nowIso, String(taskId), String(owner), nowIso, missionId || null]
-  );
+  const grant = leaseGrantWhere("habitat_ax_task_deliveries", { leaseToken });
+  let updated;
+  try {
+    updated = await query(
+      "UPDATE habitat_ax_task_deliveries SET state = ?, last_error = ?, updated_at = ? " +
+      "WHERE delivery_id = ? AND lease_owner = ? AND state = 'running' " +
+      "AND lease_expires_at > ?" + missionGateSql(missionsAvailable, "habitat_ax_task_deliveries.mission_id") +
+      (requestedMission !== null ? " AND mission_id IS ?" : "") + grant.sql + " RETURNING delivery_id",
+      [state, storedNote, nowIso, String(taskId), String(owner), nowIso,
+        ...(requestedMission !== null ? [requestedMission] : []), ...grant.params]
+    );
+  } catch (error) {
+    return transitionFailure(error, "progress_transition_failed");
+  }
   if (!Array.isArray(updated) || updated.length !== 1) {
     const current = await readTask({ query, taskId });
-    if (!current.ok) return { ok: false, code: "task_not_running" };
-    const refused = await missionGateRefusal(query, current.task, ["running", "blocked"]);
+    if (!current.ok) return { ok: false, code: "task_not_running", state: null };
+    if (requestedMissionMismatch(requestedMission, current.task.mission_id)) {
+      return { ok: false, code: "mission_identity_mismatch", state: current.task.state };
+    }
+    const refused = await missionGateRefusal(query, current.task);
     if (refused) return refused;
+    if (current.task.state === "blocked") {
+      return { ok: false, code: "blocker_requires_owner_recovery", state: "blocked" };
+    }
     return { ok: false, code: "task_not_running", state: current.task.state };
-  }
-  if (await taskBridgeAvailable(query)) {
-    await appendTaskLifecycleEvent({
-      query, taskId, type: state === "blocked" ? "blocker.reported" : "progress.reported",
-      to: state, actor: String(owner), detail: storedNote ? { note: storedNote } : null, now: nowIso
-    });
   }
   return { ok: true, taskId: String(taskId), state };
 }
 
 /**
  * Completion is terminal and one-way: the WHERE clause requires a running task held by the same
- * owner, so a late or duplicated completion after failure cannot rewrite history.
+ * owner, so a late or duplicated completion after failure cannot rewrite history. The persisted
+ * task mission is the only mission authority; a caller-supplied mission id is only compared.
  */
 export async function completeTask({
-  query, taskId, owner, state, evidence, missionId, now = null
+  query, taskId, owner, state, evidence, missionId, leaseToken = null, now = null
 } = {}) {
   if (!taskId || !owner) return { ok: false, code: "completion_arguments_required" };
   if (!TERMINAL_STATES.includes(state)) return { ok: false, code: "completion_state_invalid" };
@@ -613,38 +700,36 @@ export async function completeTask({
   }
   const storedEvidence = bounded.ok ? bounded.text : bounded.text.slice(0, DELIVERY_EVIDENCE_MAX);
   const missionsAvailable = await missionTableAvailable(query);
-  // Completion is a state-changing transition for the mission's work. Gate it with the same
-  // executable-mission predicate as claims and starts so an inactive mission cannot be finalized
-  // through a stale or mid-run completion write. The COALESCE covers a mission id supplied in this
-  // call as well as the persisted link.
-  const missionGate = missionGateSql(missionsAvailable, "COALESCE(?, habitat_ax_task_deliveries.mission_id)");
-  const updated = await query(
-    "UPDATE habitat_ax_task_deliveries SET state = ?, last_error = ?, mission_id = COALESCE(?, mission_id), " +
-    "lease_expires_at = NULL, updated_at = ? WHERE delivery_id = ? AND lease_owner = ? AND state = 'running' " +
-    "AND lease_expires_at > ?" + missionGate + " RETURNING delivery_id",
-    [state, storedEvidence, missionId || null, nowIso, String(taskId), String(owner), nowIso, missionId || null]
-  );
+  const requestedMission = missionId === undefined || missionId === null ? null : String(missionId);
+  const missionGate = missionGateSql(missionsAvailable, "habitat_ax_task_deliveries.mission_id");
+  const grant = leaseGrantWhere("habitat_ax_task_deliveries", { leaseToken });
+  let updated;
+  try {
+    updated = await query(
+      "UPDATE habitat_ax_task_deliveries SET state = ?, last_error = ?, lease_expires_at = NULL, updated_at = ? " +
+      "WHERE delivery_id = ? AND lease_owner = ? AND state = 'running' AND lease_expires_at > ?" +
+      missionGate + (requestedMission !== null ? " AND mission_id IS ?" : "") + grant.sql +
+      " RETURNING delivery_id",
+      [state, storedEvidence, nowIso, String(taskId), String(owner), nowIso,
+        ...(requestedMission !== null ? [requestedMission] : []), ...grant.params]
+    );
+  } catch (error) {
+    return transitionFailure(error, "completion_transition_failed");
+  }
   if (!Array.isArray(updated) || updated.length !== 1) {
     const current = await readTask({ query, taskId });
     if (!current.ok) return current;
-    const effectiveMission = missionId || current.task.mission_id || null;
-    if (effectiveMission !== null && effectiveMission !== undefined) {
-      const active = await taskMissionActive({ query, missionId: effectiveMission });
-      if (!active.ok) return { ok: false, code: "mission_not_active", state: current.task.state };
+    if (requestedMissionMismatch(requestedMission, current.task.mission_id)) {
+      return { ok: false, code: "mission_identity_mismatch", state: current.task.state };
+    }
+    if (current.task.state === "blocked") {
+      return { ok: false, code: "blocker_requires_owner_recovery", state: "blocked" };
+    }
+    if (current.task.mission_id !== null && current.task.mission_id !== undefined) {
+      const active = await taskMissionActive({ query, missionId: current.task.mission_id });
+      if (!active.ok) return { ok: false, code: active.code || "mission_not_active", state: current.task.state };
     }
     return { ok: false, code: "task_not_completable", state: current.task.state };
-  }
-  if (await taskBridgeAvailable(query)) {
-    await ensureTaskLifecycleRow(query, taskId, nowIso);
-    await query(
-      "UPDATE habitat_ax_task_lifecycle SET finished_at = ?, timeout_reason = ?, next_attempt_at = NULL, updated_at = ? " +
-        "WHERE delivery_id = ?",
-      [nowIso, state === "timed_out" ? "runtime_timeout" : null, nowIso, String(taskId)]
-    );
-    await appendTaskLifecycleEvent({
-      query, taskId, type: "completion.recorded", to: state, actor: String(owner),
-      detail: storedEvidence ? { outcome: state, evidence: storedEvidence } : { outcome: state }, now: nowIso
-    });
   }
   return { ok: true, taskId: String(taskId), state };
 }
@@ -656,72 +741,102 @@ export async function completeTask({
 export async function sweepExpiredLeases({ query, now = null, maxAttempts = 3, limit = 50, backoffMs = 30000 } = {}) {
   const clock = await taskLeaseClock(query, now);
   if (!clock.ok) {
-    return { ...clockFailure(clock), requeued: [], timedOut: [], timedOutInactive: [], reconciledAcks: [], timedOutAcks: [], deliveryRequeued: [], deliveryTimedOut: [], escalated: [] };
+    return { ...clockFailure(clock), requeued: [], timedOut: [], timedOutInactive: [], uncertain: [], reconciledAcks: [], timedOutAcks: [], deliveryRequeued: [], deliveryTimedOut: [], escalated: [] };
   }
   const at = clock.iso;
-  const atMs = clock.ms;
   const maxTries = Math.max(1, Number(maxAttempts) || 3);
   const batchLimit = Math.max(1, Math.min(200, Number(limit) || 50));
   const missionsAvailable = await missionTableAvailable(query);
   const bridge = await taskBridgeAvailable(query);
   const runningMissionGate = missionGateSql(missionsAvailable, "habitat_ax_task_deliveries.mission_id");
-  const requeued = await query(
-    "UPDATE habitat_ax_task_deliveries SET state = 'queued', lease_owner = NULL, lease_expires_at = NULL, " +
-    "last_error = 'lease_expired', updated_at = ? WHERE state = 'running' AND lease_expires_at IS NOT NULL " +
-    "AND lease_expires_at <= ? AND attempts < ?" + runningMissionGate + " RETURNING delivery_id, mission_id, attempts",
-    [at, at, maxTries]
-  );
-  const timedOut = await query(
-    "UPDATE habitat_ax_task_deliveries SET state = 'timed_out', lease_owner = NULL, lease_expires_at = NULL, " +
-    "last_error = 'retry_limit_reached', updated_at = ? WHERE state = 'running' AND lease_expires_at IS NOT NULL " +
-    "AND lease_expires_at <= ? AND attempts >= ?" + runningMissionGate + " RETURNING delivery_id, mission_id, attempts",
-    [at, at, maxTries]
-  );
-  // Expired work for a mission that is gated, blocked or otherwise inactive is never requeued. It is
-  // closed as timed_out with a distinct reason, using the same executable-state set as claims.
-  const timedOutInactive = missionsAvailable
-    ? await query(
-      "UPDATE habitat_ax_task_deliveries SET state = 'timed_out', lease_owner = NULL, lease_expires_at = NULL, " +
-        "last_error = 'mission_not_active', updated_at = ? " +
-        "WHERE state = 'running' AND lease_expires_at IS NOT NULL AND lease_expires_at <= ? " +
-        "AND mission_id IS NOT NULL AND NOT EXISTS (SELECT 1 FROM habitat_ax_missions m WHERE m.id = habitat_ax_task_deliveries.mission_id " +
-        "AND m.status IN (" + ACTIVE_MISSION_SQL + ")) RETURNING delivery_id, mission_id, attempts",
-      [at, at]
-    )
-    : [];
   const deliveryRequeued = [];
   const deliveryTimedOut = [];
   const escalated = [];
-  const finishTimedOut = async (taskId, missionId, reason, attempts, detail) => {
-    if (!bridge) return;
-    await ensureTaskLifecycleRow(query, taskId, at);
-    await query(
-      "UPDATE habitat_ax_task_lifecycle SET finished_at = ?, timeout_reason = ?, next_attempt_at = NULL, updated_at = ? " +
-        "WHERE delivery_id = ?",
-      [at, String(reason), at, String(taskId)]
-    );
-    await appendTaskLifecycleEvent({ query, taskId, type: "timeout.terminal", to: "timed_out", actor: "system", detail, now: at });
-    const escalationId = await persistTaskEscalation({ query, taskId, missionId, reason, attempts, detail, nowIso: at });
-    if (escalationId) escalated.push(escalationId);
-  };
-  if (bridge) {
-    for (const row of requeued || []) {
-      const attempts = Math.max(1, Number(row.attempts || 1));
-      const nextAttemptAt = new Date(atMs + bridgeBackoffMs(attempts, backoffMs)).toISOString();
-      await query(
-        "UPDATE habitat_ax_task_lifecycle SET next_attempt_at = ?, updated_at = ? WHERE delivery_id = ?",
-        [nextAttemptAt, at, String(row.delivery_id)]
+  const escalationLookup = async (taskId, reason) => {
+    if (!bridge) return null;
+    try {
+      const rows = await query(
+        "SELECT escalation_id FROM habitat_ax_task_escalations WHERE delivery_id = ? AND reason = ? AND status = 'open' " +
+          "ORDER BY created_at DESC, escalation_id DESC LIMIT 1",
+        [String(taskId), String(reason)]
       );
-      await appendTaskLifecycleEvent({
-        query, taskId: row.delivery_id, type: "lease.expired", to: "queued", actor: "system",
-        detail: { attempts, backoffMs: bridgeBackoffMs(attempts, backoffMs), nextAttemptAt }, now: at
-      });
+      return rows?.[0]?.escalation_id || null;
+    } catch {
+      return null;
     }
-    for (const row of timedOut || []) {
-      await finishTimedOut(row.delivery_id, row.mission_id || null, "retry_limit_reached", Number(row.attempts || maxTries), { reason: "retry_limit_reached" });
+  };
+
+  // Legacy pre-0038 behavior stays intact for old schemas. With 0038+0039 present, expired running
+  // work is never auto-requeued: execution may already have produced a side effect.
+  let requeued = [];
+  let timedOut = [];
+  let timedOutInactive = [];
+  let uncertain = [];
+  if (!bridge) {
+    requeued = await query(
+      "UPDATE habitat_ax_task_deliveries SET state = 'queued', lease_owner = NULL, lease_expires_at = NULL, " +
+      "last_error = 'lease_expired', updated_at = ? WHERE state = 'running' AND lease_expires_at IS NOT NULL " +
+      "AND lease_expires_at <= ? AND attempts < ?" + runningMissionGate + " RETURNING delivery_id, mission_id, attempts",
+      [at, at, maxTries]
+    );
+    timedOut = await query(
+      "UPDATE habitat_ax_task_deliveries SET state = 'timed_out', lease_owner = NULL, lease_expires_at = NULL, " +
+      "last_error = 'retry_limit_reached', updated_at = ? WHERE state = 'running' AND lease_expires_at IS NOT NULL " +
+      "AND lease_expires_at <= ? AND attempts >= ?" + runningMissionGate + " RETURNING delivery_id, mission_id, attempts",
+      [at, at, maxTries]
+    );
+    timedOutInactive = missionsAvailable
+      ? await query(
+        "UPDATE habitat_ax_task_deliveries SET state = 'timed_out', lease_owner = NULL, lease_expires_at = NULL, " +
+          "last_error = 'mission_not_active', updated_at = ? " +
+          "WHERE state = 'running' AND lease_expires_at IS NOT NULL AND lease_expires_at <= ? " +
+          "AND mission_id IS NOT NULL AND NOT EXISTS (SELECT 1 FROM habitat_ax_missions m WHERE m.id = habitat_ax_task_deliveries.mission_id " +
+          "AND m.status IN (" + ACTIVE_MISSION_SQL + ")) RETURNING delivery_id, mission_id, attempts",
+        [at, at]
+      )
+      : await query(
+        "UPDATE habitat_ax_task_deliveries SET state = 'timed_out', lease_owner = NULL, lease_expires_at = NULL, " +
+          "last_error = 'mission_not_active', updated_at = ? " +
+          "WHERE state = 'running' AND lease_expires_at IS NOT NULL AND lease_expires_at <= ? AND mission_id IS NOT NULL " +
+          "RETURNING delivery_id, mission_id, attempts",
+        [at, at]
+      );
+  } else {
+    timedOutInactive = missionsAvailable
+      ? await query(
+        "UPDATE habitat_ax_task_deliveries SET state = 'timed_out', lease_owner = NULL, lease_expires_at = NULL, " +
+          "last_error = 'mission_not_active', updated_at = ? " +
+          "WHERE state = 'running' AND lease_expires_at IS NOT NULL AND lease_expires_at <= ? " +
+          "AND mission_id IS NOT NULL AND NOT EXISTS (SELECT 1 FROM habitat_ax_missions m WHERE m.id = habitat_ax_task_deliveries.mission_id " +
+          "AND m.status IN (" + ACTIVE_MISSION_SQL + ")) RETURNING delivery_id, mission_id, attempts",
+        [at, at]
+      )
+      : await query(
+        "UPDATE habitat_ax_task_deliveries SET state = 'timed_out', lease_owner = NULL, lease_expires_at = NULL, " +
+          "last_error = 'mission_not_active', updated_at = ? " +
+          "WHERE state = 'running' AND lease_expires_at IS NOT NULL AND lease_expires_at <= ? AND mission_id IS NOT NULL " +
+          "RETURNING delivery_id, mission_id, attempts",
+        [at, at]
+      );
+    // A started execution has an uncertain outcome. Park it for owner recovery instead of retrying.
+    try {
+      uncertain = await query(
+        "UPDATE habitat_ax_task_deliveries SET state = 'blocked', lease_owner = NULL, lease_expires_at = NULL, " +
+          "last_error = 'execution_outcome_uncertain', updated_at = ? " +
+          "WHERE state = 'running' AND lease_expires_at IS NOT NULL AND lease_expires_at <= ?" +
+          runningMissionGate + " RETURNING delivery_id, mission_id, attempts",
+        [at, at]
+      );
+    } catch {
+      uncertain = [];
     }
     for (const row of timedOutInactive || []) {
-      await finishTimedOut(row.delivery_id, row.mission_id || null, "mission_not_active", Number(row.attempts || 0), { reason: "mission_not_active" });
+      const id = await escalationLookup(row.delivery_id, "mission_not_active");
+      if (id) escalated.push(id);
+    }
+    for (const row of uncertain || []) {
+      const id = await escalationLookup(row.delivery_id, "execution_outcome_uncertain");
+      if (id) escalated.push(id);
     }
   }
 
@@ -751,8 +866,6 @@ export async function sweepExpiredLeases({ query, now = null, maxAttempts = 3, l
         : (missionsAvailable && isActiveMissionStatus(candidate.mission_status));
       const attempts = Math.max(1, Number(candidate.delivery_attempts || 0));
       if (active && attempts < maxTries) {
-        const backoff = bridgeBackoffMs(attempts, backoffMs);
-        const nextAttemptAt = new Date(atMs + backoff).toISOString();
         const updated = await query(
           "UPDATE habitat_ax_task_deliveries SET state = 'queued', lease_owner = NULL, lease_expires_at = NULL, " +
             "last_error = 'delivery_ack_timeout', updated_at = ? " +
@@ -761,17 +874,7 @@ export async function sweepExpiredLeases({ query, now = null, maxAttempts = 3, l
             missionGateSql(missionsAvailable, "habitat_ax_task_deliveries.mission_id") + " RETURNING delivery_id",
           [at, candidate.delivery_id, candidate.lease_owner, candidate.lease_expires_at, at, candidate.mission_id]
         );
-        if (Array.isArray(updated) && updated.length === 1) {
-          await query(
-            "UPDATE habitat_ax_task_lifecycle SET delivery_receipt = NULL, next_attempt_at = ?, updated_at = ? WHERE delivery_id = ?",
-            [nextAttemptAt, at, candidate.delivery_id]
-          );
-          await appendTaskLifecycleEvent({
-            query, taskId: candidate.delivery_id, type: "delivery.ack_timeout", to: "queued", actor: "system",
-            detail: { attempts, backoffMs: backoff, nextAttemptAt }, now: at
-          });
-          deliveryRequeued.push(updated[0].delivery_id);
-        }
+        if (Array.isArray(updated) && updated.length === 1) deliveryRequeued.push(updated[0].delivery_id);
       } else {
         const reason = active ? "delivery_ack_timeout" : "mission_not_active";
         const updated = await query(
@@ -788,7 +891,8 @@ export async function sweepExpiredLeases({ query, now = null, maxAttempts = 3, l
         );
         if (Array.isArray(updated) && updated.length === 1) {
           deliveryTimedOut.push(updated[0].delivery_id);
-          await finishTimedOut(updated[0].delivery_id, candidate.mission_id || null, active ? "delivery_ack_timeout" : "mission_not_active", attempts, { reason });
+          const id = await escalationLookup(updated[0].delivery_id, reason);
+          if (id) escalated.push(id);
         }
       }
     }
@@ -855,6 +959,7 @@ export async function sweepExpiredLeases({ query, now = null, maxAttempts = 3, l
         requeued: (requeued || []).map((row) => row.delivery_id),
         timedOut: (timedOut || []).map((row) => row.delivery_id),
         timedOutInactive: (timedOutInactive || []).map((row) => row.delivery_id),
+        uncertain: (uncertain || []).map((row) => row.delivery_id),
         reconciledAcks: [], timedOutAcks: [], deliveryRequeued, deliveryTimedOut, escalated
       };
     }
@@ -876,7 +981,8 @@ export async function sweepExpiredLeases({ query, now = null, maxAttempts = 3, l
         );
         if (Array.isArray(updated) && updated.length === 1) {
           timedOutAcks.push(updated[0].delivery_id);
-          await finishTimedOut(updated[0].delivery_id, candidate.mission_id || null, "acknowledgement_retry_exhausted", attempts, { reason: "acknowledgement_retry_exhausted" });
+          const id = await escalationLookup(updated[0].delivery_id, "acknowledgement_retry_exhausted");
+          if (id) escalated.push(id);
         }
       } else {
         const updated = await query(
@@ -888,19 +994,6 @@ export async function sweepExpiredLeases({ query, now = null, maxAttempts = 3, l
         );
         if (Array.isArray(updated) && updated.length === 1) {
           reconciledAcks.push(updated[0].delivery_id);
-          if (bridge) {
-            const backoff = bridgeBackoffMs(Math.max(1, attempts), backoffMs);
-            const nextAttemptAt = new Date(atMs + backoff).toISOString();
-            await ensureTaskLifecycleRow(query, updated[0].delivery_id, at);
-            await query(
-              "UPDATE habitat_ax_task_lifecycle SET delivery_receipt = NULL, next_attempt_at = ?, updated_at = ? WHERE delivery_id = ?",
-              [nextAttemptAt, at, updated[0].delivery_id]
-            );
-            await appendTaskLifecycleEvent({
-              query, taskId: updated[0].delivery_id, type: "execution.start_timeout", to: "queued", actor: "system",
-              detail: { attempts: Math.max(1, attempts), backoffMs: backoff, nextAttemptAt }, now: at
-            });
-          }
         }
       }
     } else {
@@ -915,7 +1008,8 @@ export async function sweepExpiredLeases({ query, now = null, maxAttempts = 3, l
       );
       if (Array.isArray(updated) && updated.length === 1) {
         timedOutAcks.push(updated[0].delivery_id);
-        if (bridge) await finishTimedOut(updated[0].delivery_id, candidate.mission_id || null, "mission_not_active", Math.max(1, attempts), { reason: "mission_not_active" });
+        const id = await escalationLookup(updated[0].delivery_id, "mission_not_active");
+        if (id) escalated.push(id);
       }
     }
   }
@@ -924,6 +1018,7 @@ export async function sweepExpiredLeases({ query, now = null, maxAttempts = 3, l
     requeued: (requeued || []).map((row) => row.delivery_id),
     timedOut: (timedOut || []).map((row) => row.delivery_id),
     timedOutInactive: (timedOutInactive || []).map((row) => row.delivery_id),
+    uncertain: (uncertain || []).map((row) => row.delivery_id),
     reconciledAcks,
     timedOutAcks,
     deliveryRequeued,
@@ -971,7 +1066,9 @@ export function githubIntakeConfig(env = {}) {
  * Renewal extends a live lease. An expired lease is refused, because by then another worker may
  * already own the task: this is the guard that stops a stale worker writing after reclaim.
  */
-export async function renewLease({ query, taskId, owner, leaseMs = 120000, now = null } = {}) {
+export async function renewLease({
+  query, taskId, owner, leaseToken = null, fencingVersion = null, leaseMs = 120000, now = null
+} = {}) {
   if (!taskId || !owner) return { ok: false, code: "renew_arguments_required" };
   const clock = await taskLeaseClock(query, now);
   if (!clock.ok) return clockFailure(clock);
@@ -979,22 +1076,46 @@ export async function renewLease({ query, taskId, owner, leaseMs = 120000, now =
   const iso = clock.iso;
   const lease = new Date(at + leaseMs).toISOString();
   const missionsAvailable = await missionTableAvailable(query);
-  const missionGate = missionGateSql(missionsAvailable, "COALESCE(?, habitat_ax_task_deliveries.mission_id)");
-  const updated = await query(
-    "UPDATE habitat_ax_task_deliveries SET lease_expires_at = ?, updated_at = ?, mission_id = COALESCE(?, mission_id) " +
-    "WHERE delivery_id = ? AND lease_owner = ? AND state = 'running' " +
-    "AND lease_expires_at > ?" + missionGate + " RETURNING delivery_id",
-    [lease, iso, null, String(taskId), String(owner), iso, null]
-  );
+  const bridge = await taskBridgeAvailable(query);
+  if (bridge && !leaseToken) return { ok: false, code: "lease_token_required" };
+  const grant = leaseGrantWhere("habitat_ax_task_deliveries", { leaseToken, fencingVersion });
+  const missionGate = missionGateSql(missionsAvailable, "habitat_ax_task_deliveries.mission_id");
+  let updated;
+  try {
+    updated = await query(
+      "UPDATE habitat_ax_task_deliveries SET lease_expires_at = ?, updated_at = ? " +
+      "WHERE delivery_id = ? AND lease_owner = ? AND state = 'running' " +
+      "AND lease_expires_at > ?" + missionGate + grant.sql + " RETURNING delivery_id",
+      [lease, iso, String(taskId), String(owner), iso, ...grant.params]
+    );
+  } catch (error) {
+    return transitionFailure(error, "lease_renewal_failed");
+  }
   if (!Array.isArray(updated) || updated.length !== 1) {
     const current = await readTask({ query, taskId });
-    if (current.ok) {
-      const refused = await missionGateRefusal(query, current.task, ["running"]);
-      if (refused) return refused;
+    if (!current.ok) return current;
+    const refused = await missionGateRefusal(query, current.task);
+    if (refused) return refused;
+    if (current.task.state !== "running") return { ok: false, code: "lease_not_held", state: current.task.state };
+    if (String(current.task.lease_owner || "") !== String(owner)) return { ok: false, code: "lease_not_held", state: current.task.state };
+    if (bridge) {
+      const currentGrant = await readLeaseGrant({ query, taskId });
+      if (currentGrant.ok && leaseToken && currentGrant.leaseToken !== String(leaseToken)) {
+        return { ok: false, code: "lease_token_invalid", state: current.task.state };
+      }
+      if (currentGrant.ok && fencingVersion !== null && fencingVersion !== undefined && currentGrant.fencingVersion !== Number(fencingVersion)) {
+        return { ok: false, code: "lease_token_invalid", state: current.task.state };
+      }
     }
-    return { ok: false, code: "lease_not_held" };
+    return { ok: false, code: "lease_not_held", state: current.task.state };
   }
-  return { ok: true, taskId: String(taskId), leaseExpiresAt: lease };
+  const nextGrant = await readLeaseGrant({ query, taskId });
+  return {
+    ok: true, taskId: String(taskId), leaseExpiresAt: lease,
+    leaseToken: nextGrant.ok ? nextGrant.leaseToken : (leaseToken ? String(leaseToken) : null),
+    fencingVersion: nextGrant.ok ? nextGrant.fencingVersion : null,
+    serverTime: iso
+  };
 }
 
 /**
@@ -1030,39 +1151,75 @@ export async function claimNextTask({ query, owner, leaseMs = 120000, now = null
  * Start is a separate, idempotency-safe transition after the worker has read back its acknowledgment.
  * Only the authenticated lease owner may start, and the lease must still be live.
  */
-export async function startTask({ query, taskId, owner, now = null } = {}) {
+export async function startTask({ query, taskId, owner, leaseToken = null, now = null } = {}) {
   if (!taskId || !owner) return { ok: false, code: "start_arguments_required" };
   const clock = await taskLeaseClock(query, now);
   if (!clock.ok) return clockFailure(clock);
   const missionsAvailable = await missionTableAvailable(query);
+  const bridge = await taskBridgeAvailable(query);
   const iso = clock.iso;
-  const updated = await query(
-    "UPDATE habitat_ax_task_deliveries SET state = 'running', attempts = attempts + 1, updated_at = ? " +
-    "WHERE delivery_id = ? AND lease_owner = ? AND state = 'acknowledged' AND lease_expires_at > ?" +
-    missionGateSql(missionsAvailable, "habitat_ax_task_deliveries.mission_id") +
-    " RETURNING delivery_id, attempts",
-    [iso, String(taskId), String(owner), iso]
-  );
+  const grant = leaseGrantWhere("habitat_ax_task_deliveries", { leaseToken });
+  const receiptGuard = bridge
+    ? " AND NOT EXISTS (SELECT 1 FROM habitat_ax_task_execution_attempts a WHERE a.delivery_id = habitat_ax_task_deliveries.delivery_id AND a.status = 'succeeded')"
+    : "";
+  let updated;
+  try {
+    updated = await query(
+      "UPDATE habitat_ax_task_deliveries SET state = 'running', attempts = attempts + 1, updated_at = ? " +
+      "WHERE delivery_id = ? AND lease_owner = ? AND state = 'acknowledged' AND lease_expires_at > ?" +
+      missionGateSql(missionsAvailable, "habitat_ax_task_deliveries.mission_id") + grant.sql + receiptGuard +
+      " RETURNING delivery_id, attempts",
+      [iso, String(taskId), String(owner), iso, ...grant.params]
+    );
+  } catch (error) {
+    return transitionFailure(error, "start_transition_failed");
+  }
   if (!Array.isArray(updated) || updated.length !== 1) {
     const current = await readTask({ query, taskId });
     if (!current.ok) return current;
-    const refused = await missionGateRefusal(query, current.task, ["acknowledged"]);
+    const refused = await missionGateRefusal(query, current.task);
     if (refused) return refused;
+    if (current.task.state === "blocked") return { ok: false, code: "blocker_requires_owner_recovery", state: "blocked" };
+    if (bridge) {
+      const prior = await query(
+        "SELECT 1 FROM habitat_ax_task_execution_attempts WHERE delivery_id = ? AND status = 'succeeded' LIMIT 1",
+        [String(taskId)]
+      );
+      if ((prior || []).length) return { ok: false, code: "execution_receipt_exists", state: current.task.state };
+      if (leaseToken) {
+        const currentGrant = await readLeaseGrant({ query, taskId });
+        if (currentGrant.ok && currentGrant.leaseToken !== String(leaseToken)) return { ok: false, code: "lease_token_invalid", state: current.task.state };
+      }
+    }
     return { ok: false, code: "task_not_startable", state: current.task.state };
   }
-  if (await taskBridgeAvailable(query)) {
-    await ensureTaskLifecycleRow(query, taskId, iso);
-    await query(
-      "UPDATE habitat_ax_task_lifecycle SET started_at = ?, next_attempt_at = NULL, finished_at = NULL, updated_at = ? " +
-        "WHERE delivery_id = ?",
-      [iso, iso, String(taskId)]
+  let attempt = null;
+  let leaseTokenOut = leaseToken ? String(leaseToken) : null;
+  let fencingVersion = null;
+  if (bridge) {
+    const attempts = await query(
+      "SELECT id, attempt_no, lease_owner, idempotency_key, status FROM habitat_ax_task_execution_attempts " +
+        "WHERE delivery_id = ? ORDER BY attempt_no DESC, id DESC LIMIT 1",
+      [String(taskId)]
     );
-    await appendTaskLifecycleEvent({
-      query, taskId, type: "execution.started", to: "running", actor: String(owner),
-      detail: { attempts: Number(updated[0].attempts || 1) }, now: iso
-    });
+    const row = attempts?.[0];
+    if (row) {
+      attempt = {
+        id: Number(row.id), attemptNo: Number(row.attempt_no), leaseOwner: row.lease_owner,
+        idempotencyKey: String(row.idempotency_key), status: String(row.status)
+      };
+    }
+    const nextGrant = await readLeaseGrant({ query, taskId });
+    if (nextGrant.ok) {
+      leaseTokenOut = nextGrant.leaseToken;
+      fencingVersion = nextGrant.fencingVersion;
+    }
   }
-  return { ok: true, taskId: String(taskId), state: "running", attempts: Number(updated[0].attempts || 1) };
+  return {
+    ok: true, taskId: String(taskId), state: "running", attempts: Number(updated[0].attempts || 1),
+    leaseToken: leaseTokenOut, fencingVersion, executionAttempt: attempt,
+    idempotencyKey: attempt?.idempotencyKey || null, serverTime: iso
+  };
 }
 
 /** Bounded, filtered listing for worker and cockpit discovery. */

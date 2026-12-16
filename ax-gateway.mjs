@@ -7,7 +7,7 @@ import {
 } from "./ax-chatgpt-contract.mjs";
 import { admitOnce, admissionKeyFor } from "./ax-admission.mjs";
 import { DELIVERY_EVIDENCE_MAX, blockMissionTask, boundedDeliveryEvidence, claimExpectedTask, claimNextTask, claimTask, completeTask, deliveryFailure, githubIntakeConfig, intakeGithubEvent, listTasks, prepareMissionTask, promoteMissionTask, readTask, recordProgress, renewLease, startTask, verifyGithubSignature } from "./ax-task-deliveries.mjs";
-import { acknowledgeExecutionStart, acknowledgeTask, deliverExpectedTask, deliverNextTask, listEscalations, manualRecoverTask, readTaskHistory } from "./ax-execution-bridge.mjs";
+import { acknowledgeExecutionStart, acknowledgeTask, deliverExpectedTask, deliverNextTask, listEscalations, manualRecoverTask, parkUndeliverableTask, readTaskHistory, reportExecutionUncertain } from "./ax-execution-bridge.mjs";
 import { bridgeDeliveryToCommand } from "./ax-command-intake.mjs";
 import { isProviderAgentDirective } from "./ax-agent-task-worker.mjs";
 
@@ -731,17 +731,19 @@ export function registerAxGateway(app, {
 
   const bridgeFailureStatus = (code) => clockFailureStatus(code) ||
     (["bridge_migration_missing", "bridge_unavailable"].includes(code) ? 503 : null) ||
-    (code === "task_not_found" ? 404 : null) ||
+    (["task_not_found", "mission_not_found"].includes(code) ? 404 : null) ||
     (["receipt_invalid", "lease_not_held"].includes(code) ? 403 : 409);
 
   route("post", "/ax/v1/tasks/next-delivery", "tasks:write", async (req, res) => {
-    const delivered = await deliverNextTask({ query: repository.query, owner: taskOwner(req), now: leaseNowMs });
+    const body = req.body || {};
+    const delivered = await deliverNextTask({ query: repository.query, owner: taskOwner(req), leaseMs: body.leaseMs, now: leaseNowMs });
     if (!delivered.ok) return fail(res, req, clockFailureStatus(delivered.code) || (delivered.code === "bridge_migration_missing" ? 503 : 404), delivered.code || "no_deliverable_task");
     return ok(res, req, delivered, 200, "task_delivered");
   });
 
   route("post", "/ax/v1/tasks/:id/deliver", "tasks:write", async (req, res) => {
-    const delivered = await deliverExpectedTask({ query: repository.query, taskId: req.params.id, owner: taskOwner(req), now: leaseNowMs });
+    const body = req.body || {};
+    const delivered = await deliverExpectedTask({ query: repository.query, taskId: req.params.id, owner: taskOwner(req), leaseMs: body.leaseMs, now: leaseNowMs });
     if (!delivered.ok) return fail(res, req, bridgeFailureStatus(delivered.code), delivered.code || "task_not_deliverable", { state: delivered.state || null, retryAt: delivered.retryAt || null });
     return ok(res, req, delivered, 200, "task_delivered");
   });
@@ -750,7 +752,8 @@ export function registerAxGateway(app, {
     const body = req.body || {};
     const acknowledged = await acknowledgeTask({
       query: repository.query, taskId: req.params.id, owner: taskOwner(req),
-      receipt: body.receipt, now: leaseNowMs
+      receipt: body.receipt, leaseToken: body.leaseToken, fencingVersion: body.fencingVersion,
+      leaseMs: body.leaseMs, now: leaseNowMs
     });
     if (!acknowledged.ok) return fail(res, req, bridgeFailureStatus(acknowledged.code), acknowledged.code || "acknowledgement_refused", { state: acknowledged.state || null });
     return ok(res, req, acknowledged, 200, acknowledged.replay ? "receipt_acknowledged_replay" : "receipt_acknowledged");
@@ -760,14 +763,34 @@ export function registerAxGateway(app, {
     const body = req.body || {};
     const started = await acknowledgeExecutionStart({
       query: repository.query, taskId: req.params.id, owner: taskOwner(req),
-      receipt: body.receipt, now: leaseNowMs
+      receipt: body.receipt, leaseToken: body.leaseToken, now: leaseNowMs
     });
     if (!started.ok) return fail(res, req, bridgeFailureStatus(started.code), started.code || "start_refused", { state: started.state || null });
     return ok(res, req, started, 200, "execution_started");
   });
 
+  route("post", "/ax/v1/tasks/:id/uncertain", "tasks:write", async (req, res) => {
+    const body = req.body || {};
+    const parked = await reportExecutionUncertain({
+      query: repository.query, taskId: req.params.id, owner: taskOwner(req),
+      note: body.reason || body.note, leaseToken: body.leaseToken, now: leaseNowMs
+    });
+    if (!parked.ok) return fail(res, req, bridgeFailureStatus(parked.code), parked.code || "execution_outcome_uncertain", { state: parked.state || null });
+    return ok(res, req, parked, 200, "execution_outcome_uncertain");
+  });
+
+  route("post", "/ax/v1/tasks/:id/adapter-unavailable", "tasks:write", async (req, res) => {
+    const body = req.body || {};
+    const parked = await parkUndeliverableTask({
+      query: repository.query, taskId: req.params.id, owner: taskOwner(req),
+      receipt: body.receipt, reason: body.reason, leaseToken: body.leaseToken, now: leaseNowMs
+    });
+    if (!parked.ok) return fail(res, req, bridgeFailureStatus(parked.code), parked.code || "execution_adapter_unavailable", { state: parked.state || null });
+    return ok(res, req, parked, 200, "execution_adapter_unavailable");
+  });
+
   route("get", "/ax/v1/tasks/:id/history", "tasks:write", async (req, res) => {
-    const history = await readTaskHistory({ query: repository.query, taskId: req.params.id });
+    const history = await readTaskHistory({ query: repository.query, taskId: req.params.id, owner: taskOwner(req), now: leaseNowMs });
     if (!history.ok) return fail(res, req, history.code === "bridge_migration_missing" ? 503 : 404, history.code || "task_not_found");
     return ok(res, req, history, 200, "task_history");
   });
@@ -824,15 +847,20 @@ export function registerAxGateway(app, {
       state: body.blocked === true ? "blocked" : "running",
       note: body.note,
       missionId: body.missionId,
+      leaseToken: body.leaseToken,
       now: leaseNowIso
     });
-    if (!recorded.ok) return fail(res, req, clockFailureStatus(recorded.code) || 409, recorded.code || "task_not_running");
+    if (!recorded.ok) return fail(res, req, clockFailureStatus(recorded.code) || bridgeFailureStatus(recorded.code) || 409, recorded.code || "task_not_running", { state: recorded.state || null });
     return ok(res, req, recorded, 202, "progress_recorded");
   });
 
   route("post", "/ax/v1/tasks/:id/renew", "tasks:write", async (req, res) => {
-    const renewed = await renewLease({ query: repository.query, taskId: req.params.id, owner: taskOwner(req), now: leaseNowMs });
-    if (!renewed.ok) return fail(res, req, clockFailureStatus(renewed.code) || 409, renewed.code || "lease_not_held");
+    const body = req.body || {};
+    const renewed = await renewLease({
+      query: repository.query, taskId: req.params.id, owner: taskOwner(req),
+      leaseToken: body.leaseToken, fencingVersion: body.fencingVersion, leaseMs: body.leaseMs, now: leaseNowMs
+    });
+    if (!renewed.ok) return fail(res, req, clockFailureStatus(renewed.code) || (renewed.code === "mission_not_found" ? 404 : 409), renewed.code || "lease_not_held");
     return ok(res, req, renewed, 200, "lease_renewed");
   });
 
@@ -940,6 +968,7 @@ export function registerAxGateway(app, {
       state: outcome,
       evidence: typeof body.evidence === "string" ? body.evidence : JSON.stringify(body.evidence || {}),
       missionId: body.missionId,
+      leaseToken: body.leaseToken,
       now: leaseNowIso
     });
     if (!completed.ok) {
@@ -966,7 +995,10 @@ export function registerAxGateway(app, {
           missionSkipped: advanced.skipped === true
         }, 200, "task_completed");
       }
-      return fail(res, req, 409, completed.code || "task_not_completable");
+      if (completed.code === "mission_not_found") {
+        return fail(res, req, 409, "mission_not_found", { state: completed.state || null, retryable: false });
+      }
+      return fail(res, req, bridgeFailureStatus(completed.code) || 409, completed.code || "task_not_completable", { state: completed.state || null });
     }
     // A completed delivery is not finished until its own mission has advanced. The advanced state is
     // part of the response, and a failure is a retryable 502: the delivery stays durable and a repeat
@@ -2156,8 +2188,10 @@ export const OPENAPI = Object.freeze({
     "/ax/v1/tasks/{id}": { get: { tags: ["tasks"], operationId: "readTask", summary: "Read one task delivery", parameters: [{ $ref: "#/components/parameters/nonce" }, { name: "id", in: "path", required: true, schema: { type: "string" } }], responses: { 200: jsonResponse("Task", { ...OK_ENVELOPE, additionalProperties: true }), 401: jsonResponse("Unauthenticated"), 403: jsonResponse("Missing tasks:write"), 404: jsonResponse("Unknown task") } } },
     "/ax/v1/tasks/{id}/claim-expected": { post: { tags: ["tasks"], operationId: "claimExpectedTask", summary: "Atomically claim one exact task id; never claims another", description: "The path id is the only candidate. Eligibility and the acknowledged transition are one SQL statement. A queued task or an expired acknowledgement is claimable; a live lease is a 409. A repeated claim by the same owner is an idempotent replay. No other row can be modified.", parameters: [{ $ref: "#/components/parameters/nonce" }, { $ref: "#/components/parameters/timestamp" }, { name: "id", in: "path", required: true, schema: { type: "string" } }], responses: { 200: jsonResponse("Claimed or replayed", { ...OK_ENVELOPE, additionalProperties: true }), 401: jsonResponse("Unauthenticated"), 403: jsonResponse("Missing tasks:write"), 404: jsonResponse("Unknown task"), 409: jsonResponse("Already claimed or not claimable") } } },
     "/ax/v1/tasks/{id}/claim": { post: { tags: ["tasks"], operationId: "claimTask", summary: "Claim a specific task; blocked tasks resume here", parameters: [{ $ref: "#/components/parameters/nonce" }, { $ref: "#/components/parameters/timestamp" }, { name: "id", in: "path", required: true, schema: { type: "string" } }], responses: { 200: jsonResponse("Claimed", { ...OK_ENVELOPE, additionalProperties: true }), 401: jsonResponse("Unauthenticated"), 403: jsonResponse("Missing tasks:write"), 404: jsonResponse("Unknown task"), 409: jsonResponse("Held by a live lease") } } },
-    "/ax/v1/tasks/{id}/progress": { post: { tags: ["tasks"], operationId: "recordTaskProgress", summary: "Record progress or park the task as blocked", parameters: [{ $ref: "#/components/parameters/nonce" }, { $ref: "#/components/parameters/timestamp" }, { name: "id", in: "path", required: true, schema: { type: "string" } }], requestBody: { required: false, content: { "application/json": { schema: { type: "object", properties: { note: { type: "string" }, blocked: { type: "boolean" }, missionId: { type: "string" } } } } } }, responses: { 202: jsonResponse("Progress recorded"), 401: jsonResponse("Unauthenticated"), 403: jsonResponse("Missing tasks:write"), 409: jsonResponse("Lease not held or expired") } } },
-    "/ax/v1/tasks/{id}/renew": { post: { tags: ["tasks"], operationId: "renewTaskLease", summary: "Extend a live lease", parameters: [{ $ref: "#/components/parameters/nonce" }, { $ref: "#/components/parameters/timestamp" }, { name: "id", in: "path", required: true, schema: { type: "string" } }], responses: { 200: jsonResponse("Renewed", { ...OK_ENVELOPE, additionalProperties: true }), 401: jsonResponse("Unauthenticated"), 403: jsonResponse("Missing tasks:write"), 409: jsonResponse("Lease expired or held by another worker") } } },
+    "/ax/v1/tasks/{id}/progress": { post: { tags: ["tasks"], operationId: "recordTaskProgress", summary: "Record progress or park the task as blocked; never resumes blocked work", parameters: [{ $ref: "#/components/parameters/nonce" }, { $ref: "#/components/parameters/timestamp" }, { name: "id", in: "path", required: true, schema: { type: "string" } }], requestBody: { required: false, content: { "application/json": { schema: { type: "object", properties: { note: { type: "string" }, blocked: { type: "boolean" }, missionId: { type: "string" }, leaseToken: { type: "string" } } } } } }, responses: { 202: jsonResponse("Progress recorded"), 401: jsonResponse("Unauthenticated"), 403: jsonResponse("Missing tasks:write"), 409: jsonResponse("Lease not held, expired or mission mismatch") } } },
+    "/ax/v1/tasks/{id}/renew": { post: { tags: ["tasks"], operationId: "renewTaskLease", summary: "Extend a live lease with a fencing token", parameters: [{ $ref: "#/components/parameters/nonce" }, { $ref: "#/components/parameters/timestamp" }, { name: "id", in: "path", required: true, schema: { type: "string" } }], requestBody: { required: false, content: { "application/json": { schema: { type: "object", properties: { leaseToken: { type: "string" }, fencingVersion: { type: "integer" }, leaseMs: { type: "integer" } } } } } }, responses: { 200: jsonResponse("Renewed", { ...OK_ENVELOPE, additionalProperties: true }), 401: jsonResponse("Unauthenticated"), 403: jsonResponse("Missing tasks:write"), 409: jsonResponse("Lease expired, held by another worker or fenced") } } },
+    "/ax/v1/tasks/{id}/uncertain": { post: { tags: ["tasks"], operationId: "reportExecutionUncertain", summary: "Park a running execution whose outcome is uncertain; requires owner recovery", parameters: [{ $ref: "#/components/parameters/nonce" }, { $ref: "#/components/parameters/timestamp" }, { name: "id", in: "path", required: true, schema: { type: "string" } }], requestBody: { required: false, content: { "application/json": { schema: { type: "object", properties: { reason: { type: "string" }, leaseToken: { type: "string" } } } } } }, responses: { 200: jsonResponse("Parked as uncertain", { ...OK_ENVELOPE, additionalProperties: true }), 401: jsonResponse("Unauthenticated"), 403: jsonResponse("Missing tasks:write or lease not held"), 409: jsonResponse("Task is not running under this worker") } } },
+    "/ax/v1/tasks/{id}/adapter-unavailable": { post: { tags: ["tasks"], operationId: "parkUndeliverableTask", summary: "Park a delivered task with no supported bridge adapter using the live receipt", parameters: [{ $ref: "#/components/parameters/nonce" }, { $ref: "#/components/parameters/timestamp" }, { name: "id", in: "path", required: true, schema: { type: "string" } }], requestBody: { required: true, content: { "application/json": { schema: { type: "object", required: ["receipt"], properties: { receipt: { type: "string" }, reason: { type: "string" }, leaseToken: { type: "string" } } } } } }, responses: { 200: jsonResponse("Parked as blocked with a specific adapter-unavailable reason", { ...OK_ENVELOPE, additionalProperties: true }), 401: jsonResponse("Unauthenticated"), 403: jsonResponse("Invalid receipt or lease not held"), 409: jsonResponse("Not delivered under this lease") } } },
     "/ax/v1/tasks/next-delivery": { post: { tags: ["tasks"], operationId: "deliverNextTask", summary: "Deliver the oldest due queued task with a persisted receipt; delivery is not execution", parameters: [{ $ref: "#/components/parameters/nonce" }, { $ref: "#/components/parameters/timestamp" }], responses: { 200: jsonResponse("Delivered with a receipt", { ...OK_ENVELOPE, additionalProperties: true }), 401: jsonResponse("Unauthenticated"), 403: jsonResponse("Missing tasks:write"), 404: jsonResponse("Nothing deliverable"), 503: jsonResponse("Lease clock or bridge unavailable") } } },
     "/ax/v1/tasks/{id}/deliver": { post: { tags: ["tasks"], operationId: "deliverTask", summary: "Deliver one exact queued task with a verifiable receipt", parameters: [{ $ref: "#/components/parameters/nonce" }, { $ref: "#/components/parameters/timestamp" }, { name: "id", in: "path", required: true, schema: { type: "string" } }], responses: { 200: jsonResponse("Delivered with a receipt", { ...OK_ENVELOPE, additionalProperties: true }), 401: jsonResponse("Unauthenticated"), 403: jsonResponse("Missing tasks:write"), 404: jsonResponse("Unknown task"), 409: jsonResponse("Not queued, already delivered or in backoff") } } },
     "/ax/v1/tasks/{id}/acknowledge": { post: { tags: ["tasks"], operationId: "acknowledgeTask", summary: "Acknowledge receipt with the exact live receipt and lease owner", parameters: [{ $ref: "#/components/parameters/nonce" }, { $ref: "#/components/parameters/timestamp" }, { name: "id", in: "path", required: true, schema: { type: "string" } }], requestBody: { required: true, content: { "application/json": { schema: { type: "object", required: ["receipt"], properties: { receipt: { type: "string" } } } } } }, responses: { 200: jsonResponse("Receipt acknowledged or replayed", { ...OK_ENVELOPE, additionalProperties: true }), 401: jsonResponse("Unauthenticated"), 403: jsonResponse("Invalid receipt or lease not held"), 409: jsonResponse("Lease expired or not delivered") } } },
@@ -2165,7 +2199,7 @@ export const OPENAPI = Object.freeze({
     "/ax/v1/tasks/{id}/history": { get: { tags: ["tasks"], operationId: "readTaskHistory", summary: "Task row, lifecycle summary, append-only event history and escalations", parameters: [{ name: "id", in: "path", required: true, schema: { type: "string" } }], responses: { 200: jsonResponse("Complete task history", { ...OK_ENVELOPE, additionalProperties: true }), 401: jsonResponse("Unauthenticated"), 403: jsonResponse("Missing tasks:write"), 404: jsonResponse("Unknown task"), 503: jsonResponse("Bridge migration missing") } } },
     "/ax/v1/tasks/{id}/recover": { post: { tags: ["tasks"], operationId: "recoverTask", summary: "Owner-confirmed bounded manual requeue of a blocked or timed_out task", parameters: [{ $ref: "#/components/parameters/nonce" }, { $ref: "#/components/parameters/timestamp" }, { name: "id", in: "path", required: true, schema: { type: "string" } }], requestBody: { required: true, content: { "application/json": { schema: { type: "object", required: ["confirm", "reason"], properties: { confirm: { type: "string", enum: ["requeue"] }, reason: { type: "string" } } } } } }, responses: { 200: jsonResponse("Requeued and escalations resolved", { ...OK_ENVELOPE, additionalProperties: true }), 401: jsonResponse("Unauthenticated"), 403: jsonResponse("Missing missions:approve"), 409: jsonResponse("Not recoverable, confirmation missing or recovery limit reached") } } },
     "/ax/v1/escalations": { get: { tags: ["tasks"], operationId: "listEscalations", summary: "Owner-visible persisted escalation records", parameters: [{ name: "status", in: "query", required: false, schema: { type: "string", enum: ["open", "resolved", "all"] } }, { name: "limit", in: "query", required: false, schema: { type: "integer", minimum: 1, maximum: 100 } }], responses: { 200: jsonResponse("Escalations", { ...OK_ENVELOPE, additionalProperties: true }), 401: jsonResponse("Unauthenticated"), 403: jsonResponse("Missing missions:approve"), 503: jsonResponse("Bridge migration missing") } } },
-    "/ax/v1/tasks/{id}/complete": { post: { tags: ["tasks"], operationId: "completeTask", summary: "Complete or fail a task with structured evidence", description: "Terminal and one-way; requires a live lease held by the authenticated worker.", parameters: [{ $ref: "#/components/parameters/nonce" }, { $ref: "#/components/parameters/timestamp" }, { name: "id", in: "path", required: true, schema: { type: "string" } }], requestBody: { required: false, content: { "application/json": { schema: { type: "object", properties: { outcome: { type: "string", enum: ["completed", "failed"] }, evidence: { type: "object" }, missionId: { type: "string" } } } } } }, responses: { 200: jsonResponse("Terminal state recorded"), 401: jsonResponse("Unauthenticated"), 403: jsonResponse("Missing tasks:write"), 409: jsonResponse("Not running under this worker") } } },
+    "/ax/v1/tasks/{id}/complete": { post: { tags: ["tasks"], operationId: "completeTask", summary: "Complete or fail a task with structured evidence", description: "Terminal and one-way; requires a live lease held by the authenticated worker. A caller missionId is checked against the immutable task mission and can never reassign it.", parameters: [{ $ref: "#/components/parameters/nonce" }, { $ref: "#/components/parameters/timestamp" }, { name: "id", in: "path", required: true, schema: { type: "string" } }], requestBody: { required: false, content: { "application/json": { schema: { type: "object", properties: { outcome: { type: "string", enum: ["completed", "failed"] }, evidence: { type: "object" }, missionId: { type: "string" }, leaseToken: { type: "string" } } } } } }, responses: { 200: jsonResponse("Terminal state recorded"), 401: jsonResponse("Unauthenticated"), 403: jsonResponse("Missing tasks:write"), 409: jsonResponse("Not running under this worker or mission mismatch") } } },
     "/ax/v1/consult": { post: { tags: ["cockpit"], operationId: "submitConsultation", summary: "Ask the configured reasoning provider for a review; 202 means stored and queued, not answered", parameters: [{ $ref: "#/components/parameters/nonce" }, { $ref: "#/components/parameters/timestamp" }], requestBody: { required: true, content: { "application/json": { schema: { type: "object", required: ["kind", "prompt"], properties: { kind: { type: "string", enum: ["architecture_review", "code_review", "debugging", "research", "analysis", "task_request", "recommendation"] }, prompt: { type: "string", maxLength: 8000 }, origin: { type: "string", enum: ["ax", "nexus", "chatgpt", "supervisor", "owner"] }, depth: { type: "integer", minimum: 0, maximum: 2, description: "Recursion guard: a consultation at the maximum depth cannot ask for another one." }, lineage: { type: "array", items: { type: "string" } }, context: { type: "object" } } } } } }, responses: { 202: jsonResponse("Queued", { ...OK_ENVELOPE, additionalProperties: true }), ...errorResponses({ 400: 1, 401: 1, 403: 1, 409: 1, 423: 1, 429: 1, 503: 1 }) } } },
     "/ax/v1/consults": { get: { tags: ["cockpit"], operationId: "listConsultations", summary: "Stored consultations with status, provider and timestamps", parameters: [{ name: "status", in: "query", required: false, schema: { type: "string" } }, { name: "limit", in: "query", required: false, schema: { type: "integer", minimum: 1, maximum: 100 } }], responses: { 200: jsonResponse("Consultations", { ...OK_ENVELOPE, additionalProperties: true }), ...errorResponses({ 401: 1, 403: 1, 429: 1, 503: 1 }) } } },
     "/ax/v1/consults/{id}": { get: { tags: ["cockpit"], operationId: "getConsultation", summary: "One consultation and its stored answer", parameters: [{ name: "id", in: "path", required: true, schema: { type: "string" } }], responses: { 200: jsonResponse("Consultation", { ...OK_ENVELOPE, additionalProperties: true }), ...errorResponses({ 401: 1, 403: 1, 404: 1, 429: 1, 503: 1 }) } } },
