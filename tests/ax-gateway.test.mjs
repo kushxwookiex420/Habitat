@@ -919,12 +919,22 @@ test("a rejected mission never queues work on replay", async () => {
     assert.equal(waiting.ok, true, JSON.stringify(waiting));
     const pending = await h.missionStore.get(first.missionId);
     const record = pending.record;
-    for (const approval of record.approvals) approval.status = "rejected";
+    const approval = record.approvals[0];
+    assert.ok(approval, "the mission has an approval to reject");
+    const nonceValue = "gw-reject-" + approval.id;
+    approval.status = "rejected";
+    approval.decision = "rejected";
+    approval.decidedBy = "owner";
+    approval.decidedAt = new Date(NOW).toISOString();
+    approval.signed = { nonce: nonceValue };
+    h.db.prepare(
+      "INSERT INTO habitat_ax_approval_nonces (nonce, mission_id, approval_id, decision, consumed_at, status) VALUES (?, ?, ?, 'reject', ?, 'consumed')"
+    ).run(nonceValue, first.missionId, approval.id, new Date(NOW).toISOString());
     const moved = await h.missionStore.transition({ ...record, status: "rejected" }, pending.version, {
       type: "owner_approval", actor: "owner", reason: "owner_rejected",
-      authority: { kind: "owner_attestation", verified: true, actor: "owner" },
-      evidence: { approvalIds: record.approvals.map(item => item.id) },
-      event: { type: "mission.rejected", payload: { by: "owner", approvalIds: record.approvals.map(item => item.id) } }
+      authority: { kind: "owner_attestation", verified: true, actor: "owner", nonce: nonceValue, approvalId: approval.id },
+      evidence: { approvalId: approval.id, decision: "reject", nonce: nonceValue },
+      event: { type: "mission.rejected", payload: { by: "owner", approvalId: approval.id, nonce: nonceValue } }
     });
     assert.equal(moved.ok, true, JSON.stringify(moved));
 
@@ -956,21 +966,22 @@ test("an approved mission queues its blocked task on replay", async () => {
     assert.equal(waiting.ok, true, JSON.stringify(waiting));
     const pending = await h.missionStore.get(first.missionId);
     const record = pending.record;
-    for (const approval of record.approvals) {
-      const nonceValue = "gw-approve-" + approval.id;
-      approval.status = "approved";
-      approval.decision = "approved";
-      approval.decidedBy = "owner";
-      approval.signed = { nonce: nonceValue };
-      h.db.prepare(
-        "INSERT INTO habitat_ax_approval_nonces (nonce, mission_id, approval_id, decision, consumed_at, status) VALUES (?, ?, ?, 'approve', ?, 'consumed')"
-      ).run(nonceValue, first.missionId, approval.id, new Date(NOW).toISOString());
-    }
+    const approval = record.approvals[0];
+    assert.ok(approval, "the mission has an approval to approve");
+    const nonceValue = "gw-approve-" + approval.id;
+    approval.status = "approved";
+    approval.decision = "approved";
+    approval.decidedBy = "owner";
+    approval.decidedAt = new Date(NOW).toISOString();
+    approval.signed = { nonce: nonceValue };
+    h.db.prepare(
+      "INSERT INTO habitat_ax_approval_nonces (nonce, mission_id, approval_id, decision, consumed_at, status) VALUES (?, ?, ?, 'approve', ?, 'consumed')"
+    ).run(nonceValue, first.missionId, approval.id, new Date(NOW).toISOString());
     const moved = await h.missionStore.transition({ ...record, status: "running" }, pending.version, {
       type: "owner_approval", actor: "owner", reason: "owner_approved",
-      authority: { kind: "owner_attestation", verified: true, actor: "owner" },
-      evidence: { approvalIds: record.approvals.map(item => item.id) },
-      event: { type: "mission.approved", payload: { by: "owner", approvalIds: record.approvals.map(item => item.id) } }
+      authority: { kind: "owner_attestation", verified: true, actor: "owner", nonce: nonceValue, approvalId: approval.id },
+      evidence: { approvalId: approval.id, decision: "approve", nonce: nonceValue },
+      event: { type: "mission.approved", payload: { by: "owner", approvalId: approval.id, nonce: nonceValue } }
     });
     assert.equal(moved.ok, true, JSON.stringify(moved));
 
@@ -991,7 +1002,7 @@ test("the reconciler promotes a prepared task once its mission is executable", a
     const at = new Date(NOW).toISOString();
     await h.query(
       "INSERT INTO habitat_ax_missions (id, project, status, version, record_json, created_at, updated_at) VALUES ('msn_ready', 'habitat', 'planned', 1, ?, ?, ?)",
-      [JSON.stringify({ id: "msn_ready", status: "planned", version: 1, approvals: [{ status: "approved" }] }), at, at]
+      [JSON.stringify({ id: "msn_ready", status: "planned", version: 1, approvals: [] }), at, at]
     );
     await h.query(
       "INSERT INTO habitat_ax_task_deliveries (delivery_id, source, github_delivery_id, actor_id, issue_number, kind, directive, state, mission_id, created_at, updated_at) " +

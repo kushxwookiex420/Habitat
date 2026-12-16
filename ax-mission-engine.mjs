@@ -543,20 +543,25 @@ export function createMissionEngine({
     // stored with the record, so an approval cannot be replayed for another mission, task or parameter set.
     // A signal detected in the objective is a mission-scope approval: it gates the mission and is bound to
     // the mission id, but it never authorises a particular task. Only a task-bound approval passes the gate.
-    const approvals = detected.map((item) => (item.taskId
-      ? item
-      : {
-          ...item,
-          id: "apr:" + id + ":mission",
-          missionId: id,
-          taskId: null,
-          scope: "mission",
-          fingerprint: approvalBinding({ missionId: id, taskId: "mission", action: "mission:" + objective, target: null, params: null }),
-          status: "pending",
-          decision: null,
-          requestedAt: at,
-          expiresAt: new Date(Date.parse(at) + 30 * 60_000).toISOString()
-        }));
+    let missionApprovalSeq = 0;
+    const approvals = detected.map((item) => {
+      if (item.taskId) return item;
+      missionApprovalSeq += 1;
+      return {
+        ...item,
+        // Multiple signals in one objective are distinct mission-scope approvals. Give each a
+        // unique id so approval diffs and event references cannot collide.
+        id: "apr:" + id + ":mission" + (missionApprovalSeq === 1 ? "" : ":" + missionApprovalSeq),
+        missionId: id,
+        taskId: null,
+        scope: "mission",
+        fingerprint: approvalBinding({ missionId: id, taskId: "mission", action: "mission:" + objective, target: null, params: null }),
+        status: "pending",
+        decision: null,
+        requestedAt: at,
+        expiresAt: new Date(Date.parse(at) + 30 * 60_000).toISOString()
+      };
+    });
     for (const task of plan.tasks) {
       if (task.approvalRequired !== true) continue;
       if (approvals.some((item) => item.taskId === task.id)) continue;
@@ -596,12 +601,50 @@ export function createMissionEngine({
       updatedAt: at
     };
 
+    const plannedPayload = { tasks: record.tasks.length, milestones: record.milestones.length, approvals: approvals.length };
+    if (typeof store.createIntake === "function") {
+      const created = await store.createIntake(record, {
+        event: { type: "mission.planned", payload: plannedPayload },
+        ...(claim ? { claim } : {}),
+        operationId: idempotencyKey ? `intake:${id}:${idempotencyKey}` : `intake:${id}:mission.planned`
+      });
+      if (created.claimLost) return { ok: false, code: "acceptance_claim_lost" };
+      if (created.created) {
+        events.push({ missionId: id, type: "mission.planned", at: now(), ...plannedPayload });
+        return {
+          ok: true,
+          replay: false,
+          missionId: id,
+          mission: created.record || record,
+          approvals: created.record?.approvals || approvals,
+          ...(created.recovered ? { recovered: true } : {})
+        };
+      }
+      if (created.replay && created.record && !created.code) {
+        return { ok: true, replay: true, missionId: created.record.id || id, mission: created.record, approvals: created.record.approvals || [] };
+      }
+      return {
+        ok: false,
+        code: created.code || "mission_event_not_durable",
+        ...(created.uncertain ? { uncertain: true, pending: true, committed: created.committed ?? null, retryable: true, operationId: created.operationId || null } : {}),
+        ...(created.committed === true ? { committed: true } : {})
+      };
+    }
     const created = claim ? await store.createWithClaim(record, claim) : await store.create(record);
     if (created.claimLost) return { ok: false, code: "acceptance_claim_lost" };
     if (!created.created) {
       return { ok: true, replay: true, missionId: created.record?.id || id, mission: created.record, approvals: created.record?.approvals || [] };
     }
-    await emit(id, "mission.planned", { tasks: record.tasks.length, milestones: record.milestones.length, approvals: approvals.length });
+    const emitted = await emit(id, "mission.planned", plannedPayload);
+    if (!emitted.ok) {
+      return {
+        ok: false,
+        code: "mission_event_not_durable",
+        missionId: id,
+        committed: true,
+        evidenceDurable: false
+      };
+    }
     return { ok: true, replay: false, missionId: id, mission: record, approvals };
   }
 
@@ -2367,13 +2410,38 @@ export function createMissionEngine({
       return { ok: false, code: "approval_not_required", status: mission.status };
     }
     // A decision names exactly one authorization. It never sweeps up unrelated task approvals: one signature
-    // must not authorise work the owner did not see.
-    const selected = mission.approvals.filter((item) => {
+    // must not authorise work the owner did not see. A duplicate decision for an already-decided
+    // approval is a conflict: it is rejected before any nonce is consumed and no event is emitted.
+    const candidates = mission.approvals.filter((item) => {
       if (approvalId) return item.id === approvalId;
       if (taskId) return item.taskId === taskId;
-      return !item.taskId && item.status === "pending";
+      return !item.taskId;
     });
-    if (selected.length === 0) return { ok: false, code: "approval_not_found" };
+    if (candidates.length === 0) return { ok: false, code: "approval_not_found" };
+    const pendingCandidates = approvalId
+      ? candidates.filter((item) => item.status === "pending").slice(0, 1)
+      : (taskId ? candidates : candidates.filter((item) => item.status === "pending"));
+    if (pendingCandidates.length === 0) {
+      const matched = approvalId ? candidates[0] : (taskId ? candidates[0] : candidates[0]);
+      return {
+        ok: false,
+        code: "approval_not_pending",
+        status: mission.status,
+        approvalId: matched?.id || null,
+        approvalStatus: matched?.status || null
+      };
+    }
+    if (taskId && candidates.some((item) => item.status !== "pending")) {
+      const matched = candidates.find((item) => item.status !== "pending");
+      return {
+        ok: false,
+        code: "approval_not_pending",
+        status: mission.status,
+        approvalId: matched?.id || null,
+        approvalStatus: matched?.status || null
+      };
+    }
+    const selected = pendingCandidates;
     if (selected.length > 1) return { ok: false, code: "approval_ambiguous" };
     let consumedNonce = null;
     let ownerAuthority = null;
@@ -2481,13 +2549,32 @@ export function createMissionEngine({
       event: decisionEvent
     });
     if (!saved.ok) {
-      // The nonce row was written first so uniqueness, not a check-then-act race, decided the winner. If the
-      // mission write then fails, release that row so the owner can retry with the same signed decision. A
-      // failed release stays consumed, which fails closed rather than reopening a replay window.
-      if (consumedNonce && typeof store.releaseNonce === "function") {
+      // Only a proven rollback may release the consumed nonce. If the write may have committed
+      // (commit/transport ambiguity or missing durable evidence), keep the nonce spent and return
+      // an explicit pending/unknown outcome with the operation identity for read-back reconciliation.
+      const provenRollback = saved.provenRollback === true ||
+        (saved.provenRollback === undefined && saved.uncertain !== true && saved.committed !== true && saved.code !== "mission_commit_unknown");
+      if (provenRollback && consumedNonce && typeof store.releaseNonce === "function") {
         try { await store.releaseNonce(consumedNonce); } catch { /* fail closed: the nonce stays spent */ }
       }
-      return { ok: false, code: saved.code };
+      if (saved.uncertain === true || saved.code === "mission_commit_unknown" || saved.code === "approval_outcome_uncertain") {
+        return {
+          ok: false,
+          code: "approval_outcome_uncertain",
+          uncertain: true,
+          pending: true,
+          retryable: true,
+          committed: saved.committed ?? null,
+          operationId: saved.operationId || consumedNonce || null,
+          detail: saved.code
+        };
+      }
+      return {
+        ok: false,
+        code: saved.code,
+        ...(saved.committed === true ? { committed: true, uncertain: false } : {}),
+        ...(saved.operationId ? { operationId: saved.operationId } : {})
+      };
     }
     // The required event was committed atomically with the decision (transition ledger or metadata
     // trigger). Only mirror it into the in-process audit buffer; do not append a second durable event.
@@ -2536,16 +2623,53 @@ export function createMissionEngine({
     const selected = mission.approvals.filter((item) =>
       (approvalId && item.id === approvalId) || (taskId && item.taskId === taskId));
     if (selected.length === 0) return { ok: false, code: "approval_not_found" };
-    for (const approval of selected) {
+    const invalid = selected.find((item) => !["pending", "approved", "revoked"].includes(item.status));
+    if (invalid) return { ok: false, code: "approval_not_revocable", approvalId: invalid.id || null, approvalStatus: invalid.status || null };
+    const mutable = selected.filter((item) => item.status !== "revoked");
+    if (mutable.length === 0) {
+      // Replayed revocation is an idempotent no-op: it cannot revive or rewrite the approval and
+      // does not emit another durable event.
+      return { ok: true, revoked: [], alreadyRevoked: selected.map((item) => item.id), replay: true, mission };
+    }
+    const revokedAt = now();
+    const revokeReason = clean(reason, 200) || null;
+    for (const approval of mutable) {
       approval.status = "revoked";
       approval.decision = "revoked";
-      approval.revokedAt = now();
+      approval.revokedAt = revokedAt;
       // The verified device is the only source of the actor. A body or argument cannot name it.
       approval.revokedBy = proof.actor;
-      approval.revokeReason = clean(reason, 200) || null;
+      approval.revokeReason = revokeReason;
     }
-    const saved = await persist(mission);
-    if (!saved.ok) return { ok: false, code: saved.code };
+    const revokedIds = mutable.map((item) => item.id);
+    const priorStatus = mission.status;
+    const saved = await persist(mission, {
+      priorStatus,
+      type: "owner_revocation",
+      actor: proof.actor,
+      reason: revokeReason || "owner_revocation",
+      authority: { kind: "owner_device", verified: true, actor: proof.actor, deviceId: proof.deviceId },
+      evidence: { approvalId: approvalId || null, approvalIds: revokedIds, taskId: taskId || null },
+      event: {
+        type: "mission.approval_revoked",
+        payload: { by: proof.actor, approvalIds: revokedIds, approvalId: approvalId || null, taskId: taskId || null, reason: revokeReason }
+      }
+    });
+    if (!saved.ok) {
+      if (saved.uncertain === true || saved.code === "mission_commit_unknown" || saved.code === "approval_outcome_uncertain") {
+        return {
+          ok: false,
+          code: "approval_outcome_uncertain",
+          uncertain: true,
+          pending: true,
+          retryable: true,
+          committed: saved.committed ?? null,
+          operationId: saved.operationId || null,
+          detail: saved.code
+        };
+      }
+      return { ok: false, code: saved.code, ...(saved.committed === true ? { committed: true } : {}) };
+    }
     // Registry status is audit metadata; the mission record is authoritative for the execution gate, so a
     // registry hiccup must not make a successful revocation look failed. Retried marks stay `consumed`.
     if (typeof store.revokeNonce === "function") {
@@ -2553,10 +2677,17 @@ export function createMissionEngine({
         await store.revokeNonce({ missionId: mission.id, approvalId, taskId, reason });
       } catch { /* mission state already refuses the grant */ }
     }
-    await emit(mission.id, "mission.approval_revoked", {
-      taskId, approvalId, by: proof.actor, reason: clean(reason, 200) || null
+    events.push({
+      missionId: mission.id,
+      type: "mission.approval_revoked",
+      at: revokedAt,
+      by: proof.actor,
+      approvalIds: revokedIds,
+      approvalId: approvalId || null,
+      taskId: taskId || null,
+      reason: revokeReason
     });
-    return { ok: true, revoked: selected.map((item) => item.id), mission };
+    return { ok: true, revoked: revokedIds, mission, ...(saved.recovered ? { recovered: true } : {}) };
   }
 
   /**
@@ -2630,6 +2761,9 @@ export function createMissionEngine({
     recover: advance,
     approve,
     revoke,
+    reconcileApproval: (input = {}) => (typeof store.reconcileApproval === "function"
+      ? store.reconcileApproval(input)
+      : Promise.resolve({ ok: false, code: "reconciliation_unavailable" })),
     authorizations,
     list: options => store.list(options),
     get: id => store.get(id),

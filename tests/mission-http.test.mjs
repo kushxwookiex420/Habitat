@@ -6,6 +6,7 @@ import path from "node:path";
 import { mkdtemp, rm } from "node:fs/promises";
 import { registerUniversalCommandRoutes } from "../command-routes.mjs";
 import { buildMissionEnvironment } from "../mission-harness.mjs";
+import { withMissionMetadataGuardSuspended } from "./helpers/mission-transition-fixture.mjs";
 import { createOwnerAttestation } from "../ax-owner-attestation.mjs";
 import { approvalSigningFields } from "../ax-mission-policy.mjs";
 import { runningControls } from "./helpers/running-controls.mjs";
@@ -465,7 +466,16 @@ test("HTTP: expired, rejected, revoked, wrong-task and wrong-mission approvals a
   const tamper = async (id, change) => {
     const loaded = await env.missionStore.get(id);
     change(loaded.record);
-    assert.equal((await env.missionStore.save(loaded.record, loaded.version)).ok, true);
+    // Generic save refuses approval metadata changes (M195 NEW-06). Simulate a legacy raw-SQL
+    // tamper with the metadata guards suspended, then restore the real guards before execution.
+    const next = { ...loaded.record, version: loaded.version + 1 };
+    const tamperedAt = new Date().toISOString();
+    withMissionMetadataGuardSuspended(env.db, () => {
+      env.db.prepare("UPDATE habitat_ax_missions SET version = ?, record_json = ?, updated_at = ? WHERE id = ? AND version = ?")
+        .run(next.version, JSON.stringify(next), tamperedAt, id, loaded.version);
+    });
+    const stored = await env.missionStore.get(id);
+    assert.ok(stored, "legacy tamper fixture was written");
   };
   const runAndRead = async (id) => {
     await call(server.base, "POST", "/ax/missions/" + id + "/run", { body: { maxRounds: 1 } });

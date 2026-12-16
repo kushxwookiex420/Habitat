@@ -31,6 +31,7 @@ function sim({ tables, indexes, applyBatches = Infinity } = {}) {
   const objects = new Set([
     ...(tables || [...P1_TABLES, ...EXPECTED_TABLES]).map((name) => "table:" + name),
     ...(indexes || [...EXPECTED_INDEXES]).map((name) => "index:" + name),
+    "table:habitat_ax_approval_nonces",
     "table:habitat_ax_capabilities"
   ]);
   const calls = [];

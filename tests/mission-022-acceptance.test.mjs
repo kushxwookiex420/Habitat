@@ -79,7 +79,8 @@ const MIGRATIONS = [
   "0027_ax_wake_admissions.sql",
   "0028_ax_tick_runs.sql",
   "0029_ax_supervisor.sql",
-  "0042_ax_mission_transition_security.sql"
+  "0042_ax_mission_transition_security.sql",
+  "0043_ax_approval_lifecycle_integrity.sql"
 ];
 
 function queryFrom(db) {
