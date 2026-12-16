@@ -86,7 +86,7 @@ test("prepared tasks recover for a mission with no approval gate, while malforme
 
 test("claim-next and exact claim refuse tasks for gated, blocked or rejected missions", async () => {
   const ledger = createLedger();
-  ledger.insertMission("m-active", "working");
+  ledger.insertMission("m-active", "running");
   ledger.insertMission("m-approval", "approval_required");
   ledger.insertMission("m-blocked", "blocked");
   ledger.insertMission("m-rejected", "rejected");
@@ -168,7 +168,7 @@ test("sweepExpiredLeases closes inactive-mission running leases and requeues onl
   const ledger = createLedger();
   ledger.insertMission("m-blocked", "blocked");
   ledger.insertMission("m-rejected", "rejected");
-  ledger.insertMission("m-active", "working");
+  ledger.insertMission("m-active", "running");
   ledger.insertMission("m-limit", "running");
   ledger.insertDelivery({ id: "d-blocked-run", state: "running", owner: "old", expires: PAST, missionId: "m-blocked", attempts: 1 });
   ledger.insertDelivery({ id: "d-rejected-run", state: "running", owner: "old", expires: PAST, missionId: "m-rejected", attempts: 1 });

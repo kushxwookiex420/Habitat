@@ -167,7 +167,7 @@ test("expired resumed and finish-owned workers are refused before any work or co
 
 test("an expired acknowledgement reconciles to queued with one audit row and fences the stale owner", async () => {
   const ledger = createLedger();
-  await ledger.insertMission("m-active", "working");
+  await ledger.insertMission("m-active", "running");
   await ledger.insertDelivery({
     id: "d-ack", state: "acknowledged", owner: "old", expires: "2026-12-15T11:59:00.000Z",
     missionId: "m-active", attempts: 1

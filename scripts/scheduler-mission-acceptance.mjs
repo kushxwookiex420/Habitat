@@ -240,12 +240,12 @@ async function run() {
     let injected = false;
     const faulty = {
       ...base.missions,
-      save: async (record, version) => {
+      transition: async (record, version, options) => {
         if (!injected) {
           injected = true;
           return { ok: false, code: "mission_conflict", current: null };
         }
-        return base.missions.save(record, version);
+        return base.missions.transition(record, version, options);
       }
     };
     const app = await stack({ ...s, missions: faulty, missionRetries: 2 });

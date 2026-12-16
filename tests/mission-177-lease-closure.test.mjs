@@ -202,7 +202,7 @@ test("a lease that expires after start but before adapter invocation prevents th
 
 test("expired acknowledgement reconciliation refuses to run without the 0037 audit table and trigger", async () => {
   const ledger = createLedger({ withAudit: false });
-  ledger.db.prepare("INSERT INTO habitat_ax_missions (id, project, status, version, record_json, created_at, updated_at) VALUES ('m-active', 'habitat', 'working', 1, '{}', ?, ?)").run(AT, AT);
+  ledger.db.prepare("INSERT INTO habitat_ax_missions (id, project, status, version, record_json, created_at, updated_at) VALUES ('m-active', 'habitat', 'running', 1, '{}', ?, ?)").run(AT, AT);
   ledger.insertDelivery({ id: "d-audit", state: "acknowledged", owner: "old", expires: "2026-12-15T11:59:00.000Z", missionId: "m-active", attempts: 1 });
 
   const missingTable = await sweepExpiredLeases({ query: ledger.query });
@@ -329,7 +329,7 @@ test("expired acknowledgements for gated or blocked missions time out instead of
 test("a mission cancelled during the sweep fences the requeue and closes on the next sweep", async () => {
   const ledger = createLedger();
   ledger.db.prepare(
-    "INSERT INTO habitat_ax_missions (id, project, status, version, record_json, created_at, updated_at) VALUES ('m-active', 'habitat', 'working', 1, '{}', ?, ?)"
+    "INSERT INTO habitat_ax_missions (id, project, status, version, record_json, created_at, updated_at) VALUES ('m-active', 'habitat', 'running', 1, '{}', ?, ?)"
   ).run(AT, AT);
   ledger.insertDelivery({ id: "d-cancel-race", state: "acknowledged", owner: "old", expires: "2026-12-15T11:59:00.000Z", missionId: "m-active", attempts: 1 });
   let raced = false;

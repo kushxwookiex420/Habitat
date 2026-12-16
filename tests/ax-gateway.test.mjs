@@ -911,10 +911,19 @@ test("a rejected mission never queues work on replay", async () => {
     assert.equal(first.delivery.state, "blocked");
 
     const loaded = await h.missionStore.get(first.missionId);
-    const record = loaded.record;
-    record.status = "rejected";
+    const waiting = await h.missionStore.transition({ ...loaded.record, status: "approval_required" }, loaded.version, {
+      type: "execute", actor: "gateway", reason: "approval_required"
+    });
+    assert.equal(waiting.ok, true, JSON.stringify(waiting));
+    const pending = await h.missionStore.get(first.missionId);
+    const record = pending.record;
     for (const approval of record.approvals) approval.status = "rejected";
-    assert.equal((await h.missionStore.save(record, loaded.version)).ok, true);
+    const moved = await h.missionStore.transition({ ...record, status: "rejected" }, pending.version, {
+      type: "owner_approval", actor: "owner", reason: "owner_rejected",
+      authority: { kind: "owner_attestation", verified: true, actor: "owner" },
+      evidence: { approvalIds: record.approvals.map(item => item.id) }
+    });
+    assert.equal(moved.ok, true, JSON.stringify(moved));
 
     const replay = await (await postChatgpt(h, issued.token, body)).json();
     assert.equal(replay.taskId, first.taskId);
@@ -938,10 +947,19 @@ test("an approved mission queues its blocked task on replay", async () => {
     assert.equal(first.delivery.state, "blocked");
 
     const loaded = await h.missionStore.get(first.missionId);
-    const record = loaded.record;
-    record.status = "running";
+    const waiting = await h.missionStore.transition({ ...loaded.record, status: "approval_required" }, loaded.version, {
+      type: "execute", actor: "gateway", reason: "approval_required"
+    });
+    assert.equal(waiting.ok, true, JSON.stringify(waiting));
+    const pending = await h.missionStore.get(first.missionId);
+    const record = pending.record;
     for (const approval of record.approvals) approval.status = "approved";
-    assert.equal((await h.missionStore.save(record, loaded.version)).ok, true);
+    const moved = await h.missionStore.transition({ ...record, status: "running" }, pending.version, {
+      type: "owner_approval", actor: "owner", reason: "owner_approved",
+      authority: { kind: "owner_attestation", verified: true, actor: "owner" },
+      evidence: { approvalIds: record.approvals.map(item => item.id) }
+    });
+    assert.equal(moved.ok, true, JSON.stringify(moved));
 
     const replay = await (await postChatgpt(h, issued.token, body)).json();
     assert.equal(replay.taskId, first.taskId);

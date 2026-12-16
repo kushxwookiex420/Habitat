@@ -105,7 +105,7 @@ test("a consumed nonce survives restart and stays replay-protected", async () =>
 
     const second = new DatabaseSync(dbPath);
     const repoB = createMissionRepository({ query: sqliteQuery(second) });
-    assert.deepEqual(await repoB.verifySchema(), { ok: true, missing: [], expected: 3 });
+    assert.deepEqual(await repoB.verifySchema(), { ok: true, missing: [], expected: 3, transitionReady: false, transitionTriggersReady: false });
     assert.equal(await repoB.nonceUsed(nonce(20)), true);
     const again = await repoB.consumeNonce({ nonce: nonce(20), missionId: "msn_a", approvalId: "apr_a", decision: "approve" });
     assert.equal(again.code, "owner_attestation_replayed");
@@ -206,7 +206,7 @@ test("a failed mission write releases the nonce, and a failed release keeps it s
 
     const failing = createMissionEngine({
     controls: runningControls(),
-      store: { ...h.env.missionStore, save: async () => ({ ok: false, code: "mission_conflict" }) },
+      store: { ...h.env.missionStore, transition: async () => ({ ok: false, code: "mission_conflict" }) },
       workforce: h.env.workforce,
       executors: h.env.executors,
       ownerVerifier: h.owner
@@ -230,7 +230,7 @@ test("a failed mission write releases the nonce, and a failed release keeps it s
     controls: runningControls(),
       store: {
         ...h.env.missionStore,
-        save: async () => ({ ok: false, code: "mission_conflict" }),
+        transition: async () => ({ ok: false, code: "mission_conflict" }),
         releaseNonce: async () => { throw new Error("registry unavailable"); }
       },
       workforce: h.env.workforce,
@@ -253,7 +253,7 @@ test("two independent runtime instances cannot consume the same approval nonce",
 
     // A second runtime instance: its own database connection and its own repository over the same file.
     const secondStore = createMissionRepository({ query: sqliteQuery(secondDb) });
-    assert.deepEqual(await secondStore.verifySchema(), { ok: true, missing: [], expected: 3 });
+    assert.deepEqual(await secondStore.verifySchema(), { ok: true, missing: [], expected: 3, transitionReady: false, transitionTriggersReady: false });
     const secondEngine = createMissionEngine({
     controls: runningControls(),
       store: secondStore,

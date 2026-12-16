@@ -192,9 +192,10 @@ test("a failed settlement write keeps the marker and blocks every later admissio
   assert.equal((await s.realControls.resume({ by: "test-owner" })).ok, true);
   const assignmentsBefore = await assignmentCount(s.env);
   const second = await s.env.missions.execute(missionId, { maxTasks: 1 });
-  assert.equal(second.ok, true, JSON.stringify(second).slice(0, 300));
+  assert.equal(second.ok, false, JSON.stringify(second).slice(0, 300));
   assert.equal(second.blocked, true);
-  assert.equal(second.code, "release_pending");
+  assert.equal(second.code, "mission_not_active");
+  assert.equal(second.statePersisted, false);
   const after = await storedMission(s.env, missionId);
   assert.equal(after.tasks[0].executionSettlementPending?.idempotencyKey, marker.idempotencyKey, "the marker is retained");
   assert.equal(after.status, "blocked", "the mission stays blocked");
@@ -205,7 +206,7 @@ test("a failed settlement write keeps the marker and blocks every later admissio
 
 /* 2 + 4 + 7: exact key retried, cleared only after durable confirmation, one fresh run */
 
-test("a later pass retries the exact recorded key and clears the marker only after the durable read-back", async () => {
+test("ordinary execution does not reconcile a blocked settlement marker", async () => {
   const s = await stack();
   const { missionId, marker } = await failedSettlement(s);
   s.hooks.failComplete = false;
@@ -214,50 +215,45 @@ test("a later pass retries the exact recorded key and clears the marker only aft
   assert.equal((await s.realControls.resume({ by: "test-owner" })).ok, true);
 
   const run = await s.env.missions.execute(missionId, { maxTasks: 1 });
-  assert.equal(run.ok, true, JSON.stringify(run).slice(0, 400));
-  const first = s.hooks.completeCalls[0];
-  assert.equal(first.idempotencyKey, marker.idempotencyKey, "the exact recorded key is reconciled first");
-  assert.equal(first.state, "failed", "the intended terminal state is written");
-
+  assert.equal(run.ok, false, JSON.stringify(run).slice(0, 400));
+  assert.equal(run.code, "mission_not_active");
+  assert.equal(s.hooks.completeCalls.length, 0, "no ledger settlement is attempted from a blocked mission");
   const mission = await storedMission(s.env, missionId);
-  assert.equal(mission.tasks[0].executionSettlementPending ?? null, null, "the marker clears after confirmation");
-  assert.equal(mission.tasks[0].status, "completed");
+  assert.equal(mission.status, "blocked");
+  assert.equal(mission.tasks[0].executionSettlementPending?.idempotencyKey, marker.idempotencyKey);
+  assert.equal(mission.tasks[0].status, "pending");
   const rows = await s.env.query("SELECT attempt, state FROM habitat_ax_workforce_executions ORDER BY attempt");
-  assert.deepEqual(rows.map(row => row.state), ["failed", "succeeded"], "the paused attempt settles, the next runs");
-  assert.equal(s.counters.executed, 1, "exactly one external run");
-  const events = (await s.env.query("SELECT type FROM habitat_ax_mission_events ORDER BY seq")).map(row => row.type);
-  assert.equal(events.includes("task.execution_settled"), true, "the reconciliation is on the mission stream");
+  assert.deepEqual(rows.map(row => row.state), ["inflight"], "the blocked attempt is untouched");
+  assert.equal(s.counters.executed, 0, "no external run");
   await close(s);
 });
 
-/* 4: a write that cannot be read back keeps the marker */
+/* 4: a blocked settlement marker is never read as a clean recovery */
 
-test("a settlement that cannot be confirmed by the durable read keeps the marker, then clears on the next pass", async () => {
+test("a blocked settlement marker is retained across ordinary execution passes", async () => {
   const s = await stack();
   const { missionId, marker } = await failedSettlement(s);
   s.hooks.failComplete = false;
   s.hooks.failCompleteAlways = false;
   assert.equal((await s.realControls.resume({ by: "test-owner" })).ok, true);
 
-  // The write succeeds, but the read-back of this pass still reports the row as inflight. The first
-  // read is the lookup, the second is the confirmation.
-  s.hooks.staleVerify = 2;
   const unconfirmed = await s.env.missions.execute(missionId, { maxTasks: 1 });
-  assert.equal(unconfirmed.blocked, true);
+  assert.equal(unconfirmed.ok, false);
+  assert.equal(unconfirmed.code, "mission_not_active");
   const after = await storedMission(s.env, missionId);
   assert.equal(after.tasks[0].executionSettlementPending?.idempotencyKey, marker.idempotencyKey,
-    "the marker is retained when confirmation is not proven");
-  assert.equal(after.tasks[0].executionSettlementPending?.code, "execution_settlement_not_durable");
+    "the marker is retained");
+  assert.equal(after.tasks[0].executionSettlementPending?.code, "execution_persist_failed");
   assert.equal(after.status, "blocked");
   assert.equal(s.counters.executed, 0);
 
-  // The next pass confirms the row and only then admits a fresh attempt.
   const confirmed = await s.env.missions.execute(missionId, { maxTasks: 1 });
-  assert.equal(confirmed.ok, true, JSON.stringify(confirmed).slice(0, 400));
+  assert.equal(confirmed.ok, false);
+  assert.equal(confirmed.code, "mission_not_active");
   const final = await storedMission(s.env, missionId);
-  assert.equal(final.tasks[0].executionSettlementPending ?? null, null);
-  assert.equal(final.tasks[0].status, "completed");
-  assert.equal(s.counters.executed, 1);
+  assert.equal(final.tasks[0].executionSettlementPending?.idempotencyKey, marker.idempotencyKey);
+  assert.equal(final.tasks[0].status, "pending");
+  assert.equal(s.counters.executed, 0);
   await close(s);
 });
 
@@ -331,10 +327,12 @@ test("a restart with the marker present admits no new attempt while the ledger c
     second.hooks.ledgerDown = true;
     const run = await second.env.missions.execute(missionId, { maxTasks: 1 });
     assert.equal(run.blocked, true, JSON.stringify(run).slice(0, 300));
+    assert.equal(run.code, "mission_not_active", "the blocked mission is refused before ledger access");
     assert.equal(second.counters.executed, 0, "no attempt is admitted while settlement is unproven");
     assert.equal(await assignmentCount(second.env), assignmentsBefore, "no replacement assignment is created");
     const after = await storedMission(second.env, missionId);
-    assert.equal(after.tasks[0].executionSettlementPending?.code, "execution_ledger_read_failed");
+    assert.equal(after.tasks[0].executionSettlementPending?.idempotencyKey, marker.idempotencyKey);
+    assert.equal(after.tasks[0].executionSettlementPending?.code, "execution_persist_failed");
     assert.equal(after.status, "blocked");
     await close(second);
   } finally {
