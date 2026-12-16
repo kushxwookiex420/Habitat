@@ -117,16 +117,16 @@ test("D: running the authorized sequence twice is idempotent", async () => {
   for (const table of EXPECTED_TABLES) assert.ok(target.objects.has("table:" + table));
 });
 
-test("the staging migration workflow is fixed to the exact 0034 through 0040 scope", () => {
+test("the staging migration workflow is fixed to the exact 0034 through 0041 scope", () => {
   const workflow = readFileSync(new URL("../.github/workflows/staging-migrate.yml", import.meta.url), "utf8");
-  const EXACT = "0034_ax_acceptance_claims.sql,0035_ax_tick_run_capabilities.sql,0036_ax_lease_clock.sql,0037_ax_ack_reconciliations.sql,0038_ax_execution_bridge.sql,0039_ax_execution_bridge_hardening.sql,0040_ax_execution_bridge_escalation.sql";
-  assert.match(workflow, /name: Staging migration 0034 through 0040 \(owner dispatch\)/);
+  const EXACT = "0034_ax_acceptance_claims.sql,0035_ax_tick_run_capabilities.sql,0036_ax_lease_clock.sql,0037_ax_ack_reconciliations.sql,0038_ax_execution_bridge.sql,0039_ax_execution_bridge_hardening.sql,0040_ax_execution_bridge_escalation.sql,0041_ax_task_recoveries.sql";
+  assert.match(workflow, /name: Staging migration 0034 through 0041 \(owner dispatch\)/);
   assert.match(workflow, /SCOPE_FROM: "0034"/);
-  assert.match(workflow, /SCOPE_EXPECT: "0034_ax_acceptance_claims.sql,0035_ax_tick_run_capabilities.sql,0036_ax_lease_clock.sql,0037_ax_ack_reconciliations.sql,0038_ax_execution_bridge.sql,0039_ax_execution_bridge_hardening.sql,0040_ax_execution_bridge_escalation.sql"/);
+  assert.match(workflow, /SCOPE_EXPECT: "0034_ax_acceptance_claims.sql,0035_ax_tick_run_capabilities.sql,0036_ax_lease_clock.sql,0037_ax_ack_reconciliations.sql,0038_ax_execution_bridge.sql,0039_ax_execution_bridge_hardening.sql,0040_ax_execution_bridge_escalation.sql,0041_ax_task_recoveries.sql"/);
   assert.match(workflow, /STAGING_MIGRATE_FROM: "0034"/);
-  assert.match(workflow, /STAGING_MIGRATE_EXPECT: "0034_ax_acceptance_claims.sql,0035_ax_tick_run_capabilities.sql,0036_ax_lease_clock.sql,0037_ax_ack_reconciliations.sql,0038_ax_execution_bridge.sql,0039_ax_execution_bridge_hardening.sql,0040_ax_execution_bridge_escalation.sql"/);
-  // Exactly one scope assignment each, both the exact ordered two-file list. A broader, narrower,
-  // reordered or separate 0035-only dispatch path would show up as a second or different value.
+  assert.match(workflow, /STAGING_MIGRATE_EXPECT: "0034_ax_acceptance_claims.sql,0035_ax_tick_run_capabilities.sql,0036_ax_lease_clock.sql,0037_ax_ack_reconciliations.sql,0038_ax_execution_bridge.sql,0039_ax_execution_bridge_hardening.sql,0040_ax_execution_bridge_escalation.sql,0041_ax_task_recoveries.sql"/);
+  // Exactly one scope assignment each, both the exact ordered list. A broader, narrower,
+  // reordered or separate partial dispatch path would show up as a second or different value.
   assert.equal((workflow.match(/SCOPE_EXPECT:/g) || []).length, 1, "one scope assignment");
   assert.equal((workflow.match(/STAGING_MIGRATE_EXPECT:/g) || []).length, 1, "one script scope assignment");
   assert.equal((workflow.match(/SCOPE_FROM:/g) || []).length, 1, "one start scope assignment");
@@ -139,6 +139,7 @@ test("the staging migration workflow is fixed to the exact 0034 through 0040 sco
   assert.equal(workflow.includes("0038_ax_execution_bridge.sql"), true, "the fixed scope reaches the 0038 bridge");
   assert.equal(workflow.includes("0039_ax_execution_bridge_hardening.sql"), true, "the fixed scope includes the 0039 hardening migration");
   assert.equal(workflow.includes("0040_ax_execution_bridge_escalation.sql"), true, "the fixed scope includes the 0040 escalation migration");
+  assert.equal(workflow.includes("0041_ax_task_recoveries.sql"), true, "the fixed scope includes the 0041 task recovery migration");
   assert.equal(workflow.includes("0010-latest"), false, "the old unbounded scope is gone");
   assert.equal(workflow.includes("push:"), false, "a commit cannot trigger a migration");
   assert.equal(workflow.includes("schedule:"), false);

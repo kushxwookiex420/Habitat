@@ -72,6 +72,10 @@ export const MISSION_PROVISION_CONFIRM = "owner-approved-staging-mission-client"
 export const MISSION_READBACK_SCOPES = Object.freeze(["missions:read", "missions:write", "tasks:read"]);
 export const MISSION_READBACK_PROVISION_CONFIRM = "owner-approved-staging-mission-readback-client";
 
+/** The dedicated recovery scope. It is never added to the task-worker or read clients. */
+export const RECOVERY_SCOPES = Object.freeze(["tasks:recover"]);
+export const RECOVERY_PROVISION_CONFIRM = "owner-approved-staging-recovery-client";
+
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const ACCOUNT = /^[0-9a-f]{32}$/i;
 const CLIENT_ID = /^gw-[0-9a-f]{12}$/;
@@ -218,6 +222,45 @@ export function validateMissionScopes(scopes = MISSION_SCOPES) {
  * Issue the staging acceptance credential. Separate from the worker and read clients: it grants
  * only the two mission scopes, pins the staging database, and requires the mission confirmation.
  */
+/** Exactly tasks:recover, nothing else. A caller cannot widen it to tasks:write. */
+export function validateRecoveryScopes(scopes = RECOVERY_SCOPES) {
+  const wanted = (Array.isArray(scopes) ? scopes : []).map(scope => String(scope).trim());
+  if (wanted.length !== 1 || wanted[0] !== "tasks:recover") {
+    return { ok: false, code: "recovery_scope_must_be_exactly_tasks_recover" };
+  }
+  if (!GATEWAY_SCOPES.includes("tasks:recover")) return { ok: false, code: "scope_unknown" };
+  return { ok: true, scopes: RECOVERY_SCOPES };
+}
+
+export async function provisionRecoveryClient({
+  repository,
+  scopes = RECOVERY_SCOPES,
+  label = "staging-recovery-client",
+  confirm = "",
+  env = {},
+  databaseId
+} = {}) {
+  const target = resolveTarget({ env, databaseId });
+  if (!target.ok) return { ok: false, code: target.code, expected: target.expected };
+  if (String(confirm || "").trim() !== RECOVERY_PROVISION_CONFIRM) return { ok: false, code: "owner_approval_required" };
+  const scopeCheck = validateRecoveryScopes(scopes);
+  if (!scopeCheck.ok) return { ok: false, code: scopeCheck.code };
+  if (!repository || typeof repository.createClient !== "function") return { ok: false, code: "gateway_repository_required" };
+
+  const safeLabel = String(label || "staging-recovery-client").slice(0, 80);
+  const issued = await issueClientToken({ repository, label: safeLabel, scopes: scopeCheck.scopes });
+  if (!issued.ok) return { ok: false, code: issued.code };
+  await repository.appendAudit?.({
+    clientId: issued.clientId,
+    method: "ADMIN",
+    path: "client:provision-recovery",
+    status: 201,
+    outcome: "created",
+    detail: { scopes: scopeCheck.scopes, label: safeLabel, database: "staging" }
+  });
+  return { ok: true, clientId: issued.clientId, scopes: scopeCheck.scopes, token: issued.token, tokenShownOnce: true };
+}
+
 export async function provisionMissionClient({
   repository,
   scopes = MISSION_SCOPES,
@@ -418,6 +461,41 @@ async function main() {
     return;
   }
 
+  if (args.command === "provision-recovery") {
+    if (String(env.CI || "").trim()) {
+      process.stderr.write(JSON.stringify({ ok: false, code: "refusing_to_print_token_in_ci" }) + "\n");
+      process.exitCode = 1;
+      return;
+    }
+    const target = resolveTarget({ env });
+    if (!target.ok) {
+      process.stderr.write(JSON.stringify({ ok: false, code: target.code }) + "\n");
+      process.exitCode = 1;
+      return;
+    }
+    const repository = repositoryFromEnv(target);
+    const result = await provisionRecoveryClient({
+      repository,
+      confirm: args.confirm,
+      label: args.label || "staging-recovery-client",
+      env
+    });
+    if (!result.ok) {
+      process.stderr.write(JSON.stringify({ ok: false, code: result.code }) + "\n");
+      process.exitCode = 1;
+      return;
+    }
+    process.stderr.write(JSON.stringify({
+      ok: true,
+      clientId: result.clientId,
+      scopes: result.scopes,
+      database: STAGING_D1_DATABASE_ID,
+      instruction: "stdout is the one-time token; store it as a secret for the owner recovery caller only. It is not stored anywhere else."
+    }) + "\n");
+    process.stdout.write(result.token + "\n");
+    return;
+  }
+
   if (args.command === "provision-mission") {
     // CI logs are retained; never print a newly minted credential into a workflow log.
     if (String(env.CI || "").trim()) {
@@ -510,6 +588,7 @@ async function main() {
     usage: [
       "node scripts/ax-gateway-client.mjs provision --confirm " + PROVISION_CONFIRM + " | gh secret set AX_GATEWAY_READ_TOKEN",
       "node scripts/ax-gateway-client.mjs provision-task-worker --confirm " + TASK_WORKER_PROVISION_CONFIRM,
+      "node scripts/ax-gateway-client.mjs provision-recovery --confirm " + RECOVERY_PROVISION_CONFIRM,
       "node scripts/ax-gateway-client.mjs provision-mission --confirm " + MISSION_PROVISION_CONFIRM,
       "node scripts/ax-gateway-client.mjs provision-mission-readback --confirm " + MISSION_READBACK_PROVISION_CONFIRM,
       "node scripts/ax-gateway-client.mjs revoke --client gw-xxxxxxxxxxxx --confirm " + REVOKE_CONFIRM

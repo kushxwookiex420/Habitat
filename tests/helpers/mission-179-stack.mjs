@@ -14,8 +14,9 @@ const NOW = Date.parse("2026-12-11T12:00:00.000Z");
 const quiet = { log() {}, warn() {}, error() {} };
 const SECRET = "mission-179-bridge-owner-secret-012345678901";
 
-// Real migration schemas, applied in production order. 0011/0024/0025/0034/0036/0037/0038/0039 are
-// the exact files; retired helpers are not hand-written copies of the tables.
+// Real migration schemas, applied in production order. 0011/0024/0025/0034/0036..0041 are the exact
+// files; retired helpers are not hand-written copies of the tables. 0041 is included so the
+// Mission 176-184 stack runs with the replacement task-recovery schema and narrowed guard.
 const MIGRATIONS = [
   "0011_ax_missions.sql",
   "0024_chatgpt_submissions.sql",
@@ -25,7 +26,8 @@ const MIGRATIONS = [
   "0037_ax_ack_reconciliations.sql",
   "0038_ax_execution_bridge.sql",
   "0039_ax_execution_bridge_hardening.sql",
-  "0040_ax_execution_bridge_escalation.sql"
+  "0040_ax_execution_bridge_escalation.sql",
+  "0041_ax_task_recoveries.sql"
 ];
 
 function queryFrom(db) {

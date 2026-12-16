@@ -552,6 +552,25 @@ export function bridgeEscalationRollbackStatements() {
   ];
 }
 
+/**
+ * 0041 is the dedicated task recovery ledger. It is additive to 0025, and it replaces the 0039
+ * blocked-recovery guard plus adds one completion trigger. Rollback drops only those objects and
+ * restores the original 0039 guard definition; unrelated bridge state is preserved.
+ */
+export const TASK_RECOVERY_TABLES = Object.freeze(["habitat_ax_task_recoveries"]);
+export const TASK_RECOVERY_INDEXES = Object.freeze(["habitat_ax_task_recoveries_status"]);
+export const TASK_RECOVERY_TRIGGERS = Object.freeze(["habitat_ax_task_bridge_recovery_completed"]);
+export const BLOCKED_RECOVERY_GUARD_TRIGGER = "habitat_ax_task_deliveries_blocked_recovery_guard";
+export function taskRecoveryRollbackStatements() {
+  return [
+    ...TASK_RECOVERY_TRIGGERS.map(name => "DROP TRIGGER IF EXISTS " + name),
+    "DROP TRIGGER IF EXISTS " + BLOCKED_RECOVERY_GUARD_TRIGGER,
+    ...TASK_RECOVERY_INDEXES.map(name => "DROP INDEX IF EXISTS " + name),
+    ...TASK_RECOVERY_TABLES.map(name => "DROP TABLE IF EXISTS " + name),
+    originalHardeningTriggerSql(BLOCKED_RECOVERY_GUARD_TRIGGER)
+  ];
+}
+
 /** 0034 cross-client commit claim: additive, dropped in the 0030+ group. */
 export function acceptanceClaimRollbackStatements() {
   return [
@@ -612,6 +631,10 @@ export async function runRollbackChecks() {
       BRIDGE_HARDENING_TABLES.every(name => tables(db).includes(name)) &&
       BRIDGE_HARDENING_INDEXES.every(name => objects(db).includes("index:" + name)) &&
       BRIDGE_HARDENING_TRIGGERS.every(name => objects(db).includes("trigger:" + name)));
+    check("0041 creates the task recovery ledger, index and completion trigger",
+      TASK_RECOVERY_TABLES.every(name => tables(db).includes(name)) &&
+      TASK_RECOVERY_INDEXES.every(name => objects(db).includes("index:" + name)) &&
+      TASK_RECOVERY_TRIGGERS.every(name => objects(db).includes("trigger:" + name)));
     check("0011 creates every mission table", MISSION_TABLES.every(name => tables(db).includes(name)));
     check("0012 creates every gateway table", GATEWAY_TABLES.every(name => tables(db).includes(name)));
     check("0013 creates every heartbeat table", HEARTBEAT_TABLES.every(name => tables(db).includes(name)));
@@ -706,6 +729,18 @@ export async function runRollbackChecks() {
     check("0026 and 0027 are additive: the ChatGPT and work-order tables are untouched",
       CHATGPT_TABLES.every(name => tables(db).includes(name)) && WORK_ORDER_TABLES.every(name => tables(db).includes(name)));
     const triggerSql = (name) => db.prepare("SELECT sql FROM sqlite_master WHERE type = 'trigger' AND name = ?").get(name)?.sql || "";
+    check("0041 narrows the blocked recovery guard and installs the recovery completion trigger",
+      triggerSql(BLOCKED_RECOVERY_GUARD_TRIGGER).includes("habitat_ax_task_recoveries") &&
+      triggerSql("habitat_ax_task_bridge_recovery_completed").includes("recovery.applied"));
+    for (const statement of taskRecoveryRollbackStatements()) db.exec(statement);
+    check("0041 rollback removes the task recovery ledger, index and trigger and restores the 0039 guard",
+      TASK_RECOVERY_TABLES.every(name => !tables(db).includes(name)) &&
+      TASK_RECOVERY_INDEXES.every(name => !objects(db).includes("index:" + name)) &&
+      TASK_RECOVERY_TRIGGERS.every(name => !objects(db).includes("trigger:" + name)) &&
+      triggerSql(BLOCKED_RECOVERY_GUARD_TRIGGER).length > 0 &&
+      !triggerSql(BLOCKED_RECOVERY_GUARD_TRIGGER).includes("habitat_ax_task_recoveries"));
+    check("0041 rollback preserves task delivery, lifecycle, events, escalation and lease tables",
+      ["habitat_ax_task_deliveries", "habitat_ax_task_lifecycle", "habitat_ax_task_lifecycle_events", "habitat_ax_task_escalations", "habitat_ax_task_leases", "habitat_ax_task_execution_attempts"].every(name => tables(db).includes(name)));
     check("0040 installs recovery-aware escalation triggers",
       BRIDGE_ESCALATION_TRIGGERS.every(name => triggerSql(name).includes("manual_recoveries")));
     for (const statement of bridgeEscalationRollbackStatements()) db.exec(statement);
@@ -822,6 +857,11 @@ export async function runRollbackChecks() {
       BRIDGE_HARDENING_TRIGGERS.every(name => objects(db).includes("trigger:" + name)));
     check("0040 recovery-aware escalation triggers can be recreated after rollback",
       BRIDGE_ESCALATION_TRIGGERS.every(name => triggerSql(name).includes("manual_recoveries")));
+    check("0041 task recovery ledger, completion trigger and narrowed guard can be recreated after rollback",
+      TASK_RECOVERY_TABLES.every(name => tables(db).includes(name)) &&
+      TASK_RECOVERY_INDEXES.every(name => objects(db).includes("index:" + name)) &&
+      TASK_RECOVERY_TRIGGERS.every(name => objects(db).includes("trigger:" + name)) &&
+      triggerSql(BLOCKED_RECOVERY_GUARD_TRIGGER).includes("habitat_ax_task_recoveries"));
     check("heartbeat tables can be recreated after rollback", HEARTBEAT_TABLES.every(name => tables(db).includes(name)));
     check("rate-limit table can be recreated after rollback", RATE_LIMIT_TABLES.every(name => tables(db).includes(name)));
     check("MCP events tables can be recreated after rollback", MCP_TABLES.every(name => tables(db).includes(name)));

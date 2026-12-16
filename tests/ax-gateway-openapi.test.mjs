@@ -31,6 +31,23 @@ test("the served OpenAPI document is structurally valid and covers every gateway
   }
 });
 
+test("every operation declares exactly one valid path parameter per template variable", () => {
+  for (const [path, methods] of Object.entries(OPENAPI.paths)) {
+    const templates = [...path.matchAll(/\{([^}]+)\}/g)].map((match) => match[1]);
+    for (const [method, operation] of Object.entries(methods)) {
+      const pathParams = (operation.parameters || [])
+        .map((parameter) => parameter.$ref ? OPENAPI.components.parameters[String(parameter.$ref).split("/").pop()] : parameter)
+        .filter((parameter) => parameter && parameter.in === "path");
+      const names = pathParams.map((parameter) => parameter.name);
+      assert.equal(names.length, templates.length, method + " " + path + " must define one path parameter per variable");
+      assert.equal(new Set(names).size, names.length, method + " " + path + " must not duplicate a path parameter");
+      for (const name of names) assert.ok(templates.includes(name), method + " " + path + " declares unknown path parameter " + name);
+      for (const template of templates) assert.ok(names.includes(template), method + " " + path + " is missing path parameter " + template);
+      for (const parameter of pathParams) assert.equal(parameter.required, true, method + " " + path + " path parameters must be required");
+    }
+  }
+});
+
 test("POST operations document nonce and timestamp requirements", () => {
   for (const [path, methods] of Object.entries(OPENAPI.paths)) {
     for (const [method, operation] of Object.entries(methods)) {
