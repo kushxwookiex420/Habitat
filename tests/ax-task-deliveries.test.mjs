@@ -15,6 +15,7 @@ import {
 function db() {
   const database = new DatabaseSync(":memory:");
   database.exec(readFileSync(new URL("../migrations/" + TASK_MIGRATION + ".sql", import.meta.url), "utf8"));
+  database.exec(readFileSync(new URL("../migrations/0036_ax_lease_clock.sql", import.meta.url), "utf8"));
   const query = async (sql, params = []) => {
     const statement = database.prepare(sql);
     if (/^\s*select/i.test(sql) || /\breturning\b/i.test(sql)) return statement.all(...params);
@@ -162,6 +163,7 @@ test("an acknowledged expected task survives a restart and keeps its owner until
   try {
     let database = new DatabaseSync(file);
     database.exec(readFileSync(new URL("../migrations/" + TASK_MIGRATION + ".sql", import.meta.url), "utf8"));
+    database.exec(readFileSync(new URL("../migrations/0036_ax_lease_clock.sql", import.meta.url), "utf8"));
     let query = makeQuery(database);
     const task = await intakeGithubEvent({ query, event: "issue_comment", deliveryId: nextDelivery(), payload: payload(), ...ALLOW });
     assert.equal((await claimExpectedTask({ query, taskId: task.taskId, owner: "worker-a", leaseMs: 1000, now: () => 1000 })).ok, true);

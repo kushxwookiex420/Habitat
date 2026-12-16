@@ -90,7 +90,12 @@ export async function runMigrationChecks() {
       "habitat_ax_artifact_objects",
       "habitat_ax_artifact_chunks",
       "habitat_ax_artifact_manifests",
-      "habitat_ax_artifact_verifications"
+      "habitat_ax_artifact_verifications",
+      "habitat_ax_task_lifecycle",
+      "habitat_ax_task_lifecycle_events",
+      "habitat_ax_task_escalations",
+      "habitat_ax_task_leases",
+      "habitat_ax_task_execution_attempts"
     ]) {
       check("fresh table " + name, freshTables.includes(name));
     }
@@ -138,10 +143,44 @@ export async function runMigrationChecks() {
       "habitat_ax_artifact_objects_created",
       "habitat_ax_artifact_manifests_created",
       "habitat_ax_artifact_verifications_state",
-      "habitat_ax_tick_run_capabilities_updated"
+      "habitat_ax_tick_run_capabilities_updated",
+      "habitat_ax_task_lifecycle_due",
+      "habitat_ax_task_lifecycle_events_delivery",
+      "habitat_ax_task_escalations_delivery",
+      "habitat_ax_task_escalations_status",
+      "habitat_ax_task_execution_attempts_delivery"
     ]) {
       check("fresh index " + name, freshIndexes.includes(name));
     }
+    const freshTriggers = fresh.prepare("SELECT name FROM sqlite_master WHERE type = 'trigger' ORDER BY name").all().map(row => row.name);
+    for (const name of [
+      "habitat_ax_task_deliveries_mission_immutable",
+      "habitat_ax_task_deliveries_blocked_recovery_guard",
+      "habitat_ax_task_bridge_insert",
+      "habitat_ax_task_bridge_delivered",
+      "habitat_ax_task_bridge_acknowledged",
+      "habitat_ax_task_bridge_started",
+      "habitat_ax_task_bridge_progress",
+      "habitat_ax_task_bridge_renewed",
+      "habitat_ax_task_bridge_running_uncertain",
+      "habitat_ax_task_bridge_completed",
+      "habitat_ax_task_bridge_running_timeout",
+      "habitat_ax_task_bridge_delivery_timeout_requeue",
+      "habitat_ax_task_bridge_delivery_timeout_terminal",
+      "habitat_ax_task_bridge_ack_timeout_requeue",
+      "habitat_ax_task_bridge_ack_timeout_terminal",
+      "habitat_ax_task_bridge_blocked_by_policy",
+      "habitat_ax_task_bridge_blocked_for_unavailable_adapter",
+      "habitat_ax_task_bridge_manual_recovery",
+      "habitat_ax_task_bridge_promoted"
+    ]) check("fresh trigger " + name, freshTriggers.includes(name));
+    const escalationTriggerSql = (name) => fresh.prepare("SELECT sql FROM sqlite_master WHERE type = 'trigger' AND name = ?").get(name)?.sql || "";
+    for (const name of [
+      "habitat_ax_task_bridge_blocked_for_unavailable_adapter",
+      "habitat_ax_task_bridge_running_timeout",
+      "habitat_ax_task_bridge_delivery_timeout_terminal",
+      "habitat_ax_task_bridge_ack_timeout_terminal"
+    ]) check("0040 recovery-aware trigger " + name, escalationTriggerSql(name).includes("manual_recoveries"));
     // Repeated execution must be a no-op, not an error.
     await applyAll(fresh, files);
     check("repeated migrations are idempotent", tables(fresh).length === freshTables.length && indexes(fresh).length === freshIndexes.length);

@@ -947,7 +947,7 @@ test("a standalone failed delivery completes without attempting mission advancem
   }
 });
 
-test("a delivery that names an unknown mission still fails closed and is not retryable", async () => {
+test("a delivery that names an unknown mission fails closed before completion and is not retryable", async () => {
   const counter = { reads: 0 };
   const stack = await createMission020Stack({ wrapRuntime: countingRuntime(counter) });
   try {
@@ -958,8 +958,10 @@ test("a delivery that names an unknown mission still fails closed and is not ret
     assert.equal(refused.status, 409, JSON.stringify(refused.body));
     assert.equal(refused.body.code, "mission_not_found");
     assert.equal(refused.body.retryable, false, "a missing mission can never succeed on retry");
-    assert.equal(counter.reads, 1, "a named mission is looked up exactly once");
-    assert.equal((await deliveryRow(stack, taskId)).state, "completed", "the delivery stays durable");
+    // Mission 181: completion is rejected atomically before any state mutation; the running task
+    // remains visible and is never marked completed for a mission that does not exist.
+    assert.equal(counter.reads, 0, "no runtime advancement is attempted after the atomic refusal");
+    assert.equal((await deliveryRow(stack, taskId)).state, "queued", "claim, start and completion all fail closed without a partial state transition");
     const missions = await stack.query("SELECT COUNT(*) AS n FROM habitat_ax_missions");
     assert.equal(Number(missions[0].n), 0);
   } finally {
