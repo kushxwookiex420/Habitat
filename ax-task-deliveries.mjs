@@ -1327,23 +1327,48 @@ export async function startTask({ query, taskId, owner, leaseToken = null, now =
   };
 }
 
-/** Bounded, filtered listing for worker and cockpit discovery. */
-export async function listTasks({ query, state = null, limit = 20, offset = 0 } = {}) {
+/**
+ * Bounded, filtered listing for worker and cockpit discovery.
+ *
+ * Without `authorizedClientId` the historical all-task view is returned (used by internal
+ * callers and by the documented legacy tasks:write readback compatibility). A read-only
+ * client supplies `authorizedClientId`; its ownership predicate is part of the SQL WHERE clause
+ * before LIMIT/OFFSET, so pagination can never include a foreign task or shift a page based on
+ * rows the caller is not allowed to see.
+ */
+export async function listTasks({ query, state = null, limit = 20, offset = 0, authorizedClientId = null } = {}) {
   const size = Math.min(100, Math.max(1, Number(limit) || 20));
   const skip = Math.max(0, Number(offset) || 0);
   if (state !== null && state !== undefined && !TASK_STATES.includes(String(state))) {
     return { ok: false, code: "task_state_invalid" };
   }
-  const rows = state
-    ? await query(
-      "SELECT delivery_id, state, attempts, lease_owner, lease_expires_at, issue_number, kind, created_at, updated_at " +
-      "FROM habitat_ax_task_deliveries WHERE state = ? ORDER BY created_at DESC LIMIT ? OFFSET ?",
-      [String(state), size, skip]
-    )
-    : await query(
-      "SELECT delivery_id, state, attempts, lease_owner, lease_expires_at, issue_number, kind, created_at, updated_at " +
-      "FROM habitat_ax_task_deliveries ORDER BY created_at DESC LIMIT ? OFFSET ?",
-      [size, skip]
-    );
+  const where = [];
+  const params = [];
+  if (state) {
+    where.push("state = ?");
+    params.push(String(state));
+  }
+  const clientId = String(authorizedClientId || "").trim();
+  if (clientId) {
+    const missionsAvailable = await missionTableAvailable(query);
+    const own = [
+      "lease_owner = ?",
+      "(mission_id IS NULL AND actor_id = ?)"
+    ];
+    params.push(clientId, clientId);
+    if (missionsAvailable) {
+      // A mission task is readable only by the gateway client that submitted its mission. A
+      // forged actor_id cannot bypass this: mission_id is immutable and the mission record is the
+      // authority for submittedBy. Malformed mission JSON never matches.
+      own.push("(mission_id IS NOT NULL AND EXISTS (SELECT 1 FROM habitat_ax_missions m WHERE m.id = habitat_ax_task_deliveries.mission_id AND json_valid(m.record_json) = 1 AND json_extract(m.record_json, '$.submittedBy') = ?))");
+      params.push("gateway:" + clientId);
+    }
+    where.push("(" + own.join(" OR ") + ")");
+  }
+  const sql = "SELECT delivery_id, state, attempts, lease_owner, lease_expires_at, issue_number, kind, mission_id, created_at, updated_at " +
+    "FROM habitat_ax_task_deliveries" +
+    (where.length ? " WHERE " + where.join(" AND ") : "") +
+    " ORDER BY created_at DESC, delivery_id DESC LIMIT ? OFFSET ?";
+  const rows = await query(sql, [...params, size, skip]);
   return { ok: true, tasks: rows || [], limit: size, offset: skip };
 }

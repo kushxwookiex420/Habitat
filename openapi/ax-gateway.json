@@ -9986,6 +9986,7 @@
         ],
         "operationId": "listTasks",
         "summary": "List task deliveries with state filtering and pagination",
+        "description": "tasks:read returns only tasks the client owns (its leases, its standalone actor tasks and tasks of missions it submitted), filtered before pagination. Legacy tasks:write retains all-task readback for existing worker clients. Secrets and raw receipts are redacted.",
         "parameters": [
           {
             "$ref": "#/components/parameters/nonce"
@@ -10023,7 +10024,8 @@
             "in": "query",
             "schema": {
               "type": "integer",
-              "minimum": 0
+              "minimum": 0,
+              "maximum": 1000000
             }
           }
         ],
@@ -10051,7 +10053,7 @@
             }
           },
           "400": {
-            "description": "Unknown state",
+            "description": "Invalid state or query parameters",
             "content": {
               "application/json": {
                 "schema": {
@@ -10095,7 +10097,7 @@
             }
           },
           "403": {
-            "description": "Missing tasks:write",
+            "description": "Missing tasks:read (legacy tasks:write read compatibility)",
             "content": {
               "application/json": {
                 "schema": {
@@ -10371,6 +10373,7 @@
         ],
         "operationId": "readTask",
         "summary": "Read one task delivery",
+        "description": "tasks:read is limited to tasks this client owns; another client's task answers 404 without disclosing its existence. Completion evidence is projected with secrets and provider payloads redacted. Legacy tasks:write retains all-task readback.",
         "parameters": [
           {
             "$ref": "#/components/parameters/nonce"
@@ -10430,7 +10433,7 @@
             }
           },
           "403": {
-            "description": "Missing tasks:write",
+            "description": "Missing tasks:read (legacy tasks:write read compatibility)",
             "content": {
               "application/json": {
                 "schema": {
@@ -10452,7 +10455,7 @@
             }
           },
           "404": {
-            "description": "Unknown task",
+            "description": "Unknown task or not authorized",
             "content": {
               "application/json": {
                 "schema": {
@@ -11867,6 +11870,7 @@
         ],
         "operationId": "readTaskHistory",
         "summary": "Task row, lifecycle summary, append-only event history and escalations",
+        "description": "tasks:read is limited to tasks this client owns; another client's task answers 404. Lifecycle history exposes receipt_recorded but never the raw receipt, and redacts secrets from event details, attempts, evidence and escalations. Legacy tasks:write retains all-task readback.",
         "parameters": [
           {
             "name": "id",
@@ -11923,7 +11927,7 @@
             }
           },
           "403": {
-            "description": "Missing tasks:write",
+            "description": "Missing tasks:read (legacy tasks:write read compatibility)",
             "content": {
               "application/json": {
                 "schema": {
@@ -11945,7 +11949,7 @@
             }
           },
           "404": {
-            "description": "Unknown task",
+            "description": "Unknown task or not authorized",
             "content": {
               "application/json": {
                 "schema": {

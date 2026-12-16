@@ -6,7 +6,7 @@ import {
   acceptanceClaimKey, claimAcceptance, takeoverAcceptanceClaim, ACCEPTANCE_CLAIM_TTL_MS
 } from "./ax-chatgpt-contract.mjs";
 import { admitOnce, admissionKeyFor } from "./ax-admission.mjs";
-import { DELIVERY_EVIDENCE_MAX, blockMissionTask, boundedDeliveryEvidence, claimExpectedTask, claimNextTask, claimTask, completeTask, deliveryFailure, githubIntakeConfig, intakeGithubEvent, listTasks, prepareMissionTask, promoteMissionTask, readTask, recordProgress, renewLease, startTask, taskBridgeAvailable, validateLeaseToken, verifyBridgeLeaseToken, taskMissionActive, verifyGithubSignature } from "./ax-task-deliveries.mjs";
+import { DELIVERY_EVIDENCE_MAX, TASK_STATES, blockMissionTask, boundedDeliveryEvidence, claimExpectedTask, claimNextTask, claimTask, completeTask, deliveryFailure, githubIntakeConfig, intakeGithubEvent, listTasks, prepareMissionTask, promoteMissionTask, readTask, recordProgress, renewLease, startTask, taskBridgeAvailable, validateLeaseToken, verifyBridgeLeaseToken, taskMissionActive, verifyGithubSignature } from "./ax-task-deliveries.mjs";
 import { acknowledgeExecutionStart, acknowledgeTask, deliverExpectedTask, deliverNextTask, listEscalations, manualRecoverTask, parkUndeliverableTask, readTaskHistory, reportExecutionUncertain } from "./ax-execution-bridge.mjs";
 import { bridgeDeliveryToCommand } from "./ax-command-intake.mjs";
 import { isProviderAgentDirective } from "./ax-agent-task-worker.mjs";
@@ -126,6 +126,7 @@ export const GATEWAY_SCOPES = Object.freeze([
   "pipeline:read",
   "pipeline:write",
   "pipeline:approve",
+  "tasks:read",
   "tasks:write"
 ]);
 
@@ -141,7 +142,8 @@ export const SCOPE_DESCRIPTIONS = Object.freeze({
   "recovery:write": "Deprecated: does not authorize mission advancement or the /ax/v1/recover tick; missions:write is required for that operation.",
   "events:write": "Acknowledge delivered heartbeat events; cannot submit or approve work.",
   "mcp:events": "Use the MCP Events endpoint: list events, subscribe and unsubscribe.",
-  "tasks:write": "Claim, progress, renew, complete and read durable GitHub task deliveries.",
+  "tasks:read": "Read task status, lifecycle history, delivery receipts, progress, completion evidence, attempts and escalations for tasks this client owns. Read-only: never authorizes mutation.",
+  "tasks:write": "Claim, deliver, acknowledge, progress, renew and complete durable task deliveries. Legacy compatibility: also authorizes the task readback endpoints (GET /ax/v1/tasks, /ax/v1/tasks/:id and /ax/v1/tasks/:id/history) for existing worker clients; grants no unrelated read access.",
   "vision:read": "Read the Shared Vision projections: demo screenshots and page snapshots, browser console and network failures, staging health, and (when the owner configures a private data directory) the lead registry and proposals. Read-only.",
   "browser:read": "Read Ax Browser status, sessions, navigation history and stored screenshots.",
   "browser:operate": "Open, navigate, inspect and close Ax Browser sessions. Read-only by default: consequential actions are parked, not executed.",
@@ -153,6 +155,140 @@ export const SCOPE_DESCRIPTIONS = Object.freeze({
   "pipeline:write": "Record research and move an opportunity along the non-owner edges of the pipeline. Cannot approve, contact or close.",
   "pipeline:approve": "Owner-only: approve an opportunity, mark it contacted or close it won/lost. Without this scope a request is attributed to `ax`, so a claimed owner actor cannot self-approve."
 });
+
+/** Task readback accepts the dedicated read scope or the documented legacy write compatibility. */
+export const TASK_READ_SCOPES = Object.freeze(["tasks:read", "tasks:write"]);
+export const TASK_LIST_MAX_LIMIT = 100;
+export const TASK_LIST_MAX_OFFSET = 1_000_000;
+
+/**
+ * Validate stored or caller-supplied scopes before any authorization decision. A string, an object,
+ * an unknown scope, a duplicate or a non-string entry is malformed and fails closed; JavaScript's
+ * String.prototype.includes would otherwise treat a string as a wildcard list.
+ */
+export function normalizeGatewayScopes(rawScopes) {
+  if (!Array.isArray(rawScopes)) return { ok: false, code: "gateway_scopes_invalid" };
+  const scopes = [];
+  const seen = new Set();
+  for (const raw of rawScopes) {
+    if (typeof raw !== "string") return { ok: false, code: "gateway_scopes_invalid" };
+    if (!raw || raw !== raw.trim() || !GATEWAY_SCOPES.includes(raw)) return { ok: false, code: "gateway_scopes_invalid" };
+    if (seen.has(raw)) return { ok: false, code: "gateway_scopes_invalid" };
+    seen.add(raw);
+    scopes.push(raw);
+  }
+  return { ok: true, scopes };
+}
+
+function scopeRequirement(scope) {
+  if (scope === null || scope === undefined) return [];
+  return Array.isArray(scope) ? scope : [scope];
+}
+
+function scopeGranted(granted, required) {
+  return required.some(scope => granted.includes(scope));
+}
+
+function scopeFailureExtra(required, granted) {
+  const extra = { required: required[0], granted };
+  if (required.length > 1) extra.accepted = required;
+  return extra;
+}
+
+/** Strict query parser for GET /ax/v1/tasks; malformed or repeated parameters fail closed. */
+export function parseTaskListQuery(rawQuery = {}) {
+  if (!rawQuery || typeof rawQuery !== "object" || Array.isArray(rawQuery)) {
+    return { ok: false, code: "task_query_invalid" };
+  }
+  const allowedKeys = new Set(["state", "limit", "offset"]);
+  for (const key of Object.keys(rawQuery)) {
+    if (!allowedKeys.has(key)) return { ok: false, code: "task_query_invalid" };
+  }
+  for (const key of allowedKeys) {
+    if (Object.prototype.hasOwnProperty.call(rawQuery, key) && typeof rawQuery[key] !== "string") {
+      return { ok: false, code: "task_query_invalid" };
+    }
+  }
+  let state = null;
+  if (Object.prototype.hasOwnProperty.call(rawQuery, "state")) {
+    if (!TASK_STATES.includes(rawQuery.state)) return { ok: false, code: "task_state_invalid" };
+    state = rawQuery.state;
+  }
+  let limit = 20;
+  if (Object.prototype.hasOwnProperty.call(rawQuery, "limit")) {
+    if (!/^[0-9]+$/.test(rawQuery.limit)) return { ok: false, code: "task_limit_invalid" };
+    limit = Number(rawQuery.limit);
+    if (!Number.isSafeInteger(limit) || limit < 1 || limit > TASK_LIST_MAX_LIMIT) {
+      return { ok: false, code: "task_limit_invalid" };
+    }
+  }
+  let offset = 0;
+  if (Object.prototype.hasOwnProperty.call(rawQuery, "offset")) {
+    if (!/^[0-9]+$/.test(rawQuery.offset)) return { ok: false, code: "task_offset_invalid" };
+    offset = Number(rawQuery.offset);
+    if (!Number.isSafeInteger(offset) || offset < 0 || offset > TASK_LIST_MAX_OFFSET) {
+      return { ok: false, code: "task_offset_invalid" };
+    }
+  }
+  return { ok: true, state, limit, offset };
+}
+
+const SAFE_RECEIPT_KEYS = new Set([
+  "receiptrecorded", "receiptverified", "deliveryreceiptrecorded", "receiptpresent"
+]);
+
+function isSensitiveReadbackKey(key) {
+  const normalized = String(key).toLowerCase().replace(/[^a-z0-9]/g, "");
+  if (SAFE_RECEIPT_KEYS.has(normalized)) return false;
+  if (["receipt", "deliveryreceipt", "rawreceipt", "receipttoken", "deliveryreceipttoken", "providerpayload", "rawproviderpayload", "providerdata", "providerresponse", "upstreampayload", "payload", "requestbody", "responsebody", "auth"].includes(normalized)) return true;
+  if (/(token|secret|password|passwd|apikey|authorization|cookie|credential|privatekey|signingkey|encryptionkey|sessionkey|clientkey)/.test(normalized)) return true;
+  if (/(provider|upstream|external)(payload|body|response|request|data)/.test(normalized)) return true;
+  return false;
+}
+
+function redactReadbackString(value) {
+  const text = String(value);
+  const trimmed = text.trim();
+  if ((trimmed.startsWith("{") && trimmed.endsWith("}")) || (trimmed.startsWith("[") && trimmed.endsWith("]"))) {
+    try {
+      const parsed = JSON.parse(text);
+      const redacted = redactReadbackValue(parsed);
+      return JSON.stringify(redacted) === JSON.stringify(parsed) ? text : JSON.stringify(redacted);
+    } catch { /* not JSON; redact as plain text below */ }
+  }
+  return text
+    .replace(/-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z ]*PRIVATE KEY-----/g, "[redacted-private-key]")
+    .replace(/\bBearer\s+[A-Za-z0-9._~+/=-]{8,}/gi, "Bearer [redacted]")
+    .replace(/\baxg_[a-z0-9-]+_[A-Za-z0-9_-]{8,}/gi, "axg_[redacted]")
+    .replace(/\baxw_[A-Za-z0-9_-]{8,}/gi, "axw_[redacted]")
+    .replace(/\blease_[0-9a-f]{32}\b/gi, "lease_[redacted]")
+    .replace(/\brcpt_[0-9a-f]{16,}\b/gi, "rcpt_[redacted]")
+    .replace(/\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}\b/g, "[redacted-github-token]")
+    .replace(/\bgithub_pat_[A-Za-z0-9_]{20,}\b/g, "[redacted-github-token]")
+    .replace(/\bsk-(?:live-|test-|proj-)?[A-Za-z0-9_-]{8,}\b/g, "[redacted-secret-key]")
+    .replace(/\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b/g, "[redacted-jwt]")
+    .replace(/\b(password|passwd|secret|token|api[_-]?key|access[_-]?token|refresh[_-]?token|authorization|credential|private[_-]?key)\b(\s*[:=]\s*)("(?:[^"\\]|\\.)*"|'[^']*'|[^\s,;]+)/gi, "$1$2[redacted]")
+    .replace(/\b(https?:\/\/)[^/\s:@]+:[^/\s@]+@/gi, "$1[redacted]@");
+}
+
+function redactReadbackValue(value) {
+  if (value === null || value === undefined) return value;
+  if (typeof value === "string") return redactReadbackString(value);
+  if (Array.isArray(value)) return value.map(redactReadbackValue);
+  if (typeof value === "object") {
+    const out = {};
+    for (const [key, entry] of Object.entries(value)) {
+      out[key] = isSensitiveReadbackKey(key) ? "[redacted]" : redactReadbackValue(entry);
+    }
+    return out;
+  }
+  return value;
+}
+
+/** Redact secrets, credentials and raw receipts from task readback without removing audit facts. */
+export function redactTaskReadback(payload) {
+  return redactReadbackValue(payload);
+}
 
 const NONCE_WINDOW_MS = 5 * 60 * 1000;
 const TOKEN_PATTERN = /^axg_([a-z0-9][a-z0-9-]{2,31})_([A-Za-z0-9_-]{32,120})$/;
@@ -222,17 +358,24 @@ export async function resolveClientToken({ repository, authorization, scope = nu
   if (!safeEqualHex(client.tokenHash, hashToken(match[2]))) return { ok: false, code: "gateway_token_invalid", status: 401 };
   if (client.revokedAt) return { ok: false, code: "gateway_client_revoked", status: 401 };
   if (client.expiresAt && Date.parse(client.expiresAt) <= now()) return { ok: false, code: "gateway_client_expired", status: 401 };
-  if (scope && !client.scopes.includes(scope)) return { ok: false, code: "gateway_scope_required", status: 403, required: scope };
+  const normalized = normalizeGatewayScopes(client.scopes);
+  if (!normalized.ok) return { ok: false, code: normalized.code, status: 403 };
+  const required = scopeRequirement(scope);
+  if (required.length && !scopeGranted(normalized.scopes, required)) {
+    return { ok: false, code: "gateway_scope_required", status: 403, ...scopeFailureExtra(required, normalized.scopes) };
+  }
   try { await repository.touchClient(client.id); } catch { /* best effort */ }
-  return { ok: true, client };
+  return { ok: true, client: { ...client, scopes: normalized.scopes } };
 }
 
 export async function issueClientToken({ repository, label, scopes, expiresAt = null, now = () => new Date().toISOString() } = {}) {
   if (!repository || typeof repository.createClient !== "function") return { ok: false, code: "gateway_repository_required" };
-  const wanted = (Array.isArray(scopes) ? scopes : []).map(scope => String(scope).trim());
+  if (!Array.isArray(scopes)) return { ok: false, code: "scopes_required" };
+  const wanted = scopes.map(scope => typeof scope === "string" ? scope.trim() : "");
   const invalid = wanted.filter(scope => !GATEWAY_SCOPES.includes(scope));
   if (wanted.length === 0) return { ok: false, code: "scopes_required" };
   if (invalid.length) return { ok: false, code: "scope_unknown", invalid };
+  if (new Set(wanted).size !== wanted.length) return { ok: false, code: "scope_duplicate" };
   const id = "gw-" + randomBytes(6).toString("hex");
   const secret = randomBytes(24).toString("base64url");
   const tokenHash = hashToken(secret);
@@ -335,9 +478,15 @@ export function registerAxGateway(app, {
     if (client.revokedAt) return { ok: false, response: fail(res, req, 401, "gateway_client_revoked") };
     if (client.expiresAt && Date.parse(client.expiresAt) <= wallNow()) return { ok: false, response: fail(res, req, 401, "gateway_client_expired") };
     if (await rateLimited(client.id)) return { ok: false, response: fail(res, req, 429, "gateway_rate_limited") };
-    if (scope && !client.scopes.includes(scope)) return { ok: false, response: fail(res, req, 403, "gateway_scope_required", { required: scope, granted: client.scopes }) };
+    const normalized = normalizeGatewayScopes(client.scopes);
+    if (!normalized.ok) return { ok: false, response: fail(res, req, 403, normalized.code || "gateway_scopes_invalid") };
+    const required = scopeRequirement(scope);
+    if (required.length && !scopeGranted(normalized.scopes, required)) {
+      return { ok: false, response: fail(res, req, 403, "gateway_scope_required", scopeFailureExtra(required, normalized.scopes)) };
+    }
 
-    req.axClient = client;
+    const authenticatedClient = { ...client, scopes: normalized.scopes };
+    req.axClient = authenticatedClient;
     if (nonceRequired && String(req.method).toUpperCase() !== "GET") {
       const nonce = String(req.headers["x-ax-nonce"] || "").trim();
       const timestamp = Number(req.headers["x-ax-timestamp"]);
@@ -347,7 +496,7 @@ export function registerAxGateway(app, {
       if (!nonceResult.ok) return { ok: false, response: fail(res, req, 409, "gateway_nonce_replayed") };
     }
     try { await repository.touchClient(client.id); } catch { /* best effort */ }
-    return { ok: true, client };
+    return { ok: true, client: authenticatedClient };
   }
 
   function route(method, path, scope, handler, authOptions = {}) {
@@ -641,6 +790,33 @@ export function registerAxGateway(app, {
   });
 
   const taskOwner = (req) => String(req.axClient?.id || "");
+  const hasLegacyTaskWrite = (req) => Array.isArray(req.axClient?.scopes) && req.axClient.scopes.includes("tasks:write");
+
+  /**
+   * A tasks:read-only client may read a task only when it owns the live/terminal lease, when it is
+   * the actor of a standalone task (mission_id IS NULL), or when its own gateway mission submitted
+   * the task. Mission ownership comes from the stored mission record, so a forged actor_id on a
+   * task that names another client's mission never grants access. Missing mission data is denied.
+   * Legacy tasks:write clients keep the documented all-task readback compatibility.
+   */
+  const canReadTask = async (req, task) => {
+    if (hasLegacyTaskWrite(req)) return true;
+    const clientId = taskOwner(req);
+    if (!clientId) return false;
+    if (String(task?.lease_owner || "") === clientId) return true;
+    const missionId = task?.mission_id;
+    if (missionId === null || missionId === undefined || missionId === "") {
+      return String(task?.actor_id || "") === clientId;
+    }
+    if (!missionRuntime || typeof missionRuntime.mission !== "function") return false;
+    try {
+      const found = await missionRuntime.mission(String(missionId));
+      if (!found?.ok || !found.mission) return false;
+      return String(found.mission.submittedBy || "") === "gateway:" + clientId;
+    } catch {
+      return false;
+    }
+  };
 
   // The one mission task a delivery outcome may close. The gateway plans it at intake and records its
   // verified outcome here; no other task id is accepted.
@@ -789,10 +965,16 @@ export function registerAxGateway(app, {
     return ok(res, req, parked, 200, "execution_adapter_unavailable");
   });
 
-  route("get", "/ax/v1/tasks/:id/history", "tasks:write", async (req, res) => {
+  route("get", "/ax/v1/tasks/:id/history", TASK_READ_SCOPES, async (req, res) => {
+    if (!hasLegacyTaskWrite(req)) {
+      const current = await readTask({ query: repository.query, taskId: req.params.id });
+      if (!current.ok || !(await canReadTask(req, current.task))) {
+        return fail(res, req, 404, current.code || "task_not_found");
+      }
+    }
     const history = await readTaskHistory({ query: repository.query, taskId: req.params.id, owner: taskOwner(req), now: leaseNowMs });
     if (!history.ok) return fail(res, req, history.code === "bridge_migration_missing" ? 503 : 404, history.code || "task_not_found");
-    return ok(res, req, history, 200, "task_history");
+    return ok(res, req, redactTaskReadback(history), 200, "task_history");
   });
 
   // Manual recovery is owner-level. It requires the owner scope, an explicit confirm value, a
@@ -830,15 +1012,19 @@ export function registerAxGateway(app, {
     return ok(res, req, started, 200, "task_started");
   });
 
-  route("get", "/ax/v1/tasks", "tasks:write", async (req, res) => {
+  route("get", "/ax/v1/tasks", TASK_READ_SCOPES, async (req, res) => {
+    const parsed = parseTaskListQuery(req.query || {});
+    if (!parsed.ok) return fail(res, req, 400, parsed.code || "task_list_invalid");
+    const legacyRead = hasLegacyTaskWrite(req);
     const listed = await listTasks({
       query: repository.query,
-      state: req.query.state || null,
-      limit: req.query.limit,
-      offset: req.query.offset
+      state: parsed.state,
+      limit: parsed.limit,
+      offset: parsed.offset,
+      authorizedClientId: legacyRead ? null : taskOwner(req)
     });
     if (!listed.ok) return fail(res, req, 400, listed.code || "task_list_invalid");
-    return ok(res, req, listed, 200, "task_list");
+    return ok(res, req, redactTaskReadback(listed), 200, "task_list");
   });
 
   route("post", "/ax/v1/tasks/:id/claim", "tasks:write", async (req, res) => {
@@ -1055,10 +1241,11 @@ export function registerAxGateway(app, {
     }, 200, "task_completed");
   });
 
-  route("get", "/ax/v1/tasks/:id", "tasks:write", async (req, res) => {
+  route("get", "/ax/v1/tasks/:id", TASK_READ_SCOPES, async (req, res) => {
     const found = await readTask({ query: repository.query, taskId: req.params.id });
     if (!found.ok) return fail(res, req, 404, found.code || "task_not_found");
-    return ok(res, req, found, 200, "task_read");
+    if (!(await canReadTask(req, found.task))) return fail(res, req, 404, found.code || "task_not_found");
+    return ok(res, req, redactTaskReadback(found), 200, "task_read");
   });
 
   // ChatGPT Actions cannot generate the gateway's timestamp/nonce headers. This dedicated
@@ -2212,10 +2399,10 @@ export const OPENAPI = Object.freeze({
     "/ax/v1/workforce/reassignments": { get: { tags: ["workforce"], operationId: "listWorkforceReassignments", summary: "Reassignment and recovery decisions: from worker, to worker, reason and decision", parameters: [{ name: "missionId", in: "query", required: false, schema: { type: "string" } }, { name: "limit", in: "query", required: false, schema: { type: "integer", minimum: 1, maximum: 200 } }], responses: { 200: jsonResponse("Reassignments", { ...OK_ENVELOPE, additionalProperties: true }), ...errorResponses({ 401: 1, 429: 1, 503: 1 }) } } },
     "/ax/v1/cockpit": { get: { tags: ["cockpit"], operationId: "getCockpit", summary: "One read of AI provider readiness, supervision state and recent work sessions", responses: { 200: jsonResponse("Cockpit", { ...OK_ENVELOPE, additionalProperties: true }), ...errorResponses({ 401: 1, 403: 1, 429: 1, 503: 1 }) } } },
     "/ax/v1/github/events": { post: { tags: ["tasks"], operationId: "ingestGithubEvent", security: [], summary: "Accept a signed GitHub directive as one queued task", description: "Authenticated by X-Hub-Signature-256 over the exact request bytes; authorization comes only from the configured numeric actor id, repository and issue allowlists. Creates at most one task per X-GitHub-Delivery.", parameters: [{ name: "x-hub-signature-256", in: "header", required: true, schema: { type: "string" } }, { name: "x-github-delivery", in: "header", required: true, schema: { type: "string" } }, { name: "x-github-event", in: "header", required: true, schema: { type: "string" } }], requestBody: { required: true, content: { "application/json": { schema: { type: "object", additionalProperties: true } } } }, responses: { 202: jsonResponse("Queued or replayed", { ...OK_ENVELOPE, additionalProperties: true }), 400: jsonResponse("Missing signature, delivery id or raw body"), 401: jsonResponse("Signature invalid"), 403: jsonResponse("Actor, repository, issue or directive marker not allowed"), 503: jsonResponse("Intake not configured") } } },
-    "/ax/v1/tasks": { get: { tags: ["tasks"], operationId: "listTasks", summary: "List task deliveries with state filtering and pagination", parameters: [{ $ref: "#/components/parameters/nonce" }, { name: "state", in: "query", schema: { type: "string", enum: ["prepared", "queued", "delivered", "acknowledged", "dispatched", "running", "blocked", "completed", "failed", "timed_out"] } }, { name: "limit", in: "query", schema: { type: "integer", minimum: 1, maximum: 100 } }, { name: "offset", in: "query", schema: { type: "integer", minimum: 0 } }], responses: { 200: jsonResponse("Tasks", { ...OK_ENVELOPE, additionalProperties: true }), 400: jsonResponse("Unknown state"), 401: jsonResponse("Unauthenticated"), 403: jsonResponse("Missing tasks:write") } } },
+    "/ax/v1/tasks": { get: { tags: ["tasks"], operationId: "listTasks", summary: "List task deliveries with state filtering and pagination", description: "tasks:read returns only tasks the client owns (its leases, its standalone actor tasks and tasks of missions it submitted), filtered before pagination. Legacy tasks:write retains all-task readback for existing worker clients. Secrets and raw receipts are redacted.", parameters: [{ $ref: "#/components/parameters/nonce" }, { name: "state", in: "query", schema: { type: "string", enum: ["prepared", "queued", "delivered", "acknowledged", "dispatched", "running", "blocked", "completed", "failed", "timed_out"] } }, { name: "limit", in: "query", schema: { type: "integer", minimum: 1, maximum: 100 } }, { name: "offset", in: "query", schema: { type: "integer", minimum: 0, maximum: 1000000 } }], responses: { 200: jsonResponse("Tasks", { ...OK_ENVELOPE, additionalProperties: true }), 400: jsonResponse("Invalid state or query parameters"), 401: jsonResponse("Unauthenticated"), 403: jsonResponse("Missing tasks:read (legacy tasks:write read compatibility)") } } },
     "/ax/v1/tasks/claim-next": { post: { tags: ["tasks"], operationId: "claimNextTask", summary: "Atomically acknowledge the oldest queued or expired acknowledgment", parameters: [{ $ref: "#/components/parameters/nonce" }, { $ref: "#/components/parameters/timestamp" }], responses: { 200: jsonResponse("Claimed", { ...OK_ENVELOPE, additionalProperties: true }), 401: jsonResponse("Unauthenticated"), 403: jsonResponse("Missing tasks:write"), 404: jsonResponse("No claimable task") } } },
     "/ax/v1/tasks/{id}/start": { post: { tags: ["tasks"], operationId: "startTask", summary: "Start an acknowledged task under the same live authenticated lease", parameters: [{ $ref: "#/components/parameters/nonce" }, { $ref: "#/components/parameters/timestamp" }, { name: "id", in: "path", required: true, schema: { type: "string" } }], requestBody: { required: true, content: { "application/json": { schema: { type: "object", required: ["receipt", "leaseToken"], properties: { receipt: { type: "string" }, leaseToken: { type: "string", pattern: "^lease_[0-9a-f]{32}$" } } } } } }, responses: { 200: jsonResponse("Started", { ...OK_ENVELOPE, additionalProperties: true }), 401: jsonResponse("Unauthenticated"), 403: jsonResponse("Missing tasks:write"), 409: jsonResponse("Task is not acknowledged by this live lease owner") } } },
-    "/ax/v1/tasks/{id}": { get: { tags: ["tasks"], operationId: "readTask", summary: "Read one task delivery", parameters: [{ $ref: "#/components/parameters/nonce" }, { name: "id", in: "path", required: true, schema: { type: "string" } }], responses: { 200: jsonResponse("Task", { ...OK_ENVELOPE, additionalProperties: true }), 401: jsonResponse("Unauthenticated"), 403: jsonResponse("Missing tasks:write"), 404: jsonResponse("Unknown task") } } },
+    "/ax/v1/tasks/{id}": { get: { tags: ["tasks"], operationId: "readTask", summary: "Read one task delivery", description: "tasks:read is limited to tasks this client owns; another client's task answers 404 without disclosing its existence. Completion evidence is projected with secrets and provider payloads redacted. Legacy tasks:write retains all-task readback.", parameters: [{ $ref: "#/components/parameters/nonce" }, { name: "id", in: "path", required: true, schema: { type: "string" } }], responses: { 200: jsonResponse("Task", { ...OK_ENVELOPE, additionalProperties: true }), 401: jsonResponse("Unauthenticated"), 403: jsonResponse("Missing tasks:read (legacy tasks:write read compatibility)"), 404: jsonResponse("Unknown task or not authorized") } } },
     "/ax/v1/tasks/{id}/claim-expected": { post: { tags: ["tasks"], operationId: "claimExpectedTask", summary: "Atomically claim one exact task id; never claims another", description: "The path id is the only candidate. Eligibility and the acknowledged transition are one SQL statement. A queued task or an expired acknowledgement is claimable; a live lease is a 409. A repeated claim by the same owner is an idempotent replay. No other row can be modified.", parameters: [{ $ref: "#/components/parameters/nonce" }, { $ref: "#/components/parameters/timestamp" }, { name: "id", in: "path", required: true, schema: { type: "string" } }], responses: { 200: jsonResponse("Claimed or replayed", { ...OK_ENVELOPE, additionalProperties: true }), 401: jsonResponse("Unauthenticated"), 403: jsonResponse("Missing tasks:write"), 404: jsonResponse("Unknown task"), 409: jsonResponse("Already claimed or not claimable") } } },
     "/ax/v1/tasks/{id}/claim": { post: { tags: ["tasks"], operationId: "claimTask", summary: "Claim a specific task; blocked tasks resume here", parameters: [{ $ref: "#/components/parameters/nonce" }, { $ref: "#/components/parameters/timestamp" }, { name: "id", in: "path", required: true, schema: { type: "string" } }], responses: { 200: jsonResponse("Claimed", { ...OK_ENVELOPE, additionalProperties: true }), 401: jsonResponse("Unauthenticated"), 403: jsonResponse("Missing tasks:write"), 404: jsonResponse("Unknown task"), 409: jsonResponse("Held by a live lease") } } },
     "/ax/v1/tasks/{id}/progress": { post: { tags: ["tasks"], operationId: "recordTaskProgress", summary: "Record progress or park the task as blocked; never resumes blocked work", parameters: [{ $ref: "#/components/parameters/nonce" }, { $ref: "#/components/parameters/timestamp" }, { name: "id", in: "path", required: true, schema: { type: "string" } }], requestBody: { required: true, content: { "application/json": { schema: { type: "object", required: ["leaseToken"], properties: { note: { type: "string" }, blocked: { type: "boolean" }, missionId: { type: "string" }, leaseToken: { type: "string", pattern: "^lease_[0-9a-f]{32}$" }, fencingVersion: { type: "integer" } } } } } }, responses: { 202: jsonResponse("Progress recorded"), 401: jsonResponse("Unauthenticated"), 403: jsonResponse("Missing tasks:write"), 409: jsonResponse("Lease not held, expired or mission mismatch") } } },
@@ -2226,7 +2413,7 @@ export const OPENAPI = Object.freeze({
     "/ax/v1/tasks/{id}/deliver": { post: { tags: ["tasks"], operationId: "deliverTask", summary: "Deliver one exact queued task with a verifiable receipt", parameters: [{ $ref: "#/components/parameters/nonce" }, { $ref: "#/components/parameters/timestamp" }, { name: "id", in: "path", required: true, schema: { type: "string" } }], responses: { 200: jsonResponse("Delivered with a receipt", { ...OK_ENVELOPE, additionalProperties: true }), 401: jsonResponse("Unauthenticated"), 403: jsonResponse("Missing tasks:write"), 404: jsonResponse("Unknown task"), 409: jsonResponse("Not queued, already delivered or in backoff") } } },
     "/ax/v1/tasks/{id}/acknowledge": { post: { tags: ["tasks"], operationId: "acknowledgeTask", summary: "Acknowledge receipt with the exact live receipt and lease owner", parameters: [{ $ref: "#/components/parameters/nonce" }, { $ref: "#/components/parameters/timestamp" }, { name: "id", in: "path", required: true, schema: { type: "string" } }], requestBody: { required: true, content: { "application/json": { schema: { type: "object", required: ["receipt", "leaseToken"], properties: { receipt: { type: "string" }, leaseToken: { type: "string", pattern: "^lease_[0-9a-f]{32}$" }, fencingVersion: { type: "integer" } } } } } }, responses: { 200: jsonResponse("Receipt acknowledged or replayed", { ...OK_ENVELOPE, additionalProperties: true }), 401: jsonResponse("Unauthenticated"), 403: jsonResponse("Invalid receipt or lease not held"), 409: jsonResponse("Lease expired or not delivered") } } },
     "/ax/v1/tasks/{id}/acknowledge-start": { post: { tags: ["tasks"], operationId: "acknowledgeExecutionStart", summary: "Separate execution-start acknowledgment; never inferred from receipt acknowledgment", parameters: [{ $ref: "#/components/parameters/nonce" }, { $ref: "#/components/parameters/timestamp" }, { name: "id", in: "path", required: true, schema: { type: "string" } }], requestBody: { required: true, content: { "application/json": { schema: { type: "object", required: ["receipt", "leaseToken"], properties: { receipt: { type: "string" }, leaseToken: { type: "string", pattern: "^lease_[0-9a-f]{32}$" } } } } } }, responses: { 200: jsonResponse("Execution started", { ...OK_ENVELOPE, additionalProperties: true }), 401: jsonResponse("Unauthenticated"), 403: jsonResponse("Invalid receipt or lease not held"), 409: jsonResponse("Not acknowledged or lease expired") } } },
-    "/ax/v1/tasks/{id}/history": { get: { tags: ["tasks"], operationId: "readTaskHistory", summary: "Task row, lifecycle summary, append-only event history and escalations", parameters: [{ name: "id", in: "path", required: true, schema: { type: "string" } }], responses: { 200: jsonResponse("Complete task history", { ...OK_ENVELOPE, additionalProperties: true }), 401: jsonResponse("Unauthenticated"), 403: jsonResponse("Missing tasks:write"), 404: jsonResponse("Unknown task"), 503: jsonResponse("Bridge migration missing") } } },
+    "/ax/v1/tasks/{id}/history": { get: { tags: ["tasks"], operationId: "readTaskHistory", summary: "Task row, lifecycle summary, append-only event history and escalations", description: "tasks:read is limited to tasks this client owns; another client's task answers 404. Lifecycle history exposes receipt_recorded but never the raw receipt, and redacts secrets from event details, attempts, evidence and escalations. Legacy tasks:write retains all-task readback.", parameters: [{ name: "id", in: "path", required: true, schema: { type: "string" } }], responses: { 200: jsonResponse("Complete task history", { ...OK_ENVELOPE, additionalProperties: true }), 401: jsonResponse("Unauthenticated"), 403: jsonResponse("Missing tasks:read (legacy tasks:write read compatibility)"), 404: jsonResponse("Unknown task or not authorized"), 503: jsonResponse("Bridge migration missing") } } },
     "/ax/v1/tasks/{id}/recover": { post: { tags: ["tasks"], operationId: "recoverTask", summary: "Owner-confirmed bounded manual requeue of a blocked or timed_out task", parameters: [{ $ref: "#/components/parameters/nonce" }, { $ref: "#/components/parameters/timestamp" }, { name: "id", in: "path", required: true, schema: { type: "string" } }], requestBody: { required: true, content: { "application/json": { schema: { type: "object", required: ["confirm", "reason"], properties: { confirm: { type: "string", enum: ["requeue"] }, reason: { type: "string" } } } } } }, responses: { 200: jsonResponse("Requeued and escalations resolved", { ...OK_ENVELOPE, additionalProperties: true }), 401: jsonResponse("Unauthenticated"), 403: jsonResponse("Missing missions:approve"), 409: jsonResponse("Not recoverable, confirmation missing or recovery limit reached") } } },
     "/ax/v1/escalations": { get: { tags: ["tasks"], operationId: "listEscalations", summary: "Owner-visible persisted escalation records", parameters: [{ name: "status", in: "query", required: false, schema: { type: "string", enum: ["open", "resolved", "all"] } }, { name: "limit", in: "query", required: false, schema: { type: "integer", minimum: 1, maximum: 100 } }], responses: { 200: jsonResponse("Escalations", { ...OK_ENVELOPE, additionalProperties: true }), 401: jsonResponse("Unauthenticated"), 403: jsonResponse("Missing missions:approve"), 503: jsonResponse("Bridge migration missing") } } },
     "/ax/v1/tasks/{id}/complete": { post: { tags: ["tasks"], operationId: "completeTask", summary: "Complete or fail a task with structured evidence", description: "Terminal and one-way; requires a live lease held by the authenticated worker. A caller missionId is checked against the immutable task mission and can never reassign it.", parameters: [{ $ref: "#/components/parameters/nonce" }, { $ref: "#/components/parameters/timestamp" }, { name: "id", in: "path", required: true, schema: { type: "string" } }], requestBody: { required: true, content: { "application/json": { schema: { type: "object", required: ["leaseToken"], properties: { outcome: { type: "string", enum: ["completed", "failed"] }, evidence: { type: "object" }, missionId: { type: "string" }, leaseToken: { type: "string", pattern: "^lease_[0-9a-f]{32}$" }, fencingVersion: { type: "integer" } } } } } }, responses: { 200: jsonResponse("Terminal state recorded"), 401: jsonResponse("Unauthenticated"), 403: jsonResponse("Missing tasks:write"), 409: jsonResponse("Not running under this worker or mission mismatch") } } },

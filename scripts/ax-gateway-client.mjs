@@ -13,7 +13,9 @@
  *     broader scope set, and requires its own explicit owner confirmation;
  *   - `provision-mission` is a separate command that can issue exactly `missions:read` and
  *     `missions:write`, never a worker or admin scope, and has its own owner confirmation;
- *   - both provisioning commands require an explicit confirmation string that matches the owner approval;
+ *   - `provision-mission-readback` is a separate command that can issue exactly `missions:read`,
+ *     `missions:write` and `tasks:read`, never `tasks:write`, and has its own owner confirmation;
+ *   - all provisioning commands require an explicit confirmation string that matches the owner approval;
  *   - the plaintext token is written to STDOUT and nowhere else, so it can be piped straight into
  *     `gh secret set` and never lands in a file, a log or shell history. Progress and the client id
  *     go to STDERR;
@@ -61,6 +63,14 @@ export const TASK_WORKER_PROVISION_CONFIRM = "owner-approved-staging-task-worker
 /** The exact mission scopes: read the accepted mission back, and submit it. No worker scope. */
 export const MISSION_SCOPES = Object.freeze(["missions:read", "missions:write"]);
 export const MISSION_PROVISION_CONFIRM = "owner-approved-staging-mission-client";
+
+/**
+ * Explicit least-privilege mission readback credential: the mission client also gets tasks:read so
+ * it can read task status, history, receipts and evidence without holding tasks:write. Existing
+ * mission credentials are never widened automatically; the owner must provision a new one.
+ */
+export const MISSION_READBACK_SCOPES = Object.freeze(["missions:read", "missions:write", "tasks:read"]);
+export const MISSION_READBACK_PROVISION_CONFIRM = "owner-approved-staging-mission-readback-client";
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const ACCOUNT = /^[0-9a-f]{32}$/i;
@@ -237,6 +247,48 @@ export async function provisionMissionClient({
   return { ok: true, clientId: issued.clientId, scopes: scopeCheck.scopes, token: issued.token, tokenShownOnce: true };
 }
 
+export function validateMissionReadbackScopes(scopes = MISSION_READBACK_SCOPES) {
+  const wanted = (Array.isArray(scopes) ? scopes : []).map(scope => String(scope).trim());
+  const exact = wanted.length === MISSION_READBACK_SCOPES.length && MISSION_READBACK_SCOPES.every(scope => wanted.includes(scope));
+  if (!exact) return { ok: false, code: "mission_readback_scope_must_be_exactly_missions_read_missions_write_and_tasks_read" };
+  if (!MISSION_READBACK_SCOPES.every(scope => GATEWAY_SCOPES.includes(scope))) return { ok: false, code: "scope_unknown" };
+  return { ok: true, scopes: MISSION_READBACK_SCOPES };
+}
+
+/**
+ * Issue a separate mission-readback credential. It cannot be widened with caller-supplied scopes,
+ * cannot become the task worker credential (no tasks:write), and applies the same staging pin and
+ * owner confirmation as the other provisioning commands.
+ */
+export async function provisionMissionReadbackClient({
+  repository,
+  scopes = MISSION_READBACK_SCOPES,
+  label = "staging-mission-readback-client",
+  confirm = "",
+  env = {},
+  databaseId
+} = {}) {
+  const target = resolveTarget({ env, databaseId });
+  if (!target.ok) return { ok: false, code: target.code, expected: target.expected };
+  if (String(confirm || "").trim() !== MISSION_READBACK_PROVISION_CONFIRM) return { ok: false, code: "owner_approval_required" };
+  const scopeCheck = validateMissionReadbackScopes(scopes);
+  if (!scopeCheck.ok) return { ok: false, code: scopeCheck.code };
+  if (!repository || typeof repository.createClient !== "function") return { ok: false, code: "gateway_repository_required" };
+
+  const safeLabel = String(label || "staging-mission-readback-client").slice(0, 80);
+  const issued = await issueClientToken({ repository, label: safeLabel, scopes: scopeCheck.scopes });
+  if (!issued.ok) return { ok: false, code: issued.code };
+  await repository.appendAudit?.({
+    clientId: issued.clientId,
+    method: "ADMIN",
+    path: "client:provision-mission-readback",
+    status: 201,
+    outcome: "created",
+    detail: { scopes: scopeCheck.scopes, label: safeLabel, database: "staging" }
+  });
+  return { ok: true, clientId: issued.clientId, scopes: scopeCheck.scopes, token: issued.token, tokenShownOnce: true };
+}
+
 /** Revoke by client id. The plaintext token is not needed and is not accepted. */
 export async function revokeClientById({ repository, clientId, confirm = "", env = {}, databaseId, reason = "owner requested" } = {}) {
   const target = resolveTarget({ env, databaseId });
@@ -402,6 +454,42 @@ async function main() {
     return;
   }
 
+  if (args.command === "provision-mission-readback") {
+    // CI logs are retained; never print a newly minted credential into a workflow log.
+    if (String(env.CI || "").trim()) {
+      process.stderr.write(JSON.stringify({ ok: false, code: "refusing_to_print_token_in_ci" }) + "\n");
+      process.exitCode = 1;
+      return;
+    }
+    const target = resolveTarget({ env });
+    if (!target.ok) {
+      process.stderr.write(JSON.stringify({ ok: false, code: target.code }) + "\n");
+      process.exitCode = 1;
+      return;
+    }
+    const repository = repositoryFromEnv(target);
+    const result = await provisionMissionReadbackClient({
+      repository,
+      confirm: args.confirm,
+      label: args.label || "staging-mission-readback-client",
+      env
+    });
+    if (!result.ok) {
+      process.stderr.write(JSON.stringify({ ok: false, code: result.code }) + "\n");
+      process.exitCode = 1;
+      return;
+    }
+    process.stderr.write(JSON.stringify({
+      ok: true,
+      clientId: result.clientId,
+      scopes: result.scopes,
+      database: STAGING_D1_DATABASE_ID,
+      instruction: "stdout is the one-time token; store it as a new secret (for example HABITAT_STAGING_MISSION_READBACK_TOKEN). It grants mission read/write and tasks:read, never tasks:write. Never paste it into chat or a commit."
+    }) + "\n");
+    process.stdout.write(result.token + "\n");
+    return;
+  }
+
   if (args.command === "revoke") {
     const target = resolveTarget({ env });
     if (!target.ok) {
@@ -423,6 +511,7 @@ async function main() {
       "node scripts/ax-gateway-client.mjs provision --confirm " + PROVISION_CONFIRM + " | gh secret set AX_GATEWAY_READ_TOKEN",
       "node scripts/ax-gateway-client.mjs provision-task-worker --confirm " + TASK_WORKER_PROVISION_CONFIRM,
       "node scripts/ax-gateway-client.mjs provision-mission --confirm " + MISSION_PROVISION_CONFIRM,
+      "node scripts/ax-gateway-client.mjs provision-mission-readback --confirm " + MISSION_READBACK_PROVISION_CONFIRM,
       "node scripts/ax-gateway-client.mjs revoke --client gw-xxxxxxxxxxxx --confirm " + REVOKE_CONFIRM
     ]
   }) + "\n");
