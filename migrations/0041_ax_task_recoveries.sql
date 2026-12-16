@@ -96,7 +96,11 @@ BEGIN
 END;
 
 -- A ledger-authorized recovery completion is visible in lifecycle and escalation history. The
--- escalation row is retained and marked resolved; the task row keeps its attempts and lease row.
+-- escalation row is retained and marked resolved; the task row keeps its attempts history.
+-- Mission 187: recovery rotates the lease token, advances the fencing generation and closes any
+-- in-flight attempt as uncertain. A worker from the previous execution generation can therefore
+-- never complete, replay or advance the mission after owner recovery, even if its client id still
+-- matches lease_owner or it still presents the old token, idempotency key or receipt.
 CREATE TRIGGER IF NOT EXISTS habitat_ax_task_bridge_recovery_completed
 AFTER UPDATE OF state ON habitat_ax_task_deliveries
 WHEN OLD.state = 'blocked' AND NEW.state = 'completed'
@@ -106,11 +110,22 @@ BEGIN
   INSERT OR IGNORE INTO habitat_ax_task_lifecycle (delivery_id, updated_at)
     VALUES (NEW.delivery_id, NEW.updated_at);
   UPDATE habitat_ax_task_lifecycle
-    SET finished_at = NEW.updated_at,
+    SET delivery_receipt = NULL,
+        finished_at = NEW.updated_at,
         timeout_reason = NULL,
         next_attempt_at = NULL,
         updated_at = NEW.updated_at
     WHERE delivery_id = NEW.delivery_id;
+  UPDATE habitat_ax_task_leases
+    SET lease_token = 'lease_' || lower(hex(randomblob(16))),
+        fencing_version = fencing_version + 1,
+        updated_at = NEW.updated_at
+    WHERE delivery_id = NEW.delivery_id;
+  UPDATE habitat_ax_task_execution_attempts
+    SET status = 'uncertain',
+        finished_at = COALESCE(finished_at, NEW.updated_at),
+        updated_at = NEW.updated_at
+    WHERE delivery_id = NEW.delivery_id AND status = 'in_flight';
   INSERT INTO habitat_ax_task_lifecycle_events
     (delivery_id, event_type, from_state, to_state, actor, detail, created_at)
   VALUES
@@ -121,7 +136,9 @@ BEGIN
        'commit', json_extract(NEW.last_error, '$.recovery.commit'),
        'runIds', json_extract(NEW.last_error, '$.recovery.runIds'),
        'missionAdvanced', 0,
-       'missionId', NEW.mission_id
+       'missionId', NEW.mission_id,
+       'leaseFenced', 1,
+       'fencingVersion', (SELECT fencing_version FROM habitat_ax_task_leases WHERE delivery_id = NEW.delivery_id)
      ),
      NEW.updated_at);
   UPDATE habitat_ax_task_escalations

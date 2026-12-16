@@ -571,7 +571,7 @@ export function createTaskRecoveryService(options = {}) {
       evidence: proof.evidence,
       appliedAt: row.applied_at,
       attemptsChanged: 0,
-      leaseChanged: false,
+      leaseChanged: true,
       requeued: false,
       missionAdvanced: false
     };
@@ -750,7 +750,7 @@ export function createTaskRecoveryService(options = {}) {
         commit: row.commit_sha,
         evidence: proof.evidence,
         attemptsChanged: 0,
-        leaseChanged: false,
+        leaseChanged: true,
         requeued: false,
         missionAdvanced: false,
         reconciledAfterExpiry: expired(row)
@@ -888,7 +888,7 @@ export function createTaskRecoveryService(options = {}) {
             // Another caller may have finalized this exact row first; report its applied replay.
             return reconciledOutcome({ row: currentRow, evidenceJson: proof.evidenceJson, code: finalized.code });
           }
-          return { ok: true, replay: true, status: "applied", approvalId: row.approval_id, taskId: RECOVERY_TASK_ID, missionId: RECOVERY_MISSION_ID, commit: RECOVERY_COMMIT_SHA, evidence: proof.evidence, attemptsChanged: 0, leaseChanged: false, requeued: false, missionAdvanced: false, reconciledAfterExpiry: expired(currentRow) };
+          return { ok: true, replay: true, status: "applied", approvalId: row.approval_id, taskId: RECOVERY_TASK_ID, missionId: RECOVERY_MISSION_ID, commit: RECOVERY_COMMIT_SHA, evidence: proof.evidence, attemptsChanged: 0, leaseChanged: true, requeued: false, missionAdvanced: false, reconciledAfterExpiry: expired(currentRow) };
         }
         if (expired(currentRow)) {
           await storage.fail({ deliveryId: row.delivery_id, approvalId: row.approval_id, code: "recovery_approval_expired", at: iso(now()) });
@@ -914,7 +914,7 @@ export function createTaskRecoveryService(options = {}) {
       commit: RECOVERY_COMMIT_SHA,
       evidence,
       attemptsChanged: 0,
-      leaseChanged: false,
+      leaseChanged: true,
       requeued: false,
       missionAdvanced: false
     };

@@ -153,6 +153,100 @@ export async function verifyBridgeLeaseToken({ query, taskId, leaseToken = null 
   return { ok: true, bridge: true, leaseToken: checked.leaseToken, fencingVersion: grant.fencingVersion };
 }
 
+/**
+ * Mission 187: authorize a completion or completion replay against the current persisted execution
+ * generation. The completed task row alone is never proof: the caller must still own the current
+ * lease token, the current latest attempt must be the terminal outcome of that same owner with the
+ * stored evidence, and an optional attempt number, idempotency key, fencing version or receipt
+ * must match the current generation. Recovery rotates the token, advances fencing and leaves the
+ * latest attempt uncertain, so a stale worker cannot obtain replay success or advance the mission.
+ */
+export async function verifyCompletionReplay({
+  query, taskId, owner, state = "completed", leaseToken = null, fencingVersion = null,
+  idempotencyKey = null, receipt = null, attemptNo = null
+} = {}) {
+  if (!taskId || !owner) return { ok: false, code: "completion_arguments_required" };
+  if (!["completed", "failed"].includes(state)) return { ok: false, code: "completion_state_invalid" };
+  if (!(await taskBridgeAvailable(query))) return { ok: true, bridge: false };
+  const token = validateLeaseToken(leaseToken);
+  if (!token.ok) return { ...token, bridge: true };
+  let row = null;
+  try {
+    const rows = await query(
+      "SELECT d.delivery_id, d.state, d.lease_owner, d.mission_id, d.last_error, " +
+        "l.lease_token, l.fencing_version, lc.delivery_receipt, " +
+        "a.id AS attempt_id, a.attempt_no, a.lease_owner AS attempt_owner, a.idempotency_key, " +
+        "a.status AS attempt_status, a.evidence AS attempt_evidence, a.finished_at AS attempt_finished_at " +
+        "FROM habitat_ax_task_deliveries d " +
+        "LEFT JOIN habitat_ax_task_leases l ON l.delivery_id = d.delivery_id " +
+        "LEFT JOIN habitat_ax_task_lifecycle lc ON lc.delivery_id = d.delivery_id " +
+        "LEFT JOIN habitat_ax_task_execution_attempts a ON a.delivery_id = d.delivery_id " +
+        "AND a.attempt_no = (SELECT MAX(a2.attempt_no) FROM habitat_ax_task_execution_attempts a2 " +
+        "WHERE a2.delivery_id = d.delivery_id) " +
+        "WHERE d.delivery_id = ? LIMIT 1",
+      [String(taskId)]
+    );
+    row = rows?.[0] || null;
+  } catch {
+    return { ok: false, code: "completion_replay_unavailable", bridge: true };
+  }
+  if (!row) return { ok: false, code: "task_not_found", bridge: true };
+  if (String(row.state) !== String(state)) {
+    return { ok: false, code: "task_not_completable", state: row.state, bridge: true };
+  }
+  if (String(row.lease_owner ?? "") !== String(owner)) {
+    return { ok: false, code: "lease_not_held", state: row.state, bridge: true };
+  }
+  if (!row.lease_token || String(row.lease_token) !== token.leaseToken) {
+    return { ok: false, code: "lease_token_invalid", state: row.state, bridge: true };
+  }
+  if (fencingVersion !== null && fencingVersion !== undefined) {
+    if (!Number.isInteger(Number(fencingVersion)) || Number(fencingVersion) < 0 ||
+        Number(row.fencing_version) !== Number(fencingVersion)) {
+      return { ok: false, code: "fencing_generation_stale", state: row.state, bridge: true };
+    }
+  }
+  const expectedAttemptStatus = state === "completed" ? "succeeded" : "failed";
+  if (!row.attempt_id || String(row.attempt_status || "") !== expectedAttemptStatus ||
+      String(row.attempt_owner ?? "") !== String(owner) || !row.attempt_finished_at ||
+      String(row.attempt_evidence ?? "") !== String(row.last_error ?? "")) {
+    return {
+      ok: false, code: "completion_generation_stale", state: row.state, bridge: true,
+      attemptNo: row.attempt_no ?? null
+    };
+  }
+  if (idempotencyKey !== null && idempotencyKey !== undefined) {
+    if (typeof idempotencyKey !== "string" || !idempotencyKey.trim() ||
+        String(row.idempotency_key) !== idempotencyKey) {
+      return { ok: false, code: "idempotency_key_stale", state: row.state, bridge: true };
+    }
+  }
+  if (attemptNo !== null && attemptNo !== undefined) {
+    if (!Number.isInteger(Number(attemptNo)) || Number(row.attempt_no) !== Number(attemptNo)) {
+      return { ok: false, code: "attempt_generation_stale", state: row.state, bridge: true };
+    }
+  }
+  if (receipt !== null && receipt !== undefined) {
+    if (typeof receipt !== "string" || !receipt || String(row.delivery_receipt ?? "") !== receipt) {
+      return { ok: false, code: "completion_receipt_stale", state: row.state, bridge: true };
+    }
+  }
+  if (row.mission_id !== null && row.mission_id !== undefined) {
+    const missions = await query("SELECT status FROM habitat_ax_missions WHERE id = ? LIMIT 1", [String(row.mission_id)]);
+    const mission = missions?.[0];
+    if (!mission) return { ok: false, code: "mission_not_found", state: row.state, bridge: true };
+    const status = String(mission.status || "");
+    const allowed = isActiveMissionStatus(status) ||
+      (state === "completed" ? status === "completed" : ["failed", "completed"].includes(status));
+    if (!allowed) return { ok: false, code: "mission_not_active", state: row.state, missionStatus: status, bridge: true };
+  }
+  return {
+    ok: true, bridge: true, taskId: String(row.delivery_id), state, owner: String(row.lease_owner),
+    attemptId: row.attempt_id, attemptNo: Number(row.attempt_no),
+    fencingVersion: Number(row.fencing_version), idempotencyKey: String(row.idempotency_key)
+  };
+}
+
 /** Controlled transition errors: a rollback returns a stable code, never an uncaught SQL exception. */
 function transitionFailure(error, fallbackCode = "atomic_transition_failed") {
   const message = String(error?.message || error || "");
@@ -767,13 +861,45 @@ export async function recordProgress({
   return { ok: true, taskId: String(taskId), state };
 }
 
+async function completionMetadataFailure({ query, taskId, owner, idempotencyKey = null, receipt = null, attemptNo = null } = {}) {
+  if (idempotencyKey === null || idempotencyKey === undefined) {
+    if ((receipt === null || receipt === undefined) && (attemptNo === null || attemptNo === undefined)) return null;
+  }
+  if (idempotencyKey !== null && idempotencyKey !== undefined &&
+      (typeof idempotencyKey !== "string" || !idempotencyKey.trim())) return { ok: false, code: "idempotency_key_stale" };
+  if (receipt !== null && receipt !== undefined && (typeof receipt !== "string" || !receipt)) {
+    return { ok: false, code: "completion_receipt_stale" };
+  }
+  if (attemptNo !== null && attemptNo !== undefined &&
+      (!Number.isInteger(Number(attemptNo)) || Number(attemptNo) < 1)) return { ok: false, code: "attempt_generation_stale" };
+  const rows = await query(
+    "SELECT " +
+      "(SELECT idempotency_key FROM habitat_ax_task_execution_attempts WHERE delivery_id = ? AND status = 'in_flight' AND lease_owner = ? ORDER BY attempt_no DESC LIMIT 1) AS idempotency_key, " +
+      "(SELECT attempt_no FROM habitat_ax_task_execution_attempts WHERE delivery_id = ? AND status = 'in_flight' AND lease_owner = ? ORDER BY attempt_no DESC LIMIT 1) AS attempt_no, " +
+      "(SELECT delivery_receipt FROM habitat_ax_task_lifecycle WHERE delivery_id = ? LIMIT 1) AS delivery_receipt",
+    [String(taskId), String(owner), String(taskId), String(owner), String(taskId)]
+  );
+  const row = rows?.[0] || {};
+  if (idempotencyKey !== null && idempotencyKey !== undefined &&
+      String(row.idempotency_key ?? "") !== String(idempotencyKey)) return { ok: false, code: "idempotency_key_stale" };
+  if (attemptNo !== null && attemptNo !== undefined &&
+      (row.attempt_no === null || row.attempt_no === undefined || Number(row.attempt_no) !== Number(attemptNo))) {
+    return { ok: false, code: "attempt_generation_stale" };
+  }
+  if (receipt !== null && receipt !== undefined && String(row.delivery_receipt ?? "") !== String(receipt)) {
+    return { ok: false, code: "completion_receipt_stale" };
+  }
+  return null;
+}
+
 /**
  * Completion is terminal and one-way: the WHERE clause requires a running task held by the same
  * owner, so a late or duplicated completion after failure cannot rewrite history. The persisted
  * task mission is the only mission authority; a caller-supplied mission id is only compared.
  */
 export async function completeTask({
-  query, taskId, owner, state, evidence, missionId, leaseToken = null, fencingVersion = null, now = null
+  query, taskId, owner, state, evidence, missionId, leaseToken = null, fencingVersion = null,
+  idempotencyKey = null, receipt = null, attemptNo = null, now = null
 } = {}) {
   if (!taskId || !owner) return { ok: false, code: "completion_arguments_required" };
   if (!TERMINAL_STATES.includes(state)) return { ok: false, code: "completion_state_invalid" };
@@ -803,15 +929,37 @@ export async function completeTask({
     }
     return { ok: false, code: grant.code };
   }
+  if (grant.bridge) {
+    const metadataFailure = await completionMetadataFailure({ query, taskId, owner, idempotencyKey, receipt, attemptNo });
+    if (metadataFailure) return { ...metadataFailure, state: "running" };
+  }
+  let metadataSql = "";
+  const metadataParams = [];
+  if (grant.bridge && idempotencyKey !== null && idempotencyKey !== undefined) {
+    metadataSql += " AND EXISTS (SELECT 1 FROM habitat_ax_task_execution_attempts km WHERE km.delivery_id = habitat_ax_task_deliveries.delivery_id " +
+      "AND km.status = 'in_flight' AND km.lease_owner = habitat_ax_task_deliveries.lease_owner AND km.idempotency_key = ? " +
+      "AND km.attempt_no = (SELECT MAX(km2.attempt_no) FROM habitat_ax_task_execution_attempts km2 WHERE km2.delivery_id = habitat_ax_task_deliveries.delivery_id))";
+    metadataParams.push(idempotencyKey);
+  }
+  if (grant.bridge && attemptNo !== null && attemptNo !== undefined) {
+    metadataSql += " AND EXISTS (SELECT 1 FROM habitat_ax_task_execution_attempts kn WHERE kn.delivery_id = habitat_ax_task_deliveries.delivery_id " +
+      "AND kn.status = 'in_flight' AND kn.lease_owner = habitat_ax_task_deliveries.lease_owner AND kn.attempt_no = ? " +
+      "AND kn.attempt_no = (SELECT MAX(kn2.attempt_no) FROM habitat_ax_task_execution_attempts kn2 WHERE kn2.delivery_id = habitat_ax_task_deliveries.delivery_id))";
+    metadataParams.push(Number(attemptNo));
+  }
+  if (grant.bridge && receipt !== null && receipt !== undefined) {
+    metadataSql += " AND EXISTS (SELECT 1 FROM habitat_ax_task_lifecycle kl WHERE kl.delivery_id = habitat_ax_task_deliveries.delivery_id AND kl.delivery_receipt = ?)";
+    metadataParams.push(receipt);
+  }
   let updated;
   try {
     updated = await query(
       "UPDATE habitat_ax_task_deliveries SET state = ?, last_error = ?, lease_expires_at = NULL, updated_at = ? " +
       "WHERE delivery_id = ? AND lease_owner = ? AND state = 'running' AND lease_expires_at > ?" +
-      missionGate + (requestedMission !== null ? " AND mission_id IS ?" : "") + grant.sql +
+      missionGate + (requestedMission !== null ? " AND mission_id IS ?" : "") + grant.sql + metadataSql +
       " RETURNING delivery_id",
       [state, storedEvidence, nowIso, String(taskId), String(owner), nowIso,
-        ...(requestedMission !== null ? [requestedMission] : []), ...grant.params]
+        ...(requestedMission !== null ? [requestedMission] : []), ...grant.params, ...metadataParams]
     );
   } catch (error) {
     return transitionFailure(error, "completion_transition_failed");
@@ -828,6 +976,10 @@ export async function completeTask({
     if (current.task.mission_id !== null && current.task.mission_id !== undefined) {
       const active = await taskMissionActive({ query, missionId: current.task.mission_id });
       if (!active.ok) return { ok: false, code: active.code || "mission_not_active", state: current.task.state };
+    }
+    if (grant.bridge) {
+      const metadataFailure = await completionMetadataFailure({ query, taskId, owner, idempotencyKey, receipt, attemptNo });
+      if (metadataFailure) return { ...metadataFailure, state: current.task.state };
     }
     const leaseFailure = await classifyLeaseFailure({ query, taskId, owner, grant, nowIso, task: current.task, expectAttempt: true });
     if (leaseFailure) return leaseFailure;
