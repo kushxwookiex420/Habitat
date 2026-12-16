@@ -219,7 +219,7 @@ test("M185-01 an authorized owner with tasks:recover applies one eligible recove
     assert.equal(applied.body.ok, true);
     assert.equal(applied.body.status, "applied");
     assert.equal(applied.body.attemptsChanged, 0);
-    assert.equal(applied.body.leaseChanged, false);
+    assert.equal(applied.body.leaseChanged, true);
     assert.equal(applied.body.requeued, false);
     assert.equal(applied.body.missionAdvanced, false);
 
@@ -242,8 +242,12 @@ test("M185-01 an authorized owner with tasks:recover applies one eligible recove
     assert.equal(afterLedger.failure_code, null);
     assert.equal(JSON.parse(afterLedger.ci_evidence_json).recovery.approvalId, approvalId);
 
-    // Recovery leaves lease tokens, fencing generations, attempts and mission state untouched.
-    assert.deepEqual(leaseRow(h.db), beforeLease);
+    // Mission 187: recovery permanently fences the previous execution generation by rotating the
+    // lease token and advancing fencing, while attempt history and mission state stay untouched.
+    const afterLease = leaseRow(h.db);
+    assert.notEqual(afterLease.lease_token, beforeLease.lease_token);
+    assert.equal(afterLease.fencing_version, beforeLease.fencing_version + 1);
+    assert.equal(afterLease.updated_at, afterTask.updated_at);
     assert.deepEqual(attemptsRows(h.db), beforeAttempts);
     assert.equal(h.db.prepare("SELECT status FROM habitat_ax_missions WHERE id = ?").get(RECOVERY_MISSION_ID).status, "planned");
     assert.equal(eventRows(h.db).filter((event) => event.event_type === "recovery.applied").length, 1);
@@ -254,7 +258,7 @@ test("M185-01 an authorized owner with tasks:recover applies one eligible recove
     assert.equal(replay.body.replay, true);
     assert.equal(replay.body.status, "applied");
     assert.deepEqual(taskRow(h.db), afterTask, "a replay never rewrites the completed task or evidence");
-    assert.deepEqual(leaseRow(h.db), beforeLease);
+    assert.deepEqual(leaseRow(h.db), afterLease);
     assert.deepEqual(attemptsRows(h.db), beforeAttempts);
     assert.equal(eventRows(h.db).filter((event) => event.event_type === "recovery.applied").length, 1);
   } finally { await h.close(); }
@@ -453,7 +457,9 @@ test("M185-04 concurrent recovery applies once through the CAS with one recovery
     const ledger = ledgerRow(h.db);
     assert.equal(ledger.status, "applied");
     assert.equal(ledger.applied_key_id, "owner-1");
-    assert.deepEqual(leaseRow(h.db), beforeLease);
+    const afterLease = leaseRow(h.db);
+    assert.notEqual(afterLease.lease_token, beforeLease.lease_token);
+    assert.equal(afterLease.fencing_version, beforeLease.fencing_version + 1);
     assert.deepEqual(attemptsRows(h.db), beforeAttempts);
     assert.equal(eventRows(h.db).filter((event) => event.event_type === "recovery.applied").length, 1);
     assert.equal(h.db.prepare("SELECT status FROM habitat_ax_missions WHERE id = ?").get(RECOVERY_MISSION_ID).status, "planned");
@@ -630,7 +636,8 @@ test("M185-09 recovery cannot bypass mandatory lease tokens, fencing generations
     assert.equal(task.attempts, 1);
     assert.equal(task.lease_owner, "test-read");
     assert.equal(task.lease_expires_at, EXPIRED_LEASE);
-    assert.deepEqual(leaseRow(h.db), beforeLease, "recovery does not rotate the lease token or fencing generation");
+    assert.notEqual(leaseRow(h.db).lease_token, beforeLease.lease_token, "recovery rotates the lease token");
+    assert.equal(leaseRow(h.db).fencing_version, beforeLease.fencing_version + 1, "recovery advances the fencing generation");
     assert.deepEqual(attemptsRows(h.db), beforeAttempts, "recovery does not insert or duplicate an execution attempt");
     assert.equal(attemptsRows(h.db).length, 1);
     assert.equal(eventRows(h.db).filter((event) => event.event_type === "recovery.applied").length, 1);

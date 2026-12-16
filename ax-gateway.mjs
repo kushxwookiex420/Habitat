@@ -6,7 +6,7 @@ import {
   acceptanceClaimKey, claimAcceptance, takeoverAcceptanceClaim, ACCEPTANCE_CLAIM_TTL_MS
 } from "./ax-chatgpt-contract.mjs";
 import { admitOnce, admissionKeyFor } from "./ax-admission.mjs";
-import { DELIVERY_EVIDENCE_MAX, TASK_STATES, blockMissionTask, boundedDeliveryEvidence, claimExpectedTask, claimNextTask, claimTask, completeTask, deliveryFailure, githubIntakeConfig, intakeGithubEvent, listTasks, prepareMissionTask, promoteMissionTask, readTask, recordProgress, renewLease, startTask, taskBridgeAvailable, validateLeaseToken, verifyBridgeLeaseToken, taskMissionActive, verifyGithubSignature } from "./ax-task-deliveries.mjs";
+import { DELIVERY_EVIDENCE_MAX, TASK_STATES, blockMissionTask, boundedDeliveryEvidence, claimExpectedTask, claimNextTask, claimTask, completeTask, deliveryFailure, githubIntakeConfig, intakeGithubEvent, listTasks, prepareMissionTask, promoteMissionTask, readTask, recordProgress, renewLease, startTask, taskBridgeAvailable, validateLeaseToken, verifyCompletionReplay, taskMissionActive, verifyGithubSignature } from "./ax-task-deliveries.mjs";
 import { acknowledgeExecutionStart, acknowledgeTask, deliverExpectedTask, deliverNextTask, listEscalations, manualRecoverTask, parkUndeliverableTask, readTaskHistory, reportExecutionUncertain } from "./ax-execution-bridge.mjs";
 import { bridgeDeliveryToCommand } from "./ax-command-intake.mjs";
 import { createTaskRecoveryService, RECOVERY_COMMIT_SHA, RECOVERY_MISSION_ID, RECOVERY_TASK_ID } from "./ax-task-recovery.mjs";
@@ -1160,8 +1160,14 @@ export function registerAxGateway(app, {
     // can never turn a real success into an error. The mission step still runs: a crash after the
     // delivery write leaves it behind, and a replay is the repair path.
     if ((ciCommit || probeTask) && outcome === "completed" && existing.task?.state === "completed" && existing.task?.lease_owner === taskOwner(req)) {
-      const replayToken = await verifyBridgeLeaseToken({ query: repository.query, taskId: req.params.id, leaseToken: body.leaseToken });
-      if (!replayToken.ok) return fail(res, req, bridgeFailureStatus(replayToken.code) || 409, replayToken.code, { state: existing.task?.state || null });
+      // Mission 187: replay is authorized against the current execution generation, not merely a
+      // completed row, matching lease owner or preserved token. Recovery fences the old generation.
+      const replayProof = await verifyCompletionReplay({
+        query: repository.query, taskId: req.params.id, owner: taskOwner(req), state: "completed",
+        leaseToken: body.leaseToken, fencingVersion: body.fencingVersion,
+        idempotencyKey: body.idempotencyKey, receipt: body.receipt, attemptNo: body.attemptNo
+      });
+      if (!replayProof.ok) return fail(res, req, replayProof.code === "mission_not_found" ? 409 : (bridgeFailureStatus(replayProof.code) || 409), replayProof.code, { state: existing.task?.state || null });
       if (probeTask) {
         const storedProbe = validBridgeProbeEvidence(existing.task?.evidence);
         if (!storedProbe.ok) return fail(res, req, 409, storedProbe.code, { taskId: req.params.id, retryable: false });
@@ -1250,6 +1256,9 @@ export function registerAxGateway(app, {
       missionId: body.missionId,
       leaseToken: body.leaseToken,
       fencingVersion: body.fencingVersion,
+      idempotencyKey: body.idempotencyKey,
+      receipt: body.receipt,
+      attemptNo: body.attemptNo,
       now: leaseNowIso
     });
     if (!completed.ok) {
@@ -1258,8 +1267,12 @@ export function registerAxGateway(app, {
       // error, and it never rewrites evidence or the completion time.
       const current = await readTask({ query: repository.query, taskId: req.params.id });
       if (current.ok && current.task?.state === outcome && current.task?.lease_owner === taskOwner(req)) {
-        const replayToken = await verifyBridgeLeaseToken({ query: repository.query, taskId: req.params.id, leaseToken: body.leaseToken });
-        if (!replayToken.ok) return fail(res, req, bridgeFailureStatus(replayToken.code) || 409, replayToken.code, { state: current.task?.state || null });
+        const replayProof = await verifyCompletionReplay({
+          query: repository.query, taskId: req.params.id, owner: taskOwner(req), state: outcome,
+          leaseToken: body.leaseToken, fencingVersion: body.fencingVersion,
+          idempotencyKey: body.idempotencyKey, receipt: body.receipt, attemptNo: body.attemptNo
+        });
+        if (!replayProof.ok) return fail(res, req, replayProof.code === "mission_not_found" ? 409 : (bridgeFailureStatus(replayProof.code) || 409), replayProof.code, { state: current.task?.state || null });
         const advanced = (ciCommit || probeTask)
           ? await advanceParentMission({
               task: current.task,
@@ -1282,6 +1295,16 @@ export function registerAxGateway(app, {
         return fail(res, req, 409, "mission_not_found", { state: completed.state || null, retryable: false });
       }
       return fail(res, req, bridgeFailureStatus(completed.code) || 409, completed.code || "task_not_completable", { state: completed.state || null });
+    }
+    // Mission 187: mission advancement is allowed only after the authoritative repository confirms
+    // the terminal transition belongs to the caller's current execution generation.
+    const completionProof = await verifyCompletionReplay({
+      query: repository.query, taskId: req.params.id, owner: taskOwner(req), state: outcome,
+      leaseToken: body.leaseToken, fencingVersion: body.fencingVersion,
+      idempotencyKey: body.idempotencyKey, receipt: body.receipt, attemptNo: body.attemptNo
+    });
+    if (!completionProof.ok) {
+      return fail(res, req, completionProof.code === "mission_not_found" ? 409 : (bridgeFailureStatus(completionProof.code) || 409), completionProof.code, { state: completed.state || null, retryable: false });
     }
     // A completed delivery is not finished until its own mission has advanced. The advanced state is
     // part of the response, and a failure is a retryable 502: the delivery stays durable and a repeat
@@ -2485,7 +2508,7 @@ export const OPENAPI = Object.freeze({
     "/ax/v1/tasks/{id}/history": { get: { tags: ["tasks"], operationId: "readTaskHistory", summary: "Task row, lifecycle summary, append-only event history and escalations", description: "tasks:read is limited to tasks this client owns; another client's task answers 404. Lifecycle history exposes receipt_recorded but never the raw receipt, and redacts secrets from event details, attempts, evidence and escalations. Legacy tasks:write retains all-task readback.", parameters: [{ name: "id", in: "path", required: true, schema: { type: "string" } }], responses: { 200: jsonResponse("Complete task history", { ...OK_ENVELOPE, additionalProperties: true }), 401: jsonResponse("Unauthenticated"), 403: jsonResponse("Missing tasks:read (legacy tasks:write read compatibility)"), 404: jsonResponse("Unknown task or not authorized"), 503: jsonResponse("Bridge migration missing") } } },
     "/ax/v1/tasks/{id}/recover": { post: { tags: ["tasks"], operationId: "recoverTask", summary: "Owner-confirmed bounded manual requeue of a blocked or timed_out task", parameters: [{ $ref: "#/components/parameters/nonce" }, { $ref: "#/components/parameters/timestamp" }, { name: "id", in: "path", required: true, schema: { type: "string" } }], requestBody: { required: true, content: { "application/json": { schema: { type: "object", required: ["confirm", "reason"], properties: { confirm: { type: "string", enum: ["requeue"] }, reason: { type: "string" } } } } } }, responses: { 200: jsonResponse("Requeued and escalations resolved", { ...OK_ENVELOPE, additionalProperties: true }), 401: jsonResponse("Unauthenticated"), 403: jsonResponse("Missing missions:approve"), 409: jsonResponse("Not recoverable, confirmation missing or recovery limit reached") } } },
     "/ax/v1/escalations": { get: { tags: ["tasks"], operationId: "listEscalations", summary: "Owner-visible persisted escalation records", parameters: [{ name: "status", in: "query", required: false, schema: { type: "string", enum: ["open", "resolved", "all"] } }, { name: "limit", in: "query", required: false, schema: { type: "integer", minimum: 1, maximum: 100 } }], responses: { 200: jsonResponse("Escalations", { ...OK_ENVELOPE, additionalProperties: true }), 401: jsonResponse("Unauthenticated"), 403: jsonResponse("Missing missions:approve"), 503: jsonResponse("Bridge migration missing") } } },
-    "/ax/v1/tasks/{id}/complete": { post: { tags: ["tasks"], operationId: "completeTask", summary: "Complete or fail a task with structured evidence", description: "Terminal and one-way; requires a live lease held by the authenticated worker. A caller missionId is checked against the immutable task mission and can never reassign it.", parameters: [{ $ref: "#/components/parameters/nonce" }, { $ref: "#/components/parameters/timestamp" }, { name: "id", in: "path", required: true, schema: { type: "string" } }], requestBody: { required: true, content: { "application/json": { schema: { type: "object", required: ["leaseToken"], properties: { outcome: { type: "string", enum: ["completed", "failed"] }, evidence: { type: "object" }, missionId: { type: "string" }, leaseToken: { type: "string", pattern: "^lease_[0-9a-f]{32}$" }, fencingVersion: { type: "integer" } } } } } }, responses: { 200: jsonResponse("Terminal state recorded"), 401: jsonResponse("Unauthenticated"), 403: jsonResponse("Missing tasks:write"), 409: jsonResponse("Not running under this worker or mission mismatch") } } },
+    "/ax/v1/tasks/{id}/complete": { post: { tags: ["tasks"], operationId: "completeTask", summary: "Complete or fail a task with structured evidence", description: "Terminal and one-way; requires a live lease held by the authenticated worker. A caller missionId is checked against the immutable task mission and can never reassign it. Replay requires the caller to still own the current lease token, fencing generation and latest terminal attempt; a generation fenced by owner recovery never receives replay success or advances its mission.", parameters: [{ $ref: "#/components/parameters/nonce" }, { $ref: "#/components/parameters/timestamp" }, { name: "id", in: "path", required: true, schema: { type: "string" } }], requestBody: { required: true, content: { "application/json": { schema: { type: "object", required: ["leaseToken"], properties: { outcome: { type: "string", enum: ["completed", "failed"] }, evidence: { type: "object" }, missionId: { type: "string" }, leaseToken: { type: "string", pattern: "^lease_[0-9a-f]{32}$" }, fencingVersion: { type: "integer" }, idempotencyKey: { type: "string" }, receipt: { type: "string" }, attemptNo: { type: "integer", minimum: 1 } } } } } }, responses: { 200: jsonResponse("Terminal state recorded"), 401: jsonResponse("Unauthenticated"), 403: jsonResponse("Missing tasks:write"), 409: jsonResponse("Not running under this worker or mission mismatch") } } },
     "/ax/v1/consult": { post: { tags: ["cockpit"], operationId: "submitConsultation", summary: "Ask the configured reasoning provider for a review; 202 means stored and queued, not answered", parameters: [{ $ref: "#/components/parameters/nonce" }, { $ref: "#/components/parameters/timestamp" }], requestBody: { required: true, content: { "application/json": { schema: { type: "object", required: ["kind", "prompt"], properties: { kind: { type: "string", enum: ["architecture_review", "code_review", "debugging", "research", "analysis", "task_request", "recommendation"] }, prompt: { type: "string", maxLength: 8000 }, origin: { type: "string", enum: ["ax", "nexus", "chatgpt", "supervisor", "owner"] }, depth: { type: "integer", minimum: 0, maximum: 2, description: "Recursion guard: a consultation at the maximum depth cannot ask for another one." }, lineage: { type: "array", items: { type: "string" } }, context: { type: "object" } } } } } }, responses: { 202: jsonResponse("Queued", { ...OK_ENVELOPE, additionalProperties: true }), ...errorResponses({ 400: 1, 401: 1, 403: 1, 409: 1, 423: 1, 429: 1, 503: 1 }) } } },
     "/ax/v1/consults": { get: { tags: ["cockpit"], operationId: "listConsultations", summary: "Stored consultations with status, provider and timestamps", parameters: [{ name: "status", in: "query", required: false, schema: { type: "string" } }, { name: "limit", in: "query", required: false, schema: { type: "integer", minimum: 1, maximum: 100 } }], responses: { 200: jsonResponse("Consultations", { ...OK_ENVELOPE, additionalProperties: true }), ...errorResponses({ 401: 1, 403: 1, 429: 1, 503: 1 }) } } },
     "/ax/v1/consults/{id}": { get: { tags: ["cockpit"], operationId: "getConsultation", summary: "One consultation and its stored answer", parameters: [{ name: "id", in: "path", required: true, schema: { type: "string" } }], responses: { 200: jsonResponse("Consultation", { ...OK_ENVELOPE, additionalProperties: true }), ...errorResponses({ 401: 1, 403: 1, 404: 1, 429: 1, 503: 1 }) } } },

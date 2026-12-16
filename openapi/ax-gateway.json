@@ -12850,7 +12850,7 @@
         ],
         "operationId": "completeTask",
         "summary": "Complete or fail a task with structured evidence",
-        "description": "Terminal and one-way; requires a live lease held by the authenticated worker. A caller missionId is checked against the immutable task mission and can never reassign it.",
+        "description": "Terminal and one-way; requires a live lease held by the authenticated worker. A caller missionId is checked against the immutable task mission and can never reassign it. Replay requires the caller to still own the current lease token, fencing generation and latest terminal attempt; a generation fenced by owner recovery never receives replay success or advances its mission.",
         "parameters": [
           {
             "$ref": "#/components/parameters/nonce"
@@ -12896,6 +12896,16 @@
                   },
                   "fencingVersion": {
                     "type": "integer"
+                  },
+                  "idempotencyKey": {
+                    "type": "string"
+                  },
+                  "receipt": {
+                    "type": "string"
+                  },
+                  "attemptNo": {
+                    "type": "integer",
+                    "minimum": 1
                   }
                 }
               }
