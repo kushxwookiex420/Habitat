@@ -1,4 +1,5 @@
 import { DatabaseSync } from "node:sqlite";
+import { readFileSync } from "node:fs";
 import { readFile, readdir } from "node:fs/promises";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -449,6 +450,108 @@ export function capabilityEvidenceRollbackStatements() {
   ];
 }
 
+/**
+ * 0036 is the storage lease-clock high-water table and 0037 is the expired-acknowledgement
+ * reconciliation ledger plus its audit trigger. Both are additive over 0025 and must be rolled
+ * back before the pre-0008 schema comparison.
+ */
+export const LEASE_CLOCK_TABLES = Object.freeze(["habitat_ax_lease_clock"]);
+export const ACK_RECONCILIATION_TABLES = Object.freeze(["habitat_ax_ack_reconciliations"]);
+export const ACK_RECONCILIATION_INDEXES = Object.freeze(["habitat_ax_ack_reconciliations_delivery"]);
+export const ACK_RECONCILIATION_TRIGGERS = Object.freeze(["habitat_ax_task_deliveries_ack_reconciled"]);
+export function leaseClockRollbackStatements() {
+  return LEASE_CLOCK_TABLES.map(name => "DROP TABLE IF EXISTS " + name);
+}
+export function ackReconciliationRollbackStatements() {
+  return [
+    ...ACK_RECONCILIATION_TRIGGERS.map(name => "DROP TRIGGER IF EXISTS " + name),
+    ...ACK_RECONCILIATION_INDEXES.map(name => "DROP INDEX IF EXISTS " + name),
+    ...ACK_RECONCILIATION_TABLES.map(name => "DROP TABLE IF EXISTS " + name)
+  ];
+}
+
+/** 0038 execution bridge lifecycle: additive tables, indexes and triggers over 0025. */
+export const BRIDGE_TABLES = Object.freeze([
+  "habitat_ax_task_lifecycle_events",
+  "habitat_ax_task_escalations",
+  "habitat_ax_task_lifecycle"
+]);
+export const BRIDGE_INDEXES = Object.freeze([
+  "habitat_ax_task_lifecycle_due",
+  "habitat_ax_task_lifecycle_events_delivery",
+  "habitat_ax_task_escalations_delivery",
+  "habitat_ax_task_escalations_status"
+]);
+export const BRIDGE_TRIGGERS = Object.freeze([
+  "habitat_ax_task_lifecycle_events_no_update",
+  "habitat_ax_task_lifecycle_events_no_delete",
+  "habitat_ax_task_deliveries_lifecycle_insert",
+  "habitat_ax_task_deliveries_lifecycle_state"
+]);
+export function bridgeRollbackStatements() {
+  return [
+    ...BRIDGE_TRIGGERS.map(name => "DROP TRIGGER IF EXISTS " + name),
+    ...BRIDGE_INDEXES.map(name => "DROP INDEX IF EXISTS " + name),
+    ...BRIDGE_TABLES.map(name => "DROP TABLE IF EXISTS " + name)
+  ];
+}
+
+/** 0039 execution bridge hardening over 0038: lease fencing, attempts and atomic lifecycle triggers. */
+export const BRIDGE_HARDENING_TABLES = Object.freeze([
+  "habitat_ax_task_execution_attempts",
+  "habitat_ax_task_leases"
+]);
+export const BRIDGE_HARDENING_INDEXES = Object.freeze(["habitat_ax_task_execution_attempts_delivery"]);
+export const BRIDGE_HARDENING_TRIGGERS = Object.freeze([
+  "habitat_ax_task_bridge_renewed",
+  "habitat_ax_task_bridge_progress",
+  "habitat_ax_task_bridge_running_uncertain",
+  "habitat_ax_task_bridge_blocked_reported",
+  "habitat_ax_task_bridge_completed",
+  "habitat_ax_task_bridge_running_timeout",
+  "habitat_ax_task_bridge_delivery_timeout_requeue",
+  "habitat_ax_task_bridge_delivery_timeout_terminal",
+  "habitat_ax_task_bridge_ack_timeout_requeue",
+  "habitat_ax_task_bridge_ack_timeout_terminal",
+  "habitat_ax_task_bridge_manual_recovery",
+  "habitat_ax_task_bridge_promoted",
+  "habitat_ax_task_bridge_blocked_for_unavailable_adapter",
+  "habitat_ax_task_bridge_blocked_by_policy",
+  "habitat_ax_task_bridge_delivered",
+  "habitat_ax_task_bridge_acknowledged",
+  "habitat_ax_task_bridge_started",
+  "habitat_ax_task_bridge_insert",
+  "habitat_ax_task_deliveries_blocked_recovery_guard",
+  "habitat_ax_task_deliveries_mission_immutable"
+]);
+export function bridgeHardeningRollbackStatements() {
+  return [
+    ...BRIDGE_HARDENING_TRIGGERS.map(name => "DROP TRIGGER IF EXISTS " + name),
+    ...BRIDGE_HARDENING_INDEXES.map(name => "DROP INDEX IF EXISTS " + name),
+    ...BRIDGE_HARDENING_TABLES.map(name => "DROP TABLE IF EXISTS " + name)
+  ];
+}
+
+/** 0040 repeat-escalation triggers over 0039: four replaced triggers, no tables or indexes. */
+export const BRIDGE_ESCALATION_TRIGGERS = Object.freeze([
+  "habitat_ax_task_bridge_blocked_for_unavailable_adapter",
+  "habitat_ax_task_bridge_running_timeout",
+  "habitat_ax_task_bridge_delivery_timeout_terminal",
+  "habitat_ax_task_bridge_ack_timeout_terminal"
+]);
+const BRIDGE_HARDENING_SQL = readFileSync(new URL("../migrations/0039_ax_execution_bridge_hardening.sql", import.meta.url), "utf8");
+function originalHardeningTriggerSql(name) {
+  const match = BRIDGE_HARDENING_SQL.match(new RegExp("CREATE TRIGGER IF NOT EXISTS " + name + "[\\s\\S]*?\\nEND;"));
+  if (!match) throw new Error("missing 0039 trigger definition for " + name);
+  return match[0];
+}
+export function bridgeEscalationRollbackStatements() {
+  return [
+    ...BRIDGE_ESCALATION_TRIGGERS.map(name => "DROP TRIGGER IF EXISTS " + name),
+    ...BRIDGE_ESCALATION_TRIGGERS.map(originalHardeningTriggerSql)
+  ];
+}
+
 /** 0034 cross-client commit claim: additive, dropped in the 0030+ group. */
 export function acceptanceClaimRollbackStatements() {
   return [
@@ -495,6 +598,20 @@ export async function runRollbackChecks() {
     check("0008 and 0009 create every P1 table", P1_TABLES.every(name => tables(db).includes(name)));
     await apply(db, later);
     check("0010 creates every workforce table", WORKFORCE_TABLES.every(name => tables(db).includes(name)));
+    check("0036 creates the lease clock high-water table",
+      LEASE_CLOCK_TABLES.every(name => tables(db).includes(name)));
+    check("0037 creates the acknowledgement reconciliation table, index and trigger",
+      ACK_RECONCILIATION_TABLES.every(name => tables(db).includes(name)) &&
+      ACK_RECONCILIATION_INDEXES.every(name => objects(db).includes("index:" + name)) &&
+      ACK_RECONCILIATION_TRIGGERS.every(name => objects(db).includes("trigger:" + name)));
+    check("0038 creates the bridge lifecycle, history and escalation tables, indexes and triggers",
+      BRIDGE_TABLES.every(name => tables(db).includes(name)) &&
+      BRIDGE_INDEXES.every(name => objects(db).includes("index:" + name)) &&
+      BRIDGE_TRIGGERS.every(name => objects(db).includes("trigger:" + name)));
+    check("0039 creates lease fencing, execution attempts and atomic lifecycle triggers",
+      BRIDGE_HARDENING_TABLES.every(name => tables(db).includes(name)) &&
+      BRIDGE_HARDENING_INDEXES.every(name => objects(db).includes("index:" + name)) &&
+      BRIDGE_HARDENING_TRIGGERS.every(name => objects(db).includes("trigger:" + name)));
     check("0011 creates every mission table", MISSION_TABLES.every(name => tables(db).includes(name)));
     check("0012 creates every gateway table", GATEWAY_TABLES.every(name => tables(db).includes(name)));
     check("0013 creates every heartbeat table", HEARTBEAT_TABLES.every(name => tables(db).includes(name)));
@@ -588,6 +705,24 @@ export async function runRollbackChecks() {
     check("0026 rollback leaves the task delivery ledger intact", TASK_DELIVERY_TABLES.every(name => tables(db).includes(name)));
     check("0026 and 0027 are additive: the ChatGPT and work-order tables are untouched",
       CHATGPT_TABLES.every(name => tables(db).includes(name)) && WORK_ORDER_TABLES.every(name => tables(db).includes(name)));
+    const triggerSql = (name) => db.prepare("SELECT sql FROM sqlite_master WHERE type = 'trigger' AND name = ?").get(name)?.sql || "";
+    check("0040 installs recovery-aware escalation triggers",
+      BRIDGE_ESCALATION_TRIGGERS.every(name => triggerSql(name).includes("manual_recoveries")));
+    for (const statement of bridgeEscalationRollbackStatements()) db.exec(statement);
+    check("0040 rollback restores the original 0039 escalation trigger definitions",
+      BRIDGE_ESCALATION_TRIGGERS.every(name => triggerSql(name).length > 0 && !triggerSql(name).includes("manual_recoveries")));
+    check("0040 rollback preserves the bridge escalation, lifecycle and task tables",
+      ["habitat_ax_task_deliveries", "habitat_ax_task_lifecycle", "habitat_ax_task_lifecycle_events", "habitat_ax_task_escalations", "habitat_ax_task_leases", "habitat_ax_task_execution_attempts"].every(name => tables(db).includes(name)));
+    for (const statement of bridgeHardeningRollbackStatements()) db.exec(statement);
+    check("0039 rollback removes lease fencing, execution attempts and hardening triggers",
+      BRIDGE_HARDENING_TABLES.every(name => !tables(db).includes(name)) &&
+      BRIDGE_HARDENING_INDEXES.every(name => objects(db).every(item => item !== "index:" + name)) &&
+      BRIDGE_HARDENING_TRIGGERS.every(name => objects(db).every(item => item !== "trigger:" + name)));
+    for (const statement of bridgeRollbackStatements()) db.exec(statement);
+    check("0038 rollback removes the bridge lifecycle, history, escalation objects and triggers",
+      BRIDGE_TABLES.every(name => !tables(db).includes(name)) &&
+      BRIDGE_INDEXES.every(name => objects(db).every(item => item !== "index:" + name)) &&
+      BRIDGE_TRIGGERS.every(name => objects(db).every(item => item !== "trigger:" + name)));
     for (const statement of taskDeliveryRollbackStatements()) db.exec(statement);
     check("0025 rollback removes the task delivery ledger and its indexes",
       TASK_DELIVERY_TABLES.every(name => !tables(db).includes(name)) &&
@@ -634,6 +769,14 @@ export async function runRollbackChecks() {
     check("0033 rollback removes the scheduler lock table", SCHEDULER_LOCK_TABLES.every(name => !tables(db).includes(name)));
     for (const statement of SUPERVISOR_INDEXES.map(name => "DROP INDEX IF EXISTS " + name)) db.exec(statement);
     for (const statement of SUPERVISOR_TABLES.map(name => "DROP TABLE IF EXISTS " + name)) db.exec(statement);
+    for (const statement of ackReconciliationRollbackStatements()) db.exec(statement);
+    check("0037 rollback removes the acknowledgement reconciliation table, index and trigger",
+      ACK_RECONCILIATION_TABLES.every(name => !tables(db).includes(name)) &&
+      ACK_RECONCILIATION_INDEXES.every(name => !objects(db).includes("index:" + name)) &&
+      ACK_RECONCILIATION_TRIGGERS.every(name => !objects(db).includes("trigger:" + name)));
+    for (const statement of leaseClockRollbackStatements()) db.exec(statement);
+    check("0036 rollback removes the lease clock high-water table",
+      LEASE_CLOCK_TABLES.every(name => !tables(db).includes(name)));
 
     check("rollback removes every P1 table", P1_TABLES.every(name => !tables(db).includes(name)));
     const after = objects(db);
@@ -663,6 +806,22 @@ export async function runRollbackChecks() {
     check("capability evidence table can be recreated after rollback",
       CAPABILITY_EVIDENCE_TABLES.every(name => tables(db).includes(name)) &&
       CAPABILITY_EVIDENCE_INDEXES.every(name => objects(db).includes("index:" + name)));
+    check("lease clock high-water table can be recreated after rollback",
+      LEASE_CLOCK_TABLES.every(name => tables(db).includes(name)));
+    check("acknowledgement reconciliation table, index and trigger can be recreated after rollback",
+      ACK_RECONCILIATION_TABLES.every(name => tables(db).includes(name)) &&
+      ACK_RECONCILIATION_INDEXES.every(name => objects(db).includes("index:" + name)) &&
+      ACK_RECONCILIATION_TRIGGERS.every(name => objects(db).includes("trigger:" + name)));
+    check("bridge lifecycle, history, escalation objects and triggers can be recreated after rollback",
+      BRIDGE_TABLES.every(name => tables(db).includes(name)) &&
+      BRIDGE_INDEXES.every(name => objects(db).includes("index:" + name)) &&
+      BRIDGE_TRIGGERS.every(name => objects(db).includes("trigger:" + name)));
+    check("lease fencing, execution attempts and hardening triggers can be recreated after rollback",
+      BRIDGE_HARDENING_TABLES.every(name => tables(db).includes(name)) &&
+      BRIDGE_HARDENING_INDEXES.every(name => objects(db).includes("index:" + name)) &&
+      BRIDGE_HARDENING_TRIGGERS.every(name => objects(db).includes("trigger:" + name)));
+    check("0040 recovery-aware escalation triggers can be recreated after rollback",
+      BRIDGE_ESCALATION_TRIGGERS.every(name => triggerSql(name).includes("manual_recoveries")));
     check("heartbeat tables can be recreated after rollback", HEARTBEAT_TABLES.every(name => tables(db).includes(name)));
     check("rate-limit table can be recreated after rollback", RATE_LIMIT_TABLES.every(name => tables(db).includes(name)));
     check("MCP events tables can be recreated after rollback", MCP_TABLES.every(name => tables(db).includes(name)));
