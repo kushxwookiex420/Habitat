@@ -14,6 +14,7 @@ import { runWorker } from "../../ax-task-worker.mjs";
 const [phase, dbPath, workerId] = process.argv.slice(2);
 const db = new DatabaseSync(dbPath);
 db.exec(readFileSync(new URL("../../migrations/0025_ax_task_deliveries.sql", import.meta.url), "utf8"));
+db.exec(readFileSync(new URL("../../migrations/0036_ax_lease_clock.sql", import.meta.url), "utf8"));
 db.exec("CREATE TABLE IF NOT EXISTS habitat_ax_run_checkpoints (checkpoint_id TEXT PRIMARY KEY, thread_id TEXT NOT NULL, parent_id TEXT, owner TEXT NOT NULL, thread_state TEXT NOT NULL, step TEXT NOT NULL, payload TEXT, created_at TEXT NOT NULL)");
 
 const query = async (sql, params = []) => {

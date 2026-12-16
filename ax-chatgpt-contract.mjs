@@ -68,14 +68,15 @@ export function validateSubmission(body) {
     return { ok: false, code: "acceptance_criteria_required" };
   }
   // A submission is only accepted when it names work the unattended worker can actually run.
-  // `ci.status` is the one deterministic handler; unsupported work is refused before anything is
-  // written, so no mission is left without a task it could never execute.
+  // `ci.status` is the deterministic CI handler; `bridge.probe` is the harmless bridge lifecycle
+  // probe. Every other kind is refused before anything is written, so no mission is left without
+  // a task it could never execute.
   const delivery = value.delivery;
   if (!delivery || typeof delivery !== "object" || Array.isArray(delivery)) {
     return { ok: false, code: "delivery_required" };
   }
   const kind = String(delivery.kind || "").trim();
-  if (kind !== "ci.status") return { ok: false, code: "delivery_kind_unsupported" };
+  if (!["ci.status", "bridge.probe"].includes(kind)) return { ok: false, code: "delivery_kind_unsupported" };
   const commit = String(delivery.commit || "").trim().toLowerCase();
   if (!/^[0-9a-f]{7,40}$/.test(commit)) return { ok: false, code: "delivery_commit_invalid" };
   const normalizedDelivery = { kind, commit };
@@ -254,10 +255,10 @@ export function chatgptOpenApi(source) {
                   type: "object",
                   required: ["kind", "commit"],
                   properties: {
-                    kind: { type: "string", enum: ["ci.status"] },
+                    kind: { type: "string", enum: ["ci.status", "bridge.probe"] },
                     commit: { type: "string", pattern: "^[0-9a-fA-F]{7,40}$" }
                   },
-                  description: "The durable task the unattended worker must run. Only the deterministic ci.status handler is accepted."
+                  description: "The durable task the unattended worker must run. Only the deterministic ci.status handler and the harmless bridge.probe lifecycle probe are accepted."
                 }
               }
             }
