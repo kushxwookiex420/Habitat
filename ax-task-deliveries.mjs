@@ -27,7 +27,7 @@ export const DELIVERY_EVIDENCE_MAX = 500;
 // a mission parked at an approval or policy gate (`approval_required`, `blocked`) must not have its
 // task requeued, because the worker would then execute without the owner gate. A missing or
 // inactive mission closes an expired acknowledgement instead of requeueing it.
-const ACTIVE_MISSION_STATES = Object.freeze([
+export const ACTIVE_MISSION_STATES = Object.freeze([
   "planned", "queued", "working", "approved", "running"
 ]);
 const ACTIVE_MISSION_SQL = ACTIVE_MISSION_STATES.map((state) => "'" + state + "'").join(", ");

@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import { criterionStatements } from "./ax-mission-plan.mjs";
 import { approvalBinding, approvalSigningFields, classifyAction, executionGate, paramsFingerprint } from "./ax-mission-policy.mjs";
 import { executionRefusal } from "./ax-execution-controls.mjs";
+import { ACTIVE_MISSION_STATES, isActiveMissionStatus } from "./ax-task-deliveries.mjs";
 
 /**
  * Mission Execution Engine.
@@ -445,10 +446,10 @@ export function createMissionEngine({
     }
   }
 
-  async function persist(mission) {
+  async function persist(mission, options) {
     let result;
     try {
-      result = await store.save(mission, mission.version);
+      result = await store.save(mission, mission.version, options);
     } catch (error) {
       return { ok: false, code: "mission_save_failed", error: String(error?.message || error).slice(0, 160) };
     }
@@ -1687,13 +1688,25 @@ export function createMissionEngine({
     const task = (mission.tasks || []).find(item => item.id === taskId);
     if (!task) return { ok: false, code: "task_not_found" };
     if (!["completed", "failed"].includes(status)) return { ok: false, code: "status_invalid" };
-    if (task.status === status) return { ok: true, replay: true, mission, missionStatus: mission.status };
-    if (["completed", "rejected"].includes(mission.status)) return { ok: false, code: "mission_terminal", status: mission.status };
+    if (task.status === status) {
+      // An idempotent replay acknowledges only a compatible current state. A newer blocked, cancelled,
+      // superseded or otherwise inactive mission is not converted into a success response.
+      const compatible = isActiveMissionStatus(mission.status) ||
+        (mission.status === "completed" && status === "completed") ||
+        (mission.status === "failed" && status === "failed");
+      if (!compatible) {
+        if (["completed", "rejected"].includes(mission.status)) return { ok: false, code: "mission_terminal", status: mission.status, missionId };
+        return { ok: false, code: "mission_not_active", status: mission.status, missionId };
+      }
+      return { ok: true, replay: true, mission, missionStatus: mission.status };
+    }
+    if (["completed", "rejected"].includes(mission.status)) return { ok: false, code: "mission_terminal", status: mission.status, missionId };
     // A failed external outcome is permanent for its task. A later success claim must not rewrite it,
     // or recovery would turn a durable failure into a completion.
     if (status === "completed" && task.external === true && task.status === "failed") {
       return { ok: false, code: "external_outcome_failed_terminal", missionId, missionStatus: mission.status };
     }
+    if (!isActiveMissionStatus(mission.status)) return { ok: false, code: "mission_not_active", status: mission.status, missionId };
 
     task.status = status;
     task.agentId = task.agentId || "nexus-engineering";
@@ -1704,15 +1717,31 @@ export function createMissionEngine({
     task.error = status === "failed" ? clean(code || "external_failed", 80) : null;
 
     mission.status = deriveStatus(mission);
-    const saved = await persist(mission);
+    // Mission 189: the status precondition and version compare are part of the same UPDATE. A mission
+    // that became blocked/cancelled/rejected/superseded after this read cannot be overwritten.
+    const saved = await persist(mission, { allowedStatuses: ACTIVE_MISSION_STATES });
     if (!saved.ok) {
+      if (saved.code === "mission_not_active") {
+        return {
+          ok: false,
+          code: "mission_not_active",
+          persistenceCode: "mission_not_active",
+          statePersisted: false,
+          missionId,
+          missionStatus: saved.currentStatus ?? null,
+          status: saved.currentStatus ?? null
+        };
+      }
+      if (saved.code === "mission_missing") {
+        return { ok: false, code: "mission_not_found", persistenceCode: "mission_missing", statePersisted: false, missionId };
+      }
       return {
         ok: false,
         code: "mission_state_persist_failed",
         persistenceCode: clean(saved.code || "mission_save_failed", 80),
         statePersisted: false,
         missionId,
-        missionStatus: mission.status
+        missionStatus: saved.current?.record?.status ?? saved.currentStatus ?? null
       };
     }
     await emit(missionId, status === "completed" ? "task.external_verified" : "task.external_failed", {

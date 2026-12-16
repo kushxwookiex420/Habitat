@@ -6,7 +6,7 @@ import {
   acceptanceClaimKey, claimAcceptance, takeoverAcceptanceClaim, ACCEPTANCE_CLAIM_TTL_MS
 } from "./ax-chatgpt-contract.mjs";
 import { admitOnce, admissionKeyFor } from "./ax-admission.mjs";
-import { DELIVERY_EVIDENCE_MAX, TASK_STATES, blockMissionTask, boundedDeliveryEvidence, claimExpectedTask, claimNextTask, claimTask, completeTask, deliveryFailure, githubIntakeConfig, intakeGithubEvent, listTasks, prepareMissionTask, promoteMissionTask, readTask, recordProgress, renewLease, startTask, taskBridgeAvailable, validateLeaseToken, verifyCompletionReplay, taskMissionActive, verifyGithubSignature } from "./ax-task-deliveries.mjs";
+import { DELIVERY_EVIDENCE_MAX, TASK_STATES, blockMissionTask, boundedDeliveryEvidence, claimExpectedTask, claimNextTask, claimTask, completeTask, deliveryFailure, githubIntakeConfig, intakeGithubEvent, listTasks, prepareMissionTask, promoteMissionTask, readTask, recordProgress, renewLease, startTask, taskBridgeAvailable, validateLeaseToken, verifyCompletionReplay, taskMissionActive, verifyGithubSignature, isActiveMissionStatus } from "./ax-task-deliveries.mjs";
 import { acknowledgeExecutionStart, acknowledgeTask, deliverExpectedTask, deliverNextTask, listEscalations, manualRecoverTask, parkUndeliverableTask, readTaskHistory, reportExecutionUncertain } from "./ax-execution-bridge.mjs";
 import { bridgeDeliveryToCommand } from "./ax-command-intake.mjs";
 import { createTaskRecoveryService, RECOVERY_COMMIT_SHA, RECOVERY_MISSION_ID, RECOVERY_TASK_ID } from "./ax-task-recovery.mjs";
@@ -877,6 +877,17 @@ export function registerAxGateway(app, {
     if (!mission) return { ok: false, code: "mission_not_found", missionId };
     const external = (mission.tasks || []).find((item) => item.id === DELIVERY_MISSION_TASK_ID && item.external === true);
     if (!external) return { ok: true, skipped: true, reason: "mission_has_no_external_delivery_task", missionId };
+    // Mission 189: refuse before calling the runtime when the fresh mission read is already inactive.
+    // The runtime/repository performs the authoritative atomic status+version guard at persistence; this
+    // early refusal avoids a runtime call and keeps already-inactive missions fail-closed.
+    const terminalReplay = task?.state === outcome && (
+      (outcome === "completed" && mission.status === "completed") ||
+      (outcome === "failed" && mission.status === "failed")
+    );
+    if (!isActiveMissionStatus(mission.status) && !terminalReplay) {
+      const code = ["completed", "rejected"].includes(mission.status) ? "mission_terminal" : "mission_not_active";
+      return { ok: false, code, missionId, missionStatus: mission.status };
+    }
     if (outcome === "failed") {
       // A fresh outcome carries the class of its full reason; a replay carries it in the stored row.
       const klass = failureClass || (task?.last_error ? deliveryFailure(task.last_error).class : null) || deliveryFailure(evidence).class;
