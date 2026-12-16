@@ -481,18 +481,18 @@ test("I. a ledger settlement failure stays visible and is never read as a clean 
   assert.equal(executions[0].state, "inflight", "the ledger keeps the unproved state rather than inventing one");
   assert.equal(s.counters.executed, 0);
 
-  // Recovery reconciles the exact recorded key first: the admitted-but-not-started attempt settles as
-  // `failed`, the marker clears only after the durable read-back, and only then does a new attempt run.
+  // A blocked mission is not reconciled by resuming the control plane or calling ordinary execution.
   assert.equal((await s.realControls.resume({ by: "test-owner" })).ok, true);
   const recovery = await s.env.missions.execute(missionId, { maxTasks: 1 });
-  assert.equal(recovery.ok, true, JSON.stringify(recovery).slice(0, 400));
+  assert.equal(recovery.ok, false, JSON.stringify(recovery).slice(0, 400));
+  assert.equal(recovery.code, "mission_not_active");
   const stored = await s.env.missions.get(missionId);
   const after = stored.record || stored;
-  assert.equal(after.tasks[0].status, "completed");
-  assert.equal(after.tasks[0].executionSettlementPending ?? null, null, "the settled intent is cleared");
+  assert.equal(after.status, "blocked");
+  assert.ok(after.tasks[0].executionSettlementPending?.idempotencyKey, "the settlement intent stays durable");
   const settled = await s.env.query("SELECT state FROM habitat_ax_workforce_executions ORDER BY attempt");
-  assert.deepEqual(settled.map(row => row.state), ["failed", "succeeded"], "the paused attempt is settled, not replayed");
-  assert.equal(s.counters.executed, 1, "only the fresh attempt ran");
+  assert.deepEqual(settled.map(row => row.state), ["inflight"], "the paused attempt is not silently settled");
+  assert.equal(s.counters.executed, 0, "no fresh attempt ran");
   s.env.close();
 });
 
@@ -529,11 +529,15 @@ test("H. a failed assignment release leaves a durable marker that a later pass r
   assert.ok(task.assignmentReleasePending?.assignmentId, "the pending intent is durable");
   assert.equal(mission.status, "blocked", "unsettled capacity is reported as blocked, not runnable");
 
-  // The storage recovers. One pass must reconcile the marker and then finish the work exactly once.
+  // Even when storage and controls recover, ordinary execution cannot reopen the blocked mission.
   s.hooks.failRelease = false;
-  await assertRecovered(s, missionId);
+  assert.equal((await s.realControls.resume({ by: "test-owner" })).ok, true);
+  const recovery = await s.env.missions.execute(missionId, { maxTasks: 1 });
+  assert.equal(recovery.ok, false, "blocked ordinary execution is refused");
+  assert.equal(recovery.code, "mission_not_active");
   const stored = await s.env.missions.get(missionId);
   const after = stored.record || stored;
-  assert.equal(after.tasks[0].assignmentReleasePending ?? null, null, "the reconciliation cleared the marker");
+  assert.equal(after.status, "blocked");
+  assert.ok(after.tasks[0].assignmentReleasePending?.assignmentId, "the pending marker is preserved");
   s.env.close();
 });

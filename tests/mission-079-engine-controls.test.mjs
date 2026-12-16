@@ -449,6 +449,15 @@ test("a pause during release reconciliation blocks completion repair and every n
         assert.equal(stopped.ok, true, JSON.stringify(stopped));
       }
       return result;
+    },
+    async transition(...args) {
+      const result = await spy.store.transition(...args);
+      if (armed) {
+        armed = false;
+        const stopped = await plane.controls.pause({ by: "test-owner", reason: "during-release" });
+        assert.equal(stopped.ok, true, JSON.stringify(stopped));
+      }
+      return result;
     }
   };
   const spyExecutors = countingExecutors(env.executors);

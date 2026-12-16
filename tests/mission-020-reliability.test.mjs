@@ -34,16 +34,39 @@ function missionRecord() {
 
 function fakeStore({ saveCode = null, eventFails = false } = {}) {
   const state = { record: missionRecord(), events: [], saves: 0, appends: 0 };
+  const current = () => ({ record: JSON.parse(JSON.stringify(state.record)), version: state.record.version });
+  const persistMetadata = async (record, expectedVersion) => {
+    state.saves += 1;
+    if (expectedVersion !== state.record.version) return { ok: false, code: "mission_conflict", current: current(), currentStatus: state.record.status };
+    if (record.status !== state.record.status) return { ok: false, code: "mission_transition_required", current: current(), currentStatus: state.record.status };
+    if (saveCode) return { ok: false, code: saveCode, current: current(), currentStatus: state.record.status };
+    state.record = { ...JSON.parse(JSON.stringify(record)), version: state.record.version + 1, updatedAt: NOW };
+    return { ok: true, version: state.record.version, record: state.record };
+  };
   return {
     state,
     async get() {
-      return { record: JSON.parse(JSON.stringify(state.record)) };
+      return current();
     },
     async save(record, expectedVersion) {
+      return persistMetadata(record, expectedVersion);
+    },
+    // Simulates migration 0042's atomic transition + event commit: a completion event failure
+    // rolls back the status change and leaves the mission byte-for-byte unchanged.
+    async transition(record, expectedVersion, options = {}) {
       state.saves += 1;
-      if (saveCode) return { ok: false, code: saveCode, current: { record: state.record } };
-      state.record = { ...JSON.parse(JSON.stringify(record)), version: Number(expectedVersion) + 1, updatedAt: NOW };
-      return { ok: true, version: state.record.version, record: state.record };
+      if (expectedVersion !== state.record.version) return { ok: false, code: "mission_conflict", current: current(), currentStatus: state.record.status };
+      if (saveCode) return { ok: false, code: saveCode, current: current(), currentStatus: state.record.status };
+      if (record.status !== state.record.status) {
+        if (record.status === "completed" && eventFails) return { ok: false, code: "mission_completion_event_not_durable", error: "mission_event_store_unavailable", current: current(), currentStatus: state.record.status };
+        state.record = { ...JSON.parse(JSON.stringify(record)), version: state.record.version + 1, updatedAt: NOW };
+        const events = [];
+        if (options.event?.type) events.push(options.event);
+        if (options.extraEvent?.type) events.push(options.extraEvent);
+        if (events.length === 0) events.push({ type: "mission.transition", payload: { transitionType: options.type || null, from: current().record.status, to: state.record.status } });
+        for (const item of events) state.events.push({ missionId: state.record.id, type: item.type, ...(item.payload || {}) });
+      }
+      return { ok: true, version: state.record.version, record: JSON.parse(JSON.stringify(state.record)) };
     },
     async appendEvent(missionId, type, payload = {}) {
       state.appends += 1;
@@ -74,16 +97,17 @@ test("an optimistic version conflict fails the advancement without an event", as
   assert.equal(store.state.record.status, "running", "the stored mission is unchanged");
 });
 
-test("a failed completion event leaves a durable repair marker instead of a clean success", async () => {
+test("a failed completion event rolls back the transition instead of reporting a clean success", async () => {
   const store = fakeStore({ eventFails: true });
   const engine = engineFor(store);
   const result = await engine.attachExternalOutcome({ missionId: "msn_reliability", taskId: "delivery", evidence: proof });
-  assert.equal(result.ok, true);
-  assert.equal(result.missionStatus, "completed");
-  assert.equal(result.completionEventDurable, false);
-  assert.ok(store.state.record.completionEventPending, "the durable repair marker is stored");
-  assert.equal(store.state.record.completionEventPending.reason, "mission_event_store_unavailable");
-  assert.equal(store.state.record.status, "completed");
+  assert.equal(result.ok, false);
+  assert.equal(result.code, "mission_completion_event_not_durable");
+  assert.equal(result.statePersisted, false);
+  assert.equal(store.state.record.status, "running", "status change rolled back with the event");
+  assert.equal(store.state.record.tasks[0].status, "pending", "task mutation rolled back with the event");
+  assert.equal(store.state.record.completionEventPending, undefined);
+  assert.equal(store.state.events.length, 0);
 });
 
 test("a replayed external outcome persists once and emits one completion event", async () => {

@@ -2,7 +2,8 @@ import { createHash } from "node:crypto";
 import { criterionStatements } from "./ax-mission-plan.mjs";
 import { approvalBinding, approvalSigningFields, classifyAction, executionGate, paramsFingerprint } from "./ax-mission-policy.mjs";
 import { executionRefusal } from "./ax-execution-controls.mjs";
-import { ACTIVE_MISSION_STATES, isActiveMissionStatus } from "./ax-task-deliveries.mjs";
+import { ACTIVE_MISSION_STATES, MISSION_STATUSES, isActiveMissionStatus, isCanonicalMissionStatus } from "./ax-mission-transition-policy.mjs";
+export { MISSION_STATUSES };
 
 /**
  * Mission Execution Engine.
@@ -22,10 +23,15 @@ import { ACTIVE_MISSION_STATES, isActiveMissionStatus } from "./ax-task-deliveri
  * reviewable and free; re-planning the same specification yields the same mission id.
  */
 
-export const MISSION_STATUSES = Object.freeze([
-  "planned", "running", "blocked", "verification_failed", "approval_required", "completed", "rejected", "failed"
-]);
 export const TASK_STATUSES = Object.freeze(["pending", "running", "completed", "failed", "blocked"]);
+// Tracks the last status known to be durable on a loaded mission record without polluting JSON.
+const PERSISTED_STATUS = Symbol("missionPersistedStatus");
+function trackLoaded(mission) {
+  if (mission && typeof mission === "object") {
+    Object.defineProperty(mission, PERSISTED_STATUS, { value: mission.status, writable: true, enumerable: false, configurable: true });
+  }
+  return mission;
+}
 
 const APPROVAL_SIGNALS = Object.freeze([
   { re: /\b(deploy|deployment|release|production)\b/i, reason: "Deployment or production change" },
@@ -446,15 +452,52 @@ export function createMissionEngine({
     }
   }
 
-  async function persist(mission, options) {
+  /**
+   * Mission 191: every engine persistence goes through one helper. A metadata write uses the
+   * repository's status-preserving save. Any status change uses the explicit transition operation
+   * with the canonical policy and exact compare-and-swap. A transition to completed always carries
+   * the required mission.completed event so the database trigger can commit both atomically.
+   */
+  async function persist(mission, options = {}) {
+    const settings = options && typeof options === "object" ? options : {};
+    const priorStatus = mission[PERSISTED_STATUS] !== undefined
+      ? mission[PERSISTED_STATUS]
+      : (settings.priorStatus === undefined ? mission.status : settings.priorStatus);
+    const statusChanged = priorStatus !== mission.status;
     let result;
     try {
-      result = await store.save(mission, mission.version, options);
+      if (statusChanged) {
+        if (typeof store.transition !== "function") {
+          return { ok: false, code: "mission_transition_unavailable" };
+        }
+        let event = settings.event || null;
+        let extraEvent = settings.extraEvent || null;
+        if (mission.status === "completed" &&
+            (!event || event.type !== "mission.completed") &&
+            (!extraEvent || extraEvent.type !== "mission.completed")) {
+          event = { type: "mission.completed", payload: { tasks: (mission.tasks || []).length } };
+        }
+        const evidence = settings.evidence && typeof settings.evidence === "object" && !Array.isArray(settings.evidence)
+          ? settings.evidence
+          : { tasks: (mission.tasks || []).length, from: priorStatus, to: mission.status };
+        result = await store.transition(mission, mission.version, {
+          type: settings.type || "execute",
+          actor: settings.actor || "mission-engine",
+          reason: settings.reason || null,
+          authority: settings.authority || {},
+          evidence,
+          event,
+          extraEvent
+        });
+      } else {
+        result = await store.save(mission, mission.version);
+      }
     } catch (error) {
       return { ok: false, code: "mission_save_failed", error: String(error?.message || error).slice(0, 160) };
     }
     if (!result?.ok) return result || { ok: false, code: "mission_save_failed" };
     Object.assign(mission, result.record);
+    mission[PERSISTED_STATUS] = mission.status;
     return result;
   }
 
@@ -918,9 +961,10 @@ export function createMissionEngine({
     task.evidence = [...new Set([...(task.evidence || []), "paused-before-execution:" + phase])].slice(0, 50);
     // A cleanup that could not be proved leaves a durable pending marker, so the mission reports
     // `blocked` instead of reading as runnable while a slot is still held.
+    const priorStatus = mission.status;
     mission.status = deriveStatus(mission);
 
-    const saved = await persist(mission);
+    const saved = await persist(mission, { priorStatus, type: "execute", actor: "mission-engine", reason: "control_paused" });
     const cleanup = {
       executionState: executionSettlement,
       executionSettlePending: Boolean(task.executionSettlementPending?.idempotencyKey),
@@ -1684,7 +1728,7 @@ export function createMissionEngine({
   } = {}) {
     const loaded = await store.get(missionId);
     if (!loaded) return { ok: false, code: "mission_not_found" };
-    const mission = loaded.record;
+    const mission = trackLoaded(loaded.record);
     const task = (mission.tasks || []).find(item => item.id === taskId);
     if (!task) return { ok: false, code: "task_not_found" };
     if (!["completed", "failed"].includes(status)) return { ok: false, code: "status_invalid" };
@@ -1716,10 +1760,27 @@ export function createMissionEngine({
     if (tests) task.tests = tests;
     task.error = status === "failed" ? clean(code || "external_failed", 80) : null;
 
+    const priorStatus = mission.status;
     mission.status = deriveStatus(mission);
-    // Mission 189: the status precondition and version compare are part of the same UPDATE. A mission
-    // that became blocked/cancelled/rejected/superseded after this read cannot be overwritten.
-    const saved = await persist(mission, { allowedStatuses: ACTIVE_MISSION_STATES });
+    const primaryEvent = {
+      type: status === "completed" ? "task.external_verified" : "task.external_failed",
+      payload: { taskId, by, evidence: task.evidence.length, verifierAgentId: task.verifierAgentId }
+    };
+    const extraEvent = status === "completed" && mission.status === "completed"
+      ? { type: "mission.completed", payload: { tasks: mission.tasks.length, external: true, taskId, by } }
+      : null;
+    // Mission 191: exact status+version CAS through the transition boundary. When the mission becomes
+    // completed, task.external_verified and mission.completed are written by the same database
+    // transaction as the status change. An event-insert failure aborts the whole transition.
+    const saved = await persist(mission, {
+      priorStatus,
+      type: "external_outcome",
+      actor: clean(by, 120) || "ax",
+      reason: "external_" + status,
+      evidence: { taskId, status, evidence: task.evidence.length, verifierAgentId: task.verifierAgentId },
+      event: primaryEvent,
+      extraEvent
+    });
     if (!saved.ok) {
       if (saved.code === "mission_not_active") {
         return {
@@ -1735,6 +1796,19 @@ export function createMissionEngine({
       if (saved.code === "mission_missing") {
         return { ok: false, code: "mission_not_found", persistenceCode: "mission_missing", statePersisted: false, missionId };
       }
+      if (saved.code === "mission_status_invalid") {
+        return { ok: false, code: "mission_status_invalid", persistenceCode: "mission_status_invalid", statePersisted: false, missionId, missionStatus: saved.currentStatus ?? null, status: saved.currentStatus ?? null };
+      }
+      if (saved.code === "mission_completion_event_not_durable") {
+        return {
+          ok: false,
+          code: "mission_completion_event_not_durable",
+          eventCode: saved.error || saved.code,
+          statePersisted: false,
+          missionId,
+          missionStatus: saved.current?.record?.status ?? priorStatus
+        };
+      }
       return {
         ok: false,
         code: "mission_state_persist_failed",
@@ -1744,42 +1818,17 @@ export function createMissionEngine({
         missionStatus: saved.current?.record?.status ?? saved.currentStatus ?? null
       };
     }
-    await emit(missionId, status === "completed" ? "task.external_verified" : "task.external_failed", {
-      taskId, by, evidence: task.evidence.length, verifierAgentId: task.verifierAgentId
-    });
-    // A mission that just reached its accepted terminal state needs the same durable completion event
-    // the advancement path emits. If that event is not durable, keep a repair marker instead of
-    // reporting a clean completion that no audit trail can prove.
-    let completionEvent = null;
-    if (status === "completed" && mission.status === "completed") {
-      completionEvent = await emit(missionId, "mission.completed", { tasks: mission.tasks.length, external: true, taskId, by });
-      if (!completionEvent.durable) {
-        mission.completionEventPending = { tasks: mission.tasks.length, at: now(), reason: completionEvent.code || "mission_event_not_durable" };
-        const repaired = await persist(mission);
-        if (!repaired.ok) {
-          return {
-            ok: false,
-            code: "mission_completion_event_not_durable",
-            eventCode: completionEvent.code || null,
-            missionId,
-            missionStatus: mission.status
-          };
-        }
-      }
+    // A status-preserving metadata save does not run the transition trigger, so its non-completion
+    // task event is appended separately. A status transition wrote the event atomically.
+    if (priorStatus === mission.status) {
+      await emit(missionId, primaryEvent.type, primaryEvent.payload);
     }
-    // Known limit: this path can leave a durable completed mission with no `mission.completed` event,
-    // and the pending-event repair does not cover it. A crash between the `persist` above and the emit
-    // leaves no marker at all. A failed emit writes `completionEventPending`, but the mission is already
-    // `completed`, and the advancement sweep only loads `running|planned|blocked|failed`, so no later
-    // pass reaches the repair block. Mission status, task evidence and the accepted read-back stay
-    // correct; the audit event is missing. The task path avoids this by moving its mission to `blocked`
-    // when the event is not durable, which keeps that mission inside the sweep.
     return {
       ok: true,
       replay: false,
       mission,
       missionStatus: mission.status,
-      completionEventDurable: completionEvent ? completionEvent.durable : null
+      completionEventDurable: mission.status === "completed" ? true : null
     };
   }
 
@@ -1823,14 +1872,26 @@ export function createMissionEngine({
     // starts from here.
     const afterLoadRefusal = await controlRefusal();
     if (afterLoadRefusal) return refusalResult(afterLoadRefusal, { missionId, runId: contextRunId, processed: 0 });
-    const mission = loaded.record;
+    const mission = trackLoaded(loaded.record);
+    // Mission 191: ordinary execution starts only from an explicitly active canonical mission.
+    // Completed/rejected and approval_required keep their historical read-only skip shape; blocked,
+    // failed, verification_failed, noncanonical/inactive statuses are refused before any write.
+    if (!isCanonicalMissionStatus(mission.status)) {
+      return { ok: false, blocked: true, code: "mission_not_active", missionId, status: mission.status ?? null, processed: 0 };
+    }
+    if (["completed", "rejected"].includes(mission.status)) return { ok: true, skipped: true, mission };
+    if (mission.status === "approval_required") return { ok: true, skipped: true, code: "approval_pending", mission };
+    if (!isActiveMissionStatus(mission.status)) {
+      return { ok: false, blocked: true, code: "mission_not_active", statePersisted: false, missionId, runId: contextRunId, status: mission.status, processed: 0 };
+    }
     // Mission 079: a pause that could not settle its own admitted attempt leaves a marked intent. It is
     // reconciled before release repair, admission or any new assignment, and never becomes a second
     // attempt for the same ledger key.
     const reconciledSettlements = await reconcileExecutionSettlements(mission);
     if (reconciledSettlements) {
+      const priorStatus = mission.status;
       mission.status = deriveStatus(mission);
-      const settlementSaved = await persist(mission);
+      const settlementSaved = await persist(mission, { priorStatus, type: "execute", actor: "mission-engine", reason: "settlement_reconciled" });
       if (!settlementSaved.ok) {
         return {
           ok: false,
@@ -1847,8 +1908,9 @@ export function createMissionEngine({
     }
     const retriedReleases = await retryPendingReleases(mission);
     if (retriedReleases) {
+      const priorStatus = mission.status;
       mission.status = deriveStatus(mission);
-      const releaseSaved = await persist(mission);
+      const releaseSaved = await persist(mission, { priorStatus, type: "execute", actor: "mission-engine", reason: "release_reconciled" });
       if (!releaseSaved.ok) {
         return {
           ok: false,
@@ -1872,36 +1934,28 @@ export function createMissionEngine({
     // completed mission whose evidence can never be audited.
     if (mission.completionEventPending) {
       const pending = mission.completionEventPending;
-      const repaired = await emit(mission.id, "mission.completed", { tasks: pending.tasks ?? mission.tasks.length, repaired: true });
-      if (repaired.durable !== true) {
-        return {
-          ok: false,
-          blocked: true,
-          code: "mission_event_not_durable",
-          eventCode: repaired.code || null,
-          missionId: mission.id,
-          status: mission.status,
-          processed: 0
-        };
-      }
+      // A legacy pending marker on an active mission is repaired atomically: the completion
+      // transition and event commit together. A marker on a blocked mission is not reactivated.
+      const priorStatus = mission.status;
       delete mission.completionEventPending;
       mission.status = "completed";
-      const repairedSave = await persist(mission);
+      const repairedSave = await persist(mission, {
+        priorStatus, type: "execute", actor: "mission-engine", reason: "completion_event_repair",
+        event: { type: "mission.completed", payload: { tasks: pending.tasks ?? mission.tasks.length, repaired: true } }
+      });
       if (!repairedSave.ok) {
         return {
           ok: false,
           blocked: true,
-          code: "mission_state_persist_failed",
+          code: repairedSave.code === "mission_completion_event_not_durable" ? "mission_event_not_durable" : (repairedSave.code === "mission_not_active" ? "mission_not_active" : "mission_state_persist_failed"),
           persistenceCode: clean(repairedSave.code || "mission_save_failed", 80),
           statePersisted: false,
           missionId: mission.id,
-          status: mission.status,
+          status: repairedSave.currentStatus ?? mission.status,
           processed: 0
         };
       }
     }
-    if (["completed", "rejected"].includes(mission.status)) return { ok: true, skipped: true, mission };
-    if (mission.status === "approval_required") return { ok: true, skipped: true, code: "approval_pending", mission };
     // A release or ledger settlement that still cannot be confirmed durably keeps the mission blocked.
     // Do not start a new task on a capacity or ledger record that has not been reconciled.
     if (mission.tasks.some(task => task.assignmentReleasePending?.assignmentId ||
@@ -1930,8 +1984,9 @@ export function createMissionEngine({
     await reconcile(mission);
     const afterReconcileStop = stopReason(signal, deadlineMs);
     if (afterReconcileStop) {
+      const priorStatus = mission.status;
       mission.status = deriveStatus(mission);
-      const saved = await persist(mission);
+      const saved = await persist(mission, { priorStatus, type: "execute", actor: "mission-engine", reason: "interrupted_after_reconcile" });
       if (!saved.ok) {
         return {
           ok: false,
@@ -1979,8 +2034,9 @@ export function createMissionEngine({
         task.error = null;
       }
     }
+    const initialStatus = mission.status;
     mission.status = deriveStatus(mission);
-    const initialSaved = await persist(mission);
+    const initialSaved = await persist(mission, { priorStatus: initialStatus, type: "execute", actor: "mission-engine", reason: "execution_started" });
     if (!initialSaved.ok) {
       return {
         ok: false,
@@ -2030,8 +2086,9 @@ export function createMissionEngine({
       } catch (error) {
         // An event failure after verified finalize must not turn completed work into a failed task.
         if (ready.status === "completed") {
+          const priorStatus = mission.status;
           mission.status = deriveStatus(mission);
-          await persist(mission);
+          await persist(mission, { priorStatus, type: "execute", actor: "mission-engine", reason: "task_post_completion_exception" });
           return {
             ok: false,
             code: "task_post_completion_exception",
@@ -2047,8 +2104,9 @@ export function createMissionEngine({
         ready.evidence = [...(ready.evidence || []), "exception:" + clean(error?.message || error, 120)].slice(0, 50);
         await releaseAssignment(mission, ready, ready.assignmentId, "task_exception");
         await emit(mission.id, "task.failed", { taskId: ready.id, code: "task_exception" });
+        const priorStatus = mission.status;
         mission.status = deriveStatus(mission);
-        await persist(mission);
+        await persist(mission, { priorStatus, type: "execute", actor: "mission-engine", reason: "task_exception" });
         return {
           ok: false,
           code: "task_exception",
@@ -2075,18 +2133,20 @@ export function createMissionEngine({
       }
       // A started executor is allowed to finish its result/verification path. Cancellation is observed
       // at this boundary; we never claim to cancel an external side effect that has already started.
+      const priorStatus = mission.status;
       mission.status = deriveStatus(mission);
-      const taskSaved = await persist(mission);
+      const taskSaved = await persist(mission, { priorStatus, type: "execute", actor: "mission-engine", reason: "task_completed" });
       if (!taskSaved.ok) {
+        const eventFailed = taskSaved.code === "mission_completion_event_not_durable";
         return {
           ok: false,
           blocked: true,
-          code: "mission_state_persist_failed",
+          code: eventFailed ? "mission_event_not_durable" : "mission_state_persist_failed",
           persistenceCode: clean(taskSaved.code || "mission_save_failed", 80),
           statePersisted: false,
           missionId: mission.id,
           runId: contextRunId,
-          status: mission.status,
+          status: taskSaved.current?.record?.status ?? priorStatus,
           processed,
           tasks: mission.tasks.map(task => ({ id: task.id, status: task.status, error: task.error }))
         };
@@ -2136,6 +2196,7 @@ export function createMissionEngine({
     }
 
     interrupted = interrupted || stopReason(signal, deadlineMs);
+    const finalPriorStatus = mission.status;
     mission.status = deriveStatus(mission);
     // A deadline that fires after the last task verified is not an interruption of work: everything this
     // run owed is done. Emitting mission.interrupted after mission.completed would contradict the durable
@@ -2143,53 +2204,28 @@ export function createMissionEngine({
     // msn_29613eb338cb95f2f7300d34 recorded exactly that).
     if (interrupted && mission.status === "completed") interrupted = null;
     const gaps = mission.status === "verification_failed" ? acceptanceGaps(mission) : [];
-    const finalSaved = await persist(mission);
+    const finalSaved = await persist(mission, { priorStatus: finalPriorStatus, type: "execute", actor: "mission-engine", reason: "execution_finished" });
     if (!finalSaved.ok) {
       return {
         ok: false,
         blocked: true,
-        code: "mission_state_persist_failed",
+        code: finalSaved.code === "mission_completion_event_not_durable" ? "mission_event_not_durable" : "mission_state_persist_failed",
         persistenceCode: clean(finalSaved.code || "mission_save_failed", 80),
         statePersisted: false,
         missionId: mission.id,
         runId: contextRunId,
-        status: mission.status,
+        status: finalSaved.current?.record?.status ?? finalPriorStatus,
         processed,
         tasks: mission.tasks.map(task => ({ id: task.id, status: task.status, error: task.error })),
         gaps
       };
     }
     if (mission.status === "approval_required") await emit(mission.id, "mission.approval_required", { approvals: mission.approvals.length });
-    const completionEvent = mission.status === "completed"
-      ? await emit(mission.id, "mission.completed", { tasks: mission.tasks.length })
-      : null;
+    // mission.completed is committed atomically by the transition trigger; no second event is emitted.
     if (mission.status === "blocked") await emit(mission.id, "mission.blocked", { code: mission.tasks.find(task => task.status === "blocked")?.error || null });
     const interruptionEvent = interrupted
       ? await emit(mission.id, "mission.interrupted", { code: interrupted, runId: contextRunId, processed })
       : null;
-    if (completionEvent && completionEvent.durable !== true) {
-      log.error?.("MISSION_COMPLETION_EVENT_FAILED", completionEvent.code || "mission_event_append_failed");
-      // The row is durable but its completion evidence is not. Keep the mission visible to the next
-      // sweep as blocked, with the exact retry payload persisted beside it.
-      mission.completionEventPending = {
-        tasks: mission.tasks.length,
-        code: completionEvent.code || "mission_event_append_failed",
-        at: now()
-      };
-      mission.status = "blocked";
-      const pendingSaved = await persist(mission);
-      return {
-        ok: false,
-        blocked: true,
-        code: "mission_event_not_durable",
-        eventCode: completionEvent.code || null,
-        missionId: mission.id,
-        status: mission.status,
-        processed,
-        statePersisted: pendingSaved.ok === true,
-        tasks: mission.tasks.map(task => ({ id: task.id, status: task.status, error: task.error }))
-      };
-    }
     return {
       ok: !interrupted,
       missionId: mission.id,
@@ -2247,7 +2283,7 @@ export function createMissionEngine({
     if (afterRecoveryRefusal) {
       return refusalResult(afterRecoveryRefusal, { runId: contextRunId, recovered: 0, leaseRecovery, results: [] });
     }
-    const activeStatuses = ["running", "planned", "blocked", "failed"];
+    const activeStatuses = [...ACTIVE_MISSION_STATES];
     const active = missionId
       ? [await store.get(missionId)].filter(Boolean).map(item => item.record || item).filter(mission => activeStatuses.includes(mission.status))
       : (await Promise.all(activeStatuses.map(status => store.list({ status, limit })))).flat();
@@ -2308,7 +2344,7 @@ export function createMissionEngine({
     if (!["approve", "reject"].includes(decision)) return { ok: false, code: "decision_invalid" };
     const loaded = await store.get(missionId);
     if (!loaded) return { ok: false, code: "mission_not_found" };
-    const mission = loaded.record;
+    const mission = trackLoaded(loaded.record);
     // Decisions may be taken one at a time: mission-scope first, then each named task. A running mission with
     // pending approvals can still take the next decision, but nothing else can.
     const hasPending = (mission.approvals || []).some((item) => item.status === "pending");
@@ -2325,6 +2361,7 @@ export function createMissionEngine({
     if (selected.length === 0) return { ok: false, code: "approval_not_found" };
     if (selected.length > 1) return { ok: false, code: "approval_ambiguous" };
     let consumedNonce = null;
+    let ownerAuthority = null;
     for (const approval of selected) {
       // Bind the decision to the task as persisted right now, so an approval for an old plan cannot authorise
       // the changed one. Missing bindings are recomputed rather than trusted.
@@ -2350,6 +2387,15 @@ export function createMissionEngine({
       });
       const verified = ownerVerifier.verify(signing, attestation);
       if (!verified.ok) return { ok: false, code: verified.code || "owner_attestation_invalid" };
+      ownerAuthority = {
+        kind: "owner_attestation",
+        verified: true,
+        actor: clean(by, 64) || "owner",
+        keyId: verified.keyId || attestation?.keyId || null,
+        nonce: attestation?.nonce || null,
+        approvalId: approval.id || null,
+        statement: signing.statement
+      };
       if (decision === "approve") {
         const expiresAt = Date.parse(String(approval.expiresAt || ""));
         if (!Number.isFinite(expiresAt) || expiresAt <= Date.parse(now())) {
@@ -2400,8 +2446,16 @@ export function createMissionEngine({
       }
     }
     // An approved mission becomes runnable; it is never marked completed by a signature alone.
+    const priorStatus = mission.status;
     mission.status = decision === "approve" ? "running" : "rejected";
-    const saved = await persist(mission);
+    const saved = await persist(mission, {
+      priorStatus,
+      type: "owner_approval",
+      actor: clean(by, 64) || "owner",
+      reason: reason ? clean(reason, 200) : "owner_" + decision,
+      authority: ownerAuthority,
+      evidence: { approvalId: selected[0]?.id || null, decision, nonce: attestation?.nonce || null }
+    });
     if (!saved.ok) {
       // The nonce row was written first so uniqueness, not a check-then-act race, decided the winner. If the
       // mission write then fails, release that row so the owner can retry with the same signed decision. A
@@ -2450,7 +2504,7 @@ export function createMissionEngine({
   async function revoke({ missionId, taskId = null, approvalId = null, reason = null, ownerDevice = null } = {}) {
     const loaded = await store.get(missionId);
     if (!loaded) return { ok: false, code: "mission_not_found" };
-    const mission = loaded.record;
+    const mission = trackLoaded(loaded.record);
     const proof = await ownerRevocationProof(ownerDevice);
     if (!proof.ok) return { ok: false, refused: true, code: proof.code };
     const selected = mission.approvals.filter((item) =>

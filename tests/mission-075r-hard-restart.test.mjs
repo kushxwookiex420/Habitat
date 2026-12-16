@@ -44,7 +44,7 @@ function workspace() {
   return { dir, dbPath: join(dir, "ledger.sqlite") };
 }
 
-test("a hard restart never repeats an interrupted execution and settles it as uncertain", async () => {
+test("a hard restart never repeats an interrupted execution and leaves a blocked mission blocked", async () => {
   const { dir, dbPath } = workspace();
   const key = "hard-restart-" + process.pid;
   // A 20 s lease makes phase B deterministic: the next process starts well inside it on any machine.
@@ -66,19 +66,14 @@ test("a hard restart never repeats an interrupted execution and settles it as un
     // is longer than that lease, so a loaded machine cannot reach phase C early.
     await sleep(21_000);
     const late = run("recover", dbPath, key, lease);
-    assert.equal(late.mission.tasks[0].status, "failed");
-    assert.equal(late.mission.tasks[0].error, "outcome_uncertain");
-    assert.equal(late.mission.status, "failed");
-    assert.equal(late.executions[0].state, "uncertain", "the ledger records an unknown external outcome");
+    assert.equal(late.mission.tasks[0].status, "blocked");
+    assert.equal(late.mission.tasks[0].error, "execution_in_flight");
+    assert.equal(late.mission.status, "blocked");
+    assert.equal(late.executions[0].state, "inflight", "ordinary execution does not reconcile the blocked mission");
     assert.equal(late.providerCallsAfter, 1, "the provider was never called a second time");
-    assert.equal(late.events.some((event) => event.type === "task.outcome_uncertain"), true);
-    assert.equal(
-      late.events.some((event) => event.type === "task.lease_acquired" && late.events.indexOf(event) > 2),
-      true,
-      "recovery is visible as its own attempt"
-    );
+    assert.equal(late.events.some((event) => event.type === "task.outcome_uncertain"), false);
 
-    // The dependent task never runs on a failed dependency.
+    // The dependent task never runs on a blocked dependency.
     assert.equal(late.mission.tasks[1].status, "pending");
 
     // Durable evidence survives a further process boundary.

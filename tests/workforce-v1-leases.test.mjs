@@ -487,11 +487,13 @@ test("a mission resumes through recovery after its leased attempt lost ownership
     const started = await env.leases.executionBegin({ missionId: submitted.missionId, taskId: taskKey, workerId: "worker-engineering", attempt: 1, leaseId: lease.leaseId });
     assert.equal(started.ok, true);
     const loaded = await env.missionStore.get(submitted.missionId);
-    loaded.record.status = "running";
     loaded.record.tasks[0].status = "running";
     loaded.record.tasks[0].assignmentId = "asg_manual";
     loaded.record.tasks[0].leaseId = lease.leaseId;
-    await env.missionStore.save(loaded.record, loaded.version);
+    const moved = await env.missionStore.transition({ ...loaded.record, status: "running" }, loaded.version, {
+      type: "execute", actor: "test-owner", reason: "simulate_crash_mid_task"
+    });
+    assert.equal(moved.ok, true, JSON.stringify(moved));
 
     tick.advance(60_000); // the worker is gone; its lease and its heartbeat are stale
     const recovery = await env.missions.recover({ limit: 5 });

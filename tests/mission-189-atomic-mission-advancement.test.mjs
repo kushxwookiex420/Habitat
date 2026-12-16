@@ -284,6 +284,7 @@ function wrapStore(store, hooks = {}) {
       return value;
     },
     async save(record, expectedVersion, options) { return store.save(record, expectedVersion, options); },
+    async transition(record, expectedVersion, options) { return store.transition(record, expectedVersion, options); },
     async appendEvent(missionId, type, payload) { return store.appendEvent(missionId, type, payload); }
   };
 }
@@ -426,12 +427,26 @@ test("M189-06 completion and cancellation races with blocking serialize against 
       await entered.promise;
       const loaded = await h.store.get(MISSION_ID);
       assert.equal(loaded.version, 1);
-      const blockedSave = await h.store.save({ ...loaded.record, status }, loaded.version);
+      let blockedSave;
+      if (status === "blocked") {
+        // Blocking an active mission is a valid transition through the explicit boundary.
+        blockedSave = await h.store.transition({ ...loaded.record, status }, loaded.version, {
+          type: "execute", actor: "test", reason: "race_fixture", evidence: { fixture: true }
+        });
+      } else {
+        // Legacy noncanonical rows cannot be created through the transition policy. Simulate a corrupt
+        // historical row directly, as an attacker with raw SQL could have done before migration 0042.
+        setMissionStatus(h.db, status, { bumpVersion: true });
+        blockedSave = { ok: true };
+      }
       assert.equal(blockedSave.ok, true, JSON.stringify(blockedSave));
       release.resolve();
       const result = await pending;
       assert.equal(result.ok, false, status);
-      assert.equal(result.code, "mission_not_active", status + " " + JSON.stringify(result));
+      assert.ok(
+        status === "blocked" ? result.code === "mission_not_active" : ["mission_not_active", "mission_status_invalid"].includes(result.code),
+        status + " " + JSON.stringify(result)
+      );
       const row = missionRow(h.db);
       assert.equal(row.status, status);
       assert.equal(row.version, 2, status + " newer version preserved");

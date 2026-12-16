@@ -436,7 +436,7 @@ test("finalization throw releases the lease and assignment", async () => {
   }
 });
 
-test("release persistence failure is durably pending and reconciled later", async () => {
+test("release persistence failure is durably pending and blocks ordinary recovery", async () => {
   const stack = await missionStack();
   try {
     let failRelease = true;
@@ -453,11 +453,13 @@ test("release persistence failure is durably pending and reconciled later", asyn
     assert.equal((await stack.env.leases.lease(pending.tasks[0].leaseId)).state, "active");
 
     failRelease = false;
-    await stack.env.missions.execute(missionId);
+    const refused = await stack.env.missions.execute(missionId);
+    assert.equal(refused.ok, false);
+    assert.equal(refused.code, "mission_not_active");
     const reconciled = await missionRecord(stack.env, missionId);
-    assert.equal(reconciled.tasks[0].leaseReleasePending, undefined);
-    assert.equal((await stack.env.leases.lease(reconciled.tasks[0].leaseId)).state, "completed");
-    assert.equal(reconciled.status, "completed");
+    assert.ok(reconciled.tasks[0].leaseReleasePending?.leaseId, "the pending marker is preserved");
+    assert.equal((await stack.env.leases.lease(reconciled.tasks[0].leaseId)).state, "active");
+    assert.equal(reconciled.status, "blocked");
   } finally {
     await closeStack(stack);
   }

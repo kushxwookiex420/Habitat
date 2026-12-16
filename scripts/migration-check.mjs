@@ -95,7 +95,8 @@ export async function runMigrationChecks() {
       "habitat_ax_task_lifecycle_events",
       "habitat_ax_task_escalations",
       "habitat_ax_task_leases",
-      "habitat_ax_task_execution_attempts"
+      "habitat_ax_task_execution_attempts",
+      "habitat_ax_mission_transitions"
     ]) {
       check("fresh table " + name, freshTables.includes(name));
     }
@@ -148,7 +149,8 @@ export async function runMigrationChecks() {
       "habitat_ax_task_lifecycle_events_delivery",
       "habitat_ax_task_escalations_delivery",
       "habitat_ax_task_escalations_status",
-      "habitat_ax_task_execution_attempts_delivery"
+      "habitat_ax_task_execution_attempts_delivery",
+      "habitat_ax_mission_transitions_status"
     ]) {
       check("fresh index " + name, freshIndexes.includes(name));
     }
@@ -172,7 +174,13 @@ export async function runMigrationChecks() {
       "habitat_ax_task_bridge_blocked_by_policy",
       "habitat_ax_task_bridge_blocked_for_unavailable_adapter",
       "habitat_ax_task_bridge_manual_recovery",
-      "habitat_ax_task_bridge_promoted"
+      "habitat_ax_task_bridge_promoted",
+      "habitat_ax_missions_insert_guard",
+      "habitat_ax_missions_metadata_guard",
+      "habitat_ax_missions_transition_guard",
+      "habitat_ax_missions_transition_audit",
+      "habitat_ax_mission_transitions_update_guard",
+      "habitat_ax_mission_transitions_delete_guard"
     ]) check("fresh trigger " + name, freshTriggers.includes(name));
     const escalationTriggerSql = (name) => fresh.prepare("SELECT sql FROM sqlite_master WHERE type = 'trigger' AND name = ?").get(name)?.sql || "";
     for (const name of [

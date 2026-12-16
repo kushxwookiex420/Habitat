@@ -18,7 +18,7 @@
  */
 import { evidenceDigest, normalizeState } from "./universal-command-engine.mjs";
 import { INDEPENDENT_VERIFIER_ID } from "./ax-task-verifier.mjs";
-import { MISSION_STATUSES } from "./ax-mission-engine.mjs";
+import { MISSION_STATUSES, isActiveMissionStatus, isCanonicalMissionStatus } from "./ax-mission-transition-policy.mjs";
 import { objectiveDigest } from "./ax-mission-graph.mjs";
 import { CONTAINED_ARTIFACT_ADAPTER } from "./ax-artifact-adapter.mjs";
 
@@ -274,9 +274,17 @@ export function createMissionGraphRuntime({
     if (objectiveDigest(record.objective) !== graphState.objectiveDigest) {
       return refusal("objective_mismatch", { missionId: id });
     }
+    if (!isCanonicalMissionStatus(record.status)) {
+      return refusal("status_invalid", { missionId: id, status: record.status, version: loaded.version });
+    }
     const terminalMission = ["completed", "rejected"].includes(record.status);
     if (terminalMission) {
       return { ok: true, missionId: id, skipped: true, status: record.status, submitted: 0, verified: 0, transitions: 0, version: loaded.version };
+    }
+    // Mission 191: a blocked, failed, verification_failed or otherwise inactive mission is never
+    // advanced by the graph runtime. Refuse before reconciling or submitting any graph task.
+    if (!isActiveMissionStatus(record.status)) {
+      return refusal("mission_not_active", { missionId: id, status: record.status, version: loaded.version });
     }
 
     const began = await graph.tasks(id);
@@ -350,7 +358,16 @@ export function createMissionGraphRuntime({
     let statusChanged = false;
     if (nextStatus !== record.status) {
       if (!MISSION_STATUSES.includes(nextStatus)) return refusal("status_invalid", { status: nextStatus });
-      const saved = await missions.save({ ...record, status: nextStatus }, loaded.version);
+      if (typeof missions.transition !== "function") return refusal("mission_transition_unavailable", { missionId: id });
+      const saved = await missions.transition({ ...record, status: nextStatus }, loaded.version, {
+        type: "execute",
+        actor: "mission-graph",
+        reason: "graph_status_derived",
+        evidence: { tasks: finalEntries.length, verified: finalEntries.filter(entry => entry.state === "verified").length },
+        event: nextStatus === "completed"
+          ? { type: "mission.completed", payload: { tasks: finalEntries.length, graph: true } }
+          : null
+      });
       if (!saved.ok) {
         // The graph rows are already persisted; the caller sees the conflict and retries. Nothing was
         // overwritten and no second command task was created.
@@ -418,6 +435,17 @@ export function createMissionGraphRuntime({
     if (["completed", "rejected"].includes(record.status)) {
       return { ok: true, skipped: true, replay: true, missionId: id, status: record.status, reason: "mission_terminal" };
     }
+    if (!isCanonicalMissionStatus(record.status)) return refusal("status_invalid", { missionId: id, status: record.status });
+    if (record.status === "failed") {
+      // Cancellation is idempotent only when the graph already shows the stopped terminal shape.
+      // A plain failed mission with open or failed tasks cannot be replayed as a cancellation.
+      const existing = await graph.tasks(id);
+      if (existing.length > 0 && existing.some(task => task.state === "cancelled") &&
+          existing.every(task => ["cancelled", "failed", "verified"].includes(task.state))) {
+        return { ok: true, skipped: true, replay: true, cancelled: 0, missionId: id, status: record.status, version: loaded.version, reason: "mission_cancelled_replay" };
+      }
+    }
+    if (!isActiveMissionStatus(record.status)) return refusal("mission_not_active", { missionId: id, status: record.status });
 
     const open = (await graph.tasks(id)).filter(task => !TERMINAL_GRAPH_STATES.includes(task.state));
     const cancellable = [];
@@ -466,7 +494,11 @@ export function createMissionGraphRuntime({
     const terminal = "failed";
     let version = loaded.version;
     if (record.status !== terminal) {
-      const saved = await missions.save({ ...record, status: terminal }, loaded.version);
+      if (typeof missions.transition !== "function") return refusal("mission_transition_unavailable", { missionId: id });
+      const saved = await missions.transition({ ...record, status: terminal }, loaded.version, {
+        type: "execute", actor: "mission-graph", reason: "cancelled",
+        evidence: { cancelled, by: String(by || "owner").slice(0, 120), reason: String(reason || "").slice(0, 200) }
+      });
       if (!saved.ok) return refusal(saved.code || "mission_version_conflict", { missionId: id, persisted: cancelled });
       version = saved.version;
     }
