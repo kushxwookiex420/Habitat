@@ -82,12 +82,20 @@ async function deliveryOutcome({ query, taskId, owner, leaseExpiresAt, iso, miss
   if (!receipt) return { ok: false, code: "delivery_receipt_unavailable", retryable: true };
   const deliveryAttempts = Number(lifecycle?.[0]?.delivery_attempts || 1);
   let grant = { ok: false };
-  try { grant = await readLeaseGrant({ query, taskId }); } catch { grant = { ok: false }; }
+  try { grant = await readLeaseGrant({ query, taskId }); } catch { grant = { ok: false, code: "lease_grant_unavailable" }; }
+  if (!grant.ok) {
+    // A delivered row without readable lease fencing is not a complete claim outcome. Fail closed
+    // so the caller retries and reconciles the exact grant instead of receiving null fencing.
+    return {
+      ok: false, code: "delivery_outcome_uncertain", uncertain: true, retryable: true,
+      detail: grant.code || "lease_grant_unavailable"
+    };
+  }
   return {
     ok: true, taskId: String(taskId), state: "delivered", receipt, leaseOwner: String(owner),
     leaseExpiresAt, deliveryAttempts, missionId,
-    leaseToken: grant.ok ? grant.leaseToken : null,
-    fencingVersion: grant.ok ? grant.fencingVersion : null,
+    leaseToken: grant.leaseToken,
+    fencingVersion: grant.fencingVersion,
     serverTime: iso,
     ...(recovered ? { recovered: true, reconciled: true } : {})
   };
@@ -299,11 +307,14 @@ export async function acknowledgeTask({
       if (matches && after.task.lease_expires_at && String(after.task.lease_expires_at) > iso) {
         let next = { ok: false };
         try { next = await readLeaseGrant({ query, taskId }); } catch { next = { ok: false }; }
+        if (!next.ok) {
+          return { ok: false, code: "acknowledgement_outcome_uncertain", uncertain: true, retryable: true, committed: true, detail: next.code || "lease_grant_unavailable" };
+        }
         return {
           ok: true, taskId: String(taskId), state: "acknowledged", receiptVerified: true,
           leaseExpiresAt: after.task.lease_expires_at, replay: true, recovered: true, reconciled: true,
-          leaseToken: next.ok ? next.leaseToken : grant.leaseToken,
-          fencingVersion: next.ok ? next.fencingVersion : null,
+          leaseToken: next.leaseToken,
+          fencingVersion: next.fencingVersion,
           serverTime: iso
         };
       }
@@ -318,10 +329,13 @@ export async function acknowledgeTask({
   }
   if (Array.isArray(updated) && updated.length === 1) {
     const next = await readLeaseGrant({ query, taskId });
+    if (!next.ok) {
+      return { ok: false, code: "acknowledgement_outcome_uncertain", uncertain: true, retryable: true, committed: true, detail: next.code || "lease_grant_unavailable" };
+    }
     return {
       ok: true, taskId: String(taskId), state: "acknowledged", receiptVerified: true, leaseExpiresAt, replay: false,
-      leaseToken: next.ok ? next.leaseToken : grant.leaseToken,
-      fencingVersion: next.ok ? next.fencingVersion : null,
+      leaseToken: next.leaseToken,
+      fencingVersion: next.fencingVersion,
       serverTime: iso
     };
   }
@@ -336,11 +350,14 @@ export async function acknowledgeTask({
       String(current.task.lease_owner || "") === String(owner) &&
       current.task.lease_expires_at && String(current.task.lease_expires_at) > iso) {
     const next = await readLeaseGrant({ query, taskId });
+    if (!next.ok) {
+      return { ok: false, code: "acknowledgement_outcome_uncertain", uncertain: true, retryable: true, committed: true, detail: next.code || "lease_grant_unavailable" };
+    }
     return {
       ok: true, taskId: String(taskId), state: "acknowledged", receiptVerified: true,
       leaseExpiresAt: current.task.lease_expires_at, replay: true,
-      leaseToken: next.ok ? next.leaseToken : grant.leaseToken,
-      fencingVersion: next.ok ? next.fencingVersion : null,
+      leaseToken: next.leaseToken,
+      fencingVersion: next.fencingVersion,
       serverTime: iso
     };
   }

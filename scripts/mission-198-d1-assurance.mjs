@@ -101,10 +101,25 @@ export function exportRecoveryRecords(db) {
  * are suspended for the controlled maintenance import; the migration is reapplied immediately after
  * the restore so every guard and mirror trigger is active again and the restored rows remain exact.
  */
-export async function restoreRecoveryRecords(db, exported) {
-  if (!exported || exported.schema !== "mission198-recovery-export/v1" || !Array.isArray(exported.approvalIds) || !Array.isArray(exported.intakeOutbox)) {
+function validateRecoveryExport(exported) {
+  if (!exported || typeof exported !== "object" || exported.schema !== "mission198-recovery-export/v1" ||
+      !Array.isArray(exported.approvalIds) || !Array.isArray(exported.intakeOutbox)) {
     throw new Error("recovery_export_invalid");
   }
+  const counts = exported.counts;
+  if (!counts || typeof counts !== "object" || Number(counts.approvalIds) !== exported.approvalIds.length ||
+      Number(counts.intakeOutbox) !== exported.intakeOutbox.length) {
+    throw new Error("recovery_export_counts_mismatch");
+  }
+  if (typeof exported.checksum !== "string" || !/^[0-9a-f]{64}$/.test(exported.checksum)) {
+    throw new Error("recovery_export_checksum_invalid");
+  }
+  const expected = sha256(canonicalJson({ approvalIds: exported.approvalIds, intakeOutbox: exported.intakeOutbox }));
+  if (expected !== exported.checksum) throw new Error("recovery_export_checksum_mismatch");
+}
+
+export async function restoreRecoveryRecords(db, exported) {
+  validateRecoveryExport(exported);
   const guardNames = [
     "habitat_ax_mission_approval_ids_insert_guard",
     "habitat_ax_mission_intake_outbox_insert_guard",
@@ -365,6 +380,27 @@ export async function runD1AssuranceChecks() {
     check("all 0044 guards and mirror triggers are active again after export restore",
       [...MISSION_INTEGRITY_TRIGGERS, ...MISSION_TRANSITION_TRIGGERS].every((name) =>
         objects(db).some((item) => item.type === "trigger" && item.name === name)));
+    let tamperRejected = false;
+    try {
+      await restoreRecoveryRecords(db, {
+        ...exported,
+        intakeOutbox: exported.intakeOutbox.map((row, index) => index === 0 ? { ...row, payload_digest: "f".repeat(64) } : row)
+      });
+    } catch (error) {
+      tamperRejected = /recovery_export_checksum_mismatch/.test(String(error?.message || error));
+    }
+    check("export restore rejects a tampered checksum before any destructive import",
+      tamperRejected && exportRecoveryRecords(db).checksum === restored.checksum,
+      { tamperRejected });
+    let countRejected = false;
+    try {
+      await restoreRecoveryRecords(db, { ...exported, counts: { ...exported.counts, approvalIds: exported.counts.approvalIds + 1 } });
+    } catch (error) {
+      countRejected = /recovery_export_counts_mismatch/.test(String(error?.message || error));
+    }
+    check("export restore rejects mismatched row counts before any destructive import",
+      countRejected && exportRecoveryRecords(db).checksum === restored.checksum,
+      { countRejected });
     check("core records remain preserved after rollback, re-apply and export restore",
       canonicalJson(coreSnapshot(db, [missionOne, missionTwo, missionThree])) === canonicalJson(coreBeforeRollback));
 

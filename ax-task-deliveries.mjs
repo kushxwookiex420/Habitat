@@ -1401,7 +1401,12 @@ async function startRunningReplay({ query, taskId, owner, iso, currentTask, gran
   if (!currentTask || currentTask.state !== "running" || String(currentTask.lease_owner || "") !== String(owner)) return null;
   if (!currentTask.lease_expires_at || String(currentTask.lease_expires_at) <= iso) return null;
   const currentGrant = await readLeaseGrant({ query, taskId });
-  if (!currentGrant.ok) return null;
+  if (!currentGrant.ok) {
+    return {
+      ok: false, code: "start_outcome_uncertain", uncertain: true, retryable: true, committed: true,
+      detail: currentGrant.code || "lease_grant_unavailable"
+    };
+  }
   if (grant?.leaseToken && currentGrant.leaseToken !== grant.leaseToken) return null;
   const attempts = await query(
     "SELECT id, attempt_no, lease_owner, idempotency_key, status FROM habitat_ax_task_execution_attempts " +
@@ -1515,10 +1520,14 @@ export async function startTask({ query, taskId, owner, leaseToken = null, now =
       };
     }
     const nextGrant = await readLeaseGrant({ query, taskId });
-    if (nextGrant.ok) {
-      leaseTokenOut = nextGrant.leaseToken;
-      fencingVersion = nextGrant.fencingVersion;
+    if (!nextGrant.ok) {
+      return {
+        ok: false, code: "start_outcome_uncertain", uncertain: true, retryable: true, committed: true,
+        detail: nextGrant.code || "lease_grant_unavailable"
+      };
     }
+    leaseTokenOut = nextGrant.leaseToken;
+    fencingVersion = nextGrant.fencingVersion;
   }
   return {
     ok: true, taskId: String(taskId), state: "running", attempts: Number(updated[0].attempts || 1),

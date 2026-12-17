@@ -990,7 +990,7 @@ export function registerAxGateway(app, {
 
   route("post", "/ax/v1/tasks/claim-next", "tasks:write", async (req, res) => {
     const claimed = await claimNextTask({ query: repository.query, owner: taskOwner(req), now: leaseNowMs });
-    if (!claimed.ok) return fail(res, req, clockFailureStatus(claimed.code) || 404, claimed.code || "no_claimable_task");
+    if (!claimed.ok) return fail(res, req, (clockFailureStatus(claimed.code) || recoveryUnavailable(claimed)) ? 503 : 404, claimed.code || "no_claimable_task", recoveryFields(claimed));
     return ok(res, req, claimed, 200, "claimed_next");
   });
 
@@ -999,11 +999,27 @@ export function registerAxGateway(app, {
   // statement. A missing or ineligible task is a clean 404/409 with no side effect on other work.
   route("post", "/ax/v1/tasks/:id/claim-expected", "tasks:write", async (req, res) => {
     const claimed = await claimExpectedTask({ query: repository.query, taskId: req.params.id, owner: taskOwner(req), now: leaseNowMs });
-    if (!claimed.ok) return fail(res, req, clockFailureStatus(claimed.code) || (claimed.code === "task_not_found" ? 404 : 409), claimed.code || "task_not_claimable", { state: claimed.state || null });
+    if (!claimed.ok) return fail(res, req, (clockFailureStatus(claimed.code) || recoveryUnavailable(claimed)) ? 503 : (claimed.code === "task_not_found" ? 404 : 409), claimed.code || "task_not_claimable", { state: claimed.state || null, ...recoveryFields(claimed) });
     return ok(res, req, claimed, 200, claimed.replay ? "claimed_expected_replay" : "claimed_expected");
   });
 
+  const recoveryFields = (result) => {
+    const extra = {};
+    for (const key of ["uncertain", "retryable", "pending", "committed", "operationId", "detail", "approvalId"]) {
+      if (result && Object.prototype.hasOwnProperty.call(result, key) && result[key] !== undefined) extra[key] = result[key];
+    }
+    return extra;
+  };
+  const recoveryUnavailable = (result) => {
+    const code = String(typeof result === "string" ? result : (result?.code || ""));
+    return (typeof result === "object" && result?.uncertain === true) || [
+      "owner_attestation_replay_unavailable", "owner_attestation_unavailable",
+      "approval_outcome_uncertain", "delivery_outcome_uncertain", "acknowledgement_outcome_uncertain",
+      "start_outcome_uncertain", "delivery_receipt_unavailable"
+    ].includes(code);
+  };
   const bridgeFailureStatus = (code) => clockFailureStatus(code) ||
+    (recoveryUnavailable(code) ? 503 : null) ||
     (["bridge_migration_missing", "bridge_unavailable"].includes(code) ? 503 : null) ||
     (["task_not_found", "mission_not_found"].includes(code) ? 404 : null) ||
     (["receipt_invalid", "lease_not_held"].includes(code) ? 403 : 409);
@@ -1011,14 +1027,14 @@ export function registerAxGateway(app, {
   route("post", "/ax/v1/tasks/next-delivery", "tasks:write", async (req, res) => {
     const body = req.body || {};
     const delivered = await deliverNextTask({ query: repository.query, owner: taskOwner(req), leaseMs: body.leaseMs, now: leaseNowMs });
-    if (!delivered.ok) return fail(res, req, clockFailureStatus(delivered.code) || (delivered.code === "bridge_migration_missing" ? 503 : 404), delivered.code || "no_deliverable_task");
+    if (!delivered.ok) return fail(res, req, clockFailureStatus(delivered.code) || (delivered.code === "bridge_migration_missing" ? 503 : recoveryUnavailable(delivered) ? 503 : 404), delivered.code || "no_deliverable_task", recoveryFields(delivered));
     return ok(res, req, delivered, 200, "task_delivered");
   });
 
   route("post", "/ax/v1/tasks/:id/deliver", "tasks:write", async (req, res) => {
     const body = req.body || {};
     const delivered = await deliverExpectedTask({ query: repository.query, taskId: req.params.id, owner: taskOwner(req), leaseMs: body.leaseMs, now: leaseNowMs });
-    if (!delivered.ok) return fail(res, req, bridgeFailureStatus(delivered.code), delivered.code || "task_not_deliverable", { state: delivered.state || null, retryAt: delivered.retryAt || null });
+    if (!delivered.ok) return fail(res, req, bridgeFailureStatus(delivered.code), delivered.code || "task_not_deliverable", { state: delivered.state || null, retryAt: delivered.retryAt || null, ...recoveryFields(delivered) });
     return ok(res, req, delivered, 200, "task_delivered");
   });
 
@@ -1029,7 +1045,7 @@ export function registerAxGateway(app, {
       receipt: body.receipt, leaseToken: body.leaseToken, fencingVersion: body.fencingVersion,
       leaseMs: body.leaseMs, now: leaseNowMs
     });
-    if (!acknowledged.ok) return fail(res, req, bridgeFailureStatus(acknowledged.code), acknowledged.code || "acknowledgement_refused", { state: acknowledged.state || null });
+    if (!acknowledged.ok) return fail(res, req, bridgeFailureStatus(acknowledged.code), acknowledged.code || "acknowledgement_refused", { state: acknowledged.state || null, ...recoveryFields(acknowledged) });
     return ok(res, req, acknowledged, 200, acknowledged.replay ? "receipt_acknowledged_replay" : "receipt_acknowledged");
   });
 
@@ -1039,7 +1055,7 @@ export function registerAxGateway(app, {
       query: repository.query, taskId: req.params.id, owner: taskOwner(req),
       receipt: body.receipt, leaseToken: body.leaseToken, now: leaseNowMs
     });
-    if (!started.ok) return fail(res, req, bridgeFailureStatus(started.code), started.code || "start_refused", { state: started.state || null });
+    if (!started.ok) return fail(res, req, bridgeFailureStatus(started.code), started.code || "start_refused", { state: started.state || null, ...recoveryFields(started) });
     return ok(res, req, started, 200, "execution_started");
   });
 
@@ -1049,7 +1065,7 @@ export function registerAxGateway(app, {
       query: repository.query, taskId: req.params.id, owner: taskOwner(req),
       note: body.reason || body.note, leaseToken: body.leaseToken, now: leaseNowMs
     });
-    if (!parked.ok) return fail(res, req, bridgeFailureStatus(parked.code), parked.code || "execution_outcome_uncertain", { state: parked.state || null });
+    if (!parked.ok) return fail(res, req, bridgeFailureStatus(parked.code), parked.code || "execution_outcome_uncertain", { state: parked.state || null, ...recoveryFields(parked) });
     return ok(res, req, parked, 200, "execution_outcome_uncertain");
   });
 
@@ -1059,7 +1075,7 @@ export function registerAxGateway(app, {
       query: repository.query, taskId: req.params.id, owner: taskOwner(req),
       receipt: body.receipt, reason: body.reason, leaseToken: body.leaseToken, now: leaseNowMs
     });
-    if (!parked.ok) return fail(res, req, bridgeFailureStatus(parked.code), parked.code || "execution_adapter_unavailable", { state: parked.state || null });
+    if (!parked.ok) return fail(res, req, bridgeFailureStatus(parked.code), parked.code || "execution_adapter_unavailable", { state: parked.state || null, ...recoveryFields(parked) });
     return ok(res, req, parked, 200, "execution_adapter_unavailable");
   });
 
@@ -1653,8 +1669,8 @@ export function registerAxGateway(app, {
       by: "owner"
     });
     if (!decided.ok) {
-      const status = ["owner_attestation_invalid", "owner_attestation_required", "owner_attestation_expired", "owner_attestation_replayed", "owner_attestation_key_revoked"].includes(decided.code) ? 403 : 409;
-      return fail(res, req, status, decided.code || "approval_failed");
+      const status = ["owner_attestation_invalid", "owner_attestation_required", "owner_attestation_expired", "owner_attestation_replayed", "owner_attestation_key_revoked"].includes(decided.code) ? 403 : recoveryUnavailable(decided) ? 503 : 409;
+      return fail(res, req, status, decided.code || "approval_failed", recoveryFields(decided));
     }
     const current = await missionRuntime.mission(req.params.id);
     const mission = current?.ok ? current.mission : decided.mission;

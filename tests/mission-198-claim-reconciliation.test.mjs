@@ -1,5 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import express from "express";
+import { registerAxGateway } from "../ax-gateway.mjs";
 import {
   acknowledgeExecutionStart,
   acknowledgeTask,
@@ -11,7 +13,9 @@ import {
   reportProgress,
   sweepExpiredLeases
 } from "../ax-execution-bridge.mjs";
-import { createMission179Stack, submit } from "./helpers/mission-181-stack.mjs";
+import { createMission179Stack, request, submit } from "./helpers/mission-181-stack.mjs";
+
+const quiet = { log() {}, warn() {}, error() {} };
 
 // Mission 198 task-claim and lease reconciliation against the real migration chain, task delivery
 // repository, bridge lifecycle triggers, and manual recovery path. Faults are injected only at the
@@ -463,6 +467,111 @@ test("M198 claim 7: expired leases refuse success, owner recovery advances gener
     const afterDuplicate = await readTaskHistory({ query: stack.query, taskId: task.taskId });
     assert.equal(afterDuplicate.events.filter((event) => event.event_type === "completion.recorded").length, 1);
     assert.deepEqual(afterDuplicate.task, history.task);
+  } finally {
+    await stack.close();
+  }
+});
+
+// ---------------------------------------------------------------------------------------------
+// Scenario 3/10: lease-grant readback failure after commit stays uncertain, never null fencing.
+// ---------------------------------------------------------------------------------------------
+test("M198 claim 8: lease-grant readback failure returns uncertain instead of success without fencing", async () => {
+  const stack = await createMission179Stack();
+  try {
+    const task = await queuedTask(stack, "m198_claim_grant_readback_failed");
+    let failGrant = true;
+    const query = async (sql, params = []) => {
+      const rows = await stack.query(sql, params);
+      if (failGrant && /^\s*SELECT\s+lease_token,\s+fencing_version,\s+updated_at\s+FROM\s+habitat_ax_task_leases/i.test(String(sql))) {
+        throw new Error("m198_lease_grant_readback_failed");
+      }
+      return rows;
+    };
+    const first = await deliverExpectedTask({ query, taskId: task.taskId, owner: "worker.a", leaseMs: 30_000, now: stack.now() });
+    assert.equal(first.ok, false, JSON.stringify(first));
+    assert.equal(first.code, "delivery_outcome_uncertain");
+    assert.equal(first.uncertain, true);
+    assert.equal(first.retryable, true);
+    assert.equal(first.leaseToken, undefined);
+    assert.equal(first.fencingVersion, undefined);
+    const durable = await readTask({ query: stack.query, taskId: task.taskId });
+    assert.equal(durable.task.state, "delivered");
+    assert.equal(durable.task.lease_owner, "worker.a");
+    assert.equal(await lifecycleCount(stack, task.taskId), 1);
+
+    failGrant = false;
+    const retry = await deliverExpectedTask({ query, taskId: task.taskId, owner: "worker.a", leaseMs: 30_000, now: stack.now() });
+    assert.equal(retry.ok, true, JSON.stringify(retry));
+    assert.equal(retry.replay, true);
+    assert.ok(retry.leaseToken);
+    assert.equal(typeof retry.fencingVersion, "number");
+    assert.equal(await lifecycleCount(stack, task.taskId), 1);
+  } finally {
+    await stack.close();
+  }
+});
+
+// ---------------------------------------------------------------------------------------------
+// API boundary: task delivery uncertainty keeps 503 + retry metadata and can replay after recovery.
+// ---------------------------------------------------------------------------------------------
+test("M198 claim 9: gateway delivery uncertainty returns 503 with retryable recovery metadata", async () => {
+  const stack = await createMission179Stack();
+  try {
+    const task = await queuedTask(stack, "m198_claim_gateway_uncertain");
+    const worker = await stack.issue(["tasks:write"]);
+    let failDelivery = true;
+    let committed = false;
+    const flaky = async (sql, params = []) => {
+      const text = String(sql);
+      if (failDelivery && /^\s*UPDATE\s+habitat_ax_task_deliveries\s+SET\s+state\s*=\s*'delivered'/i.test(text)) {
+        const rows = await stack.query(sql, params);
+        committed = true;
+        throw new Error("m198_gateway_delivery_commit_then_transport_lost");
+      }
+      if (failDelivery && committed && /^\s*SELECT\s+delivery_id,\s+actor_id,\s+issue_number/i.test(text)) {
+        throw new Error("m198_gateway_delivery_readback_unavailable");
+      }
+      return stack.query(sql, params);
+    };
+    const app = express();
+    app.use(express.json({ limit: "64kb" }));
+    registerAxGateway(app, {
+      enabled: true, repository: { ...stack.gatewayRepo, query: flaky },
+      missionRuntime: stack.missionRuntime, ownerVerifier: stack.ownerVerifier,
+      now: stack.now, log: quiet
+    });
+    const server = await new Promise((resolve) => {
+      const instance = app.listen(0, "127.0.0.1", () => resolve(instance));
+    });
+    server.unref();
+    try {
+      const gatewayStack = { base: "http://127.0.0.1:" + server.address().port, now: stack.now };
+      const first = await request(gatewayStack, worker.token, "POST", `/ax/v1/tasks/${task.taskId}/deliver`, {
+        body: { leaseMs: 30_000 }, label: "gateway-deliver-uncertain"
+      });
+      assert.equal(first.status, 503, JSON.stringify(first.body));
+      assert.equal(first.body.code, "delivery_outcome_uncertain");
+      assert.equal(first.body.uncertain, true);
+      assert.equal(first.body.retryable, true);
+      assert.equal(first.body.ok, false);
+      const durable = await readTask({ query: stack.query, taskId: task.taskId });
+      assert.equal(durable.task.state, "delivered");
+      assert.equal(durable.task.lease_owner, worker.clientId);
+      assert.equal(await lifecycleCount(stack, task.taskId), 1);
+
+      failDelivery = false;
+      const replay = await request(gatewayStack, worker.token, "POST", `/ax/v1/tasks/${task.taskId}/deliver`, {
+        body: { leaseMs: 30_000 }, label: "gateway-deliver-retry"
+      });
+      assert.equal(replay.status, 200, JSON.stringify(replay.body));
+      assert.equal(replay.body.ok, true);
+      assert.equal(replay.body.replay, true);
+      assert.ok(replay.body.leaseToken);
+      assert.equal(typeof replay.body.fencingVersion, "number");
+      assert.equal(await lifecycleCount(stack, task.taskId), 1);
+    } finally {
+      await new Promise((resolve) => server.close(resolve));
+    }
   } finally {
     await stack.close();
   }

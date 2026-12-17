@@ -2,6 +2,8 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { DatabaseSync } from "node:sqlite";
 import { readFileSync, readdirSync } from "node:fs";
+import express from "express";
+import { registerAxGateway } from "../ax-gateway.mjs";
 import { createMissionRepository } from "../d1-mission-repository.mjs";
 import { createMissionEngine } from "../ax-mission-engine.mjs";
 import { createOwnerAttestation } from "../ax-owner-attestation.mjs";
@@ -592,6 +594,80 @@ test("M198 approval 6: gateway same-process decision retry is idempotent, redact
       for (const secret of [sig.mac, sig.nonce, signing.statement, "statement", "signed", "mac"]) {
         assert.equal(text.includes(secret), false, "gateway decision response leaked " + secret + ": " + text);
       }
+    }
+  } finally {
+    await stack.close();
+  }
+});
+
+// ---------------------------------------------------------------------------------------------
+// API boundary: uncertain approval recovery must keep its retry-safe envelope.
+// ---------------------------------------------------------------------------------------------
+test("M198 approval 7: gateway approval uncertainty returns 503 with recovery metadata and no authorization internals", async () => {
+  const stack = await createMission179Stack();
+  try {
+    const missionId = "msn_m198_gateway_uncertain";
+    const approval = approvalRecord("apr_m198_gateway_uncertain");
+    const record = missionRecord(missionId, "approval_required", approval);
+    const setup = setupEngine(stack.db);
+    const created = await setup.store.create(record);
+    assert.equal(created.created, true, JSON.stringify(created));
+    const sig = sign(setup.ownerVerifier, record, approval, "approve");
+    const signing = approvalSigningFields({ mission: record, approval, decision: "approve", owner: "owner" });
+    const committed = await setup.engine.approve({
+      missionId, decision: "approve", by: "owner", approvalId: approval.id,
+      attestation: sig, reason: "commit before unavailable retry"
+    });
+    assert.equal(committed.ok, true, JSON.stringify(committed));
+
+    let unavailable = true;
+    const flaky = async (sql, params = []) => {
+      const text = String(sql);
+      if (unavailable && /^\s*SELECT\s+seq,\s*type,\s*payload_json\s+FROM\s+habitat_ax_mission_events/i.test(text)) {
+        throw new Error("m198_gateway_events_unavailable_during_reconciliation");
+      }
+      if (unavailable && /^\s*SELECT\s+.*FROM\s+habitat_ax_approval_nonces/i.test(text)) {
+        throw new Error("m198_gateway_nonce_lookup_unavailable_during_reconciliation");
+      }
+      return execQuery(stack.db, sql, params);
+    };
+    const retrySetup = setupEngine(stack.db, { query: flaky });
+    const runtime = {
+      approve: (args) => retrySetup.engine.approve(args),
+      mission: async (id) => {
+        const loaded = await retrySetup.store.get(id);
+        return loaded ? { ok: true, mission: loaded.record } : { ok: false, code: "mission_not_found" };
+      }
+    };
+    const app = express();
+    app.use(express.json({ limit: "64kb" }));
+    registerAxGateway(app, {
+      enabled: true, repository: stack.gatewayRepo, missionRuntime: runtime,
+      ownerVerifier: retrySetup.ownerVerifier, now: stack.now, log: quiet
+    });
+    const server = await new Promise((resolve) => {
+      const instance = app.listen(0, "127.0.0.1", () => resolve(instance));
+    });
+    server.unref();
+    try {
+      const base = "http://127.0.0.1:" + server.address().port;
+      const token = await stack.issue(["missions:approve", "missions:read"]);
+      const response = await request({ base, now: stack.now }, token.token, "POST", `/ax/v1/missions/${missionId}/decision`, {
+        body: { decision: "approve", approvalId: approval.id, attestation: sig }, label: "uncertain-gateway"
+      });
+      assert.equal(response.status, 503, JSON.stringify(response.body));
+      assert.equal(response.body.code, "approval_outcome_uncertain");
+      assert.equal(response.body.uncertain, true);
+      assert.equal(response.body.retryable, true);
+      assert.equal(response.body.pending, true);
+      assert.ok("committed" in response.body, "uncertain envelope names committed state");
+      assert.ok(String(response.body.operationId || "").startsWith("ap_"));
+      const text = JSON.stringify(response.body);
+      for (const secret of [sig.mac, sig.nonce, signing.statement, "statement", "signed", "mac"]) {
+        assert.equal(text.includes(secret), false, "uncertain gateway response leaked " + secret + ": " + text);
+      }
+    } finally {
+      await new Promise((resolve) => server.close(resolve));
     }
   } finally {
     await stack.close();
