@@ -1408,11 +1408,19 @@ async function startRunningReplay({ query, taskId, owner, iso, currentTask, gran
     };
   }
   if (grant?.leaseToken && currentGrant.leaseToken !== grant.leaseToken) return null;
-  const attempts = await query(
-    "SELECT id, attempt_no, lease_owner, idempotency_key, status FROM habitat_ax_task_execution_attempts " +
-      "WHERE delivery_id = ? ORDER BY attempt_no DESC, id DESC LIMIT 1",
-    [String(taskId)]
-  );
+  let attempts;
+  try {
+    attempts = await query(
+      "SELECT id, attempt_no, lease_owner, idempotency_key, status FROM habitat_ax_task_execution_attempts " +
+        "WHERE delivery_id = ? ORDER BY attempt_no DESC, id DESC LIMIT 1",
+      [String(taskId)]
+    );
+  } catch {
+    return {
+      ok: false, code: "start_outcome_uncertain", uncertain: true, retryable: true, committed: true,
+      detail: "attempt_readback_unavailable"
+    };
+  }
   const row = attempts?.[0];
   if (!row || String(row.lease_owner || "") !== String(owner) || String(row.status || "") !== "in_flight") return null;
   const attempt = {
@@ -1440,9 +1448,15 @@ export async function startTask({ query, taskId, owner, leaseToken = null, now =
   const iso = clock.iso;
   const grant = await bridgeLeaseGrant(query, { leaseToken, requireAttempt: false });
   if (!grant.ok) {
-    const current = await readTask({ query, taskId });
+    let current;
+    try { current = await readTask({ query, taskId }); } catch {
+      return { ok: false, code: "start_outcome_uncertain", uncertain: true, retryable: true, detail: "task_read_unavailable" };
+    }
     if (current.ok) {
-      const refused = await missionGateRefusal(query, current.task);
+      let refused = null;
+      try { refused = await missionGateRefusal(query, current.task); } catch {
+        return { ok: false, code: "start_outcome_uncertain", uncertain: true, retryable: true, state: current.task.state, detail: "mission_read_unavailable" };
+      }
       if (refused) return refused;
     }
     return { ok: false, code: grant.code };
@@ -1483,22 +1497,42 @@ export async function startTask({ query, taskId, owner, leaseToken = null, now =
     return transitionFailure(error, "start_transition_failed");
   }
   if (!Array.isArray(updated) || updated.length !== 1) {
-    const current = await readTask({ query, taskId });
+    let current;
+    try { current = await readTask({ query, taskId }); } catch {
+      return { ok: false, code: "start_outcome_uncertain", uncertain: true, retryable: true, detail: "task_read_unavailable" };
+    }
     if (!current.ok) return current;
-    const refused = await missionGateRefusal(query, current.task);
+    let refused = null;
+    try { refused = await missionGateRefusal(query, current.task); } catch {
+      return { ok: false, code: "start_outcome_uncertain", uncertain: true, retryable: true, state: current.task.state, detail: "mission_read_unavailable" };
+    }
     if (refused) return refused;
     if (current.task.state === "blocked") return { ok: false, code: "blocker_requires_owner_recovery", state: "blocked" };
     if (bridge) {
-      const prior = await query(
-        "SELECT 1 FROM habitat_ax_task_execution_attempts WHERE delivery_id = ? AND status = 'succeeded' LIMIT 1",
-        [String(taskId)]
-      );
+      let prior;
+      try {
+        prior = await query(
+          "SELECT 1 FROM habitat_ax_task_execution_attempts WHERE delivery_id = ? AND status = 'succeeded' LIMIT 1",
+          [String(taskId)]
+        );
+      } catch {
+        return { ok: false, code: "start_outcome_uncertain", uncertain: true, retryable: true, state: current.task.state, detail: "execution_receipt_unavailable" };
+      }
       if ((prior || []).length) return { ok: false, code: "execution_receipt_exists", state: current.task.state };
       if (current.task.state === "acknowledged") {
         if (String(current.task.lease_owner || "") !== String(owner)) return { ok: false, code: "lease_not_held", state: current.task.state };
         const currentGrant = await readLeaseGrant({ query, taskId });
         if (!currentGrant.ok || currentGrant.leaseToken !== grant.leaseToken) return { ok: false, code: "lease_token_invalid", state: current.task.state };
         if (!current.task.lease_expires_at || String(current.task.lease_expires_at) <= iso) return { ok: false, code: "lease_expired", state: current.task.state };
+      }
+      if (current.task.state === "running") {
+        let replay = null;
+        try {
+          replay = await startRunningReplay({ query, taskId, owner, iso, currentTask: current.task, grant, recovered: true });
+        } catch {
+          return { ok: false, code: "start_outcome_uncertain", uncertain: true, retryable: true, state: current.task.state, detail: "attempt_readback_unavailable" };
+        }
+        if (replay) return replay;
       }
     }
     return { ok: false, code: "task_not_startable", state: current.task.state };

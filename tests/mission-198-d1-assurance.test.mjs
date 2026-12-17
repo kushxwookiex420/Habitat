@@ -17,6 +17,7 @@ test("M198 D1 assurance: 0044 fresh, upgrade, reapply, rollback and export-resto
   assert.ok(report.checks.some((item) => item.name.includes("0044 rollback preserves missions") && item.ok));
   assert.ok(report.checks.some((item) => item.name.includes("without export rebuilds approval ids") && item.ok));
   assert.ok(report.checks.some((item) => item.name.includes("export restore recovers exact") && item.ok));
+  assert.ok(report.checks.some((item) => item.name.includes("payload digest that does not match canonical payload") && item.ok));
   assert.match(report.summary.exportChecksum, /^[0-9a-f]{64}$/);
   assert.deepEqual(report.summary.rollbackTables, [
     "habitat_ax_mission_approval_ids",

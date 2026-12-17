@@ -1122,7 +1122,7 @@ export function registerAxGateway(app, {
           receipt: body.receipt, leaseToken: body.leaseToken, now: leaseNowMs
         })
       : await startTask({ query: repository.query, taskId: req.params.id, owner: taskOwner(req), now: leaseNowMs });
-    if (!started.ok) return fail(res, req, clockFailureStatus(started.code) || bridgeFailureStatus(started.code) || 409, started.code || "task_not_startable", { state: started.state || null });
+    if (!started.ok) return fail(res, req, clockFailureStatus(started.code) || bridgeFailureStatus(started.code) || 409, started.code || "task_not_startable", { state: started.state || null, ...recoveryFields(started) });
     return ok(res, req, started, 200, "task_started");
   });
 

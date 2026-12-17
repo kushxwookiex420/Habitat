@@ -153,6 +153,9 @@ function validateRecoveryRows(db, exported) {
     let payload;
     try { payload = JSON.parse(row.payload_json); } catch { throw new Error("recovery_export_row_invalid"); }
     if (!payload || typeof payload !== "object" || Array.isArray(payload)) throw new Error("recovery_export_row_invalid");
+    if (row.payload_digest !== "legacy-unbound" && sha256(canonicalJson(payload)) !== row.payload_digest) {
+      throw new Error("recovery_export_payload_digest_mismatch");
+    }
     const missionEvent = row.mission_id + "|" + row.event_type;
     if (operations.has(row.operation_id) || missionEvents.has(missionEvent)) throw new Error("recovery_export_duplicate_row");
     operations.add(row.operation_id);
@@ -484,6 +487,23 @@ export async function runD1AssuranceChecks() {
     check("export restore rejects schema-invalid rows with a valid checksum before any destructive import",
       malformedRejected && exportRecoveryRecords(db).checksum === restored.checksum,
       { malformedRejected });
+    const digestMismatchRows = exported.intakeOutbox.map((row) =>
+      row.payload_digest === "legacy-unbound" ? row : { ...row, payload_digest: "a".repeat(64) });
+    const digestMismatchPayload = { approvalIds: exported.approvalIds, intakeOutbox: digestMismatchRows };
+    const digestMismatchExport = {
+      schema: exported.schema, exportedAt: exported.exportedAt,
+      counts: { approvalIds: exported.approvalIds.length, intakeOutbox: digestMismatchRows.length },
+      ...digestMismatchPayload, checksum: sha256(canonicalJson(digestMismatchPayload))
+    };
+    let digestMismatchRejected = false;
+    try {
+      await restoreRecoveryRecords(db, digestMismatchExport);
+    } catch (error) {
+      digestMismatchRejected = /recovery_export_payload_digest_mismatch/.test(String(error?.message || error));
+    }
+    check("export restore rejects payload digest that does not match canonical payload before any destructive import",
+      digestMismatchRejected && exportRecoveryRecords(db).checksum === restored.checksum,
+      { digestMismatchRejected });
     check("core records remain preserved after rollback, re-apply and export restore",
       canonicalJson(coreSnapshot(db, [missionOne, missionTwo, missionThree])) === canonicalJson(coreBeforeRollback));
 

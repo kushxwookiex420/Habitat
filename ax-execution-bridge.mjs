@@ -376,12 +376,22 @@ export async function acknowledgeExecutionStart({
   if (!(await taskBridgeAvailable(query))) return { ok: false, code: "bridge_migration_missing" };
   // Mission gate precedes receipt and token checks so a missing or inactive mission can never be
   // masked by an authentication error; active tasks still require both receipt and token below.
-  const current = await readTask({ query, taskId });
+  let current;
+  try { current = await readTask({ query, taskId }); } catch {
+    return { ok: false, code: "start_outcome_uncertain", uncertain: true, retryable: true, detail: "task_read_unavailable" };
+  }
   if (!current.ok) return current;
-  const inactive = await missionGateRefusal(query, current.task);
+  let inactive = null;
+  try { inactive = await missionGateRefusal(query, current.task); } catch {
+    return { ok: false, code: "start_outcome_uncertain", uncertain: true, retryable: true, state: current.task.state, detail: "mission_read_unavailable" };
+  }
   if (inactive) return inactive;
   if (!receipt) return { ok: false, code: "start_arguments_required", state: current.task.state };
-  if (!(await receiptMatches(query, taskId, receipt))) {
+  let receiptOk = false;
+  try { receiptOk = await receiptMatches(query, taskId, receipt); } catch {
+    return { ok: false, code: "start_outcome_uncertain", uncertain: true, retryable: true, state: current.task.state, detail: "receipt_read_unavailable" };
+  }
+  if (!receiptOk) {
     return { ok: false, code: "receipt_invalid", state: current.task.state };
   }
   const started = await startTask({ query, taskId, owner, leaseToken, now });

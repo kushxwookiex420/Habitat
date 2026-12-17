@@ -2406,7 +2406,18 @@ export function createMissionEngine({
 
   async function approve({ missionId, decision = "approve", by = "owner", attestation = null, reason = null, taskId = null, approvalId = null } = {}) {
     if (!["approve", "reject"].includes(decision)) return { ok: false, code: "decision_invalid" };
-    const loaded = await store.get(missionId);
+    let loaded;
+    try {
+      loaded = await store.get(missionId);
+    } catch {
+      const nonce = attestation && typeof attestation.nonce === "string" && attestation.nonce ? attestation.nonce : null;
+      return {
+        ok: false, code: "approval_outcome_uncertain", uncertain: true, retryable: true,
+        pending: true, committed: null,
+        operationId: nonce ? approvalOperationRef(missionId, nonce) : null,
+        detail: "mission_read_unavailable"
+      };
+    }
     if (!loaded) return { ok: false, code: "mission_not_found" };
     const mission = trackLoaded(loaded.record);
     const identities = validateApprovalIdentitySet(mission.approvals || []);
