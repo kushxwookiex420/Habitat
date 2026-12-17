@@ -1,0 +1,61 @@
+name: Staging migration 0044 read-only proposal/preflight (owner review only)
+
+# Mission 209 publication-preparation copy of the Mission 208 read-only proposal/preflight tool.
+# This workflow is manual-only and READ-ONLY: it validates the exact single-file 0044 scope, file
+# SHA-256, staging database identity, production exclusion and owner authorization. It holds no
+# D1 token or credential, makes no network or D1 request, never runs wrangler, has no mutation
+# mode, has no automatic trigger and cannot apply a migration or fall back to migrate-all. Any
+# actual apply remains a separate owner-reviewed procedure with a default-disabled execution gate.
+#
+# Default-branch availability rule: GitHub offers `workflow_dispatch` only when this workflow file
+# exists on the default branch (`main`). A workflow file that exists only on another branch is not
+# offered as a dispatch entry there. Publication of this exact read-only workflow and its read-only
+# dependencies to `main` is therefore required before it becomes available there. Even after
+# publication, the job condition permits only the repository owner on
+# refs/heads/staging/integration, and the selected staging/integration ref must also contain this
+# workflow and script. The script cannot mutate a database.
+
+on:
+  workflow_dispatch:
+    inputs:
+      confirm:
+        description: "Type apply-0044-staging to validate the exact read-only proposal (no database write occurs)"
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: staging-migrate-0044-proposal
+  cancel-in-progress: false
+
+jobs:
+  proposal:
+    name: Validate exact migration 0044 read-only proposal/preflight
+    if: github.actor == github.repository_owner && github.ref == 'refs/heads/staging/integration'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Validate exact file, hash, scope, database identity and owner authorization (read-only)
+        env:
+          HABITAT_STAGING_MIGRATION_0044_ENABLED: ${{ vars.HABITAT_STAGING_MIGRATION_0044_ENABLED }}
+          HABITAT_STAGING_OWNER_APPROVED: ${{ vars.HABITAT_STAGING_OWNER_APPROVED }}
+          HABITAT_ENVIRONMENT: "staging"
+          GITHUB_ACTOR: ${{ github.actor }}
+          GITHUB_REPOSITORY_OWNER: ${{ github.repository_owner }}
+          STAGING_MIGRATE_0044_CONFIRM: ${{ inputs.confirm }}
+          STAGING_MIGRATE_FROM: "0044"
+          STAGING_MIGRATE_EXPECT: "0044_ax_approval_recovery_event_integrity.sql"
+          HABITAT_STAGING_D1_DATABASE_ID: ${{ vars.HABITAT_STAGING_D1_DATABASE_ID }}
+          HABITAT_STAGING_D1_EXPECTED_ID: ${{ vars.HABITAT_STAGING_D1_EXPECTED_ID }}
+          HABITAT_D1_DATABASE_ID: ${{ vars.HABITAT_D1_DATABASE_ID }}
+        run: node scripts/staging-migrate-0044.mjs --proposal --strict --summary

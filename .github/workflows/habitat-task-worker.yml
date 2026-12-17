@@ -1,11 +1,16 @@
-name: Habitat task worker
+name: Habitat task worker (default-branch containment)
 
-# Deterministic, bounded task execution. This is a cron-driven job, not an AI agent: it can claim
-# allowlisted tasks and report evidence, and it blocks anything that needs reasoning.
+# Mission 209 default-branch containment. Both the scheduled and manual triggers must pass the
+# default-disabled read-only gate before any execution-capable job. Missing, empty, malformed,
+# non-exact or unexpected values deny execution. The gate verifies the repository, the main ref,
+# the trigger, the exact staging execution authorization, staging/production database isolation and
+# the owner-approved expected staging commit. Mission 209 keeps `execute=false` even when every
+# value is exact; a later owner-approved mission must change policy before any worker run.
 #
-# GitHub only schedules a workflow that exists on the default branch, so this file lives on main.
-# The job still checks out `staging/integration`, the branch the staging service runs, so the worker
-# transport it executes is the one that matches the deployed gateway. It does not deploy or merge.
+# No job sets NEXUS_RUNTIME_ENABLED=true. No reusable workflow call exists. The worker job is
+# downstream of the gate and cannot run without both gate outputs. Its checkout of
+# staging/integration is pinned to the gate's expected commit. The failure alert stays inside the
+# gated worker job.
 on:
   workflow_dispatch:
     inputs:
@@ -13,11 +18,6 @@ on:
         description: Worker identity suffix
         required: false
         default: manual
-  # Off-minute schedule. The previous */15 entry produced zero runs after it was added on
-  # 2026-12-10, while older schedules in this repository did run. GitHub documents high load at the
-  # start of every hour, not at :15/:30/:45. A change here asks GitHub to register the schedule again
-  # when it reaches main; it does not guarantee registration or delivery. Only an actual
-  # event=schedule run proves delivery.
   schedule:
     - cron: "7,22,37,52 * * * *"
 
@@ -27,32 +27,97 @@ concurrency:
 
 permissions:
   contents: read
-  actions: read
-  issues: write
 
 jobs:
-  worker:
+  gate:
+    name: Default-disabled task-worker gate (read-only)
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 5
+    outputs:
+      execute: ${{ steps.gate.outputs.execute }}
+      authorization_satisfied: ${{ steps.gate.outputs.authorization_satisfied }}
+      expected_commit: ${{ steps.gate.outputs.expected_commit }}
+      gate_status: ${{ steps.gate.outputs.gate_status }}
     steps:
-      - name: Check out the staging branch the deployed service runs
+      - name: Check out exact default-branch workflow source commit
         uses: actions/checkout@v4
         with:
-          ref: staging/integration
+          ref: ${{ github.sha }}
+          persist-credentials: false
+
+      - name: Verify checked-out gate source identity
+        env:
+          EXPECTED_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          actual="$(git rev-parse HEAD)"
+          if [ "$actual" != "$EXPECTED_SHA" ]; then
+            echo "::error::gate checkout commit does not match the triggering commit"
+            exit 1
+          fi
 
       - uses: actions/setup-node@v4
         with:
           node-version: "22"
 
-      # Missing or wrong configuration fails the run. A green skip would hide a broken unattended
-      # loop; no task is claimed before this step passes.
+      - name: Evaluate default-disabled task-worker gate
+        id: gate
+        env:
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          GITHUB_REF: ${{ github.ref }}
+          GITHUB_EVENT_NAME: ${{ github.event_name }}
+          HABITAT_STAGING_EXECUTION_ENABLED: ${{ vars.HABITAT_STAGING_EXECUTION_ENABLED }}
+          HABITAT_STAGING_OWNER_APPROVED: ${{ vars.HABITAT_STAGING_OWNER_APPROVED }}
+          HABITAT_ENVIRONMENT: "staging"
+          STAGING_BASE_URL: ${{ secrets.HABITAT_BASE_URL }}
+          HABITAT_STAGING_D1_DATABASE_ID: ${{ vars.HABITAT_STAGING_D1_DATABASE_ID }}
+          HABITAT_D1_DATABASE_ID: ${{ vars.HABITAT_D1_DATABASE_ID }}
+          HABITAT_EXPECTED_STAGING_COMMIT: ${{ vars.HABITAT_EXPECTED_STAGING_COMMIT }}
+        run: node scripts/mission-209-default-branch-gate.mjs --kind task --github-output --summary
+
+  worker:
+    name: Gated task worker (disabled in Mission 209)
+    needs: gate
+    if: needs.gate.outputs.execute == 'true' && needs.gate.outputs.authorization_satisfied == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      actions: read
+      issues: write
+    steps:
+      - name: Check out staging source (unreachable in Mission 209)
+        uses: actions/checkout@v4
+        with:
+          ref: staging/integration
+          persist-credentials: false
+
+      - name: Verify exact owner-approved staging source commit
+        env:
+          EXPECTED_COMMIT: ${{ needs.gate.outputs.expected_commit }}
+        run: |
+          set -euo pipefail
+          if ! printf '%s' "$EXPECTED_COMMIT" | grep -Eq '^[0-9a-f]{40}$'; then
+            echo "::error::gate output expected_commit is missing or malformed"
+            exit 1
+          fi
+          actual="$(git rev-parse HEAD)"
+          if [ "$actual" != "$EXPECTED_COMMIT" ]; then
+            echo "::error::checked-out staging commit does not match the gate expected commit"
+            exit 1
+          fi
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
       - name: Refuse an unset, incomplete, or non-staging target
         env:
           HABITAT_BASE_URL: ${{ secrets.HABITAT_BASE_URL }}
           HABITAT_STAGING_TASKS_TOKEN: ${{ secrets.HABITAT_STAGING_TASKS_TOKEN }}
         run: node scripts/habitat-worker-preflight.mjs
 
-      - name: Run one bounded worker tick
+      - name: Run one bounded worker tick (unreachable in Mission 209)
         env:
           HABITAT_BASE_URL: ${{ secrets.HABITAT_BASE_URL }}
           HABITAT_WORKER_TOKEN: ${{ secrets.HABITAT_STAGING_TASKS_TOKEN }}
@@ -63,8 +128,6 @@ jobs:
           set -euo pipefail
           node scripts/habitat-worker.mjs 2>&1 | sed -E 's/(token|secret|authorization)[^ ]*/\1=[redacted]/Ig'
 
-      # One durable owner-facing alert per failed run id. The script lives on the checked-out
-      # staging branch and needs the `issues: write` permission above.
       - name: Open one durable failure alert
         if: failure()
         env:
@@ -76,4 +139,3 @@ jobs:
           COMMIT_SHA: ${{ github.sha }}
           FAILURE_CATEGORY: worker_run_failed
         run: node scripts/worker-alert.mjs
-
