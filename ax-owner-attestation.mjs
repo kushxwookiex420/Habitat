@@ -206,3 +206,17 @@ export function ownerVerifierFromEnv({ env = process.env, now, ttlMs } = {}) {
   if (!keys && secret.length < 32) return null;
   return createOwnerAttestation({ secret, keys, revokedKeyIds, now, ttlMs });
 }
+
+/**
+ * Validate an injected owner verifier. A missing verifier is reported separately so startup code can
+ * decide whether the active feature requires one; a malformed value is never silently accepted.
+ */
+export function validateOwnerVerifier(value) {
+  if (value === null || value === undefined) {
+    return { ok: false, configured: false, code: "owner_verifier_missing" };
+  }
+  if ((typeof value !== "object" && typeof value !== "function") || typeof value.verify !== "function") {
+    return { ok: false, configured: false, code: "owner_verifier_invalid" };
+  }
+  return { ok: true, configured: true, code: null };
+}

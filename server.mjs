@@ -25,7 +25,7 @@ import { artifactObservationsFromProviderStatus, autonomyFromSystemStatus } from
 import { buildWorkerList, buildWorkerDetail, resolveWorkerId, describeVerification, normalizeError } from "./worker-catalog.mjs";
 import { createChatCommandAuthorizer } from "./command-auth.mjs";
 import { createWorkforceRuntime } from "./ax-workforce-runtime.mjs";
-import { createMissionRuntime } from "./ax-mission-runtime.mjs";
+import { createMissionRuntime, validateMissionOwnerVerifierConfiguration } from "./ax-mission-runtime.mjs";
 import { registerAxGateway, gatewayEnabled, GATEWAY_FLAG, resolveClientToken } from "./ax-gateway.mjs";
 import { createGithubCiVerifier } from "./ax-ci-verifier.mjs";
 import { createTaskSweeper, resolveSweeperConfig } from "./ax-task-sweeper.mjs";
@@ -140,9 +140,20 @@ const executionControls = executionControlD1
 // NEXUS_RUNTIME_ENABLED. Attaching the callbacks changes no route and no behavior while it is off.
 // Late-bound because the device bridge is registered below; the arrow is only called at request time.
 const verifyOwnerDevice = (deviceId, token) => deviceCommandBridge.verifyDevice({ deviceId, token });
+const ownerVerifier = ownerVerifierFromEnv({ env: process.env });
+const ownerVerifierConfiguration = validateMissionOwnerVerifierConfiguration({ env: process.env, ownerVerifier });
+if (!ownerVerifierConfiguration.ok) {
+  console.error("AX_STARTUP_OWNER_VERIFIER_INVALID", JSON.stringify({
+    code: ownerVerifierConfiguration.code,
+    required: ownerVerifierConfiguration.required,
+    configured: ownerVerifierConfiguration.configured
+  }));
+  process.exit(1);
+}
 const workforceRuntime = createWorkforceRuntime({
   env: process.env,
   controls: executionControls,
+  ownerVerifier,
   verifyOwnerDevice,
   // Started only after the retry wrapper is sealed.
   startHeartbeatOnInitialize: false,
@@ -150,8 +161,7 @@ const workforceRuntime = createWorkforceRuntime({
 });
 // Missions are attached with their own flag, also off by default. No mission store is created while
 // HABITAT_MISSIONS_ENABLED is unset.
-const missionRuntime = createMissionRuntime({ env: process.env, controls: executionControls, verifyOwnerDevice, service: () => workforceRuntime.missionService() });
-const ownerVerifier = ownerVerifierFromEnv({ env: process.env });
+const missionRuntime = createMissionRuntime({ env: process.env, controls: executionControls, ownerVerifier, verifyOwnerDevice, service: () => workforceRuntime.missionService() });
 // Integration gateway storage. Built only when the gateway flag is on and the D1 binding is complete;
 // a missing 0012 schema leaves the repository null, so routes answer 503 instead of half-working.
 let gatewayRepository = null;

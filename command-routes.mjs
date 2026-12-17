@@ -421,18 +421,21 @@ export function registerUniversalCommandRoutes(app, {
       if (!(await ready(res))) return undefined;
       return await fn(req, res);
     } catch (error) {
-      console.error("COMMAND_ROUTE_FAILED", String(error?.message || error));
+      console.error("COMMAND_ROUTE_FAILED", redactDiagnostic(error?.message || error));
       return res.status(502).json({ ok: false, error: "The command engine could not complete the request." });
     }
   };
 
   // Capabilities that own their own durable store (objectives, agents, incidents) do not need the
   // command-task table to be initialised, but they must still fail closed with a typed answer.
+  const redactDiagnostic = (value) => String(value ?? "")
+    .replace(/("?(?:mac|signature|signed|statement|rejectStatement|nonce|attestation|authority)"?\s*[:=]\s*)[^,}\s]+/gi, "$1[REDACTED]")
+    .slice(0, 300);
   const serviceGuard = fn => async (req, res) => {
     try {
       return await fn(req, res);
     } catch (error) {
-      console.error("COMMAND_SERVICE_ROUTE_FAILED", String(error?.message || error));
+      console.error("COMMAND_SERVICE_ROUTE_FAILED", redactDiagnostic(error?.message || error));
       return res.status(502).json({ ok: false, error: "The capability could not complete the request." });
     }
   };
@@ -475,13 +478,58 @@ export function registerUniversalCommandRoutes(app, {
     error: "The mission pipeline is not mounted in this process: set HABITAT_WORKFORCE_ENABLED=true with a complete D1 binding (CLOUDFLARE_ACCOUNT_ID, HABITAT_D1_DATABASE_ID, HABITAT_D1_API_TOKEN) and apply migration 0010_ax_workforce."
   });
 
+  const PUBLIC_REDACTED_KEYS = new Set([
+    "mac", "signature", "signed", "statement", "rejectstatement", "nonce", "attestation",
+    "authority", "authority_json", "payload_json", "record_json", "keyid", "privatekey", "secret"
+  ]);
+  const publicValue = (value, depth = 0) => {
+    if (depth > 6) return null;
+    if (Array.isArray(value)) return value.map((item) => publicValue(item, depth + 1));
+    if (value && typeof value === "object") {
+      const out = {};
+      for (const [key, item] of Object.entries(value)) {
+        if (PUBLIC_REDACTED_KEYS.has(key.toLowerCase())) continue;
+        out[key] = publicValue(item, depth + 1);
+      }
+      return out;
+    }
+    return value;
+  };
+  const publicEvent = (event) => {
+    if (!event || typeof event !== "object") return event;
+    const safe = publicValue(event);
+    return {
+      ...(event.seq !== undefined ? { seq: event.seq } : {}),
+      ...(event.at !== undefined ? { at: event.at } : {}),
+      ...(event.type !== undefined ? { type: event.type } : {}),
+      ...safe
+    };
+  };
+  const safeApprovalView = (item) => ({
+    id: item.id,
+    taskId: item.taskId ?? null,
+    scope: item.scope ?? null,
+    kind: item.kind ?? null,
+    status: item.status ?? null,
+    decision: item.decision ?? null,
+    reason: item.reason ?? null,
+    action: item.action ?? null,
+    target: item.target ?? null,
+    expiresAt: item.expiresAt ?? null,
+    requestedAt: item.requestedAt ?? null,
+    decidedAt: item.decidedAt ?? null,
+    decidedBy: item.decidedBy ?? null,
+    revokedAt: item.revokedAt ?? null,
+    revokedBy: item.revokedBy ?? null,
+    revokeReason: item.revokeReason ?? null
+  });
   const missionView = (mission) => mission && ({
     missionId: mission.id,
     project: mission.project,
     objective: mission.objective,
     status: mission.status,
     acceptanceCriteria: mission.acceptanceCriteria,
-    approvals: (mission.approvals || []).map((item) => ({ id: item.id, kind: item.kind, status: item.status, reason: item.reason })),
+    approvals: (mission.approvals || []).map(safeApprovalView),
     commandTaskId: (mission.constraints || []).find((item) => String(item).startsWith("command-task:"))?.slice("command-task:".length) || null,
     milestones: mission.milestones,
     createdAt: mission.createdAt,
@@ -534,7 +582,7 @@ export function registerUniversalCommandRoutes(app, {
     const mission = await missions.get(String(req.params?.missionId || ""));
     if (!mission) return res.status(404).json({ ok: false, code: "mission_not_found" });
     const events = typeof missions.events === "function" ? await missions.events(mission.id) : [];
-    return res.json({ ok: true, mission: missionView(mission), events: events.slice(-50) });
+    return res.json({ ok: true, mission: missionView(mission), events: events.slice(-50).map(publicEvent) });
   }));
 
   route.post("/ax/missions/:missionId/approve", requireAx, serviceGuard(async (req, res) => {
@@ -560,14 +608,28 @@ export function registerUniversalCommandRoutes(app, {
       // The verified device is recorded separately in the audit trail below, never taken from the body.
       by: "owner"
     });
-    if (!outcome.ok) return res.status(409).json({ ok: false, code: outcome.code });
+    if (!outcome.ok) {
+      return res.status(409).json({
+        ok: false,
+        code: outcome.code,
+        ...(outcome.uncertain === true ? { uncertain: true, pending: true, retryable: outcome.retryable !== false, committed: outcome.committed ?? null, operationId: outcome.operationId || null } : {}),
+        ...(outcome.committed === true ? { committed: true } : {})
+      });
+    }
     await recordAudit({
       event: decision === "approve" ? "mission.approval.approved" : "mission.approval.rejected",
       actorDeviceId: deviceId,
       targetDeviceId: missionId,
       detail: req.body?.reason ? String(req.body.reason).slice(0, 200) : null
     });
-    res.json({ ok: true, decision, mission: outcome.mission });
+    res.json({
+      ok: true, decision,
+      mission: missionView(outcome.mission),
+      ...(outcome.approvalId ? { approvalId: outcome.approvalId } : {}),
+      ...(outcome.replay ? { replay: true } : {}),
+      ...(outcome.recovered ? { recovered: true } : {}),
+      ...(outcome.status ? { missionStatus: outcome.status } : {})
+    });
   }));
 
   route.get("/ax/missions/:missionId/authorizations", requireAx, serviceGuard(async (req, res) => {
@@ -600,9 +662,21 @@ export function registerUniversalCommandRoutes(app, {
         token: String(req.headers?.["x-owner-device-token"] || "").trim()
       }
     });
-    if (!outcome.ok) return res.status(409).json({ ok: false, code: outcome.code });
+    if (!outcome.ok) {
+      return res.status(409).json({
+        ok: false,
+        code: outcome.code,
+        ...(outcome.uncertain === true ? { uncertain: true, pending: true, retryable: outcome.retryable !== false, committed: outcome.committed ?? null, operationId: outcome.operationId || null } : {}),
+        ...(outcome.committed === true ? { committed: true } : {})
+      });
+    }
     await recordAudit({ event: "mission.approval.revoked", actorDeviceId: deviceId, targetDeviceId: missionId });
-    return res.json({ ok: true, revoked: outcome.revoked, mission: missionView(outcome.mission) });
+    return res.json({
+      ok: true, revoked: outcome.revoked,
+      ...(outcome.approvalId ? { approvalId: outcome.approvalId } : {}),
+      ...(outcome.replay ? { replay: true } : {}),
+      mission: missionView(outcome.mission)
+    });
   }));
 
   route.post("/ax/missions/:missionId/run", requireAx, serviceGuard(async (req, res) => {
