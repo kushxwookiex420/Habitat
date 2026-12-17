@@ -25,6 +25,7 @@ const ALL_MIGRATIONS = readdirSync(new URL("../migrations/", import.meta.url))
   .filter((name) => name.endsWith(".sql")).sort();
 const MIGRATION_0042 = readFileSync(new URL("../migrations/0042_ax_mission_transition_security.sql", import.meta.url), "utf8");
 const MIGRATION_0043 = readFileSync(new URL("../migrations/0043_ax_approval_lifecycle_integrity.sql", import.meta.url), "utf8");
+const MIGRATION_0044 = readFileSync(new URL("../migrations/0044_ax_approval_recovery_event_integrity.sql", import.meta.url), "utf8");
 
 function execQuery(db, sql, params = []) {
   const statement = db.prepare(String(sql));
@@ -45,12 +46,13 @@ function fullDb() {
 }
 
 function legacyDb() {
-  return makeDb(ALL_MIGRATIONS.filter((name) => !name.startsWith("0042") && !name.startsWith("0043")));
+  return makeDb(ALL_MIGRATIONS.filter((name) => !name.startsWith("0042") && !name.startsWith("0043") && !name.startsWith("0044")));
 }
 
 function applyTransitionMigrations(db) {
   db.exec(MIGRATION_0042);
   db.exec(MIGRATION_0043);
+  db.exec(MIGRATION_0044);
 }
 
 function missionRecord(id, status = "planned", {
@@ -223,14 +225,16 @@ test("M193-F01 partial migration, weak trigger capability, rollback and idempote
     const store = createMissionRepository({ query, now: () => AT });
     const record = missionRecord("msn_m193_partial");
     await store.create(record);
-    // Re-applying the real 0042 and 0043 migrations is idempotent and keeps all nine hardened guards.
+    // Re-applying the real 0042, 0043 and 0044 migrations is idempotent and keeps all eleven hardened guards.
     assert.doesNotThrow(() => db.exec(MIGRATION_0042));
     assert.doesNotThrow(() => db.exec(MIGRATION_0043));
+    assert.doesNotThrow(() => db.exec(MIGRATION_0044));
     assert.doesNotThrow(() => db.exec(MIGRATION_0042));
     assert.doesNotThrow(() => db.exec(MIGRATION_0043));
+    assert.doesNotThrow(() => db.exec(MIGRATION_0044));
     const schema = await store.verifySchema();
     assert.equal(schema.ok, true);
-    assert.equal(countOf(db, "sqlite_master", "type = 'trigger' AND tbl_name IN ('habitat_ax_missions','habitat_ax_mission_transitions')", []), 9);
+    assert.equal(countOf(db, "sqlite_master", "type = 'trigger' AND tbl_name IN ('habitat_ax_missions','habitat_ax_mission_transitions')", []), 11);
 
     // Partially applied migration: one required trigger missing.
     db.exec("DROP TRIGGER habitat_ax_missions_transition_audit");
@@ -287,6 +291,18 @@ test("M193-F01 partial migration, weak trigger capability, rollback and idempote
       "DROP TRIGGER IF EXISTS habitat_ax_missions_insert_guard",
       "DROP TRIGGER IF EXISTS habitat_ax_mission_transitions_delete_guard",
       "DROP TRIGGER IF EXISTS habitat_ax_mission_transitions_update_guard",
+      "DROP TRIGGER IF EXISTS habitat_ax_missions_approval_ids_insert",
+      "DROP TRIGGER IF EXISTS habitat_ax_missions_approval_ids_update",
+      "DROP TRIGGER IF EXISTS habitat_ax_mission_approval_ids_insert_guard",
+      "DROP TRIGGER IF EXISTS habitat_ax_mission_intake_outbox_insert_guard",
+      "DROP TRIGGER IF EXISTS habitat_ax_mission_intake_outbox_update_guard",
+      "DROP TRIGGER IF EXISTS habitat_ax_mission_intake_outbox_delete_guard",
+      "DROP TRIGGER IF EXISTS habitat_ax_mission_outbox_mirror_insert",
+      "DROP TRIGGER IF EXISTS habitat_ax_mission_outbox_mirror_update",
+      "DROP TRIGGER IF EXISTS habitat_ax_mission_outbox_mirror_delete",
+      "DROP INDEX IF EXISTS habitat_ax_mission_intake_outbox_mission",
+      "DROP TABLE IF EXISTS habitat_ax_mission_intake_outbox",
+      "DROP TABLE IF EXISTS habitat_ax_mission_approval_ids",
       "DROP INDEX IF EXISTS habitat_ax_mission_outbox_mission",
       "DROP TABLE IF EXISTS habitat_ax_mission_outbox",
       "DROP INDEX IF EXISTS habitat_ax_mission_transitions_status",
@@ -618,8 +634,11 @@ test("M193-F06 owner approval event failure rolls back, releases the nonce, retr
       missionId: first.record.id, decision: "approve", by: "owner", approvalId: first.approval.id,
       attestation: retrySig, reason: "owner approved"
     });
-    assert.equal(replay.ok, false);
-    assert.equal(replay.code, "approval_not_required");
+    assert.equal(replay.ok, true, JSON.stringify(replay));
+    assert.equal(replay.replay, true);
+    assert.equal(replay.recovered, true);
+    assert.equal(replay.alreadyDecided, true);
+    assert.equal(replay.status, "running");
     assert.deepEqual(snapshot(db, first.record.id), afterRetry);
 
     // Status-changing rejection: approval_required -> rejected with its required event.
@@ -655,8 +674,11 @@ test("M193-F06 owner approval event failure rolls back, releases the nonce, retr
       missionId: second.record.id, decision: "reject", by: "owner", approvalId: second.approval.id,
       attestation: rejectRetrySig, reason: "owner rejected"
     });
-    assert.equal(rejectReplay.ok, false);
-    assert.equal(rejectReplay.code, "approval_not_required");
+    assert.equal(rejectReplay.ok, true, JSON.stringify(rejectReplay));
+    assert.equal(rejectReplay.replay, true);
+    assert.equal(rejectReplay.recovered, true);
+    assert.equal(rejectReplay.alreadyDecided, true);
+    assert.equal(rejectReplay.status, "rejected");
     assert.deepEqual(snapshot(db, second.record.id), rejectAfter);
 
     // Status-preserving task approval on a running mission uses the atomic metadata+event path.
@@ -697,8 +719,11 @@ test("M193-F06 owner approval event failure rolls back, releases the nonce, retr
       missionId: third.record.id, decision: "approve", by: "owner", approvalId: third.approval.id,
       attestation: sameRetrySig, reason: "owner approved task"
     });
-    assert.equal(sameReplay.ok, false);
-    assert.equal(sameReplay.code, "approval_not_required");
+    assert.equal(sameReplay.ok, true, JSON.stringify(sameReplay));
+    assert.equal(sameReplay.replay, true);
+    assert.equal(sameReplay.recovered, true);
+    assert.equal(sameReplay.alreadyDecided, true);
+    assert.equal(sameReplay.status, "running");
     assert.deepEqual(snapshot(db, third.record.id), sameAfter);
   } finally {
     db.close();

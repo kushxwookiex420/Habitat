@@ -1397,6 +1397,36 @@ export async function claimNextTask({ query, owner, leaseMs = 120000, now = null
   return { ok: true, taskId: updated[0].delivery_id, state: "acknowledged", leaseExpiresAt: lease };
 }
 
+async function startRunningReplay({ query, taskId, owner, iso, currentTask, grant, recovered = false } = {}) {
+  if (!currentTask || currentTask.state !== "running" || String(currentTask.lease_owner || "") !== String(owner)) return null;
+  if (!currentTask.lease_expires_at || String(currentTask.lease_expires_at) <= iso) return null;
+  const currentGrant = await readLeaseGrant({ query, taskId });
+  if (!currentGrant.ok) {
+    return {
+      ok: false, code: "start_outcome_uncertain", uncertain: true, retryable: true, committed: true,
+      detail: currentGrant.code || "lease_grant_unavailable"
+    };
+  }
+  if (grant?.leaseToken && currentGrant.leaseToken !== grant.leaseToken) return null;
+  const attempts = await query(
+    "SELECT id, attempt_no, lease_owner, idempotency_key, status FROM habitat_ax_task_execution_attempts " +
+      "WHERE delivery_id = ? ORDER BY attempt_no DESC, id DESC LIMIT 1",
+    [String(taskId)]
+  );
+  const row = attempts?.[0];
+  if (!row || String(row.lease_owner || "") !== String(owner) || String(row.status || "") !== "in_flight") return null;
+  const attempt = {
+    id: Number(row.id), attemptNo: Number(row.attempt_no), leaseOwner: row.lease_owner,
+    idempotencyKey: String(row.idempotency_key), status: String(row.status)
+  };
+  return {
+    ok: true, taskId: String(taskId), state: "running", attempts: Number(currentTask.attempts || 1),
+    replay: true, ...(recovered ? { recovered: true, reconciled: true } : {}),
+    leaseToken: currentGrant.leaseToken, fencingVersion: currentGrant.fencingVersion,
+    executionAttempt: attempt, idempotencyKey: attempt.idempotencyKey, serverTime: iso
+  };
+}
+
 /**
  * Start is a separate, idempotency-safe transition after the worker has read back its acknowledgment.
  * Only the authenticated lease owner may start, and the lease must still be live.
@@ -1430,6 +1460,26 @@ export async function startTask({ query, taskId, owner, leaseToken = null, now =
       [iso, String(taskId), String(owner), iso, ...grant.params]
     );
   } catch (error) {
+    let current;
+    try { current = await readTask({ query, taskId }); } catch {
+      return { ok: false, code: "start_outcome_uncertain", uncertain: true, retryable: true };
+    }
+    if (current.ok) {
+      let refused = null;
+      try { refused = await missionGateRefusal(query, current.task); } catch {
+        return { ok: false, code: "start_outcome_uncertain", uncertain: true, retryable: true, state: current.task.state };
+      }
+      if (refused) return refused;
+      if (bridge) {
+        let replay = null;
+        try {
+          replay = await startRunningReplay({ query, taskId, owner, iso, currentTask: current.task, grant, recovered: true });
+        } catch {
+          return { ok: false, code: "start_outcome_uncertain", uncertain: true, retryable: true, state: current.task.state };
+        }
+        if (replay) return replay;
+      }
+    }
     return transitionFailure(error, "start_transition_failed");
   }
   if (!Array.isArray(updated) || updated.length !== 1) {
@@ -1457,23 +1507,39 @@ export async function startTask({ query, taskId, owner, leaseToken = null, now =
   let leaseTokenOut = leaseToken ? String(leaseToken) : null;
   let fencingVersion = null;
   if (bridge) {
-    const attempts = await query(
-      "SELECT id, attempt_no, lease_owner, idempotency_key, status FROM habitat_ax_task_execution_attempts " +
-        "WHERE delivery_id = ? ORDER BY attempt_no DESC, id DESC LIMIT 1",
-      [String(taskId)]
-    );
-    const row = attempts?.[0];
-    if (row) {
-      attempt = {
-        id: Number(row.id), attemptNo: Number(row.attempt_no), leaseOwner: row.lease_owner,
-        idempotencyKey: String(row.idempotency_key), status: String(row.status)
+    let attempts;
+    try {
+      attempts = await query(
+        "SELECT id, attempt_no, lease_owner, idempotency_key, status FROM habitat_ax_task_execution_attempts " +
+          "WHERE delivery_id = ? ORDER BY attempt_no DESC, id DESC LIMIT 1",
+        [String(taskId)]
+      );
+    } catch {
+      return {
+        ok: false, code: "start_outcome_uncertain", uncertain: true, retryable: true, committed: true,
+        detail: "attempt_readback_unavailable"
       };
     }
-    const nextGrant = await readLeaseGrant({ query, taskId });
-    if (nextGrant.ok) {
-      leaseTokenOut = nextGrant.leaseToken;
-      fencingVersion = nextGrant.fencingVersion;
+    const row = attempts?.[0];
+    if (!row) {
+      return {
+        ok: false, code: "start_outcome_uncertain", uncertain: true, retryable: true, committed: true,
+        detail: "execution_attempt_missing"
+      };
     }
+    attempt = {
+      id: Number(row.id), attemptNo: Number(row.attempt_no), leaseOwner: row.lease_owner,
+      idempotencyKey: String(row.idempotency_key), status: String(row.status)
+    };
+    const nextGrant = await readLeaseGrant({ query, taskId });
+    if (!nextGrant.ok) {
+      return {
+        ok: false, code: "start_outcome_uncertain", uncertain: true, retryable: true, committed: true,
+        detail: nextGrant.code || "lease_grant_unavailable"
+      };
+    }
+    leaseTokenOut = nextGrant.leaseToken;
+    fencingVersion = nextGrant.fencingVersion;
   }
   return {
     ok: true, taskId: String(taskId), state: "running", attempts: Number(updated[0].attempts || 1),

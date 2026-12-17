@@ -322,6 +322,64 @@ function safeEqualHex(left, right) {
   return timingSafeEqual(a, b);
 }
 
+function safeGatewayApproval(approval) {
+  return {
+    id: approval?.id ?? null,
+    taskId: approval?.taskId ?? null,
+    scope: approval?.scope ?? null,
+    kind: approval?.kind ?? null,
+    status: approval?.status ?? null,
+    decision: approval?.decision ?? null,
+    reason: approval?.reason ?? null,
+    action: approval?.action ?? null,
+    target: approval?.target ?? null,
+    expiresAt: approval?.expiresAt ?? null,
+    requestedAt: approval?.requestedAt ?? null,
+    decidedAt: approval?.decidedAt ?? null,
+    decidedBy: approval?.decidedBy ?? null,
+    revokedAt: approval?.revokedAt ?? null,
+    revokedBy: approval?.revokedBy ?? null,
+    revokeReason: approval?.revokeReason ?? null
+  };
+}
+
+function missionReadProjection(mission) {
+  if (!mission || typeof mission !== "object") return mission;
+  return {
+    ...mission,
+    approvals: (Array.isArray(mission.approvals) ? mission.approvals : []).map(safeGatewayApproval)
+  };
+}
+
+function deliveryLifecycle(mission) {
+  const tasks = Array.isArray(mission?.tasks) ? mission.tasks : [];
+  const approvals = Array.isArray(mission?.approvals) ? mission.approvals : [];
+  const approvalAccepted = approvals.some((item) =>
+    item && (item.status === "approved" || item.status === "rejected" || item.decision === "approved" || item.decision === "rejected"));
+  const deliveryPrepared = Boolean(mission?.id) && tasks.length > 0;
+  const deliveryDispatched = tasks.some((task) =>
+    Boolean(task?.assignmentId) || (Number(task?.attempts) || 0) > 0 || ["running", "completed", "failed"].includes(task?.status));
+  const executionStarted = tasks.some((task) => {
+    if (["running", "completed", "failed"].includes(task?.status)) return true;
+    if (Array.isArray(task?.verificationEvidence) && task.verificationEvidence.length > 0) return true;
+    return Array.isArray(task?.evidence) && task.evidence.some((entry) => {
+      const value = String(entry || "");
+      return !value.startsWith("paused-before-execution:") && !value.startsWith("signature:");
+    });
+  });
+  const executionCompleted = mission?.status === "completed";
+  return {
+    received: true,
+    approvalAccepted,
+    deliveryPrepared,
+    deliveryDispatched,
+    executionStarted,
+    executionCompleted,
+    executed: executionStarted,
+    verified: executionCompleted && !mission?.completionEventPending
+  };
+}
+
 function summarizeMission(mission) {
   const tasks = Array.isArray(mission.tasks) ? mission.tasks : [];
   return {
@@ -666,7 +724,11 @@ export function registerAxGateway(app, {
       missions: components.missions || null,
       storage: components.storage || null,
       execution: components.workers?.execution || null,
-      delivery: { received: true, executed: true, verified: components.identity?.persisted === true }
+      delivery: {
+        received: true, approvalAccepted: false, deliveryPrepared: false, deliveryDispatched: false,
+        executionStarted: false, executionCompleted: false, executed: false,
+        verified: components.identity?.persisted === true
+      }
     });
   });
 
@@ -696,11 +758,10 @@ export function registerAxGateway(app, {
     const found = await missionRuntime.mission(req.params.id);
     if (!found.ok) return fail(res, req, found.code === "mission_not_found" ? 404 : 503, found.code || "mission_unavailable");
     const mission = found.mission;
-    const verified = mission.status === "completed" && !mission.completionEventPending;
     return ok(res, req, {
-      mission,
+      mission: missionReadProjection(mission),
       summary: summarizeMission(mission),
-      delivery: { received: true, executed: mission.status !== "planned", verified }
+      delivery: deliveryLifecycle(mission)
     });
   });
 
@@ -727,8 +788,8 @@ export function registerAxGateway(app, {
       missionId: submitted.missionId,
       status: submitted.mission?.status || "planned",
       duplicate: submitted.replay === true,
-      approvals: submitted.approvals || [],
-      delivery: { received: true, executed: false, verified: false }
+      approvals: (submitted.approvals || []).map(safeGatewayApproval),
+      delivery: deliveryLifecycle(submitted.mission)
     }, 202, submitted.replay ? "duplicate" : "accepted");
   });
 
@@ -929,7 +990,7 @@ export function registerAxGateway(app, {
 
   route("post", "/ax/v1/tasks/claim-next", "tasks:write", async (req, res) => {
     const claimed = await claimNextTask({ query: repository.query, owner: taskOwner(req), now: leaseNowMs });
-    if (!claimed.ok) return fail(res, req, clockFailureStatus(claimed.code) || 404, claimed.code || "no_claimable_task");
+    if (!claimed.ok) return fail(res, req, (clockFailureStatus(claimed.code) || recoveryUnavailable(claimed)) ? 503 : 404, claimed.code || "no_claimable_task", recoveryFields(claimed));
     return ok(res, req, claimed, 200, "claimed_next");
   });
 
@@ -938,11 +999,27 @@ export function registerAxGateway(app, {
   // statement. A missing or ineligible task is a clean 404/409 with no side effect on other work.
   route("post", "/ax/v1/tasks/:id/claim-expected", "tasks:write", async (req, res) => {
     const claimed = await claimExpectedTask({ query: repository.query, taskId: req.params.id, owner: taskOwner(req), now: leaseNowMs });
-    if (!claimed.ok) return fail(res, req, clockFailureStatus(claimed.code) || (claimed.code === "task_not_found" ? 404 : 409), claimed.code || "task_not_claimable", { state: claimed.state || null });
+    if (!claimed.ok) return fail(res, req, (clockFailureStatus(claimed.code) || recoveryUnavailable(claimed)) ? 503 : (claimed.code === "task_not_found" ? 404 : 409), claimed.code || "task_not_claimable", { state: claimed.state || null, ...recoveryFields(claimed) });
     return ok(res, req, claimed, 200, claimed.replay ? "claimed_expected_replay" : "claimed_expected");
   });
 
+  const recoveryFields = (result) => {
+    const extra = {};
+    for (const key of ["uncertain", "retryable", "pending", "committed", "operationId", "detail", "approvalId"]) {
+      if (result && Object.prototype.hasOwnProperty.call(result, key) && result[key] !== undefined) extra[key] = result[key];
+    }
+    return extra;
+  };
+  const recoveryUnavailable = (result) => {
+    const code = String(typeof result === "string" ? result : (result?.code || ""));
+    return (typeof result === "object" && result?.uncertain === true) || [
+      "owner_attestation_replay_unavailable", "owner_attestation_unavailable",
+      "approval_outcome_uncertain", "delivery_outcome_uncertain", "acknowledgement_outcome_uncertain",
+      "start_outcome_uncertain", "delivery_receipt_unavailable"
+    ].includes(code);
+  };
   const bridgeFailureStatus = (code) => clockFailureStatus(code) ||
+    (recoveryUnavailable(code) ? 503 : null) ||
     (["bridge_migration_missing", "bridge_unavailable"].includes(code) ? 503 : null) ||
     (["task_not_found", "mission_not_found"].includes(code) ? 404 : null) ||
     (["receipt_invalid", "lease_not_held"].includes(code) ? 403 : 409);
@@ -950,14 +1027,14 @@ export function registerAxGateway(app, {
   route("post", "/ax/v1/tasks/next-delivery", "tasks:write", async (req, res) => {
     const body = req.body || {};
     const delivered = await deliverNextTask({ query: repository.query, owner: taskOwner(req), leaseMs: body.leaseMs, now: leaseNowMs });
-    if (!delivered.ok) return fail(res, req, clockFailureStatus(delivered.code) || (delivered.code === "bridge_migration_missing" ? 503 : 404), delivered.code || "no_deliverable_task");
+    if (!delivered.ok) return fail(res, req, clockFailureStatus(delivered.code) || (delivered.code === "bridge_migration_missing" ? 503 : recoveryUnavailable(delivered) ? 503 : 404), delivered.code || "no_deliverable_task", recoveryFields(delivered));
     return ok(res, req, delivered, 200, "task_delivered");
   });
 
   route("post", "/ax/v1/tasks/:id/deliver", "tasks:write", async (req, res) => {
     const body = req.body || {};
     const delivered = await deliverExpectedTask({ query: repository.query, taskId: req.params.id, owner: taskOwner(req), leaseMs: body.leaseMs, now: leaseNowMs });
-    if (!delivered.ok) return fail(res, req, bridgeFailureStatus(delivered.code), delivered.code || "task_not_deliverable", { state: delivered.state || null, retryAt: delivered.retryAt || null });
+    if (!delivered.ok) return fail(res, req, bridgeFailureStatus(delivered.code), delivered.code || "task_not_deliverable", { state: delivered.state || null, retryAt: delivered.retryAt || null, ...recoveryFields(delivered) });
     return ok(res, req, delivered, 200, "task_delivered");
   });
 
@@ -968,7 +1045,7 @@ export function registerAxGateway(app, {
       receipt: body.receipt, leaseToken: body.leaseToken, fencingVersion: body.fencingVersion,
       leaseMs: body.leaseMs, now: leaseNowMs
     });
-    if (!acknowledged.ok) return fail(res, req, bridgeFailureStatus(acknowledged.code), acknowledged.code || "acknowledgement_refused", { state: acknowledged.state || null });
+    if (!acknowledged.ok) return fail(res, req, bridgeFailureStatus(acknowledged.code), acknowledged.code || "acknowledgement_refused", { state: acknowledged.state || null, ...recoveryFields(acknowledged) });
     return ok(res, req, acknowledged, 200, acknowledged.replay ? "receipt_acknowledged_replay" : "receipt_acknowledged");
   });
 
@@ -978,7 +1055,7 @@ export function registerAxGateway(app, {
       query: repository.query, taskId: req.params.id, owner: taskOwner(req),
       receipt: body.receipt, leaseToken: body.leaseToken, now: leaseNowMs
     });
-    if (!started.ok) return fail(res, req, bridgeFailureStatus(started.code), started.code || "start_refused", { state: started.state || null });
+    if (!started.ok) return fail(res, req, bridgeFailureStatus(started.code), started.code || "start_refused", { state: started.state || null, ...recoveryFields(started) });
     return ok(res, req, started, 200, "execution_started");
   });
 
@@ -988,7 +1065,7 @@ export function registerAxGateway(app, {
       query: repository.query, taskId: req.params.id, owner: taskOwner(req),
       note: body.reason || body.note, leaseToken: body.leaseToken, now: leaseNowMs
     });
-    if (!parked.ok) return fail(res, req, bridgeFailureStatus(parked.code), parked.code || "execution_outcome_uncertain", { state: parked.state || null });
+    if (!parked.ok) return fail(res, req, bridgeFailureStatus(parked.code), parked.code || "execution_outcome_uncertain", { state: parked.state || null, ...recoveryFields(parked) });
     return ok(res, req, parked, 200, "execution_outcome_uncertain");
   });
 
@@ -998,7 +1075,7 @@ export function registerAxGateway(app, {
       query: repository.query, taskId: req.params.id, owner: taskOwner(req),
       receipt: body.receipt, reason: body.reason, leaseToken: body.leaseToken, now: leaseNowMs
     });
-    if (!parked.ok) return fail(res, req, bridgeFailureStatus(parked.code), parked.code || "execution_adapter_unavailable", { state: parked.state || null });
+    if (!parked.ok) return fail(res, req, bridgeFailureStatus(parked.code), parked.code || "execution_adapter_unavailable", { state: parked.state || null, ...recoveryFields(parked) });
     return ok(res, req, parked, 200, "execution_adapter_unavailable");
   });
 
@@ -1484,8 +1561,8 @@ export function registerAxGateway(app, {
           ok: true,
           replay: true,
           missionId: reservation.missionId,
-          mission: existing.mission,
-          approvals: existing.mission?.approvals || []
+          mission: missionReadProjection(existing.mission),
+          approvals: (existing.mission?.approvals || []).map(safeGatewayApproval)
         };
       }
     }
@@ -1549,7 +1626,7 @@ export function registerAxGateway(app, {
         taskId: prepared.taskId,
         status: mission?.status || "planned",
         duplicate,
-        approvals,
+        approvals: approvals.map(safeGatewayApproval),
         delivery: { taskId: prepared.taskId, state: blocked.state, replay: prepared.replay === true, received: true, executed: false, verified: false }
       }, 202, "approval_required");
     }
@@ -1573,7 +1650,7 @@ export function registerAxGateway(app, {
       taskId: task.taskId,
       status: mission?.status || "planned",
       duplicate,
-      approvals: mission?.approvals || submitted.approvals || [],
+      approvals: (mission?.approvals || submitted.approvals || []).map(safeGatewayApproval),
       delivery: { taskId: task.taskId, state: task.state, replay: task.replay === true, received: true, executed: false, verified: false }
     }, 202, duplicate ? "duplicate" : "accepted");
   }, { nonceRequired: false });
@@ -1592,10 +1669,19 @@ export function registerAxGateway(app, {
       by: "owner"
     });
     if (!decided.ok) {
-      const status = ["owner_attestation_invalid", "owner_attestation_required", "owner_attestation_expired", "owner_attestation_replayed", "owner_attestation_key_revoked"].includes(decided.code) ? 403 : 409;
-      return fail(res, req, status, decided.code || "approval_failed");
+      const status = ["owner_attestation_invalid", "owner_attestation_required", "owner_attestation_expired", "owner_attestation_replayed", "owner_attestation_key_revoked"].includes(decided.code) ? 403 : recoveryUnavailable(decided) ? 503 : 409;
+      return fail(res, req, status, decided.code || "approval_failed", recoveryFields(decided));
     }
-    return ok(res, req, { missionId: req.params.id, status: decided.status, delivery: { received: true, executed: true, verified: decided.status === "completed" } });
+    const current = await missionRuntime.mission(req.params.id);
+    const mission = current?.ok ? current.mission : decided.mission;
+    return ok(res, req, {
+      missionId: req.params.id,
+      status: decided.status,
+      missionStatus: decided.status,
+      approvalId: decided.approvalId || null,
+      ...(decided.replay === true ? { replay: true } : {}),
+      delivery: deliveryLifecycle(mission)
+    });
   });
 
   // Advances missions, so it requires `missions:write`. The `recovery:write` scope alone is an
@@ -1617,11 +1703,25 @@ export function registerAxGateway(app, {
     }
     // The bounded delivery reconciliation rides in the same report: stranded advancements and
     // reconciled permanent failures are returned here, so the owner sees what this call repaired.
+    const listed = typeof missionRuntime.missions === "function"
+      ? await missionRuntime.missions({ limit: 50 }).catch(() => null)
+      : null;
+    const missions = listed?.ok && Array.isArray(listed.missions) ? listed.missions : [];
+    const delivery = {
+      received: true, approvalAccepted: false, deliveryPrepared: false, deliveryDispatched: false,
+      executionStarted: false, executionCompleted: false, executed: false, verified: false
+    };
+    for (const mission of missions) {
+      const lifecycle = deliveryLifecycle(mission);
+      for (const key of ["approvalAccepted", "deliveryPrepared", "deliveryDispatched", "executionStarted", "executionCompleted", "executed", "verified"]) {
+        if (lifecycle[key] === true) delivery[key] = true;
+      }
+    }
     return ok(res, req, {
       recovered: recovered.recovered || 0,
       results: recovered.results || [],
       deliveryRecovery: recovered.deliveryRecovery || null,
-      delivery: { received: true, executed: true, verified: false }
+      delivery
     });
   });
 
@@ -2473,7 +2573,7 @@ export const OPENAPI = Object.freeze({
         tags: ["missions"], operationId: "submitMission", summary: "Submit a mission",
         parameters: [{ $ref: "#/components/parameters/nonce" }, { $ref: "#/components/parameters/timestamp" }, { $ref: "#/components/parameters/idempotency" }],
         requestBody: { required: true, content: { "application/json": { schema: { $ref: "#/components/schemas/MissionSubmission" } } } },
-        responses: { 202: jsonResponse("Accepted: received, not yet executed", { ...OK_ENVELOPE, properties: { ...OK_ENVELOPE.properties, missionId: { type: "string" }, status: { type: "string" }, duplicate: { type: "boolean" }, delivery: { type: "object", properties: { received: { type: "boolean" }, executed: { type: "boolean" }, verified: { type: "boolean" } } } } }), ...errorResponses({ 400: 1, 401: 1, 403: 1, 409: 1, 429: 1, 503: 1 }) }
+        responses: { 202: jsonResponse("Accepted: received, not yet executed", { ...OK_ENVELOPE, properties: { ...OK_ENVELOPE.properties, missionId: { type: "string" }, status: { type: "string" }, duplicate: { type: "boolean" }, delivery: { type: "object", properties: { received: { type: "boolean" }, approvalAccepted: { type: "boolean" }, deliveryPrepared: { type: "boolean" }, deliveryDispatched: { type: "boolean" }, executionStarted: { type: "boolean" }, executionCompleted: { type: "boolean" }, executed: { type: "boolean" }, verified: { type: "boolean" } } } } }), ...errorResponses({ 400: 1, 401: 1, 403: 1, 409: 1, 429: 1, 503: 1 }) }
       }
     },
     "/ax/v1/missions/{id}": { get: { tags: ["missions"], operationId: "getMission", summary: "Mission detail with evidence", parameters: [{ $ref: "#/components/parameters/missionId" }], responses: { 200: jsonResponse("Mission", { ...OK_ENVELOPE, additionalProperties: true }), ...errorResponses({ 401: 1, 404: 1, 429: 1, 503: 1 }) } } },
@@ -2482,7 +2582,7 @@ export const OPENAPI = Object.freeze({
         tags: ["missions"], operationId: "decideMission", summary: "Approve or reject a pending mission (owner attestation required)",
         parameters: [{ $ref: "#/components/parameters/missionId" }, { $ref: "#/components/parameters/nonce" }, { $ref: "#/components/parameters/timestamp" }],
         requestBody: { required: true, content: { "application/json": { schema: { type: "object", required: ["decision", "attestation"], properties: { decision: { type: "string", enum: ["approve", "reject"] }, attestation: { type: "object" }, reason: { type: "string" }, taskId: { type: "string", description: "Names the one task approval this decision authorises; omit to answer only the mission-scope signal." }, approvalId: { type: "string" } } } } } },
-        responses: { 200: jsonResponse("Decided", { ...OK_ENVELOPE, additionalProperties: true }), ...errorResponses({ 400: 1, 401: 1, 403: 1, 404: 1, 409: 1, 429: 1, 503: 1 }) }
+        responses: { 200: jsonResponse("Decided", { ...OK_ENVELOPE, properties: { ...OK_ENVELOPE.properties, missionId: { type: "string" }, status: { type: "string" }, missionStatus: { type: "string" }, approvalId: { type: "string", nullable: true }, replay: { type: "boolean" }, delivery: { type: "object", description: "Durable delivery lifecycle; approval acceptance never implies task execution", properties: { received: { type: "boolean" }, approvalAccepted: { type: "boolean" }, deliveryPrepared: { type: "boolean" }, deliveryDispatched: { type: "boolean" }, executionStarted: { type: "boolean" }, executionCompleted: { type: "boolean" }, executed: { type: "boolean", description: "Alias of executionStarted, supported only by durable task execution evidence" }, verified: { type: "boolean" } } } } }), ...errorResponses({ 400: 1, 401: 1, 403: 1, 404: 1, 409: 1, 429: 1, 503: 1 }) }
       }
     },
     "/ax/v1/heartbeat": { get: { tags: ["heartbeat"], operationId: "getHeartbeat", summary: "Reconnect trigger with current status, missions, pending work and queued events", responses: { 200: jsonResponse("Reconnect payload", { ...OK_ENVELOPE, properties: { ...OK_ENVELOPE.properties, trigger: { type: "string" }, generatedAt: { type: "string" }, connection: { type: "string" }, missions: { type: "object" }, queued: { type: "array", items: { type: "object" } }, delivery: { type: "object" } } }), ...errorResponses({ 401: 1, 429: 1, 503: 1 }) } } },
