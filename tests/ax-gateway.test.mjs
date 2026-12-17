@@ -1202,7 +1202,18 @@ test("ChatGPT route resumes after mission creation but before reservation attach
     assert.equal(reservation.ok, true);
     assert.equal(reservation.missionId, null);
 
-    const createdBeforeInterruption = await h.missionRuntime.intake(validated.spec, {
+    // Mirror the route's canonical intake spec, including the external delivery task, so this
+    // interruption fixture represents the same payload the real request had already submitted.
+    const missionSpec = {
+      ...validated.spec,
+      tasks: [{
+        id: "delivery",
+        title: "Complete the verified " + String(body.delivery.kind) + " delivery",
+        external: true,
+        criteria: (validated.spec.acceptanceCriteria || []).map((_, index) => index)
+      }]
+    };
+    const createdBeforeInterruption = await h.missionRuntime.intake(missionSpec, {
       submittedBy: "gateway:" + issued.clientId,
       idempotencyKey: "chatgpt:" + issued.clientId + ":" + validated.idempotencyKey
     });
