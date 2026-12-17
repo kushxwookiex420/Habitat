@@ -6,7 +6,7 @@ import {
   acceptanceClaimKey, claimAcceptance, takeoverAcceptanceClaim, ACCEPTANCE_CLAIM_TTL_MS
 } from "./ax-chatgpt-contract.mjs";
 import { admitOnce, admissionKeyFor } from "./ax-admission.mjs";
-import { DELIVERY_EVIDENCE_MAX, TASK_STATES, blockMissionTask, boundedDeliveryEvidence, claimExpectedTask, claimNextTask, claimTask, completeTask, deliveryFailure, githubIntakeConfig, intakeGithubEvent, listTasks, prepareMissionTask, promoteMissionTask, readTask, recordProgress, renewLease, startTask, taskBridgeAvailable, validateLeaseToken, verifyCompletionReplay, taskMissionActive, verifyGithubSignature, isActiveMissionStatus } from "./ax-task-deliveries.mjs";
+import { DELIVERY_EVIDENCE_MAX, TASK_STATES, blockMissionTask, boundedDeliveryEvidence, claimExpectedTask, claimNextTask, claimTask, completeTask, deliveryFailure, githubIntakeConfig, intakeGithubEvent, listTasks, prepareMissionTask, promoteMissionTask, readTask, recordProgress, renewLease, startTask, taskBridgeSchemaState, validateLeaseToken, verifyCompletionReplay, taskMissionActive, verifyGithubSignature, isActiveMissionStatus } from "./ax-task-deliveries.mjs";
 import { acknowledgeExecutionStart, acknowledgeTask, deliverExpectedTask, deliverNextTask, listEscalations, manualRecoverTask, parkUndeliverableTask, readTaskHistory, reportExecutionUncertain } from "./ax-execution-bridge.mjs";
 import { bridgeDeliveryToCommand } from "./ax-command-intake.mjs";
 import { createTaskRecoveryService, RECOVERY_COMMIT_SHA, RECOVERY_MISSION_ID, RECOVERY_TASK_ID } from "./ax-task-recovery.mjs";
@@ -1015,12 +1015,15 @@ export function registerAxGateway(app, {
     return (typeof result === "object" && result?.uncertain === true) || [
       "owner_attestation_replay_unavailable", "owner_attestation_unavailable",
       "approval_outcome_uncertain", "delivery_outcome_uncertain", "acknowledgement_outcome_uncertain",
-      "start_outcome_uncertain", "delivery_receipt_unavailable"
+      "start_outcome_uncertain", "delivery_receipt_unavailable",
+      "claim_outcome_uncertain", "progress_outcome_uncertain", "completion_outcome_uncertain",
+      "lease_renewal_outcome_uncertain", "sweep_outcome_uncertain", "manual_recovery_outcome_uncertain",
+      "execution_outcome_uncertain", "bridge_schema_unavailable"
     ].includes(code);
   };
   const bridgeFailureStatus = (code) => clockFailureStatus(code) ||
     (recoveryUnavailable(code) ? 503 : null) ||
-    (["bridge_migration_missing", "bridge_unavailable"].includes(code) ? 503 : null) ||
+    (["bridge_migration_missing", "bridge_unavailable", "bridge_schema_incomplete"].includes(code) ? 503 : null) ||
     (["task_not_found", "mission_not_found"].includes(code) ? 404 : null) ||
     (["receipt_invalid", "lease_not_held"].includes(code) ? 403 : 409);
 
@@ -1087,7 +1090,7 @@ export function registerAxGateway(app, {
       }
     }
     const history = await readTaskHistory({ query: repository.query, taskId: req.params.id, owner: taskOwner(req), now: leaseNowMs });
-    if (!history.ok) return fail(res, req, history.code === "bridge_migration_missing" ? 503 : 404, history.code || "task_not_found");
+    if (!history.ok) return fail(res, req, bridgeFailureStatus(history.code) || 404, history.code || "task_not_found", recoveryFields(history));
     return ok(res, req, redactTaskReadback(history), 200, "task_history");
   });
 
@@ -1107,22 +1110,29 @@ export function registerAxGateway(app, {
     const listed = await listEscalations({
       query: repository.query, status: req.query.status || "open", limit: req.query.limit
     });
-    if (!listed.ok) return fail(res, req, listed.code === "bridge_migration_missing" ? 503 : 400, listed.code || "escalation_list_invalid");
+    if (!listed.ok) return fail(res, req, bridgeFailureStatus(listed.code) || 400, listed.code || "escalation_list_invalid", recoveryFields(listed));
     return ok(res, req, listed, 200, "escalation_list");
   });
 
   route("post", "/ax/v1/tasks/:id/start", "tasks:write", async (req, res) => {
     const body = req.body || {};
-    // F-10: under the hardened bridge the legacy start path is still receipt- and token-bound.
-    // The legacy schema without bridge tables keeps its original contract.
-    const bridge = await taskBridgeAvailable(repository.query);
-    const started = bridge
-      ? await acknowledgeExecutionStart({
-          query: repository.query, taskId: req.params.id, owner: taskOwner(req),
-          receipt: body.receipt, leaseToken: body.leaseToken, now: leaseNowMs
-        })
-      : await startTask({ query: repository.query, taskId: req.params.id, owner: taskOwner(req), now: leaseNowMs });
-    if (!started.ok) return fail(res, req, clockFailureStatus(started.code) || bridgeFailureStatus(started.code) || 409, started.code || "task_not_startable", { state: started.state || null });
+    // Mission 202: only positively established legacy-schema absence may use the legacy path.
+    // An unreadable or partial schema fails closed with structured uncertainty.
+    const schema = await taskBridgeSchemaState(repository.query);
+    let started;
+    if (!schema.ok) {
+      started = { ok: false, code: "start_outcome_uncertain", uncertain: true, retryable: true, committed: null, detail: "schema_probe_unavailable" };
+    } else if (schema.state === "incomplete") {
+      started = { ok: false, code: "bridge_schema_incomplete", retryable: false, committed: null };
+    } else if (schema.state === "present") {
+      started = await acknowledgeExecutionStart({
+        query: repository.query, taskId: req.params.id, owner: taskOwner(req),
+        receipt: body.receipt, leaseToken: body.leaseToken, now: leaseNowMs
+      });
+    } else {
+      started = await startTask({ query: repository.query, taskId: req.params.id, owner: taskOwner(req), now: leaseNowMs });
+    }
+    if (!started.ok) return fail(res, req, clockFailureStatus(started.code) || bridgeFailureStatus(started.code) || 409, started.code || "task_not_startable", { state: started.state || null, ...recoveryFields(started) });
     return ok(res, req, started, 200, "task_started");
   });
 
@@ -1143,7 +1153,7 @@ export function registerAxGateway(app, {
 
   route("post", "/ax/v1/tasks/:id/claim", "tasks:write", async (req, res) => {
     const claimed = await claimTask({ query: repository.query, taskId: req.params.id, owner: taskOwner(req), now: leaseNowMs });
-    if (!claimed.ok) return fail(res, req, clockFailureStatus(claimed.code) || (claimed.code === "task_not_found" ? 404 : 409), claimed.code || "task_not_claimable");
+    if (!claimed.ok) return fail(res, req, (clockFailureStatus(claimed.code) || recoveryUnavailable(claimed)) ? 503 : (claimed.code === "task_not_found" ? 404 : 409), claimed.code || "task_not_claimable", { state: claimed.state || null, ...recoveryFields(claimed) });
     return ok(res, req, claimed, 200, "claimed");
   });
 
@@ -1201,7 +1211,7 @@ export function registerAxGateway(app, {
       fencingVersion: body.fencingVersion,
       now: leaseNowIso
     });
-    if (!recorded.ok) return fail(res, req, clockFailureStatus(recorded.code) || bridgeFailureStatus(recorded.code) || 409, recorded.code || "task_not_running", { state: recorded.state || null });
+    if (!recorded.ok) return fail(res, req, clockFailureStatus(recorded.code) || bridgeFailureStatus(recorded.code) || 409, recorded.code || "task_not_running", { state: recorded.state || null, ...recoveryFields(recorded) });
     return ok(res, req, recorded, 202, "progress_recorded");
   });
 
@@ -1211,7 +1221,7 @@ export function registerAxGateway(app, {
       query: repository.query, taskId: req.params.id, owner: taskOwner(req),
       leaseToken: body.leaseToken, fencingVersion: body.fencingVersion, leaseMs: body.leaseMs, now: leaseNowMs
     });
-    if (!renewed.ok) return fail(res, req, clockFailureStatus(renewed.code) || (renewed.code === "mission_not_found" ? 404 : 409), renewed.code || "lease_not_held");
+    if (!renewed.ok) return fail(res, req, clockFailureStatus(renewed.code) || (recoveryUnavailable(renewed) ? 503 : (renewed.code === "mission_not_found" ? 404 : 409)), renewed.code || "lease_not_held", recoveryFields(renewed));
     return ok(res, req, renewed, 200, "lease_renewed");
   });
 
@@ -1226,7 +1236,16 @@ export function registerAxGateway(app, {
     // Mission 183: completion is always token-bound under the bridge, including replay paths and
     // before any CI verifier or mission advancement runs. Missing, empty and malformed tokens fail
     // here; stale tokens are checked atomically by completeTask and again on every replay path.
-          if (await taskBridgeAvailable(repository.query)) {
+    const schema = await taskBridgeSchemaState(repository.query);
+    if (!schema.ok) {
+      return fail(res, req, 503, "completion_outcome_uncertain", {
+        state: existing.task?.state || null, uncertain: true, retryable: true, committed: null, detail: "schema_probe_unavailable"
+      });
+    }
+    if (schema.state === "incomplete") {
+      return fail(res, req, 503, "bridge_schema_incomplete", { state: existing.task?.state || null, retryable: false });
+    }
+    if (schema.state === "present") {
       const tokenGate = validateLeaseToken(body.leaseToken);
       // Mission 191: an explicitly supplied fencing generation must be a strict integer. Null,
       // strings, booleans, fractions and negatives are refused before any task write.
@@ -1388,7 +1407,7 @@ export function registerAxGateway(app, {
       if (completed.code === "mission_not_found") {
         return fail(res, req, 409, "mission_not_found", { state: completed.state || null, retryable: false });
       }
-      return fail(res, req, bridgeFailureStatus(completed.code) || 409, completed.code || "task_not_completable", { state: completed.state || null });
+      return fail(res, req, bridgeFailureStatus(completed.code) || 409, completed.code || "task_not_completable", { state: completed.state || null, ...recoveryFields(completed) });
     }
     // Mission 187: mission advancement is allowed only after the authoritative repository confirms
     // the terminal transition belongs to the caller's current execution generation.

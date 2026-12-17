@@ -40,6 +40,15 @@ export async function missionTableAvailable(query) {
   }
 }
 
+/** Distinguish positive absence of the mission table from an unreadable mission table. */
+export async function missionTableState(query) {
+  try {
+    return { ok: true, available: await missionTableAvailable(query) };
+  } catch {
+    return { ok: false, code: "mission_read_unavailable", uncertain: true, retryable: true };
+  }
+}
+
 export function missionGateSql(missionsAvailable, column = "mission_id") {
   const expression = String(column);
   if (!missionsAvailable) return " AND " + expression + " IS NULL";
@@ -81,20 +90,36 @@ export async function missionGateRefusal(query, task, states) {
  * (including the pre-0038 migration tests) keep the legacy behavior only while the bridge tables are
  * absent; production must apply 0038 before deploying bridge code.
  */
-export async function taskBridgeAvailable(query) {
-  if (typeof query !== "function") return false;
+/**
+ * Mission 202: distinguish positive legacy-schema absence from an unreadable or partial bridge
+ * schema. Only `state: "absent"` (zero bridge tables) may take the legacy path. A thrown probe
+ * returns `ok: false` with uncertainty; a partial schema returns `state: "incomplete"`. Both must
+ * fail closed instead of being treated as legacy.
+ */
+export async function taskBridgeSchemaState(query) {
+  if (typeof query !== "function") {
+    return { ok: false, code: "bridge_schema_unavailable", uncertain: true, retryable: true, detail: "schema_probe_unavailable" };
+  }
   try {
     const rows = await query(
       "SELECT name FROM sqlite_master WHERE type = 'table' AND name IN (?, ?, ?, ?, ?)",
       ["habitat_ax_task_lifecycle", "habitat_ax_task_lifecycle_events", "habitat_ax_task_escalations",
         "habitat_ax_task_leases", "habitat_ax_task_execution_attempts"]
     );
+    const present = [...new Set((rows || []).map((row) => String(row.name)))].sort();
+    if (present.length === 0) return { ok: true, state: "absent", bridge: false, present };
+    if (present.length === 5) return { ok: true, state: "present", bridge: true, present };
     // 0039 is required with 0038: without lease fencing and the execution-attempt ledger the bridge
     // must fail closed rather than run a transition with incomplete durability guarantees.
-    return new Set((rows || []).map((row) => String(row.name))).size === 5;
+    return { ok: true, state: "incomplete", bridge: false, present };
   } catch {
-    return false;
+    return { ok: false, code: "bridge_schema_unavailable", uncertain: true, retryable: true, detail: "schema_probe_unavailable" };
   }
+}
+
+export async function taskBridgeAvailable(query) {
+  const schema = await taskBridgeSchemaState(query);
+  return schema.ok === true && schema.bridge === true;
 }
 
 async function ensureTaskLifecycleRow(query, taskId, iso = new Date().toISOString()) {
@@ -146,7 +171,10 @@ export function validateLeaseToken(value) {
 
 /** Compare a caller token with the persisted current lease row without mutating state. */
 export async function verifyBridgeLeaseToken({ query, taskId, leaseToken = null } = {}) {
-  if (!(await taskBridgeAvailable(query))) return { ok: true, bridge: false };
+  const schema = await taskBridgeSchemaState(query);
+  if (!schema.ok) return { ...schema };
+  if (schema.state === "incomplete") return { ok: false, code: "bridge_schema_incomplete", retryable: false };
+  if (schema.state !== "present") return { ok: true, bridge: false };
   const checked = validateLeaseToken(leaseToken);
   if (!checked.ok) return { ...checked, bridge: true };
   const grant = await readLeaseGrant({ query, taskId });
@@ -170,7 +198,10 @@ export async function verifyCompletionReplay({
 } = {}) {
   if (!taskId || !owner) return { ok: false, code: "completion_arguments_required" };
   if (!["completed", "failed"].includes(state)) return { ok: false, code: "completion_state_invalid" };
-  if (!(await taskBridgeAvailable(query))) return { ok: true, bridge: false };
+  const schema = await taskBridgeSchemaState(query);
+  if (!schema.ok) return { ok: false, code: "completion_replay_unavailable", uncertain: true, retryable: true, detail: "schema_probe_unavailable" };
+  if (schema.state === "incomplete") return { ok: false, code: "bridge_schema_incomplete", retryable: false };
+  if (schema.state !== "present") return { ok: true, bridge: false };
   const token = validateLeaseToken(leaseToken);
   if (!token.ok) return { ...token, bridge: true };
   let row = null;
@@ -294,7 +325,10 @@ function leaseGrantWhere(alias, { leaseToken = null, fencingVersion = null, requ
 }
 
 export async function bridgeLeaseGrant(query, { leaseToken = null, fencingVersion = null, requireAttempt = false } = {}) {
-  const bridge = await taskBridgeAvailable(query);
+  const schema = await taskBridgeSchemaState(query);
+  if (!schema.ok) return { ...schema };
+  if (schema.state === "incomplete") return { ok: false, code: "bridge_schema_incomplete", retryable: false };
+  const bridge = schema.state === "present";
   const grant = leaseGrantWhere("habitat_ax_task_deliveries", {
     leaseToken, fencingVersion,
     requireToken: bridge,
@@ -338,7 +372,10 @@ export async function appendTaskLifecycleEvent({
   now = new Date().toISOString()
 } = {}) {
   if (!taskId || !type) return { ok: false, code: "lifecycle_event_arguments_required" };
-  if (!(await taskBridgeAvailable(query))) return { ok: false, code: "bridge_migration_missing" };
+  const schema = await taskBridgeSchemaState(query);
+  if (!schema.ok) return { ...schema };
+  if (schema.state === "incomplete") return { ok: false, code: "bridge_schema_incomplete", retryable: false };
+  if (schema.state !== "present") return { ok: false, code: "bridge_migration_missing" };
   let stored = null;
   if (detail !== null && detail !== undefined) {
     stored = typeof detail === "string" ? detail : JSON.stringify(detail);
@@ -354,7 +391,8 @@ export async function appendTaskLifecycleEvent({
 }
 
 async function persistTaskEscalation({ query, taskId, missionId = null, reason, attempts = 0, detail = null, nowIso } = {}) {
-  if (!(await taskBridgeAvailable(query))) return null;
+  const schema = await taskBridgeSchemaState(query);
+  if (!schema.ok || schema.state !== "present") return null;
   const count = Math.max(0, Number(attempts) || 0);
   const escalationId = "esc_" + createHash("sha256")
     .update(String(taskId) + "|" + String(reason) + "|" + String(count))
@@ -741,10 +779,15 @@ export async function claimTask({
   query, taskId, owner, leaseMs = 120000, now = null
 } = {}) {
   if (!taskId || !owner) return { ok: false, code: "claim_arguments_required" };
-  if (await taskBridgeAvailable(query)) return { ok: false, code: "delivery_lifecycle_required" };
+  const schema = await taskBridgeSchemaState(query);
+  if (!schema.ok) return { ok: false, code: "claim_outcome_uncertain", uncertain: true, retryable: true, detail: "schema_probe_unavailable" };
+  if (schema.state === "incomplete") return { ok: false, code: "bridge_schema_incomplete", retryable: false };
+  if (schema.state === "present") return { ok: false, code: "delivery_lifecycle_required" };
   const clock = await taskLeaseClock(query, now);
   if (!clock.ok) return clockFailure(clock);
-  const missionsAvailable = await missionTableAvailable(query);
+  const mission = await missionTableState(query);
+  if (!mission.ok) return { ok: false, code: "claim_outcome_uncertain", uncertain: true, retryable: true, detail: mission.code };
+  const missionsAvailable = mission.available;
   const at = clock.ms;
   const iso = clock.iso;
   const lease = new Date(at + leaseMs).toISOString();
@@ -776,10 +819,15 @@ export async function claimExpectedTask({
   query, taskId, owner, leaseMs = 120000, now = null
 } = {}) {
   if (!taskId || !owner) return { ok: false, code: "claim_arguments_required" };
-  if (await taskBridgeAvailable(query)) return { ok: false, code: "delivery_lifecycle_required" };
+  const schema = await taskBridgeSchemaState(query);
+  if (!schema.ok) return { ok: false, code: "claim_outcome_uncertain", uncertain: true, retryable: true, detail: "schema_probe_unavailable" };
+  if (schema.state === "incomplete") return { ok: false, code: "bridge_schema_incomplete", retryable: false };
+  if (schema.state === "present") return { ok: false, code: "delivery_lifecycle_required" };
   const clock = await taskLeaseClock(query, now);
   if (!clock.ok) return clockFailure(clock);
-  const missionsAvailable = await missionTableAvailable(query);
+  const mission = await missionTableState(query);
+  if (!mission.ok) return { ok: false, code: "claim_outcome_uncertain", uncertain: true, retryable: true, detail: mission.code };
+  const missionsAvailable = mission.available;
   const at = clock.ms;
   const iso = clock.iso;
   const lease = new Date(at + leaseMs).toISOString();
@@ -818,7 +866,11 @@ export async function recordProgress({
   const clock = await taskLeaseClock(query, now);
   if (!clock.ok) return clockFailure(clock);
   const nowIso = clock.iso;
-  const missionsAvailable = await missionTableAvailable(query);
+  const mission = await missionTableState(query);
+  if (!mission.ok) {
+    return { ok: false, code: "progress_outcome_uncertain", uncertain: true, retryable: true, detail: mission.code };
+  }
+  const missionsAvailable = mission.available;
   const requestedMission = missionId === undefined || missionId === null ? null : String(missionId);
   const storedNote = note ? String(note).slice(0, 500) : null;
   const grant = await bridgeLeaseGrant(query, { leaseToken, fencingVersion, requireAttempt: true });
@@ -831,7 +883,7 @@ export async function recordProgress({
       const refused = await missionGateRefusal(query, current.task);
       if (refused) return refused;
     }
-    return { ok: false, code: grant.code };
+    return { ...grant, ...(current.ok ? { state: current.task.state } : {}) };
   }
   let updated;
   try {
@@ -917,7 +969,11 @@ export async function completeTask({
     return { ok: false, code: "delivery_evidence_too_large", length: bounded.length, max: DELIVERY_EVIDENCE_MAX };
   }
   const storedEvidence = bounded.ok ? bounded.text : bounded.text.slice(0, DELIVERY_EVIDENCE_MAX);
-  const missionsAvailable = await missionTableAvailable(query);
+  const mission = await missionTableState(query);
+  if (!mission.ok) {
+    return { ok: false, code: "completion_outcome_uncertain", uncertain: true, retryable: true, detail: mission.code };
+  }
+  const missionsAvailable = mission.available;
   const requestedMission = missionId === undefined || missionId === null ? null : String(missionId);
   const missionGate = missionGateSql(missionsAvailable, "habitat_ax_task_deliveries.mission_id");
   const grant = await bridgeLeaseGrant(query, { leaseToken, fencingVersion, requireAttempt: true });
@@ -930,7 +986,7 @@ export async function completeTask({
       const refused = await missionGateRefusal(query, current.task);
       if (refused) return refused;
     }
-    return { ok: false, code: grant.code };
+    return { ...grant, ...(current.ok ? { state: current.task.state } : {}) };
   }
   if (grant.bridge) {
     const metadataFailure = await completionMetadataFailure({ query, taskId, owner, idempotencyKey, receipt, attemptNo });
@@ -996,15 +1052,27 @@ export async function completeTask({
  * and keeps its delivery id, and one at the limit becomes `timed_out` instead of retrying forever.
  */
 export async function sweepExpiredLeases({ query, now = null, maxAttempts = 3, limit = 50, backoffMs = 30000 } = {}) {
+  const emptySweep = { requeued: [], timedOut: [], timedOutInactive: [], uncertain: [], reconciledAcks: [], timedOutAcks: [], deliveryRequeued: [], deliveryTimedOut: [], escalated: [] };
+  const schema = await taskBridgeSchemaState(query);
+  if (!schema.ok) {
+    return { ...emptySweep, ok: false, code: "sweep_outcome_uncertain", retryable: true, detail: "schema_probe_unavailable" };
+  }
+  if (schema.state === "incomplete") {
+    return { ...emptySweep, ok: false, code: "bridge_schema_incomplete", retryable: false };
+  }
   const clock = await taskLeaseClock(query, now);
   if (!clock.ok) {
-    return { ...clockFailure(clock), requeued: [], timedOut: [], timedOutInactive: [], uncertain: [], reconciledAcks: [], timedOutAcks: [], deliveryRequeued: [], deliveryTimedOut: [], escalated: [] };
+    return { ...clockFailure(clock), ...emptySweep };
+  }
+  const mission = await missionTableState(query);
+  if (!mission.ok) {
+    return { ...emptySweep, ok: false, code: "sweep_outcome_uncertain", retryable: true, detail: mission.code };
   }
   const at = clock.iso;
   const maxTries = Math.max(1, Number(maxAttempts) || 3);
   const batchLimit = Math.max(1, Math.min(200, Number(limit) || 50));
-  const missionsAvailable = await missionTableAvailable(query);
-  const bridge = await taskBridgeAvailable(query);
+  const missionsAvailable = mission.available;
+  const bridge = schema.bridge;
   const runningMissionGate = missionGateSql(missionsAvailable, "habitat_ax_task_deliveries.mission_id");
   const deliveryRequeued = [];
   const deliveryTimedOut = [];
@@ -1332,10 +1400,13 @@ export async function renewLease({
   const at = clock.ms;
   const iso = clock.iso;
   const lease = new Date(at + leaseMs).toISOString();
-  const missionsAvailable = await missionTableAvailable(query);
-  const bridge = await taskBridgeAvailable(query);
+  const mission = await missionTableState(query);
+  if (!mission.ok) {
+    return { ok: false, code: "lease_renewal_outcome_uncertain", uncertain: true, retryable: true, detail: mission.code };
+  }
+  const missionsAvailable = mission.available;
   const grant = await bridgeLeaseGrant(query, { leaseToken, fencingVersion, requireAttempt: true });
-  if (!grant.ok) return { ok: false, code: grant.code };
+  if (!grant.ok) return { ...grant };
   const missionGate = missionGateSql(missionsAvailable, "habitat_ax_task_deliveries.mission_id");
   let updated;
   try {
@@ -1376,10 +1447,15 @@ export async function renewLease({
  */
 export async function claimNextTask({ query, owner, leaseMs = 120000, now = null } = {}) {
   if (!owner) return { ok: false, code: "claim_arguments_required" };
-  if (await taskBridgeAvailable(query)) return { ok: false, code: "delivery_lifecycle_required" };
+  const schema = await taskBridgeSchemaState(query);
+  if (!schema.ok) return { ok: false, code: "claim_outcome_uncertain", uncertain: true, retryable: true, detail: "schema_probe_unavailable" };
+  if (schema.state === "incomplete") return { ok: false, code: "bridge_schema_incomplete", retryable: false };
+  if (schema.state === "present") return { ok: false, code: "delivery_lifecycle_required" };
   const clock = await taskLeaseClock(query, now);
   if (!clock.ok) return clockFailure(clock);
-  const missionsAvailable = await missionTableAvailable(query);
+  const mission = await missionTableState(query);
+  if (!mission.ok) return { ok: false, code: "claim_outcome_uncertain", uncertain: true, retryable: true, detail: mission.code };
+  const missionsAvailable = mission.available;
   const missionGate = missionGateSql(missionsAvailable, "habitat_ax_task_deliveries.mission_id");
   const at = clock.ms;
   const iso = clock.iso;
@@ -1408,11 +1484,19 @@ async function startRunningReplay({ query, taskId, owner, iso, currentTask, gran
     };
   }
   if (grant?.leaseToken && currentGrant.leaseToken !== grant.leaseToken) return null;
-  const attempts = await query(
-    "SELECT id, attempt_no, lease_owner, idempotency_key, status FROM habitat_ax_task_execution_attempts " +
-      "WHERE delivery_id = ? ORDER BY attempt_no DESC, id DESC LIMIT 1",
-    [String(taskId)]
-  );
+  let attempts;
+  try {
+    attempts = await query(
+      "SELECT id, attempt_no, lease_owner, idempotency_key, status FROM habitat_ax_task_execution_attempts " +
+        "WHERE delivery_id = ? ORDER BY attempt_no DESC, id DESC LIMIT 1",
+      [String(taskId)]
+    );
+  } catch {
+    return {
+      ok: false, code: "start_outcome_uncertain", uncertain: true, retryable: true, committed: true,
+      detail: "attempt_readback_unavailable"
+    };
+  }
   const row = attempts?.[0];
   if (!row || String(row.lease_owner || "") !== String(owner) || String(row.status || "") !== "in_flight") return null;
   const attempt = {
@@ -1433,19 +1517,42 @@ async function startRunningReplay({ query, taskId, owner, iso, currentTask, gran
  */
 export async function startTask({ query, taskId, owner, leaseToken = null, now = null } = {}) {
   if (!taskId || !owner) return { ok: false, code: "start_arguments_required" };
+  const schema = await taskBridgeSchemaState(query);
+  if (!schema.ok) {
+    return { ok: false, code: "start_outcome_uncertain", uncertain: true, retryable: true, committed: null, detail: "schema_probe_unavailable" };
+  }
+  if (schema.state === "incomplete") {
+    return { ok: false, code: "bridge_schema_incomplete", retryable: false, committed: null };
+  }
+  const bridge = schema.state === "present";
   const clock = await taskLeaseClock(query, now);
   if (!clock.ok) return clockFailure(clock);
-  const missionsAvailable = await missionTableAvailable(query);
-  const bridge = await taskBridgeAvailable(query);
+  const mission = await missionTableState(query);
+  if (!mission.ok) {
+    return { ok: false, code: "start_outcome_uncertain", uncertain: true, retryable: true, committed: null, detail: mission.code };
+  }
+  const missionsAvailable = mission.available;
   const iso = clock.iso;
   const grant = await bridgeLeaseGrant(query, { leaseToken, requireAttempt: false });
   if (!grant.ok) {
-    const current = await readTask({ query, taskId });
+    if (grant.code === "bridge_schema_unavailable") {
+      return { ok: false, code: "start_outcome_uncertain", uncertain: true, retryable: true, committed: null, detail: "schema_probe_unavailable" };
+    }
+    if (grant.code === "bridge_schema_incomplete") {
+      return { ok: false, code: "bridge_schema_incomplete", retryable: false, committed: null };
+    }
+    let current;
+    try { current = await readTask({ query, taskId }); } catch {
+      return { ok: false, code: "start_outcome_uncertain", uncertain: true, retryable: true, detail: "task_read_unavailable" };
+    }
     if (current.ok) {
-      const refused = await missionGateRefusal(query, current.task);
+      let refused = null;
+      try { refused = await missionGateRefusal(query, current.task); } catch {
+        return { ok: false, code: "start_outcome_uncertain", uncertain: true, retryable: true, state: current.task.state, detail: "mission_read_unavailable" };
+      }
       if (refused) return refused;
     }
-    return { ok: false, code: grant.code };
+    return { ...grant, ...(current.ok ? { state: current.task.state } : {}) };
   }
   const receiptGuard = bridge
     ? " AND NOT EXISTS (SELECT 1 FROM habitat_ax_task_execution_attempts a WHERE a.delivery_id = habitat_ax_task_deliveries.delivery_id AND a.status = 'succeeded')"
@@ -1483,22 +1590,42 @@ export async function startTask({ query, taskId, owner, leaseToken = null, now =
     return transitionFailure(error, "start_transition_failed");
   }
   if (!Array.isArray(updated) || updated.length !== 1) {
-    const current = await readTask({ query, taskId });
+    let current;
+    try { current = await readTask({ query, taskId }); } catch {
+      return { ok: false, code: "start_outcome_uncertain", uncertain: true, retryable: true, detail: "task_read_unavailable" };
+    }
     if (!current.ok) return current;
-    const refused = await missionGateRefusal(query, current.task);
+    let refused = null;
+    try { refused = await missionGateRefusal(query, current.task); } catch {
+      return { ok: false, code: "start_outcome_uncertain", uncertain: true, retryable: true, state: current.task.state, detail: "mission_read_unavailable" };
+    }
     if (refused) return refused;
     if (current.task.state === "blocked") return { ok: false, code: "blocker_requires_owner_recovery", state: "blocked" };
     if (bridge) {
-      const prior = await query(
-        "SELECT 1 FROM habitat_ax_task_execution_attempts WHERE delivery_id = ? AND status = 'succeeded' LIMIT 1",
-        [String(taskId)]
-      );
+      let prior;
+      try {
+        prior = await query(
+          "SELECT 1 FROM habitat_ax_task_execution_attempts WHERE delivery_id = ? AND status = 'succeeded' LIMIT 1",
+          [String(taskId)]
+        );
+      } catch {
+        return { ok: false, code: "start_outcome_uncertain", uncertain: true, retryable: true, state: current.task.state, detail: "execution_receipt_unavailable" };
+      }
       if ((prior || []).length) return { ok: false, code: "execution_receipt_exists", state: current.task.state };
       if (current.task.state === "acknowledged") {
         if (String(current.task.lease_owner || "") !== String(owner)) return { ok: false, code: "lease_not_held", state: current.task.state };
         const currentGrant = await readLeaseGrant({ query, taskId });
         if (!currentGrant.ok || currentGrant.leaseToken !== grant.leaseToken) return { ok: false, code: "lease_token_invalid", state: current.task.state };
         if (!current.task.lease_expires_at || String(current.task.lease_expires_at) <= iso) return { ok: false, code: "lease_expired", state: current.task.state };
+      }
+      if (current.task.state === "running") {
+        let replay = null;
+        try {
+          replay = await startRunningReplay({ query, taskId, owner, iso, currentTask: current.task, grant, recovered: true });
+        } catch {
+          return { ok: false, code: "start_outcome_uncertain", uncertain: true, retryable: true, state: current.task.state, detail: "attempt_readback_unavailable" };
+        }
+        if (replay) return replay;
       }
     }
     return { ok: false, code: "task_not_startable", state: current.task.state };

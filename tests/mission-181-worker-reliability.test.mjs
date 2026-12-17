@@ -352,8 +352,18 @@ test("mission 181: F-03 stale renewals, fencing changes and competing workers ar
         receipt: winner.receipt, leaseToken: winnerAck.leaseToken, now: stack.now()
       })
     ]);
-    assert.equal(starts.filter((item) => item.ok).length, 1, "one concurrent start wins");
-    assert.equal(starts.filter((item) => !item.ok).length, 1);
+    // Mission 200: an exact concurrent duplicate of a committed start reconciles the same attempt
+    // and returns replay metadata instead of opening or reporting a second execution attempt.
+    assert.equal(starts.filter((item) => item.ok).length, 2, "exact concurrent start retries resolve to one committed attempt");
+    assert.ok(starts.some((item) => item.replay === true), "the losing duplicate is reconciled as a replay");
+    for (const result of starts) {
+      assert.equal(result.state, "running");
+      assert.equal(result.executionAttempt.attemptNo, 1);
+      assert.equal(result.idempotencyKey, "ax-task-" + competing.taskId);
+      assert.equal(result.attempts, 1);
+    }
+    assert.equal(starts[0].leaseToken, starts[1].leaseToken);
+    assert.equal(starts[0].fencingVersion, starts[1].fencingVersion);
     const competingHistory = await readTaskHistory({ query: stack.query, taskId: competing.taskId });
     assert.equal(competingHistory.attempts.length, 1);
     assert.equal(eventCount(competingHistory, "execution.started"), 1);

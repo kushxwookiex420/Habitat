@@ -302,14 +302,21 @@ test("M198 claim 5: acknowledgement and start timeouts after commit reconcile wi
     assert.ok(started.executionAttempt.idempotencyKey);
     assert.equal(started.idempotencyKey, started.executionAttempt.idempotencyKey);
 
-    // Existing bridge contract: start succeeds once. A new call after start is refused rather than
-    // opening a second execution attempt; the committed response is reconciled by the timed-out call.
+    // Mission 200: a same-process retry after a committed start reconciles the exact running
+    // outcome and replays the same attempt instead of returning task_not_startable.
     const duplicateStart = await acknowledgeExecutionStart({
       query: stack.query, taskId: task.taskId, owner: "worker.a", receipt: delivered.receipt,
       leaseToken: started.leaseToken, now: stack.now()
     });
-    assert.equal(duplicateStart.ok, false, JSON.stringify(duplicateStart));
-    assert.equal(duplicateStart.code, "task_not_startable");
+    assert.equal(duplicateStart.ok, true, JSON.stringify(duplicateStart));
+    assert.equal(duplicateStart.state, "running");
+    assert.equal(duplicateStart.replay, true);
+    assert.equal(duplicateStart.reconciled, true);
+    assert.equal(duplicateStart.executionAttempt.attemptNo, started.executionAttempt.attemptNo);
+    assert.equal(duplicateStart.executionAttempt.idempotencyKey, started.executionAttempt.idempotencyKey);
+    assert.equal(duplicateStart.idempotencyKey, started.idempotencyKey);
+    assert.equal(duplicateStart.leaseToken, started.leaseToken);
+    assert.equal(duplicateStart.fencingVersion, started.fencingVersion);
     const attempts = await stack.query(
       "SELECT COUNT(*) AS n FROM habitat_ax_task_execution_attempts WHERE delivery_id = ?",
       [task.taskId]
@@ -625,8 +632,13 @@ test("M198 claim 10: start attempt readback failure after commit returns structu
       query: stack.query, taskId: task.taskId, owner: "worker.a", receipt: delivered.receipt,
       leaseToken: acknowledged.leaseToken, now: stack.now()
     });
-    assert.equal(retry.ok, false, JSON.stringify(retry));
-    assert.equal(retry.code, "task_not_startable");
+    assert.equal(retry.ok, true, JSON.stringify(retry));
+    assert.equal(retry.state, "running");
+    assert.equal(retry.replay, true);
+    assert.equal(retry.reconciled, true);
+    assert.equal(retry.executionAttempt.attemptNo, 1);
+    assert.equal(retry.executionAttempt.status, "in_flight");
+    assert.equal(retry.idempotencyKey, "ax-task-" + task.taskId);
     const afterRetry = await stack.query(
       "SELECT COUNT(*) AS n FROM habitat_ax_task_execution_attempts WHERE delivery_id = ?",
       [task.taskId]

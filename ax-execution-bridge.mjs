@@ -24,14 +24,14 @@ import {
   isActiveMissionStatus,
   missionGateRefusal,
   missionGateSql,
-  missionTableAvailable,
+  missionTableState,
   readLeaseGrant,
   readTask,
   recordProgress,
   renewLease,
   startTask,
   sweepExpiredLeases,
-  taskBridgeAvailable,
+  taskBridgeSchemaState,
   taskLeaseClock,
   taskMissionActive,
   verifyBridgeLeaseToken
@@ -51,6 +51,16 @@ function transitionFailure(error, fallbackCode = "atomic_transition_failed") {
   if (/execution_receipt_exists/.test(message)) return { ok: false, code: "execution_receipt_exists" };
   if (/execution_adapter_unavailable/.test(message)) return { ok: false, code: "execution_adapter_unavailable" };
   return { ok: false, code: fallbackCode, retryable: false };
+}
+
+async function bridgePrecondition(query) {
+  const schema = await taskBridgeSchemaState(query);
+  if (!schema.ok) {
+    return { ok: false, code: "bridge_schema_unavailable", uncertain: true, retryable: true, detail: "schema_probe_unavailable" };
+  }
+  if (schema.state === "incomplete") return { ok: false, code: "bridge_schema_incomplete", retryable: false };
+  if (schema.state !== "present") return { ok: false, code: "bridge_migration_missing" };
+  return null;
 }
 
 async function receiptMatches(query, taskId, receipt) {
@@ -110,7 +120,11 @@ async function deliverOne({
   const at = clock.ms;
   const iso = clock.iso;
   const leaseExpiresAt = new Date(at + leaseMs).toISOString();
-  const missionsAvailable = await missionTableAvailable(query);
+  const mission = await missionTableState(query);
+  if (!mission.ok) {
+    return { ok: false, code: "delivery_outcome_uncertain", uncertain: true, retryable: true, detail: mission.code };
+  }
+  const missionsAvailable = mission.available;
   let current;
   try { current = await readTask({ query, taskId }); } catch {
     return { ok: false, code: "delivery_outcome_uncertain", uncertain: true, retryable: true };
@@ -224,10 +238,15 @@ async function deliverOne({
 /** Deliver the oldest due queued task to an authenticated worker. Delivery is not execution. */
 export async function deliverNextTask({ query, owner, leaseMs = 30000, now = null } = {}) {
   if (!owner) return { ok: false, code: "delivery_arguments_required" };
-  if (!(await taskBridgeAvailable(query))) return { ok: false, code: "bridge_migration_missing" };
+  const schemaFailure = await bridgePrecondition(query);
+  if (schemaFailure) return schemaFailure;
   const clock = await taskLeaseClock(query, now);
   if (!clock.ok) return clockFailure(clock);
-  const missionsAvailable = await missionTableAvailable(query);
+  const mission = await missionTableState(query);
+  if (!mission.ok) {
+    return { ok: false, code: "delivery_outcome_uncertain", uncertain: true, retryable: true, detail: mission.code };
+  }
+  const missionsAvailable = mission.available;
   const rows = await query(
     "SELECT d.delivery_id FROM habitat_ax_task_deliveries d " +
       "LEFT JOIN habitat_ax_task_lifecycle l ON l.delivery_id = d.delivery_id " +
@@ -246,7 +265,8 @@ export async function deliverExpectedTask({
   query, taskId, owner, leaseMs = 30000, now = null
 } = {}) {
   if (!taskId || !owner) return { ok: false, code: "delivery_arguments_required" };
-  if (!(await taskBridgeAvailable(query))) return { ok: false, code: "bridge_migration_missing" };
+  const schemaFailure = await bridgePrecondition(query);
+  if (schemaFailure) return schemaFailure;
   return deliverOne({ query, taskId, owner, leaseMs, now });
 }
 
@@ -255,7 +275,8 @@ export async function acknowledgeTask({
   query, taskId, owner, receipt, leaseMs = 30000, leaseToken = null, fencingVersion = null, now = null
 } = {}) {
   if (!taskId || !owner || !receipt) return { ok: false, code: "acknowledgement_arguments_required" };
-  if (!(await taskBridgeAvailable(query))) return { ok: false, code: "bridge_migration_missing" };
+  const schemaFailure = await bridgePrecondition(query);
+  if (schemaFailure) return schemaFailure;
   const clock = await taskLeaseClock(query, now);
   if (!clock.ok) return clockFailure(clock);
   const atMs = clock.ms;
@@ -273,9 +294,13 @@ export async function acknowledgeTask({
   if (!(await receiptMatches(query, taskId, receipt))) {
     return { ok: false, code: "receipt_invalid", state: current.task.state };
   }
-  const missionsAvailable = await missionTableAvailable(query);
+  const mission = await missionTableState(query);
+  if (!mission.ok) {
+    return { ok: false, code: "acknowledgement_outcome_uncertain", uncertain: true, retryable: true, detail: mission.code, state: current.task.state };
+  }
+  const missionsAvailable = mission.available;
   const grant = await bridgeLeaseGrant(query, { leaseToken, fencingVersion, requireAttempt: false });
-  if (!grant.ok) return { ok: false, code: grant.code, state: current.task.state };
+  if (!grant.ok) return { ...grant, state: current.task.state };
   let updated;
   try {
     updated = await query(
@@ -373,15 +398,32 @@ export async function acknowledgeExecutionStart({
   query, taskId, owner, receipt, leaseToken = null, now = null
 } = {}) {
   if (!taskId || !owner) return { ok: false, code: "start_arguments_required" };
-  if (!(await taskBridgeAvailable(query))) return { ok: false, code: "bridge_migration_missing" };
+  const schema = await taskBridgeSchemaState(query);
+  if (!schema.ok) {
+    return { ok: false, code: "start_outcome_uncertain", uncertain: true, retryable: true, committed: null, detail: "schema_probe_unavailable" };
+  }
+  if (schema.state === "incomplete") {
+    return { ok: false, code: "bridge_schema_incomplete", retryable: false, committed: null };
+  }
+  if (schema.state !== "present") return { ok: false, code: "bridge_migration_missing" };
   // Mission gate precedes receipt and token checks so a missing or inactive mission can never be
   // masked by an authentication error; active tasks still require both receipt and token below.
-  const current = await readTask({ query, taskId });
+  let current;
+  try { current = await readTask({ query, taskId }); } catch {
+    return { ok: false, code: "start_outcome_uncertain", uncertain: true, retryable: true, detail: "task_read_unavailable" };
+  }
   if (!current.ok) return current;
-  const inactive = await missionGateRefusal(query, current.task);
+  let inactive = null;
+  try { inactive = await missionGateRefusal(query, current.task); } catch {
+    return { ok: false, code: "start_outcome_uncertain", uncertain: true, retryable: true, state: current.task.state, detail: "mission_read_unavailable" };
+  }
   if (inactive) return inactive;
   if (!receipt) return { ok: false, code: "start_arguments_required", state: current.task.state };
-  if (!(await receiptMatches(query, taskId, receipt))) {
+  let receiptOk = false;
+  try { receiptOk = await receiptMatches(query, taskId, receipt); } catch {
+    return { ok: false, code: "start_outcome_uncertain", uncertain: true, retryable: true, state: current.task.state, detail: "receipt_read_unavailable" };
+  }
+  if (!receiptOk) {
     return { ok: false, code: "receipt_invalid", state: current.task.state };
   }
   const started = await startTask({ query, taskId, owner, leaseToken, now });
@@ -408,13 +450,18 @@ export async function reportExecutionUncertain({
   query, taskId, owner, note = null, leaseToken = null, now = null
 } = {}) {
   if (!taskId || !owner) return { ok: false, code: "uncertain_arguments_required" };
-  if (!(await taskBridgeAvailable(query))) return { ok: false, code: "bridge_migration_missing" };
+  const schemaFailure = await bridgePrecondition(query);
+  if (schemaFailure) return schemaFailure;
   const clock = await taskLeaseClock(query, now);
   if (!clock.ok) return clockFailure(clock);
   const iso = clock.iso;
-  const missionsAvailable = await missionTableAvailable(query);
+  const mission = await missionTableState(query);
+  if (!mission.ok) {
+    return { ok: false, code: "execution_outcome_uncertain", uncertain: true, retryable: true, detail: mission.code };
+  }
+  const missionsAvailable = mission.available;
   const grant = await bridgeLeaseGrant(query, { leaseToken, requireAttempt: true });
-  if (!grant.ok) return { ok: false, code: grant.code };
+  if (!grant.ok) return { ...grant };
   let updated;
   try {
     updated = await query(
@@ -461,7 +508,8 @@ export async function parkUndeliverableTask({
   query, taskId, owner, receipt, reason = "unsupported_task_kind", leaseToken = null, now = null
 } = {}) {
   if (!taskId || !owner || !receipt) return { ok: false, code: "adapter_unavailable_arguments_required" };
-  if (!(await taskBridgeAvailable(query))) return { ok: false, code: "bridge_migration_missing" };
+  const schemaFailure = await bridgePrecondition(query);
+  if (schemaFailure) return schemaFailure;
   const clock = await taskLeaseClock(query, now);
   if (!clock.ok) return clockFailure(clock);
   const iso = clock.iso;
@@ -472,11 +520,15 @@ export async function parkUndeliverableTask({
     if (!mission.ok) return { ok: false, code: mission.code || "mission_not_active", state: current.task.state };
   }
   if (!(await receiptMatches(query, taskId, receipt))) return { ok: false, code: "receipt_invalid", state: current.task.state };
-  const missionsAvailable = await missionTableAvailable(query);
+  const mission = await missionTableState(query);
+  if (!mission.ok) {
+    return { ok: false, code: "delivery_outcome_uncertain", uncertain: true, retryable: true, detail: mission.code, state: current.task.state };
+  }
+  const missionsAvailable = mission.available;
   const cleanReason = String(reason || "unsupported_task_kind").slice(0, 120);
   const lastError = "execution_adapter_unavailable:" + cleanReason;
   const grant = await bridgeLeaseGrant(query, { leaseToken, requireAttempt: false });
-  if (!grant.ok) return { ok: false, code: grant.code, state: current.task.state };
+  if (!grant.ok) return { ...grant, state: current.task.state };
   let updated;
   try {
     updated = await query(
@@ -554,7 +606,8 @@ export async function manualRecoverTask({
   if (confirm !== "requeue") return { ok: false, code: "manual_recovery_confirmation_required" };
   const why = String(reason || "").trim();
   if (why.length < 3) return { ok: false, code: "manual_recovery_reason_required" };
-  if (!(await taskBridgeAvailable(query))) return { ok: false, code: "bridge_migration_missing" };
+  const schemaFailure = await bridgePrecondition(query);
+  if (schemaFailure) return schemaFailure;
   const clock = await taskLeaseClock(query, now);
   if (!clock.ok) return clockFailure(clock);
   const iso = clock.iso;
@@ -580,7 +633,11 @@ export async function manualRecoverTask({
     "SELECT escalation_id FROM habitat_ax_task_escalations WHERE delivery_id = ? AND status = 'open' ORDER BY created_at ASC, escalation_id ASC",
     [String(taskId)]
   );
-  const missionsAvailable = await missionTableAvailable(query);
+  const mission = await missionTableState(query);
+  if (!mission.ok) {
+    return { ok: false, code: "manual_recovery_outcome_uncertain", uncertain: true, retryable: true, detail: mission.code, state: current.task.state };
+  }
+  const missionsAvailable = mission.available;
   const marker = JSON.stringify({ manualRecovery: true, actor: String(actor).slice(0, 80), reason: why.slice(0, 280) });
   let updated;
   try {
@@ -619,7 +676,8 @@ export async function manualRecoverTask({
 /** Complete read-back: task row, bridge lifecycle summary, append-only events, attempts and escalations. */
 export async function readTaskHistory({ query, taskId, owner = null, now = null } = {}) {
   if (!taskId) return { ok: false, code: "task_id_required" };
-  if (!(await taskBridgeAvailable(query))) return { ok: false, code: "bridge_migration_missing" };
+  const schemaFailure = await bridgePrecondition(query);
+  if (schemaFailure) return schemaFailure;
   const current = await readTask({ query, taskId });
   if (!current.ok) return current;
   const lifecycleRows = await query(
@@ -699,7 +757,8 @@ export async function readTaskHistory({ query, taskId, owner = null, now = null 
 
 /** Owner-visible escalation inbox listing. */
 export async function listEscalations({ query, status = "open", limit = 50 } = {}) {
-  if (!(await taskBridgeAvailable(query))) return { ok: false, code: "bridge_migration_missing" };
+  const schemaFailure = await bridgePrecondition(query);
+  if (schemaFailure) return schemaFailure;
   const wanted = String(status || "open");
   if (!["open", "resolved", "all"].includes(wanted)) return { ok: false, code: "escalation_status_invalid" };
   const size = Math.min(100, Math.max(1, Number(limit) || 50));
