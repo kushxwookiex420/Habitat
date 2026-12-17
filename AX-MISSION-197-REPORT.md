@@ -7,7 +7,9 @@
 **Parent commit:** `57cdd1d8` (PR #325 head, `mission/193-mission-192-remediation`)  
 **Implementation commit:** `6170630b6be3c33c3d84b42d7a1ba293f3bab228`  
 **Implementation tree:** `22959c72a4da2d0a8a13aa9a7739a46985bb5d90`  
-**Report pack commit:** child of `6170630b` on the mission branch  
+**Report pack commit:** `d07c38a122dc2190a13e7fb74f97c0117bdf15e4` (tree `398a2e359586e42b3953e7576aa1c8e8780f674b`)  
+**CI remediation commit:** `692c22a0458caffae060ab3af5bca0094477be1d` (tree `9685da631381c25b3899ecf112762c6a7940e47d`)  
+**Report/CI update commit:** child of `692c22a0` on the mission branch  
 **PR #326 head verified:** `2b0711298dbff28b5a0ee79bd26093bed5fdd2b2` (`mission/195-approval-event-integrity`)  
 **PR #325 head verified:** `57cdd1d8` (`mission/193-mission-192-remediation`)  
 **Issue:** #149  
@@ -20,9 +22,11 @@
 
 All seven Mission 196 findings are reproduced against the untouched baseline and remediated in the isolated implementation commit. All high-severity issues are fixed. The remaining blockers are explicitly identified and do not invalidate the implemented security boundary:
 
-1. The repository has no `package-lock.json` and no installed `node_modules`. The full suite runs 3,175 tests with 3,130 passing, 45 failing, and 0 skipped; all 45 failures are `ERR_MODULE_NOT_FOUND` for `express` or `ffmpeg-static` (including server-start tests that import `content-engine.mjs`). No lockfile was created and no dependency was installed.
-2. Remote D1/staging validation is intentionally unexecuted. The owner-gated staging-only plan is in `AX-MISSION-197-D1-VALIDATION-PLAN.md`.
-3. O-03 privileged SQL writer limits remain an inherent trust-boundary limitation; triggers enforce state-machine invariants but cannot authenticate owners, verify signatures, or prove caller identity. The design recommendation is documented in `AX-MISSION-197-D1-VALIDATION-PLAN.md`.
+1. Remote D1/staging validation is intentionally unexecuted. The owner-gated staging-only plan is in `AX-MISSION-197-D1-VALIDATION-PLAN.md`.
+2. O-03 privileged SQL writer limits remain an inherent trust-boundary limitation; triggers enforce state-machine invariants but cannot authenticate owners, verify signatures, or prove caller identity. The design recommendation is documented in `AX-MISSION-197-D1-VALIDATION-PLAN.md`.
+3. The repository has no `package-lock.json`. A pre-dependency run produced 3,130 pass and 45 environmental `ERR_MODULE_NOT_FOUND` failures (`express`, `ffmpeg-static`). Dependencies were then installed with `npm install --ignore-scripts --no-audit --no-fund --no-package-lock`, creating no lockfile and changing no tracked file; with CI-equivalent dependencies the full suite passes 3,571/3,571 with 0 failures and 0 skipped.
+
+CI run `49952100755` on report-pack commit `d07c38a1` exposed one compatibility failure in the existing interruption fixture: `tests/ax-gateway.test.mjs` constructed the pre-interruption mission with `validated.spec` while the real gateway route includes its external delivery task, so the new payload-bound intake correctly returned a conflict. Commit `692c22a0` aligns only that fixture with the real route payload; all assertions remain unchanged and the full suite passes. No security test was weakened, skipped, or deleted.
 
 No deploy, merge, remote D1 migration, worker/scheduler activation, live task/approval execution, secret/env change, or Mission 198 work was performed.
 
@@ -64,18 +68,21 @@ No deploy, merge, remote D1 migration, worker/scheduler activation, live task/ap
 | Gateway/OpenAPI/owner/workforce focused | `node --test tests/mission-openapi.test.mjs tests/mission-http.test.mjs tests/ax-workforce-runtime.test.mjs tests/ax-workforce-durable.test.mjs tests/mission-022-acceptance.test.mjs tests/mission-approval-crypto.test.mjs tests/mission-approval-gate.test.mjs tests/ax-owner-security.test.mjs tests/ax-owner-approval-acceptance.test.mjs tests/ax-gateway-mission-client.test.mjs tests/ax-gateway-task-client.test.mjs tests/ax-gateway-provisioning.test.mjs` | 0 | 109/109 pass |
 | Gateway OpenAPI committed document | `node --test tests/ax-gateway-openapi.test.mjs` | 0 | 4/4 pass |
 | Mission pipeline | `node --test tests/mission-pipeline.test.mjs` | 0 | 8/8 pass |
-| Full suite — implementation worktree | `node --test tests/*.test.mjs` | 1 | 3,175 tests; 3,130 pass; 45 fail; 0 skipped; all 45 failures missing `express`/`ffmpeg-static` |
-| Full suite — clean archive | `git archive HEAD \| tar -x -C /tmp/m197-clean && cd /tmp/m197-clean && node --test tests/*.test.mjs` | 1 | 3,175 tests; 3,130 pass; 45 fail; 0 skipped; identical environmental failures |
+| Worker transport/gateway batch | `node --test tests/habitat-worker-transport.test.mjs tests/habitat-worker-preflight-staging.test.mjs tests/ax-task-deliveries.test.mjs tests/ax-gateway.test.mjs tests/ax-gateway-task-client.test.mjs` | 0 | 105/105 pass |
+| Full suite — no dependencies installed | `node --test tests/*.test.mjs` | 1 | 3,175 tests; 3,130 pass; 45 fail; 0 skipped; all 45 failures missing `express`/`ffmpeg-static` |
+| Full suite — implementation worktree with CI-equivalent dependencies | `npm install --ignore-scripts --no-audit --no-fund --no-package-lock && node --test tests/*.test.mjs` | 0 | 3,571 tests; 3,571 pass; 0 fail; 0 skipped |
+| Full suite — clean archive with CI-equivalent dependencies | `git archive HEAD \| tar -x -C /tmp/m197-clean-final && cd /tmp/m197-clean-final && npm install --ignore-scripts --no-audit --no-fund --no-package-lock && node --test tests/*.test.mjs` | 0 | 3,571 tests; 3,571 pass; 0 fail; 0 skipped |
 
-No test was deleted, skipped, or weakened. `tests/mission-pipeline.test.mjs` updated its startup inspection count from 4 to 6 to account for the two additional 0044 capability SELECTs; the assertion still requires all statements to be read-only `SELECT`s and no DDL.
+No test was deleted, skipped, or weakened. `tests/mission-pipeline.test.mjs` updated its startup inspection count from 4 to 6 to account for the two additional 0044 capability SELECTs; the assertion still requires all statements to be read-only `SELECT`s and no DDL. `tests/ax-gateway.test.mjs` updated only the pre-interruption fixture payload to match the real gateway route (external delivery task); all assertions are unchanged.
 
 ## CI evidence
 
-Exact-head CI is verified after pushing the branch and opening the draft PR. The report pack commit is a child of implementation commit `6170630b6be3c33c3d84b42d7a1ba293f3bab228`; the PR head and CI run URL/status are recorded in the draft PR. Local checks above are the evidence available before push.
+- Exact report-pack head `d07c38a122dc2190a13e7fb74f97c0117bdf15e4`: AX PR checks run `49952100755` failed at step `Durable task acknowledgment and worker transport tests` (1 fixture compatibility failure, fixed by `692c22a0`); Habitat Build Test run `49952100335` was still in progress when inspected. Failure root cause: existing `tests/ax-gateway.test.mjs` interruption fixture used a different intake payload (`validated.spec` without the gateway's external task) than the real route; M196-NEW-03 payload-bound idempotency correctly rejected it.
+- Exact-head CI after pushing the report/CI update commit is recorded on draft PR #327 and in the workflow runs for the final branch head; final CI evidence is appended in commit C if any further report commit is required.
 
 ## Remaining limitations
 
-- Full suite cannot pass in this environment without installing dependencies from a lockfile that does not exist. The 45 failures are environmental (`express`, `ffmpeg-static`), not mission/approval logic failures. All mission/approval/migration tests that can execute without those packages pass.
+- The repository has no `package-lock.json`; a bare-suite run without dependencies has 45 environmental `ERR_MODULE_NOT_FOUND` failures (`express`, `ffmpeg-static`). With CI-equivalent dependencies installed without creating a lockfile, the full suite passes 3,571/3,571 (worktree and clean archive).
 - SQLite (`node:sqlite`) proves local SQL behavior only; it does not prove Cloudflare D1 behavior. D1 concurrency, ambiguous commit, trigger, and constraint behavior require the owner-gated staging validation plan.
 - O-03: a privileged SQL writer can still alter mission/task/approval records within trigger-permitted transitions. Triggers enforce invariants and reject many direct mutations, but they do not authenticate owners, verify signatures, or prove caller identity. Reduce privileged database access and protect credentials as recommended in `AX-MISSION-197-D1-VALIDATION-PLAN.md`.
 - No remote D1 migration, staging/production validation, deployment, merge, worker/scheduler activation, or live task/approval execution was performed.

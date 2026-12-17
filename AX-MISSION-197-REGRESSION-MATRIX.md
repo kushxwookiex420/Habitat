@@ -1,7 +1,9 @@
 # AX / HABITAT — MISSION 197 REGRESSION MATRIX
 
 Baseline: `2b0711298dbff28b5a0ee79bd26093bed5fdd2b2`  
-Implementation: `6170630b6be3c33c3d84b42d7a1ba293f3bab228`
+Implementation: `6170630b6be3c33c3d84b42d7a1ba293f3bab228`  
+Report pack: `d07c38a122dc2190a13e7fb74f97c0117bdf15e4`  
+CI remediation (gateway interruption fixture aligned to real route payload): `692c22a0458caffae060ab3af5bca0094477be1d`
 
 ## Required regressions
 
@@ -31,14 +33,11 @@ Gateway/OpenAPI/owner/workforce focused batch: 109/109 pass (exit 0).
 
 | Environment | Command | Tests | Pass | Fail | Skipped | Exit |
 |---|---|---|---|---|---|---|
-| Implementation worktree | `node --test tests/*.test.mjs` | 3,175 | 3,130 | 45 | 0 | 1 |
-| Clean archive (`git archive HEAD`) | `node --test tests/*.test.mjs` | 3,175 | 3,130 | 45 | 0 | 1 |
+| Worktree, no dependencies installed | `node --test tests/*.test.mjs` | 3,175 | 3,130 | 45 | 0 | 1 |
+| Worktree, CI-equivalent dependencies | `npm install --ignore-scripts --no-audit --no-fund --no-package-lock && node --test tests/*.test.mjs` | 3,571 | 3,571 | 0 | 0 | 0 |
+| Clean archive, CI-equivalent dependencies | `git archive HEAD \| tar -x -C /tmp/m197-clean-final && cd /tmp/m197-clean-final && npm install --ignore-scripts --no-audit --no-fund --no-package-lock && node --test tests/*.test.mjs` | 3,571 | 3,571 | 0 | 0 | 0 |
 
-All 45 failures are environmental: missing `express` or `ffmpeg-static` packages (`ERR_MODULE_NOT_FOUND`), including server-start tests that import `content-engine.mjs`. No mission/approval/migration logic test failed after the `mission-pipeline` startup inspection count was updated from 4 to 6 for the two additional 0044 capability SELECTs.
-
-## Tests requiring uninstalled dependencies (not executable here)
-
-Mission 191 security regression (`tests/mission-191-authoritative-transition.test.mjs`), Mission 189 (`tests/mission-189-atomic-mission-advancement.test.mjs`), and other express-based route/server tests fail at import with `ERR_MODULE_NOT_FOUND: Cannot find package 'express'`. They were not skipped or weakened; they require installing dependencies from a lockfile that does not exist in this repository. This limitation is reported transparently in the main report.
+The no-dependency run's 45 failures are environmental: missing `express` or `ffmpeg-static` (`ERR_MODULE_NOT_FOUND`). With CI-equivalent dependencies installed without creating a lockfile, every test passes, including Mission 191 security regression (`tests/mission-191-authoritative-transition.test.mjs`) and Mission 189 atomic advancement tests. The earlier `tests/ax-gateway.test.mjs` interruption fixture failure (reported by CI run `49952100755`) was fixed in `692c22a0` by aligning the fixture payload with the real gateway route's external delivery task; no assertion was weakened.
 
 ## Mission 196 reproductions
 
