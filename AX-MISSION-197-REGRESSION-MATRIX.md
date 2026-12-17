@@ -3,7 +3,9 @@
 Baseline: `2b0711298dbff28b5a0ee79bd26093bed5fdd2b2`  
 Implementation: `6170630b6be3c33c3d84b42d7a1ba293f3bab228`  
 Report pack: `d07c38a122dc2190a13e7fb74f97c0117bdf15e4`  
-CI remediation (gateway interruption fixture aligned to real route payload): `692c22a0458caffae060ab3af5bca0094477be1d`
+CI remediation (gateway interruption fixture aligned to real route payload): `692c22a0458caffae060ab3af5bca0094477be1d`  
+Report/CI update: `e7a23a606a7570c760992b6d2ae579e4f9061843`  
+Exact-head CI (`e7a23a60`): AX PR checks run `49954377302` success; Habitat Build Test run `49954377215` success
 
 ## Required regressions
 

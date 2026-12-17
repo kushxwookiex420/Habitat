@@ -9,7 +9,8 @@
 **Implementation tree:** `22959c72a4da2d0a8a13aa9a7739a46985bb5d90`  
 **Report pack commit:** `d07c38a122dc2190a13e7fb74f97c0117bdf15e4` (tree `398a2e359586e42b3953e7576aa1c8e8780f674b`)  
 **CI remediation commit:** `692c22a0458caffae060ab3af5bca0094477be1d` (tree `9685da631381c25b3899ecf112762c6a7940e47d`)  
-**Report/CI update commit:** child of `692c22a0` on the mission branch  
+**Report/CI update commit:** `e7a23a606a7570c760992b6d2ae579e4f9061843` (tree `ba5d8c334592724f1e658cd03ac580c5ba19cf75`)  
+**CI evidence commit:** child of `e7a23a60` on the mission branch  
 **PR #326 head verified:** `2b0711298dbff28b5a0ee79bd26093bed5fdd2b2` (`mission/195-approval-event-integrity`)  
 **PR #325 head verified:** `57cdd1d8` (`mission/193-mission-192-remediation`)  
 **Issue:** #149  
@@ -77,8 +78,9 @@ No test was deleted, skipped, or weakened. `tests/mission-pipeline.test.mjs` upd
 
 ## CI evidence
 
-- Exact report-pack head `d07c38a122dc2190a13e7fb74f97c0117bdf15e4`: AX PR checks run `49952100755` failed at step `Durable task acknowledgment and worker transport tests` (1 fixture compatibility failure, fixed by `692c22a0`); Habitat Build Test run `49952100335` was still in progress when inspected. Failure root cause: existing `tests/ax-gateway.test.mjs` interruption fixture used a different intake payload (`validated.spec` without the gateway's external task) than the real route; M196-NEW-03 payload-bound idempotency correctly rejected it.
-- Exact-head CI after pushing the report/CI update commit is recorded on draft PR #327 and in the workflow runs for the final branch head; final CI evidence is appended in commit C if any further report commit is required.
+- Report-pack head `d07c38a122dc2190a13e7fb74f97c0117bdf15e4`: AX PR checks run `49952100755` failed at step `Durable task acknowledgment and worker transport tests` (1 fixture compatibility failure, fixed by `692c22a0`). Root cause: existing `tests/ax-gateway.test.mjs` interruption fixture used a different intake payload (`validated.spec` without the gateway's external task) than the real route; M196-NEW-03 payload-bound idempotency correctly rejected it.
+- Exact code/report-update head `e7a23a606a7570c760992b6d2ae579e4f9061843`: all CI checks pass. AX PR checks run `49954377302` (job `153973827337`, `AX status, authorization and command tests`) conclusion **success**; Habitat Build Test run `49954377215` (job `153973827450`, `test`) conclusion **success**. Both check suites report head SHA `e7a23a60` and PR #327; the workflow push did not trigger push events, so runs were triggered by reopening the draft PR.
+- The report/CI evidence commit (child of `e7a23a60`) is report-only and carries the same code as `e7a23a60`; its exact-head CI result is recorded on draft PR #327.
 
 ## Remaining limitations
 
