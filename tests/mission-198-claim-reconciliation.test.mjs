@@ -576,3 +576,63 @@ test("M198 claim 9: gateway delivery uncertainty returns 503 with retryable reco
     await stack.close();
   }
 });
+
+// ---------------------------------------------------------------------------------------------
+// Scenario 3/7: start attempt readback failure after commit returns structured uncertainty.
+test("M198 claim 10: start attempt readback failure after commit returns structured uncertainty and one attempt", async () => {
+  const stack = await createMission179Stack();
+  try {
+    const task = await queuedTask(stack, "m198_claim_start_attempt_readback");
+    const delivered = await deliverExpectedTask({ query: stack.query, taskId: task.taskId, owner: "worker.a", leaseMs: 30_000, now: stack.now() });
+    assert.equal(delivered.ok, true, JSON.stringify(delivered));
+    const acknowledged = await acknowledgeTask({
+      query: stack.query, taskId: task.taskId, owner: "worker.a", receipt: delivered.receipt,
+      leaseToken: delivered.leaseToken, leaseMs: 45_000, now: stack.now()
+    });
+    assert.equal(acknowledged.ok, true, JSON.stringify(acknowledged));
+
+    let committed = false;
+    const query = async (sql, params = []) => {
+      const text = String(sql);
+      const rows = await stack.query(sql, params);
+      if (/^\s*UPDATE\s+habitat_ax_task_deliveries\s+SET\s+state\s*=\s*'running'/i.test(text)) committed = true;
+      if (committed && /^\s*SELECT\s+id,\s+attempt_no,\s+lease_owner,\s+idempotency_key,\s+status\s+FROM\s+habitat_ax_task_execution_attempts/i.test(text)) {
+        throw new Error("m198_start_attempt_readback_unavailable");
+      }
+      return rows;
+    };
+    const started = await acknowledgeExecutionStart({
+      query, taskId: task.taskId, owner: "worker.a", receipt: delivered.receipt,
+      leaseToken: acknowledged.leaseToken, now: stack.now()
+    });
+    assert.equal(started.ok, false, JSON.stringify(started));
+    assert.equal(started.code, "start_outcome_uncertain");
+    assert.equal(started.uncertain, true);
+    assert.equal(started.retryable, true);
+    assert.equal(started.committed, true);
+    assert.equal(started.detail, "attempt_readback_unavailable");
+
+    const durable = await readTask({ query: stack.query, taskId: task.taskId });
+    assert.equal(durable.task.state, "running");
+    assert.equal(durable.task.attempts, 1);
+    const attempts = await stack.query(
+      "SELECT COUNT(*) AS n FROM habitat_ax_task_execution_attempts WHERE delivery_id = ?",
+      [task.taskId]
+    );
+    assert.equal(Number(attempts[0].n), 1);
+
+    const retry = await acknowledgeExecutionStart({
+      query: stack.query, taskId: task.taskId, owner: "worker.a", receipt: delivered.receipt,
+      leaseToken: acknowledged.leaseToken, now: stack.now()
+    });
+    assert.equal(retry.ok, false, JSON.stringify(retry));
+    assert.equal(retry.code, "task_not_startable");
+    const afterRetry = await stack.query(
+      "SELECT COUNT(*) AS n FROM habitat_ax_task_execution_attempts WHERE delivery_id = ?",
+      [task.taskId]
+    );
+    assert.equal(Number(afterRetry[0].n), 1);
+  } finally {
+    await stack.close();
+  }
+});

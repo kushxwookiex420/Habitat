@@ -118,8 +118,45 @@ function validateRecoveryExport(exported) {
   if (expected !== exported.checksum) throw new Error("recovery_export_checksum_mismatch");
 }
 
+function validateRecoveryRows(db, exported) {
+  const missionIds = new Set(db.prepare("SELECT id FROM habitat_ax_missions").all().map((row) => String(row.id)));
+  const approvalKeys = new Set();
+  for (const row of exported.approvalIds) {
+    if (!row || typeof row !== "object" || typeof row.mission_id !== "string" || !row.mission_id ||
+        typeof row.approval_id !== "string" || !row.approval_id || typeof row.created_at !== "string" || !row.created_at) {
+      throw new Error("recovery_export_row_invalid");
+    }
+    if (!missionIds.has(row.mission_id)) throw new Error("recovery_export_foreign_key_missing");
+    const key = row.mission_id + "|" + row.approval_id;
+    if (approvalKeys.has(key)) throw new Error("recovery_export_duplicate_row");
+    approvalKeys.add(key);
+  }
+  const operations = new Set();
+  for (const row of exported.intakeOutbox) {
+    if (!row || typeof row !== "object" ||
+        typeof row.operation_id !== "string" || !row.operation_id ||
+        typeof row.mission_id !== "string" || !row.mission_id ||
+        typeof row.event_type !== "string" || !row.event_type ||
+        typeof row.payload_json !== "string" || !row.payload_json ||
+        typeof row.payload_digest !== "string" || !row.payload_digest ||
+        typeof row.state !== "string" || !["pending", "emitted"].includes(row.state) ||
+        typeof row.created_at !== "string" || !row.created_at ||
+        (row.emitted_at !== null && row.emitted_at !== undefined && typeof row.emitted_at !== "string")) {
+      throw new Error("recovery_export_row_invalid");
+    }
+    if (!missionIds.has(row.mission_id)) throw new Error("recovery_export_foreign_key_missing");
+    if (row.payload_digest !== "legacy-unbound" && !/^[0-9a-f]{64}$/.test(row.payload_digest)) {
+      throw new Error("recovery_export_row_invalid");
+    }
+    try { JSON.parse(row.payload_json); } catch { throw new Error("recovery_export_row_invalid"); }
+    if (operations.has(row.operation_id)) throw new Error("recovery_export_duplicate_row");
+    operations.add(row.operation_id);
+  }
+}
+
 export async function restoreRecoveryRecords(db, exported) {
   validateRecoveryExport(exported);
+  validateRecoveryRows(db, exported);
   const guardNames = [
     "habitat_ax_mission_approval_ids_insert_guard",
     "habitat_ax_mission_intake_outbox_insert_guard",
@@ -401,6 +438,22 @@ export async function runD1AssuranceChecks() {
     check("export restore rejects mismatched row counts before any destructive import",
       countRejected && exportRecoveryRecords(db).checksum === restored.checksum,
       { countRejected });
+    const duplicateRows = [...exported.approvalIds, exported.approvalIds[0]];
+    const duplicatePayload = { approvalIds: duplicateRows, intakeOutbox: exported.intakeOutbox };
+    const duplicateExport = {
+      schema: exported.schema, exportedAt: exported.exportedAt,
+      counts: { approvalIds: duplicateRows.length, intakeOutbox: exported.intakeOutbox.length },
+      ...duplicatePayload, checksum: sha256(canonicalJson(duplicatePayload))
+    };
+    let duplicateRejected = false;
+    try {
+      await restoreRecoveryRecords(db, duplicateExport);
+    } catch (error) {
+      duplicateRejected = /recovery_export_duplicate_row/.test(String(error?.message || error));
+    }
+    check("export restore rejects duplicate rows with a valid checksum before any destructive import",
+      duplicateRejected && exportRecoveryRecords(db).checksum === restored.checksum,
+      { duplicateRejected });
     check("core records remain preserved after rollback, re-apply and export restore",
       canonicalJson(coreSnapshot(db, [missionOne, missionTwo, missionThree])) === canonicalJson(coreBeforeRollback));
 

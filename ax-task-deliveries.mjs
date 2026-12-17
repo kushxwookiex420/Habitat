@@ -1507,18 +1507,30 @@ export async function startTask({ query, taskId, owner, leaseToken = null, now =
   let leaseTokenOut = leaseToken ? String(leaseToken) : null;
   let fencingVersion = null;
   if (bridge) {
-    const attempts = await query(
-      "SELECT id, attempt_no, lease_owner, idempotency_key, status FROM habitat_ax_task_execution_attempts " +
-        "WHERE delivery_id = ? ORDER BY attempt_no DESC, id DESC LIMIT 1",
-      [String(taskId)]
-    );
-    const row = attempts?.[0];
-    if (row) {
-      attempt = {
-        id: Number(row.id), attemptNo: Number(row.attempt_no), leaseOwner: row.lease_owner,
-        idempotencyKey: String(row.idempotency_key), status: String(row.status)
+    let attempts;
+    try {
+      attempts = await query(
+        "SELECT id, attempt_no, lease_owner, idempotency_key, status FROM habitat_ax_task_execution_attempts " +
+          "WHERE delivery_id = ? ORDER BY attempt_no DESC, id DESC LIMIT 1",
+        [String(taskId)]
+      );
+    } catch {
+      return {
+        ok: false, code: "start_outcome_uncertain", uncertain: true, retryable: true, committed: true,
+        detail: "attempt_readback_unavailable"
       };
     }
+    const row = attempts?.[0];
+    if (!row) {
+      return {
+        ok: false, code: "start_outcome_uncertain", uncertain: true, retryable: true, committed: true,
+        detail: "execution_attempt_missing"
+      };
+    }
+    attempt = {
+      id: Number(row.id), attemptNo: Number(row.attempt_no), leaseOwner: row.lease_owner,
+      idempotencyKey: String(row.idempotency_key), status: String(row.status)
+    };
     const nextGrant = await readLeaseGrant({ query, taskId });
     if (!nextGrant.ok) {
       return {

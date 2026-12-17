@@ -30,12 +30,14 @@ independent audit and GitHub delivery results are appended below after completio
 | Approval response omitted `approvalId` on initial success although gateway contract exposes it | Engine success result now includes `approvalId` alongside safe fields | M198 approval 6 |
 | Inconsistent approval ledger could be reported as `mission_event_not_durable` when mission/event committed but ledger pending | Reconciliation returns `approval_outcome_uncertain` (`uncertain:true`, `pending:true`, `committed:true`, `detail:"durable_outcome_not_resolved"`); no mutation | M198 approval 4 |
 | Task delivery timeout after commit returned `delivery_transition_failed`; same-owner retry returned `task_already_delivered` | Delivery, acknowledgement and start reconcile committed durable state after transport timeout; exact same-owner live retry returns same receipt, lease token, fencing generation and lease expiry; unreadable state stays `*_outcome_uncertain`; expired lease refuses success | `tests/mission-198-claim-reconciliation.test.mjs` M198 claim 1–7 |
-| M197 local migration checks did not exercise 0044-only rollback with export/restore or disclose 0044 data loss | Added `scripts/mission-198-d1-assurance.mjs` (`npm run migrations:assurance`) with 34 checks; fixed rollback header; rollback report discloses 0044 export requirement; restore rejects tampered checksum/counts before destructive import | `tests/mission-198-d1-assurance.test.mjs`; `scripts/migration-rollback-check.mjs` |
+| M197 local migration checks did not exercise 0044-only rollback with export/restore or disclose 0044 data loss | Added `scripts/mission-198-d1-assurance.mjs` (`npm run migrations:assurance`) with 35 checks; fixed rollback header; rollback report discloses 0044 export requirement; restore rejects tampered checksum/counts and validates row shape, mission keys and uniqueness before destructive import | `tests/mission-198-d1-assurance.test.mjs`; `scripts/migration-rollback-check.mjs` |
 | M197 D1 validation plan existed but no repeatable 0044 export/restore procedure | Added `AX-MISSION-198-D1-STAGING-VALIDATION-PLAN.md` (owner-gated, key names only) and export/restore helpers | Plan document; M198 D1 assurance checks |
 | Audit medium finding: gateway dropped recovery metadata and returned 409 for uncertain/outage outcomes | Approval and task failure responses now include `uncertain`, `retryable`, `pending`, `committed`, `operationId`, safe `detail`/`approvalId` when present, and return HTTP 503 for uncertain/unavailable recovery codes | M198 approval 7, claim 9 |
 | Audit medium finding: restore accepted tampered export | Restore validates schema, counts and SHA-256 checksum before any destructive statement; regressions prove tampered rows/counts leave rows untouched | M198 D1 assurance checks |
 | Audit medium finding: delivery could return success with null fencing if lease grant readback failed | Delivery, acknowledgement and start fail closed with explicit `*_outcome_uncertain` and never return success with null fencing/token; valid retry returns complete receipt/fencing | M198 claim 8; full claim suite |
 | Audit low finding: fresh-process tests were object-level only | Added real child-process tests using file-backed SQLite for committed approval retry and cross-restart claim replay/fencing | `tests/mission-198-fresh-process.test.mjs` (2 tests) |
+| Re-audit medium finding: start could throw raw if attempt readback failed after committed running update | Post-commit attempt readback is guarded; missing or unreadable attempt returns `start_outcome_uncertain` (`uncertain:true`, `retryable:true`, `committed:true`) and never raw-throws or reports success without attempt identity | M198 claim 10 |
+| Re-audit low finding: restore deleted rows before validating crafted row constraints | Restore validates every row shape, mission FK, digest shape, JSON payload and unique keys before dropping guards or deleting rows; duplicate-row export with a valid checksum is rejected with durable rows unchanged | M198 D1 assurance checks |
 
 ## 3. Approval reconciliation
 
@@ -106,7 +108,9 @@ and start timeouts likewise returned transition failure without readback reconci
 - Delivery, acknowledgement and start require a readable lease grant before reporting success; if
   lease fencing/token readback is unavailable after a committed write, the call returns explicit
   `delivery_outcome_uncertain` / `acknowledgement_outcome_uncertain` / `start_outcome_uncertain` with
-  `uncertain:true`, `retryable:true` and never success with null fencing. Gateway failure responses
+  `uncertain:true`, `retryable:true` and never success with null fencing. Start attempt readback is
+  guarded too: a read failure or missing attempt after the running update returns structured
+  `start_outcome_uncertain` with `committed:true` and leaves one attempt. Gateway failure responses
   return HTTP 503 and the retry recovery envelope.
 - Completion remains terminal; duplicate/stale completion is refused and cannot add a second
   completion event. Existing sweep/manual recovery/fencing generation behavior is preserved.
@@ -127,6 +131,9 @@ and start timeouts likewise returned transition failure without readback reconci
   outcome; one execution attempt only.
 - Concurrency (M198 claim 6): same-owner concurrent claims return same receipt/lane; cross-owner
   concurrent claims have exactly one winner and one `task_already_delivered` loser.
+- Start readback failure (M198 claim 10): timeout after committed running update returns structured
+  `start_outcome_uncertain` with `committed:true`, durable `running` state and one attempt; retry is
+  refused `task_not_startable` and adds no second attempt.
 - Expired lease/stale generation (M198 claim 7): expired retry/ack/complete refused; sweep parks
   uncertain; owner recovery advances fencing generation; stale progress/completion refused; current
   worker completes once; duplicate completion adds no second `completion.recorded` event.
@@ -159,8 +166,10 @@ Verified checks:
   outbox rows.
 - Re-applying 0044 without export rebuilds approval ids but downgrades canonical outbox provenance to
   `legacy-unbound`; export/restore procedure recovers exact rows and checksum with all guards active.
-- Restore validates schema, row counts and SHA-256 checksum before any destructive statement;
-  tampered checksum and mismatched-count exports are rejected with durable rows unchanged.
+- Restore validates schema, row counts, SHA-256 checksum and every row (shape, mission FK, digest
+  shape, JSON payload, unique operation/approval keys) before any destructive statement; tampered
+  checksum, mismatched counts and duplicate keys with a valid checksum are all rejected with durable
+  rows unchanged.
 
 ### Existing record preservation and rollback safety
 
@@ -206,13 +215,13 @@ SQL query boundary. Actual state is verified by assertions in M198 approval/clai
 
 ## 7. Local verification commands
 
-- `npm run migrations:assurance` → 34/34 checks pass.
+- `npm run migrations:assurance` → 35/35 checks pass.
 - `node --test tests/mission-197-approval-recovery.test.mjs tests/mission-197-durability-recovery.test.mjs tests/mission-195-approval-lifecycle-integrity.test.mjs tests/mission-193-mission-192-remediation.test.mjs` → 33/33 pass.
 - `node --test tests/mission-198-approval-reconciliation.test.mjs` → 7/7 pass.
-- `node --test tests/mission-198-claim-reconciliation.test.mjs` → 9/9 pass.
+- `node --test tests/mission-198-claim-reconciliation.test.mjs` → 10/10 pass.
 - `node --test tests/mission-198-d1-assurance.test.mjs` → 2/2 pass.
 - `node --test tests/mission-198-fresh-process.test.mjs` → 2/2 pass (real child processes, file-backed SQLite).
-- Combined targeted M198/M197/M181/gateway/M193/M195 run → 119/119 pass.
+- Full suite `node --test tests/*.test.mjs` → 3599/3599 pass, exit 0.
 - Full suite, `npm run check`, `npm run migrations:check`, `npm run migrations:rollback`,
   `npm run openapi:check`, and CI results: appended in final delivery section.
 
@@ -222,8 +231,16 @@ First audit at commit `6b4773882a4fc30c849693f07c193eb4f9579f33` in separate det
 `AX-M198-audit-wt`: **PASS**, with three non-blocking medium findings (gateway dropped recovery
 metadata / mapped uncertainty to 409; restore trusted export checksum/counts; delivery could report
 success with null fencing when lease-grant readback failed) plus low notes. All three medium findings
-and the simulated-fresh-process note are fixed in the follow-up implementation commit; re-audit
-verdict at that final code commit is recorded below after it completes.
+and the simulated-fresh-process note were fixed in commit `986fe5d4`.
+
+Second audit at commit `986fe5d41b2920ec02bdcdf3295f070da5d5fe6b` in detached worktree
+`AX-M198-audit-final-wt`: **PASS**; all prior findings verified fixed. One medium residual remained
+(raw exception when start attempt readback failed after a committed running update) plus two low
+residuals (restore row validation before destructive delete; pre-reconciliation DB read failures
+escaping as generic errors). The start readback medium finding and restore row-validation low finding
+are fixed in the final implementation commit; pre-read DB failures remain a documented non-blocking
+residual, with all reconciliation readback paths returning structured uncertainty. Final re-audit
+verdict at the final implementation commit is recorded in the report-only follow-up.
 
 ## 9. Safety and remaining boundaries
 
