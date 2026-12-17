@@ -1,7 +1,11 @@
 # AX / HABITAT — MISSION 198 RECOVERY RECONCILIATION & D1 INTEGRATION ASSURANCE
 
-**Status:** LOCAL IMPLEMENTATION AND TESTS COMPLETE; REMOTE D1/STAGING VALIDATION NOT EXECUTED;
-independent audit and GitHub delivery results are appended below after completion.
+**Status:** IMPLEMENTATION, TESTS, INDEPENDENT AUDIT AND DRAFT PR COMPLETE; REMOTE D1/STAGING
+VALIDATION NOT EXECUTED
+
+- Independent audit final verdict: **PASS** at `9daa8bde69caa424e889f30c90997bb02c397dce`.
+- Draft PR: https://github.com/kushxwookiex420/Habitat/pull/329 (open draft, not merged).
+- Exact-head CI at `9daa8bde69caa424e889f30c90997bb02c397dce`: both workflows **success**.
 
 ## 1. Baseline
 
@@ -225,7 +229,11 @@ SQL query boundary. Actual state is verified by assertions in M198 approval/clai
 - `node --test tests/mission-198-fresh-process.test.mjs` → 2/2 pass (real child processes, file-backed SQLite).
 - Full suite `node --test tests/*.test.mjs` → 3599/3599 pass, exit 0.
 - Full suite, `npm run check`, `npm run migrations:check`, `npm run migrations:rollback`,
-  `npm run openapi:check`, and CI results: appended in final delivery section.
+  `npm run migrations:assurance`, `npm run openapi:check`: all pass at `9daa8bde`.
+- Exact-head CI at `9daa8bde69caa424e889f30c90997bb02c397dce`:
+  - `AX PR checks` run `49977933293` (job `AX status, authorization and command tests`
+    `154051811496`): **success**.
+  - `Habitat Build Test` run `49977933267` (job `test` `154051811307`): **success**.
 
 ## 8. Independent adversarial audit
 
@@ -241,8 +249,14 @@ Second audit at commit `986fe5d41b2920ec02bdcdf3295f070da5d5fe6b` in detached wo
 residuals (restore row validation before destructive delete; pre-reconciliation DB read failures
 escaping as generic errors). The start readback medium finding and restore row-validation low finding
 are fixed in the final implementation commit; pre-read DB failures remain a documented non-blocking
-residual, with all reconciliation readback paths returning structured uncertainty. Final re-audit
-verdict at the final implementation commit is recorded in the report-only follow-up.
+residual, with all reconciliation readback paths returning structured uncertainty.
+
+Final audit at commit `9daa8bde69caa424e889f30c90997bb02c397dce` in separate detached worktree
+`AX-M198-audit-final3-wt`: **PASS**. No unresolved critical, high, or medium findings. The auditor
+independently verified 21/21 Mission 198 tests, 36/36 assurance checks, and transactional restore
+rollback under injected trigger failure. Non-blocking residual notes: pre-reconciliation DB read
+failures can still surface generic 500; retry of a committed start returns `task_not_startable`
+without a duplicate attempt.
 
 ## 9. Safety and remaining boundaries
 
@@ -255,4 +269,6 @@ verdict at the final implementation commit is recorded in the report-only follow
 - Secrets exposed: No; tests use synthetic local secrets and key names only.
 - Paid infrastructure/spending: No.
 - PR #328 merged or branch protection/CI secret changed: No.
-- Draft PR for M198: pending local audit and delivery.
+- Draft PR for M198: https://github.com/kushxwookiex420/Habitat/pull/329 (open draft, not merged).
+- PR #328: still open draft, untouched, not merged.
+- Branch protection or CI secrets changed: No.
