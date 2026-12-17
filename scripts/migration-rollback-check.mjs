@@ -591,9 +591,26 @@ export const MISSION_TRANSITION_TRIGGERS = Object.freeze([
 ]);
 export const MISSION_OUTBOX_TABLES = Object.freeze(["habitat_ax_mission_outbox"]);
 export const MISSION_OUTBOX_INDEXES = Object.freeze(["habitat_ax_mission_outbox_mission"]);
+// 0044 adds the payload-bound intake outbox, mission-scoped approval identities and their guards.
+export const MISSION_INTEGRITY_TABLES = Object.freeze(["habitat_ax_mission_approval_ids", "habitat_ax_mission_intake_outbox"]);
+export const MISSION_INTEGRITY_INDEXES = Object.freeze(["habitat_ax_mission_intake_outbox_mission"]);
+export const MISSION_INTEGRITY_TRIGGERS = Object.freeze([
+  "habitat_ax_missions_approval_ids_insert",
+  "habitat_ax_missions_approval_ids_update",
+  "habitat_ax_mission_approval_ids_insert_guard",
+  "habitat_ax_mission_intake_outbox_insert_guard",
+  "habitat_ax_mission_intake_outbox_update_guard",
+  "habitat_ax_mission_intake_outbox_delete_guard",
+  "habitat_ax_mission_outbox_mirror_insert",
+  "habitat_ax_mission_outbox_mirror_update",
+  "habitat_ax_mission_outbox_mirror_delete"
+]);
 export function missionTransitionRollbackStatements() {
   return [
+    ...MISSION_INTEGRITY_TRIGGERS.map(name => "DROP TRIGGER IF EXISTS " + name),
     ...MISSION_TRANSITION_TRIGGERS.map(name => "DROP TRIGGER IF EXISTS " + name),
+    ...MISSION_INTEGRITY_INDEXES.map(name => "DROP INDEX IF EXISTS " + name),
+    ...MISSION_INTEGRITY_TABLES.map(name => "DROP TABLE IF EXISTS " + name),
     ...MISSION_OUTBOX_INDEXES.map(name => "DROP INDEX IF EXISTS " + name),
     ...MISSION_OUTBOX_TABLES.map(name => "DROP TABLE IF EXISTS " + name),
     ...MISSION_TRANSITION_INDEXES.map(name => "DROP INDEX IF EXISTS " + name),
@@ -673,6 +690,10 @@ export async function runRollbackChecks() {
       MISSION_OUTBOX_TABLES.every(name => tables(db).includes(name)) &&
       MISSION_OUTBOX_INDEXES.every(name => objects(db).includes("index:" + name)) &&
       MISSION_TRANSITION_TRIGGERS.every(name => objects(db).includes("trigger:" + name)));
+    check("0044 creates the payload-bound intake outbox, approval identities and guards",
+      MISSION_INTEGRITY_TABLES.every(name => tables(db).includes(name)) &&
+      MISSION_INTEGRITY_INDEXES.every(name => objects(db).includes("index:" + name)) &&
+      MISSION_INTEGRITY_TRIGGERS.every(name => objects(db).includes("trigger:" + name)));
     let initialCompletedBlocked = false;
     try {
       db.prepare("INSERT INTO habitat_ax_missions (id, project, status, version, record_json, created_at, updated_at) VALUES ('mig0043_completed', 'habitat', 'completed', 1, ?, ?, ?)")
@@ -748,12 +769,15 @@ export async function runRollbackChecks() {
       GATEWAY_TABLES.every(name => !tables(db).includes(name)) &&
       GATEWAY_INDEXES.every(name => objects(db).every(item => item !== "index:" + name)));
     for (const statement of missionTransitionRollbackStatements()) db.exec(statement);
-    check("0042/0043 rollback removes the transition ledger, outbox, indexes and triggers",
+    check("0042/0043/0044 rollback removes the transition ledger, outboxes, approval identities, indexes and triggers",
       MISSION_TRANSITION_TABLES.every(name => !tables(db).includes(name)) &&
       MISSION_OUTBOX_TABLES.every(name => !tables(db).includes(name)) &&
+      MISSION_INTEGRITY_TABLES.every(name => !tables(db).includes(name)) &&
       MISSION_TRANSITION_INDEXES.every(name => !objects(db).includes("index:" + name)) &&
       MISSION_OUTBOX_INDEXES.every(name => !objects(db).includes("index:" + name)) &&
-      MISSION_TRANSITION_TRIGGERS.every(name => !objects(db).includes("trigger:" + name)));
+      MISSION_INTEGRITY_INDEXES.every(name => !objects(db).includes("index:" + name)) &&
+      MISSION_TRANSITION_TRIGGERS.every(name => !objects(db).includes("trigger:" + name)) &&
+      MISSION_INTEGRITY_TRIGGERS.every(name => !objects(db).includes("trigger:" + name)));
     db.prepare("UPDATE habitat_ax_missions SET status = 'completed', version = 2, record_json = json_set(record_json, '$.status', 'completed', '$.version', 2) WHERE id = 'mig0042_probe'").run();
     check("0042 rollback preserves mission data and removes database transition enforcement",
       db.prepare("SELECT status FROM habitat_ax_missions WHERE id = 'mig0042_probe'").get()?.status === "completed" &&
@@ -928,12 +952,15 @@ export async function runRollbackChecks() {
       TASK_RECOVERY_INDEXES.every(name => objects(db).includes("index:" + name)) &&
       TASK_RECOVERY_TRIGGERS.every(name => objects(db).includes("trigger:" + name)) &&
       triggerSql(BLOCKED_RECOVERY_GUARD_TRIGGER).includes("habitat_ax_task_recoveries"));
-    check("0042/0043 mission transition ledger, intake outbox, indexes and guards can be recreated after rollback",
+    check("0042/0043/0044 mission transition ledger, outboxes, approval identities, indexes and guards can be recreated after rollback",
       MISSION_TRANSITION_TABLES.every(name => tables(db).includes(name)) &&
       MISSION_OUTBOX_TABLES.every(name => tables(db).includes(name)) &&
+      MISSION_INTEGRITY_TABLES.every(name => tables(db).includes(name)) &&
       MISSION_TRANSITION_INDEXES.every(name => objects(db).includes("index:" + name)) &&
       MISSION_OUTBOX_INDEXES.every(name => objects(db).includes("index:" + name)) &&
-      MISSION_TRANSITION_TRIGGERS.every(name => objects(db).includes("trigger:" + name)));
+      MISSION_INTEGRITY_INDEXES.every(name => objects(db).includes("index:" + name)) &&
+      MISSION_TRANSITION_TRIGGERS.every(name => objects(db).includes("trigger:" + name)) &&
+      MISSION_INTEGRITY_TRIGGERS.every(name => objects(db).includes("trigger:" + name)));
     check("heartbeat tables can be recreated after rollback", HEARTBEAT_TABLES.every(name => tables(db).includes(name)));
     check("rate-limit table can be recreated after rollback", RATE_LIMIT_TABLES.every(name => tables(db).includes(name)));
     check("MCP events tables can be recreated after rollback", MCP_TABLES.every(name => tables(db).includes(name)));

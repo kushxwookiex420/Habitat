@@ -4,6 +4,7 @@ import { createMissionRepository, createD1MissionRepository, MISSION_TABLE_NAMES
 import { createD1RowQuery } from "./nexus-runtime.mjs";
 import { createAdvanceLoop, ADVANCE_STATUS } from "./ax-advance-loop.mjs";
 import { ACTIVE_MISSION_STATES, activeMissionStatusSqlList } from "./ax-mission-transition-policy.mjs";
+import { validateOwnerVerifier } from "./ax-owner-attestation.mjs";
 
 /**
  * Mission runtime attachment, disabled by default.
@@ -45,6 +46,23 @@ export function missionConfiguration({ env = process.env } = {}) {
   };
 }
 
+export function validateMissionOwnerVerifierConfiguration({ env = process.env, ownerVerifier = null } = {}) {
+  const missionsEnabled = flagOn(env?.[MISSION_FLAG]);
+  const workforceEnabled = flagOn(env?.HABITAT_WORKFORCE_ENABLED);
+  const required = missionsEnabled || workforceEnabled;
+  const checked = validateOwnerVerifier(ownerVerifier);
+  if (!checked.ok && checked.code === "owner_verifier_invalid") {
+    return { ok: false, required, configured: false, code: checked.code };
+  }
+  if (!required) {
+    return { ok: true, required: false, configured: checked.ok, code: checked.ok ? null : "owner_verifier_not_required" };
+  }
+  if (!checked.ok) {
+    return { ok: false, required: true, configured: false, code: checked.code };
+  }
+  return { ok: true, required: true, configured: true, code: null };
+}
+
 export function createMissionRuntime({
   env = process.env,
   repository = null,
@@ -73,7 +91,14 @@ export function createMissionRuntime({
   graphAdvancer = null
 } = {}) {
   const configuration = missionConfiguration({ env });
-  const state = { status: configuration.enabled ? (configuration.configured ? "configured" : "unconfigured") : "disabled", initialized: false, schemaReady: null, running: false, lastError: null, steps: 0 };
+  const ownerVerifierCheck = validateOwnerVerifier(ownerVerifier);
+  const runtimeOwnerVerifierConfigured = ownerVerifierCheck.ok === true;
+  const state = {
+    status: configuration.enabled ? (configuration.configured ? "configured" : "unconfigured") : "disabled",
+    initialized: false, schemaReady: null, running: false, lastError: null, steps: 0,
+    ownerVerifierConfigured: runtimeOwnerVerifierConfigured,
+    ownerVerifierError: ownerVerifierCheck.code === "owner_verifier_invalid" ? ownerVerifierCheck.code : null
+  };
   let engine = null;
   let sharedService = null;
   let initializing = null;
@@ -102,6 +127,9 @@ export function createMissionRuntime({
     if (initializing) { await initializing; return status(); }
     initializing = (async () => {
       try {
+        if (ownerVerifierCheck.code === "owner_verifier_invalid") {
+          throw new Error("mission_owner_verifier_invalid");
+        }
         const attached = typeof service === "function" ? service() : service;
         if (attached?.engine && attached?.store && attached?.workforce &&
             typeof attached.engine.intake === "function" && typeof attached.engine.recover === "function") {
@@ -125,6 +153,21 @@ export function createMissionRuntime({
             log.warn?.("MISSION_SCHEMA_INCOMPLETE", JSON.stringify({ migration: MISSION_MIGRATION, missing: schema.missing || [], transitionMissing: schema.transitionMissing || [] }));
             return;
           }
+          const serviceStatus = typeof attached.status === "function" ? attached.status() : null;
+          const attachedOwnerConfigured = serviceStatus && typeof serviceStatus.ownerVerifierConfigured === "boolean"
+            ? serviceStatus.ownerVerifierConfigured
+            : null;
+          if (runtimeOwnerVerifierConfigured && attachedOwnerConfigured === false) {
+            state.ownerVerifierConfigured = false;
+            state.status = "owner_verifier_not_wired";
+            state.lastError = "owner_verifier_not_wired";
+            log.warn?.("MISSION_OWNER_VERIFIER_NOT_WIRED", JSON.stringify({ flag: MISSION_FLAG, attached: true }));
+            return;
+          }
+          state.ownerVerifierConfigured = attachedOwnerConfigured === true || runtimeOwnerVerifierConfigured;
+          if (!state.ownerVerifierConfigured) {
+            log.warn?.("MISSION_OWNER_VERIFIER_NOT_CONFIGURED", JSON.stringify({ flag: MISSION_FLAG, approvalRoutesFailClosed: true }));
+          }
           sharedService = attached;
           engine = attached.engine;
           state.schemaReady = true;
@@ -134,6 +177,7 @@ export function createMissionRuntime({
           log.log?.("MISSIONS_INITIALIZED", JSON.stringify({
             migration: MISSION_MIGRATION,
             sharedWorkforceService: true,
+            ownerVerifierConfigured: state.ownerVerifierConfigured,
             counts: await engine.status()
           }));
           return;
@@ -187,15 +231,21 @@ export function createMissionRuntime({
           state.lastError = "no workforce attached";
           return;
         }
+        state.ownerVerifierConfigured = runtimeOwnerVerifierConfigured;
+        if (!state.ownerVerifierConfigured) {
+          log.warn?.("MISSION_OWNER_VERIFIER_NOT_CONFIGURED", JSON.stringify({ flag: MISSION_FLAG, approvalRoutesFailClosed: true }));
+        }
         engine = createMissionEngine({
-          store, workforce, executors: executors || undefined, verifierAgentId, ownerVerifier, leases, controls,
+          store, workforce, executors: executors || undefined, verifierAgentId,
+          ownerVerifier: runtimeOwnerVerifierConfigured ? ownerVerifier : null,
+          leases, controls,
           verifyOwnerDevice,
           ownerDeviceIds: [env.HABITAT_OWNER_DEVICE_ID, env.HABITAT_OWNER_DEVICE_IDS],
           now, log, maxTasksPerRun
         });
         state.initialized = true;
         state.status = "initialized";
-        log.log?.("MISSIONS_INITIALIZED", JSON.stringify({ migration: MISSION_MIGRATION, counts: await engine.status() }));
+        log.log?.("MISSIONS_INITIALIZED", JSON.stringify({ migration: MISSION_MIGRATION, ownerVerifierConfigured: state.ownerVerifierConfigured, counts: await engine.status() }));
       } catch (error) {
         state.status = "initialization_failed";
         state.lastError = String(error?.message || error).slice(0, 180);
@@ -570,6 +620,7 @@ export function createMissionRuntime({
       configured: configuration.configured,
       initialized: state.initialized,
       running: state.running,
+      ownerVerifierConfigured: state.ownerVerifierConfigured,
       verified: Number(counts.byStatus?.completed || 0) > 0,
       migration: { version: MISSION_MIGRATION, ready: state.schemaReady, expectedTables: MISSION_TABLE_NAMES.length, appliedByRuntime: false },
       leases: Boolean(sharedService?.leases || leases),

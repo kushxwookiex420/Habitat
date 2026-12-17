@@ -33,7 +33,7 @@ function makeDb(names = ALL_MIGRATIONS) {
   return db;
 }
 const fullDb = () => makeDb(ALL_MIGRATIONS);
-const legacyDb = () => makeDb(ALL_MIGRATIONS.filter((name) => !name.startsWith("0042") && !name.startsWith("0043")));
+const legacyDb = () => makeDb(ALL_MIGRATIONS.filter((name) => !name.startsWith("0042") && !name.startsWith("0043") && !name.startsWith("0044")));
 
 function approvalTask() {
   return {
