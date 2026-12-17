@@ -123,7 +123,8 @@ function validateRecoveryRows(db, exported) {
   const approvalKeys = new Set();
   for (const row of exported.approvalIds) {
     if (!row || typeof row !== "object" || typeof row.mission_id !== "string" || !row.mission_id ||
-        typeof row.approval_id !== "string" || !row.approval_id || typeof row.created_at !== "string" || !row.created_at) {
+        typeof row.approval_id !== "string" || row.approval_id.trim().length === 0 ||
+        typeof row.created_at !== "string" || !row.created_at) {
       throw new Error("recovery_export_row_invalid");
     }
     if (!missionIds.has(row.mission_id)) throw new Error("recovery_export_foreign_key_missing");
@@ -132,11 +133,12 @@ function validateRecoveryRows(db, exported) {
     approvalKeys.add(key);
   }
   const operations = new Set();
+  const missionEvents = new Set();
   for (const row of exported.intakeOutbox) {
     if (!row || typeof row !== "object" ||
         typeof row.operation_id !== "string" || !row.operation_id ||
         typeof row.mission_id !== "string" || !row.mission_id ||
-        typeof row.event_type !== "string" || !row.event_type ||
+        row.event_type !== "mission.planned" ||
         typeof row.payload_json !== "string" || !row.payload_json ||
         typeof row.payload_digest !== "string" || !row.payload_digest ||
         typeof row.state !== "string" || !["pending", "emitted"].includes(row.state) ||
@@ -148,9 +150,13 @@ function validateRecoveryRows(db, exported) {
     if (row.payload_digest !== "legacy-unbound" && !/^[0-9a-f]{64}$/.test(row.payload_digest)) {
       throw new Error("recovery_export_row_invalid");
     }
-    try { JSON.parse(row.payload_json); } catch { throw new Error("recovery_export_row_invalid"); }
-    if (operations.has(row.operation_id)) throw new Error("recovery_export_duplicate_row");
+    let payload;
+    try { payload = JSON.parse(row.payload_json); } catch { throw new Error("recovery_export_row_invalid"); }
+    if (!payload || typeof payload !== "object" || Array.isArray(payload)) throw new Error("recovery_export_row_invalid");
+    const missionEvent = row.mission_id + "|" + row.event_type;
+    if (operations.has(row.operation_id) || missionEvents.has(missionEvent)) throw new Error("recovery_export_duplicate_row");
     operations.add(row.operation_id);
+    missionEvents.add(missionEvent);
   }
 }
 
@@ -166,20 +172,27 @@ export async function restoreRecoveryRecords(db, exported) {
     "habitat_ax_mission_outbox_mirror_update",
     "habitat_ax_mission_outbox_mirror_delete"
   ];
-  for (const name of guardNames) db.exec("DROP TRIGGER IF EXISTS " + name);
-  db.exec("DELETE FROM habitat_ax_mission_intake_outbox");
-  db.prepare("DELETE FROM habitat_ax_mission_approval_ids").run();
-  const insertApproval = db.prepare("INSERT INTO habitat_ax_mission_approval_ids (mission_id, approval_id, created_at) VALUES (?, ?, ?)");
-  for (const row of exported.approvalIds) insertApproval.run(row.mission_id, row.approval_id, row.created_at);
-  const insertOutbox = db.prepare(
-    "INSERT INTO habitat_ax_mission_intake_outbox (operation_id, mission_id, event_type, payload_json, payload_digest, state, created_at, emitted_at) " +
-      "VALUES (?, ?, ?, ?, ?, ?, ?, ?)"
-  );
-  for (const row of exported.intakeOutbox) {
-    insertOutbox.run(row.operation_id, row.mission_id, row.event_type, row.payload_json, row.payload_digest, row.state, row.created_at, row.emitted_at ?? null);
-  }
   const migration = await readFile(path.join(MIGRATIONS_DIR, MIGRATION_0044), "utf8");
-  db.exec(migration);
+  db.exec("BEGIN IMMEDIATE");
+  try {
+    for (const name of guardNames) db.exec("DROP TRIGGER IF EXISTS " + name);
+    db.exec("DELETE FROM habitat_ax_mission_intake_outbox");
+    db.prepare("DELETE FROM habitat_ax_mission_approval_ids").run();
+    const insertApproval = db.prepare("INSERT INTO habitat_ax_mission_approval_ids (mission_id, approval_id, created_at) VALUES (?, ?, ?)");
+    for (const row of exported.approvalIds) insertApproval.run(row.mission_id, row.approval_id, row.created_at);
+    const insertOutbox = db.prepare(
+      "INSERT INTO habitat_ax_mission_intake_outbox (operation_id, mission_id, event_type, payload_json, payload_digest, state, created_at, emitted_at) " +
+        "VALUES (?, ?, ?, ?, ?, ?, ?, ?)"
+    );
+    for (const row of exported.intakeOutbox) {
+      insertOutbox.run(row.operation_id, row.mission_id, row.event_type, row.payload_json, row.payload_digest, row.state, row.created_at, row.emitted_at ?? null);
+    }
+    db.exec(migration);
+    db.exec("COMMIT");
+  } catch (error) {
+    try { db.exec("ROLLBACK"); } catch { /* preserve the original restore error */ }
+    throw error;
+  }
   return exportRecoveryRecords(db);
 }
 
@@ -454,6 +467,23 @@ export async function runD1AssuranceChecks() {
     check("export restore rejects duplicate rows with a valid checksum before any destructive import",
       duplicateRejected && exportRecoveryRecords(db).checksum === restored.checksum,
       { duplicateRejected });
+    const malformedRows = exported.intakeOutbox.map((row, index) =>
+      index === 0 ? { ...row, event_type: "mission.started" } : row);
+    const malformedPayload = { approvalIds: exported.approvalIds, intakeOutbox: malformedRows };
+    const malformedExport = {
+      schema: exported.schema, exportedAt: exported.exportedAt,
+      counts: { approvalIds: exported.approvalIds.length, intakeOutbox: malformedRows.length },
+      ...malformedPayload, checksum: sha256(canonicalJson(malformedPayload))
+    };
+    let malformedRejected = false;
+    try {
+      await restoreRecoveryRecords(db, malformedExport);
+    } catch (error) {
+      malformedRejected = /recovery_export_row_invalid/.test(String(error?.message || error));
+    }
+    check("export restore rejects schema-invalid rows with a valid checksum before any destructive import",
+      malformedRejected && exportRecoveryRecords(db).checksum === restored.checksum,
+      { malformedRejected });
     check("core records remain preserved after rollback, re-apply and export restore",
       canonicalJson(coreSnapshot(db, [missionOne, missionTwo, missionThree])) === canonicalJson(coreBeforeRollback));
 

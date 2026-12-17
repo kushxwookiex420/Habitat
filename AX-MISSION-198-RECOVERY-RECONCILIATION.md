@@ -30,14 +30,14 @@ independent audit and GitHub delivery results are appended below after completio
 | Approval response omitted `approvalId` on initial success although gateway contract exposes it | Engine success result now includes `approvalId` alongside safe fields | M198 approval 6 |
 | Inconsistent approval ledger could be reported as `mission_event_not_durable` when mission/event committed but ledger pending | Reconciliation returns `approval_outcome_uncertain` (`uncertain:true`, `pending:true`, `committed:true`, `detail:"durable_outcome_not_resolved"`); no mutation | M198 approval 4 |
 | Task delivery timeout after commit returned `delivery_transition_failed`; same-owner retry returned `task_already_delivered` | Delivery, acknowledgement and start reconcile committed durable state after transport timeout; exact same-owner live retry returns same receipt, lease token, fencing generation and lease expiry; unreadable state stays `*_outcome_uncertain`; expired lease refuses success | `tests/mission-198-claim-reconciliation.test.mjs` M198 claim 1–7 |
-| M197 local migration checks did not exercise 0044-only rollback with export/restore or disclose 0044 data loss | Added `scripts/mission-198-d1-assurance.mjs` (`npm run migrations:assurance`) with 35 checks; fixed rollback header; rollback report discloses 0044 export requirement; restore rejects tampered checksum/counts and validates row shape, mission keys and uniqueness before destructive import | `tests/mission-198-d1-assurance.test.mjs`; `scripts/migration-rollback-check.mjs` |
+| M197 local migration checks did not exercise 0044-only rollback with export/restore or disclose 0044 data loss | Added `scripts/mission-198-d1-assurance.mjs` (`npm run migrations:assurance`) with 36 checks; fixed rollback header; rollback report discloses 0044 export requirement; restore rejects tampered checksum/counts and validates all 0044 row/constraint rules before a transactional destructive import | `tests/mission-198-d1-assurance.test.mjs`; `scripts/migration-rollback-check.mjs` |
 | M197 D1 validation plan existed but no repeatable 0044 export/restore procedure | Added `AX-MISSION-198-D1-STAGING-VALIDATION-PLAN.md` (owner-gated, key names only) and export/restore helpers | Plan document; M198 D1 assurance checks |
 | Audit medium finding: gateway dropped recovery metadata and returned 409 for uncertain/outage outcomes | Approval and task failure responses now include `uncertain`, `retryable`, `pending`, `committed`, `operationId`, safe `detail`/`approvalId` when present, and return HTTP 503 for uncertain/unavailable recovery codes | M198 approval 7, claim 9 |
 | Audit medium finding: restore accepted tampered export | Restore validates schema, counts and SHA-256 checksum before any destructive statement; regressions prove tampered rows/counts leave rows untouched | M198 D1 assurance checks |
 | Audit medium finding: delivery could return success with null fencing if lease grant readback failed | Delivery, acknowledgement and start fail closed with explicit `*_outcome_uncertain` and never return success with null fencing/token; valid retry returns complete receipt/fencing | M198 claim 8; full claim suite |
 | Audit low finding: fresh-process tests were object-level only | Added real child-process tests using file-backed SQLite for committed approval retry and cross-restart claim replay/fencing | `tests/mission-198-fresh-process.test.mjs` (2 tests) |
 | Re-audit medium finding: start could throw raw if attempt readback failed after committed running update | Post-commit attempt readback is guarded; missing or unreadable attempt returns `start_outcome_uncertain` (`uncertain:true`, `retryable:true`, `committed:true`) and never raw-throws or reports success without attempt identity | M198 claim 10 |
-| Re-audit low finding: restore deleted rows before validating crafted row constraints | Restore validates every row shape, mission FK, digest shape, JSON payload and unique keys before dropping guards or deleting rows; duplicate-row export with a valid checksum is rejected with durable rows unchanged | M198 D1 assurance checks |
+| Re-audit low finding: restore deleted rows before validating crafted row constraints | Restore validates every 0044 row/constraint rule (approval trim/FK, mission.planned event type, object JSON payload, digest shape, `(mission_id,event_type)` and operation uniqueness, mission FK) before dropping guards, and wraps replacement plus 0044 reapply in a rollback-safe transaction; duplicate-row and schema-invalid exports with valid checksums are rejected with durable rows unchanged | M198 D1 assurance checks |
 
 ## 3. Approval reconciliation
 
@@ -167,9 +167,11 @@ Verified checks:
 - Re-applying 0044 without export rebuilds approval ids but downgrades canonical outbox provenance to
   `legacy-unbound`; export/restore procedure recovers exact rows and checksum with all guards active.
 - Restore validates schema, row counts, SHA-256 checksum and every row (shape, mission FK, digest
-  shape, JSON payload, unique operation/approval keys) before any destructive statement; tampered
-  checksum, mismatched counts and duplicate keys with a valid checksum are all rejected with durable
-  rows unchanged.
+  shape, mission.planned event type, plain-object JSON payload, unique operation/approval keys and
+  unique `(mission_id,event_type)`) before any destructive statement, then wraps guard suspension,
+  row replacement and 0044 reapplication in a transaction that rolls back on failure; tampered
+  checksum, mismatched counts, duplicate keys and schema-invalid rows with valid checksums are all
+  rejected with durable rows unchanged.
 
 ### Existing record preservation and rollback safety
 
@@ -215,7 +217,7 @@ SQL query boundary. Actual state is verified by assertions in M198 approval/clai
 
 ## 7. Local verification commands
 
-- `npm run migrations:assurance` → 35/35 checks pass.
+- `npm run migrations:assurance` → 36/36 checks pass.
 - `node --test tests/mission-197-approval-recovery.test.mjs tests/mission-197-durability-recovery.test.mjs tests/mission-195-approval-lifecycle-integrity.test.mjs tests/mission-193-mission-192-remediation.test.mjs` → 33/33 pass.
 - `node --test tests/mission-198-approval-reconciliation.test.mjs` → 7/7 pass.
 - `node --test tests/mission-198-claim-reconciliation.test.mjs` → 10/10 pass.
