@@ -53,6 +53,8 @@ export const EXPECTED_TABLES = Object.freeze([
   "habitat_ax_mission_transitions",
   // 0043 durable mission intake outbox
   "habitat_ax_mission_outbox",
+  // 0044 canonical payload-bound intake outbox and mission-scoped approval identities
+  "habitat_ax_mission_intake_outbox", "habitat_ax_mission_approval_ids",
   // 0025 GitHub task delivery ledger
   "habitat_ax_task_deliveries",
   // 0026 durable run checkpoints
@@ -93,6 +95,7 @@ export const EXPECTED_INDEXES = Object.freeze([
   "habitat_ax_task_recoveries_status",
   "habitat_ax_mission_transitions_status",
   "habitat_ax_mission_outbox_mission",
+  "habitat_ax_mission_intake_outbox_mission",
   "habitat_ax_task_deliveries_due", "habitat_ax_task_deliveries_mission",
   "habitat_ax_run_checkpoints_thread",
   "habitat_ax_wake_admissions_agent", "habitat_ax_wake_admissions_task",
@@ -128,7 +131,7 @@ export const REQUIRED_PREMIGRATION_TABLES = Object.freeze(
   ].includes(name))
 );
 export const REQUIRED_PREMIGRATION_INDEXES = Object.freeze(
-  EXPECTED_INDEXES.filter((name) => name !== "habitat_ax_chatgpt_submissions_mission" && name !== "habitat_ax_acceptance_claims_mission" && name !== "habitat_ax_tick_run_capabilities_updated" && name !== "habitat_ax_ack_reconciliations_delivery" && !name.startsWith("habitat_ax_task_deliveries_") && !name.startsWith("habitat_ax_task_lifecycle_") && !name.startsWith("habitat_ax_task_escalations_") && name !== "habitat_ax_task_recoveries_status" && name !== "habitat_ax_mission_transitions_status" && name !== "habitat_ax_mission_outbox_mission" && !name.startsWith("habitat_ax_tick_runs_"))
+  EXPECTED_INDEXES.filter((name) => name !== "habitat_ax_chatgpt_submissions_mission" && name !== "habitat_ax_acceptance_claims_mission" && name !== "habitat_ax_tick_run_capabilities_updated" && name !== "habitat_ax_ack_reconciliations_delivery" && !name.startsWith("habitat_ax_task_deliveries_") && !name.startsWith("habitat_ax_task_lifecycle_") && !name.startsWith("habitat_ax_task_escalations_") && name !== "habitat_ax_task_recoveries_status" && name !== "habitat_ax_mission_transitions_status" && name !== "habitat_ax_mission_outbox_mission" && name !== "habitat_ax_mission_intake_outbox_mission" && !name.startsWith("habitat_ax_tick_runs_"))
 );
 
 // Migrations 0022, 0023 and 0024 form a dependency chain. A run scoped to 0024 skips the
@@ -187,6 +190,10 @@ export const MIGRATION_CREATES = Object.freeze({
   "0043_ax_approval_lifecycle_integrity.sql": Object.freeze({
     tables: Object.freeze(["habitat_ax_mission_outbox"]),
     indexes: Object.freeze(["habitat_ax_mission_outbox_mission"])
+  }),
+  "0044_ax_approval_recovery_event_integrity.sql": Object.freeze({
+    tables: Object.freeze(["habitat_ax_mission_intake_outbox", "habitat_ax_mission_approval_ids"]),
+    indexes: Object.freeze(["habitat_ax_mission_intake_outbox_mission"])
   }),
   "0025_ax_task_deliveries.sql": Object.freeze({
     tables: Object.freeze(["habitat_ax_task_deliveries"]),
@@ -287,6 +294,13 @@ export const MIGRATION_REQUIRES = Object.freeze({
   "0043_ax_approval_lifecycle_integrity.sql": Object.freeze({
     tables: Object.freeze([
       "habitat_ax_missions", "habitat_ax_mission_events",
+      "habitat_ax_mission_transitions", "habitat_ax_approval_nonces"
+    ]),
+    indexes: Object.freeze([])
+  }),
+  "0044_ax_approval_recovery_event_integrity.sql": Object.freeze({
+    tables: Object.freeze([
+      "habitat_ax_missions", "habitat_ax_mission_events", "habitat_ax_mission_outbox",
       "habitat_ax_mission_transitions", "habitat_ax_approval_nonces"
     ]),
     indexes: Object.freeze([])
@@ -400,16 +414,17 @@ export async function runStagingMigration({ env = process.env, fetchImpl = fetch
   // 0034 through 0041 are exact-scope approvals: the operator must state every file the approval
   // covers. Refuse an unstated scope rather than applying every later file that happens to exist.
   const exactScopes = {
-    "0034": "0034_ax_acceptance_claims.sql,0035_ax_tick_run_capabilities.sql,0036_ax_lease_clock.sql,0037_ax_ack_reconciliations.sql,0038_ax_execution_bridge.sql,0039_ax_execution_bridge_hardening.sql,0040_ax_execution_bridge_escalation.sql,0041_ax_task_recoveries.sql,0042_ax_mission_transition_security.sql,0043_ax_approval_lifecycle_integrity.sql",
-    "0035": "0035_ax_tick_run_capabilities.sql,0036_ax_lease_clock.sql,0037_ax_ack_reconciliations.sql,0038_ax_execution_bridge.sql,0039_ax_execution_bridge_hardening.sql,0040_ax_execution_bridge_escalation.sql,0041_ax_task_recoveries.sql,0042_ax_mission_transition_security.sql,0043_ax_approval_lifecycle_integrity.sql",
-    "0036": "0036_ax_lease_clock.sql,0037_ax_ack_reconciliations.sql,0038_ax_execution_bridge.sql,0039_ax_execution_bridge_hardening.sql,0040_ax_execution_bridge_escalation.sql,0041_ax_task_recoveries.sql,0042_ax_mission_transition_security.sql,0043_ax_approval_lifecycle_integrity.sql",
-    "0037": "0037_ax_ack_reconciliations.sql,0038_ax_execution_bridge.sql,0039_ax_execution_bridge_hardening.sql,0040_ax_execution_bridge_escalation.sql,0041_ax_task_recoveries.sql,0042_ax_mission_transition_security.sql,0043_ax_approval_lifecycle_integrity.sql",
-    "0038": "0038_ax_execution_bridge.sql,0039_ax_execution_bridge_hardening.sql,0040_ax_execution_bridge_escalation.sql,0041_ax_task_recoveries.sql,0042_ax_mission_transition_security.sql,0043_ax_approval_lifecycle_integrity.sql",
-    "0039": "0039_ax_execution_bridge_hardening.sql,0040_ax_execution_bridge_escalation.sql,0041_ax_task_recoveries.sql,0042_ax_mission_transition_security.sql,0043_ax_approval_lifecycle_integrity.sql",
-    "0040": "0040_ax_execution_bridge_escalation.sql,0041_ax_task_recoveries.sql,0042_ax_mission_transition_security.sql,0043_ax_approval_lifecycle_integrity.sql",
-    "0041": "0041_ax_task_recoveries.sql,0042_ax_mission_transition_security.sql,0043_ax_approval_lifecycle_integrity.sql",
-    "0042": "0042_ax_mission_transition_security.sql,0043_ax_approval_lifecycle_integrity.sql",
-    "0043": "0043_ax_approval_lifecycle_integrity.sql"
+    "0034": "0034_ax_acceptance_claims.sql,0035_ax_tick_run_capabilities.sql,0036_ax_lease_clock.sql,0037_ax_ack_reconciliations.sql,0038_ax_execution_bridge.sql,0039_ax_execution_bridge_hardening.sql,0040_ax_execution_bridge_escalation.sql,0041_ax_task_recoveries.sql,0042_ax_mission_transition_security.sql,0043_ax_approval_lifecycle_integrity.sql,0044_ax_approval_recovery_event_integrity.sql",
+    "0035": "0035_ax_tick_run_capabilities.sql,0036_ax_lease_clock.sql,0037_ax_ack_reconciliations.sql,0038_ax_execution_bridge.sql,0039_ax_execution_bridge_hardening.sql,0040_ax_execution_bridge_escalation.sql,0041_ax_task_recoveries.sql,0042_ax_mission_transition_security.sql,0043_ax_approval_lifecycle_integrity.sql,0044_ax_approval_recovery_event_integrity.sql",
+    "0036": "0036_ax_lease_clock.sql,0037_ax_ack_reconciliations.sql,0038_ax_execution_bridge.sql,0039_ax_execution_bridge_hardening.sql,0040_ax_execution_bridge_escalation.sql,0041_ax_task_recoveries.sql,0042_ax_mission_transition_security.sql,0043_ax_approval_lifecycle_integrity.sql,0044_ax_approval_recovery_event_integrity.sql",
+    "0037": "0037_ax_ack_reconciliations.sql,0038_ax_execution_bridge.sql,0039_ax_execution_bridge_hardening.sql,0040_ax_execution_bridge_escalation.sql,0041_ax_task_recoveries.sql,0042_ax_mission_transition_security.sql,0043_ax_approval_lifecycle_integrity.sql,0044_ax_approval_recovery_event_integrity.sql",
+    "0038": "0038_ax_execution_bridge.sql,0039_ax_execution_bridge_hardening.sql,0040_ax_execution_bridge_escalation.sql,0041_ax_task_recoveries.sql,0042_ax_mission_transition_security.sql,0043_ax_approval_lifecycle_integrity.sql,0044_ax_approval_recovery_event_integrity.sql",
+    "0039": "0039_ax_execution_bridge_hardening.sql,0040_ax_execution_bridge_escalation.sql,0041_ax_task_recoveries.sql,0042_ax_mission_transition_security.sql,0043_ax_approval_lifecycle_integrity.sql,0044_ax_approval_recovery_event_integrity.sql",
+    "0040": "0040_ax_execution_bridge_escalation.sql,0041_ax_task_recoveries.sql,0042_ax_mission_transition_security.sql,0043_ax_approval_lifecycle_integrity.sql,0044_ax_approval_recovery_event_integrity.sql",
+    "0041": "0041_ax_task_recoveries.sql,0042_ax_mission_transition_security.sql,0043_ax_approval_lifecycle_integrity.sql,0044_ax_approval_recovery_event_integrity.sql",
+    "0042": "0042_ax_mission_transition_security.sql,0043_ax_approval_lifecycle_integrity.sql,0044_ax_approval_recovery_event_integrity.sql",
+    "0043": "0043_ax_approval_lifecycle_integrity.sql,0044_ax_approval_recovery_event_integrity.sql",
+    "0044": "0044_ax_approval_recovery_event_integrity.sql"
   };
   const exactRequired = exactScopes[from];
   if (exactRequired && !expected) {

@@ -10,6 +10,7 @@ import { createOperationsCoordinator, createWorkOrderSupervisor } from "./ax-ope
 import { createD1ArtifactBackend } from "./d1-artifact-store.mjs";
 import { createArtifactStore } from "./ax-artifact-store.mjs";
 import { createDurableArtifactVerifier } from "./ax-durable-artifact-verifier.mjs";
+import { validateOwnerVerifier } from "./ax-owner-attestation.mjs";
 
 /**
  * The mission service: the pipeline from `mission-pipeline.mjs` bound to the durable mission store and the
@@ -85,10 +86,18 @@ export async function createMissionService({
   // Durable revocation proof. Forwarded to the engine so a grant can only be withdrawn by a verified
   // owner device, whichever caller reaches the service object.
   verifyOwnerDevice = null,
-  ownerDeviceIds = null
+  ownerDeviceIds = null,
+  // Cryptographic owner-approval verifier. Required for owner approvals; missing keeps execution
+  // gates closed, malformed values are rejected before startup completes.
+  ownerVerifier = null
 } = {}) {
   if (!workforce || typeof workforce.assign !== "function") throw new Error("createMissionService needs the durable workforce.");
   if (typeof query !== "function") throw new Error("createMissionService needs the D1 query function.");
+  const ownerVerifierCheck = validateOwnerVerifier(ownerVerifier);
+  if (!ownerVerifierCheck.ok && ownerVerifierCheck.code === "owner_verifier_invalid") {
+    throw new Error("createMissionService ownerVerifier must expose verify().");
+  }
+  const ownerVerifierConfigured = ownerVerifierCheck.ok === true;
 
   /** Run independent registrations with a bounded fan-out. */
   async function eachLimited(items, limit, operation) {
@@ -236,6 +245,7 @@ export async function createMissionService({
     maxTasksPerRun: MISSION_LIMITS.maxTasksPerRun,
     leases,
     controls,
+    ownerVerifier: ownerVerifierConfigured ? ownerVerifier : null,
     verifyOwnerDevice,
     ownerDeviceIds: ownerDeviceIds ?? [env.HABITAT_OWNER_DEVICE_ID, env.HABITAT_OWNER_DEVICE_IDS],
     now,
@@ -351,6 +361,7 @@ export async function createMissionService({
     status: () => ({
       agents: registered.agents.filter((entry) => entry.ok).length,
       adapters: registered.adapters.filter((entry) => entry.ok).length,
+      ownerVerifierConfigured,
       leases: Boolean(leases),
       artifactsDir: directory,
       artifactsConfigured,

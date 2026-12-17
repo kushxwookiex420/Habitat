@@ -4239,6 +4239,21 @@
                         "received": {
                           "type": "boolean"
                         },
+                        "approvalAccepted": {
+                          "type": "boolean"
+                        },
+                        "deliveryPrepared": {
+                          "type": "boolean"
+                        },
+                        "deliveryDispatched": {
+                          "type": "boolean"
+                        },
+                        "executionStarted": {
+                          "type": "boolean"
+                        },
+                        "executionCompleted": {
+                          "type": "boolean"
+                        },
                         "executed": {
                           "type": "boolean"
                         },
@@ -4643,9 +4658,55 @@
                     },
                     "requestId": {
                       "type": "string"
+                    },
+                    "missionId": {
+                      "type": "string"
+                    },
+                    "status": {
+                      "type": "string"
+                    },
+                    "missionStatus": {
+                      "type": "string"
+                    },
+                    "approvalId": {
+                      "type": "string",
+                      "nullable": true
+                    },
+                    "replay": {
+                      "type": "boolean"
+                    },
+                    "delivery": {
+                      "type": "object",
+                      "description": "Durable delivery lifecycle; approval acceptance never implies task execution",
+                      "properties": {
+                        "received": {
+                          "type": "boolean"
+                        },
+                        "approvalAccepted": {
+                          "type": "boolean"
+                        },
+                        "deliveryPrepared": {
+                          "type": "boolean"
+                        },
+                        "deliveryDispatched": {
+                          "type": "boolean"
+                        },
+                        "executionStarted": {
+                          "type": "boolean"
+                        },
+                        "executionCompleted": {
+                          "type": "boolean"
+                        },
+                        "executed": {
+                          "type": "boolean",
+                          "description": "Alias of executionStarted, supported only by durable task execution evidence"
+                        },
+                        "verified": {
+                          "type": "boolean"
+                        }
+                      }
                     }
-                  },
-                  "additionalProperties": true
+                  }
                 }
               }
             }
