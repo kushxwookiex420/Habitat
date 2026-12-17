@@ -14,6 +14,7 @@
     "sandbox:check": "node scripts/sandbox-check.mjs",
     "migrations:check": "node scripts/migration-check.mjs",
     "migrations:rollback": "node scripts/migration-rollback-check.mjs",
+    "migrations:assurance": "node scripts/mission-198-d1-assurance.mjs",
     "release:gate": "node scripts/release-gate.mjs",
     "demo:objective": "node scripts/ax-demo.mjs",
     "perf:check": "node scripts/perf-check.mjs",

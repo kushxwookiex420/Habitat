@@ -2417,12 +2417,6 @@ export function createMissionEngine({
     }
     const decisionKey = decision === "approve" ? "approve" : "reject";
     const expectedApprovalStatus = decisionKey === "approve" ? "approved" : "rejected";
-    // Decisions may be taken one at a time: mission-scope first, then each named task. A running mission with
-    // pending approvals can still take the next decision, but nothing else can.
-    const hasPending = (mission.approvals || []).some((item) => item.status === "pending");
-    if (mission.status !== "approval_required" && !(mission.status === "running" && hasPending)) {
-      return { ok: false, code: "approval_not_required", status: mission.status };
-    }
     // A decision names exactly one authorization. It never sweeps up unrelated task approvals: one signature
     // must not authorise work the owner did not see. A duplicate decision for an already-decided
     // approval is a conflict unless it is the exact same signed operation, which is resolved from
@@ -2446,7 +2440,8 @@ export function createMissionEngine({
         const signing = approvalSigningFields({
           mission, approval: matched, decision: decisionKey, owner: clean(by, 64) || "owner"
         });
-        const verified = ownerVerifier.verify(signing, attestation);
+        // A retry reconciles the durable commit; it must not spend the in-process replay cache again.
+        const verified = ownerVerifier.verify(signing, attestation, { consumeReplay: false });
         if (!verified.ok) return { ok: false, code: verified.code || "owner_attestation_invalid" };
         const legacyOperationId = approvalOperationRef(mission.id, attestation.nonce);
         if (typeof store.reconcileApproval !== "function") {
@@ -2475,12 +2470,36 @@ export function createMissionEngine({
           };
         }
         if (reconciled.committed === true) {
+          if (reconciled.eventDurable === true &&
+              (reconciled.nonceBound === false || (reconciled.transitionLedgerPresent === true && reconciled.transitionLedgerCommitted !== true))) {
+            return {
+              ok: false, code: "approval_outcome_uncertain", uncertain: true,
+              pending: true, committed: true, retryable: true,
+              approvalId: matched.id, operationId: reconciled.operationId || legacyOperationId,
+              detail: "durable_outcome_not_resolved"
+            };
+          }
           return {
             ok: false, code: "mission_event_not_durable", committed: true, uncertain: false,
             approvalId: matched.id, operationId: reconciled.operationId || legacyOperationId
           };
         }
+        // Durable state is not resolved yet. Keep the operation uncertain rather than reporting the
+        // superseded "approval_not_required" status error or granting a second side effect.
+        return {
+          ok: false, code: "approval_outcome_uncertain", uncertain: true,
+          pending: reconciled.transitionLedgerPresent === true, committed: false, retryable: true,
+          approvalId: matched.id, operationId: reconciled.operationId || legacyOperationId,
+          detail: "durable_outcome_not_resolved"
+        };
       }
+    }
+    // Decisions may be taken one at a time: mission-scope first, then each named task. A running mission with
+    // pending approvals can still take the next decision, but nothing else can. This gate runs after exact
+    // retry reconciliation, so a committed retry returns its durable outcome instead of "approval_not_required".
+    const hasPending = (mission.approvals || []).some((item) => item.status === "pending");
+    if (mission.status !== "approval_required" && !(mission.status === "running" && hasPending)) {
+      return { ok: false, code: "approval_not_required", status: mission.status };
     }
     const pendingCandidates = approvalId
       ? candidates.filter((item) => item.status === "pending").slice(0, 1)
@@ -2507,6 +2526,34 @@ export function createMissionEngine({
     }
     const selected = pendingCandidates;
     if (selected.length > 1) return { ok: false, code: "approval_ambiguous" };
+    // A pending decision may be resuming a transition that crashed after the nonce was reserved. Only
+    // the exact same durable nonce operation may bypass the local replay cache; every other reuse of
+    // that nonce stays a replay refusal, including a competing decision or a different approval.
+    let resumingPendingOperation = false;
+    if (attestation && typeof attestation.nonce === "string" && attestation.nonce) {
+      if (typeof store.nonceRecord === "function") {
+        let existingNonce = null;
+        try {
+          existingNonce = await store.nonceRecord(attestation.nonce);
+        } catch {
+          return { ok: false, code: "owner_attestation_replay_unavailable" };
+        }
+        if (existingNonce) {
+          const approval = selected[0];
+          const sameOperation =
+            String(existingNonce.mission_id || "") === String(mission.id) &&
+            String(existingNonce.approval_id || "") === String(approval?.id || "") &&
+            String(existingNonce.task_id || "") === String(approval?.taskId || "") &&
+            String(existingNonce.decision || "") === decisionKey &&
+            String(existingNonce.status || "") === "consumed" &&
+            String(existingNonce.key_id ?? "") === String(attestation.keyId ?? "") &&
+            String(existingNonce.issued_at ?? "") === String(attestation.issuedAt ?? "") &&
+            String(existingNonce.expires_at ?? "") === String(approval?.expiresAt ?? "");
+          if (!sameOperation) return { ok: false, code: "owner_attestation_replayed" };
+          resumingPendingOperation = true;
+        }
+      }
+    }
     let consumedNonce = null;
     let resumedNonce = false;
     let ownerAuthority = null;
@@ -2533,7 +2580,11 @@ export function createMissionEngine({
         decision: decision === "approve" ? "approve" : "reject",
         owner: clean(by, 64) || "owner"
       });
-      const verified = ownerVerifier.verify(signing, attestation);
+      // Verify again without spending the in-process replay cache when the durable nonce registry
+      // already identifies this exact operation. The registry remains the cross-process replay boundary.
+      const verified = resumingPendingOperation
+        ? ownerVerifier.verify(signing, attestation, { consumeReplay: false })
+        : ownerVerifier.verify(signing, attestation);
       if (!verified.ok) return { ok: false, code: verified.code || "owner_attestation_invalid" };
       ownerAuthority = {
         kind: "owner_attestation",
@@ -2646,7 +2697,7 @@ export function createMissionEngine({
     // trigger). Only mirror it into the in-process audit buffer; do not append a second durable event.
     events.push({ missionId: mission.id, type: decisionEvent.type, at: now(), ...decisionEvent.payload });
     return {
-      ok: true, status: mission.status, mission,
+      ok: true, status: mission.status, mission, approvalId: selected[0]?.id || null,
       ...(saved.recovered ? { recovered: true, reconciled: true } : {}),
       ...(saved.operationId ? { operationId: saved.operationId } : {})
     };

@@ -225,7 +225,7 @@ test("M197 durability 2: duplicate recovery requests are read-only, deterministi
     assert.equal(resumed.ok, true, JSON.stringify(resumed));
     const committed = snapshot(db, record.id);
 
-    // Duplicate requests after the outcome are idempotent refusals, not new mutations.
+    // Duplicate requests after the outcome are read-only reconciled replays, not new mutations.
     const duplicateRequests = await Promise.all([
       setupEngine(db).engine.approve({
         missionId: record.id, decision: "approve", by: "owner", approvalId: approval.id,
@@ -237,8 +237,11 @@ test("M197 durability 2: duplicate recovery requests are read-only, deterministi
       })
     ]);
     for (const result of duplicateRequests) {
-      assert.equal(result.ok, false, JSON.stringify(result));
-      assert.ok(["approval_not_required", "owner_attestation_replayed", "mission_transition_conflict"].includes(result.code), JSON.stringify(result));
+      assert.equal(result.ok, true, JSON.stringify(result));
+      assert.equal(result.replay, true, JSON.stringify(result));
+      assert.equal(result.recovered, true, JSON.stringify(result));
+      assert.equal(result.alreadyDecided, true, JSON.stringify(result));
+      assert.equal(result.status, "running", JSON.stringify(result));
     }
     const after = snapshot(db, record.id);
     assert.deepEqual(after, committed);

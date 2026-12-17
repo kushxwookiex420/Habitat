@@ -239,8 +239,11 @@ test("M197-NEW-01 crash boundaries recover atomically, fence stale callers, and 
         missionId: record.id, decision: "approve", by: "owner", approvalId: approval.id,
         attestation: sig, reason: "replay after committed outcome"
       });
-      assert.equal(replay.ok, false, boundary.name + " replay: " + JSON.stringify(replay));
-      assert.equal(replay.code, "approval_not_required", boundary.name);
+      assert.equal(replay.ok, true, boundary.name + " replay: " + JSON.stringify(replay));
+      assert.equal(replay.replay, true, boundary.name);
+      assert.equal(replay.recovered, true, boundary.name);
+      assert.equal(replay.alreadyDecided, true, boundary.name);
+      assert.equal(replay.status, "running", boundary.name);
       assert.deepEqual(snapshot(db, record.id), final, boundary.name);
     } finally {
       db.close();
@@ -593,8 +596,11 @@ test("M197-NEW-02 owner verifier is wired through the production workforce runti
       missionId: replayMission.id, decision: "approve", by: "owner", approvalId: replayMission.approvals[0].id,
       attestation: replaySig, reason: "replayed decision"
     });
-    assert.equal(replay.ok, false);
-    assert.equal(replay.code, "owner_attestation_replayed");
+    assert.equal(replay.ok, true, JSON.stringify(replay));
+    assert.equal(replay.replay, true);
+    assert.equal(replay.recovered, true);
+    assert.equal(replay.alreadyDecided, true);
+    assert.equal(replay.status, "running");
 
     // Fallback runtime: valid verifier works; missing verifier fails closed; attached service mismatch is refused.
     const fallbackStore = createMissionRepository({ query, now: () => AT });

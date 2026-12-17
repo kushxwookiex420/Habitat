@@ -589,6 +589,12 @@ export const MISSION_TRANSITION_TRIGGERS = Object.freeze([
   "habitat_ax_mission_transitions_update_guard",
   "habitat_ax_mission_transitions_delete_guard"
 ]);
+export const MISSION_INTEGRITY_REPLACED_TRIGGERS = Object.freeze([
+  "habitat_ax_missions_insert_guard",
+  "habitat_ax_missions_metadata_guard",
+  "habitat_ax_missions_metadata_audit",
+  "habitat_ax_missions_transition_guard"
+]);
 export const MISSION_OUTBOX_TABLES = Object.freeze(["habitat_ax_mission_outbox"]);
 export const MISSION_OUTBOX_INDEXES = Object.freeze(["habitat_ax_mission_outbox_mission"]);
 // 0044 adds the payload-bound intake outbox, mission-scoped approval identities and their guards.
@@ -615,6 +621,17 @@ export function missionTransitionRollbackStatements() {
     ...MISSION_OUTBOX_TABLES.map(name => "DROP TABLE IF EXISTS " + name),
     ...MISSION_TRANSITION_INDEXES.map(name => "DROP INDEX IF EXISTS " + name),
     ...MISSION_TRANSITION_TABLES.map(name => "DROP TABLE IF EXISTS " + name)
+  ];
+}
+
+/** 0044-only rollback to 0043. Re-apply 0043 after these statements so replaced guards are restored. */
+export function missionIntegrityRollbackStatements() {
+  const replaced = [...new Set([...MISSION_INTEGRITY_REPLACED_TRIGGERS, ...MISSION_TRANSITION_TRIGGERS])];
+  return [
+    ...MISSION_INTEGRITY_TRIGGERS.map(name => "DROP TRIGGER IF EXISTS " + name),
+    ...replaced.map(name => "DROP TRIGGER IF EXISTS " + name),
+    ...MISSION_INTEGRITY_INDEXES.map(name => "DROP INDEX IF EXISTS " + name),
+    ...MISSION_INTEGRITY_TABLES.map(name => "DROP TABLE IF EXISTS " + name)
   ];
 }
 
@@ -982,12 +999,13 @@ export async function runRollbackChecks() {
     droppedWorkforceTables: WORKFORCE_TABLES.length,
     droppedMissionTables: MISSION_TABLES.length,
     droppedMissionTransitionTables: MISSION_TRANSITION_TABLES.length,
+    droppedMissionIntegrityTables: MISSION_INTEGRITY_TABLES.length,
     droppedMissionGraphTables: MISSION_GRAPH_TABLES.length,
     droppedGatewayTables: GATEWAY_TABLES.length,
     droppedHeartbeatTables: HEARTBEAT_TABLES.length,
     droppedRateLimitTables: RATE_LIMIT_TABLES.length,
     droppedMcpTables: MCP_TABLES.length,
-    dataLoss: "P1 rows are discarded by rollback; export them first. Pre-0008 tables and rows are not touched.",
+    dataLoss: "P1 rows are discarded by rollback; export them first. 0044 approval recovery tables (habitat_ax_mission_approval_ids and habitat_ax_mission_intake_outbox) are also dropped by 0044 rollback; export them first with scripts/mission-198-d1-assurance.mjs. Pre-0008 tables and rows and 0011/0017/0042/0043 mission, event, nonce, transition and legacy outbox rows are not touched.",
     environment: "node:sqlite in-memory (D1-compatible SQL only; not D1 itself)"
   };
   return report;

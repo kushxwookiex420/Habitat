@@ -634,8 +634,11 @@ test("M193-F06 owner approval event failure rolls back, releases the nonce, retr
       missionId: first.record.id, decision: "approve", by: "owner", approvalId: first.approval.id,
       attestation: retrySig, reason: "owner approved"
     });
-    assert.equal(replay.ok, false);
-    assert.equal(replay.code, "approval_not_required");
+    assert.equal(replay.ok, true, JSON.stringify(replay));
+    assert.equal(replay.replay, true);
+    assert.equal(replay.recovered, true);
+    assert.equal(replay.alreadyDecided, true);
+    assert.equal(replay.status, "running");
     assert.deepEqual(snapshot(db, first.record.id), afterRetry);
 
     // Status-changing rejection: approval_required -> rejected with its required event.
@@ -671,8 +674,11 @@ test("M193-F06 owner approval event failure rolls back, releases the nonce, retr
       missionId: second.record.id, decision: "reject", by: "owner", approvalId: second.approval.id,
       attestation: rejectRetrySig, reason: "owner rejected"
     });
-    assert.equal(rejectReplay.ok, false);
-    assert.equal(rejectReplay.code, "approval_not_required");
+    assert.equal(rejectReplay.ok, true, JSON.stringify(rejectReplay));
+    assert.equal(rejectReplay.replay, true);
+    assert.equal(rejectReplay.recovered, true);
+    assert.equal(rejectReplay.alreadyDecided, true);
+    assert.equal(rejectReplay.status, "rejected");
     assert.deepEqual(snapshot(db, second.record.id), rejectAfter);
 
     // Status-preserving task approval on a running mission uses the atomic metadata+event path.
@@ -713,8 +719,11 @@ test("M193-F06 owner approval event failure rolls back, releases the nonce, retr
       missionId: third.record.id, decision: "approve", by: "owner", approvalId: third.approval.id,
       attestation: sameRetrySig, reason: "owner approved task"
     });
-    assert.equal(sameReplay.ok, false);
-    assert.equal(sameReplay.code, "approval_not_required");
+    assert.equal(sameReplay.ok, true, JSON.stringify(sameReplay));
+    assert.equal(sameReplay.replay, true);
+    assert.equal(sameReplay.recovered, true);
+    assert.equal(sameReplay.alreadyDecided, true);
+    assert.equal(sameReplay.status, "running");
     assert.deepEqual(snapshot(db, third.record.id), sameAfter);
   } finally {
     db.close();

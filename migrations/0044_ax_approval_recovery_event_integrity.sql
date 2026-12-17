@@ -6,11 +6,25 @@
 -- mission update with a still-consumed nonce. Existing mission/event/nonce/ledger rows are not
 -- rewritten; legacy outbox rows are retained and copied as `legacy-unbound`.
 --
--- Rollback to 0043:
+-- Rollback to 0043 is destructive to 0044-only tables. BEFORE ANY ROLLBACK, stop runtime writes and
+-- export both 0044 recovery tables to durable owner-controlled backup storage:
+--   SELECT * FROM habitat_ax_mission_approval_ids ORDER BY mission_id, approval_id;
+--   SELECT * FROM habitat_ax_mission_intake_outbox ORDER BY operation_id;
+-- Do not silently drop these rows. Approval ids can be backfilled from mission records, but the
+-- canonical payload_digest and emitted state of intake outbox rows cannot be reconstructed from the
+-- legacy 0043 outbox. Keep the export until 0044 is reapplied and the rows are restored. See
+-- scripts/mission-198-d1-assurance.mjs for the repeatable local export/rollback/restore procedure.
+--
+-- Rollback to 0043 (drop every 0044-created or 0044-replaced trigger, then the 0044 index/tables):
 --   DROP TRIGGER IF EXISTS habitat_ax_missions_insert_guard;
 --   DROP TRIGGER IF EXISTS habitat_ax_missions_metadata_guard;
 --   DROP TRIGGER IF EXISTS habitat_ax_missions_metadata_audit;
 --   DROP TRIGGER IF EXISTS habitat_ax_missions_transition_guard;
+--   DROP TRIGGER IF EXISTS habitat_ax_missions_transition_audit;
+--   DROP TRIGGER IF EXISTS habitat_ax_missions_delete_guard;
+--   DROP TRIGGER IF EXISTS habitat_ax_mission_transitions_insert_guard;
+--   DROP TRIGGER IF EXISTS habitat_ax_mission_transitions_update_guard;
+--   DROP TRIGGER IF EXISTS habitat_ax_mission_transitions_delete_guard;
 --   DROP TRIGGER IF EXISTS habitat_ax_missions_approval_ids_insert;
 --   DROP TRIGGER IF EXISTS habitat_ax_missions_approval_ids_update;
 --   DROP TRIGGER IF EXISTS habitat_ax_mission_approval_ids_insert_guard;
@@ -24,7 +38,9 @@
 --   DROP TABLE IF EXISTS habitat_ax_mission_intake_outbox;
 --   DROP TABLE IF EXISTS habitat_ax_mission_approval_ids;
 --   -- then re-apply migrations/0043_ax_approval_lifecycle_integrity.sql
--- Rollback preserves missions, events, nonces and consumed transition rows.
+-- Rollback preserves missions, events, nonces, consumed transition rows and legacy outbox rows.
+-- The legacy outbox mirror keeps copies of 0044 outbox writes, but without the canonical payload_digest
+-- or emitted-state provenance; restore from the export to recover those fields.
 
 CREATE TABLE IF NOT EXISTS habitat_ax_mission_outbox (
   operation_id TEXT PRIMARY KEY NOT NULL,

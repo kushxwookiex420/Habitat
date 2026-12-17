@@ -68,6 +68,31 @@ async function receiptMatches(query, taskId, receipt) {
   return timingSafeEqual(a, b);
 }
 
+async function deliveryOutcome({ query, taskId, owner, leaseExpiresAt, iso, missionId = null, recovered = false } = {}) {
+  let lifecycle;
+  try {
+    lifecycle = await query(
+      "SELECT delivery_receipt, delivery_attempts FROM habitat_ax_task_lifecycle WHERE delivery_id = ? LIMIT 1",
+      [String(taskId)]
+    );
+  } catch {
+    return { ok: false, code: "delivery_receipt_unavailable", retryable: true, uncertain: true };
+  }
+  const receipt = String(lifecycle?.[0]?.delivery_receipt || "");
+  if (!receipt) return { ok: false, code: "delivery_receipt_unavailable", retryable: true };
+  const deliveryAttempts = Number(lifecycle?.[0]?.delivery_attempts || 1);
+  let grant = { ok: false };
+  try { grant = await readLeaseGrant({ query, taskId }); } catch { grant = { ok: false }; }
+  return {
+    ok: true, taskId: String(taskId), state: "delivered", receipt, leaseOwner: String(owner),
+    leaseExpiresAt, deliveryAttempts, missionId,
+    leaseToken: grant.ok ? grant.leaseToken : null,
+    fencingVersion: grant.ok ? grant.fencingVersion : null,
+    serverTime: iso,
+    ...(recovered ? { recovered: true, reconciled: true } : {})
+  };
+}
+
 async function deliverOne({
   query, taskId, owner, leaseMs = 30000, now = null
 } = {}) {
@@ -78,13 +103,28 @@ async function deliverOne({
   const iso = clock.iso;
   const leaseExpiresAt = new Date(at + leaseMs).toISOString();
   const missionsAvailable = await missionTableAvailable(query);
-  const current = await readTask({ query, taskId });
+  let current;
+  try { current = await readTask({ query, taskId }); } catch {
+    return { ok: false, code: "delivery_outcome_uncertain", uncertain: true, retryable: true };
+  }
   if (!current.ok) return current;
   if (current.task.mission_id !== null && current.task.mission_id !== undefined) {
     const mission = await taskMissionActive({ query, missionId: current.task.mission_id });
     if (!mission.ok) return { ok: false, code: mission.code || "mission_not_active", state: current.task.state };
   }
   if (current.task.state !== "queued") {
+    if (current.task.state === "delivered" && String(current.task.lease_owner || "") === String(owner)) {
+      if (current.task.lease_expires_at && String(current.task.lease_expires_at) > iso) {
+        const replay = await deliveryOutcome({
+          query, taskId, owner, leaseExpiresAt: current.task.lease_expires_at, iso,
+          missionId: current.task.mission_id || null
+        });
+        return replay.ok ? { ...replay, replay: true, reconciled: true } : replay;
+      }
+      if (current.task.lease_expires_at && String(current.task.lease_expires_at) <= iso) {
+        return { ok: false, code: "lease_expired", state: "delivered", leaseOwner: String(owner), leaseExpiresAt: current.task.lease_expires_at };
+      }
+    }
     const code = current.task.state === "delivered" ? "task_already_delivered"
       : current.task.state === "acknowledged" ? "task_already_acknowledged"
         : current.task.state === "blocked" ? "blocker_requires_owner_recovery"
@@ -111,6 +151,36 @@ async function deliverOne({
       [String(owner), leaseExpiresAt, iso, String(taskId), iso]
     );
   } catch (error) {
+    // The UPDATE may have committed before the transport failed. Reconcile from durable state:
+    // an exact same-owner delivery is the committed outcome, a queued row proves rollback, and
+    // an unreadable row stays explicitly uncertain instead of becoming success.
+    let after;
+    try { after = await readTask({ query, taskId }); } catch {
+      return { ok: false, code: "delivery_outcome_uncertain", uncertain: true, retryable: true };
+    }
+    if (!after.ok) return after;
+    let active = { ok: true };
+    try {
+      if (after.task.mission_id !== null && after.task.mission_id !== undefined) {
+        active = await taskMissionActive({ query, missionId: after.task.mission_id });
+      }
+    } catch {
+      return { ok: false, code: "delivery_outcome_uncertain", uncertain: true, retryable: true, state: after.task.state };
+    }
+    if (!active.ok) return { ok: false, code: active.code || "mission_not_active", state: after.task.state };
+    if (after.task.state === "delivered" && String(after.task.lease_owner || "") === String(owner)) {
+      if (after.task.lease_expires_at && String(after.task.lease_expires_at) > iso) {
+        const exactGrant = String(after.task.lease_expires_at) === String(leaseExpiresAt);
+        const outcome = await deliveryOutcome({
+          query, taskId, owner, leaseExpiresAt: after.task.lease_expires_at, iso,
+          missionId: after.task.mission_id || null, recovered: exactGrant
+        });
+        return outcome.ok ? { ...outcome, ...(exactGrant ? {} : { replay: true, reconciled: true }) } : outcome;
+      }
+      return { ok: false, code: "lease_expired", state: "delivered", leaseOwner: String(owner), leaseExpiresAt: after.task.lease_expires_at };
+    }
+    if (after.task.state === "delivered") return { ok: false, code: "task_already_delivered", state: "delivered" };
+    if (after.task.state === "blocked") return { ok: false, code: "blocker_requires_owner_recovery", state: "blocked" };
     return transitionFailure(error, "delivery_transition_failed");
   }
   if (!Array.isArray(updated) || updated.length !== 1) {
@@ -124,28 +194,23 @@ async function deliverOne({
     const retryAt = latest?.[0]?.next_attempt_at || null;
     if (retryAt && String(retryAt) > iso) return { ok: false, code: "delivery_backoff", retryAt: String(retryAt), state: after.task.state };
     if (after.task.state === "blocked") return { ok: false, code: "blocker_requires_owner_recovery", state: "blocked" };
+    if (after.task.state === "delivered" && String(after.task.lease_owner || "") === String(owner)) {
+      if (after.task.lease_expires_at && String(after.task.lease_expires_at) > iso) {
+        const replay = await deliveryOutcome({
+          query, taskId, owner, leaseExpiresAt: after.task.lease_expires_at, iso,
+          missionId: after.task.mission_id || null
+        });
+        return replay.ok ? { ...replay, replay: true, reconciled: true } : replay;
+      }
+      if (after.task.lease_expires_at && String(after.task.lease_expires_at) <= iso) {
+        return { ok: false, code: "lease_expired", state: "delivered", leaseOwner: String(owner), leaseExpiresAt: after.task.lease_expires_at };
+      }
+    }
     return { ok: false, code: after.task.state === "delivered" ? "task_already_delivered" : "task_not_deliverable", state: after.task.state };
   }
-  let lifecycle;
-  try {
-    lifecycle = await query(
-      "SELECT delivery_receipt, delivery_attempts FROM habitat_ax_task_lifecycle WHERE delivery_id = ? LIMIT 1",
-      [String(taskId)]
-    );
-  } catch (error) {
-    return transitionFailure(error, "delivery_receipt_unavailable");
-  }
-  const receipt = String(lifecycle?.[0]?.delivery_receipt || "");
-  if (!receipt) return { ok: false, code: "delivery_receipt_unavailable", retryable: true };
-  const deliveryAttempts = Number(lifecycle?.[0]?.delivery_attempts || 1);
-  const grant = await readLeaseGrant({ query, taskId });
-  return {
-    ok: true, taskId: String(taskId), state: "delivered", receipt, leaseOwner: String(owner),
-    leaseExpiresAt, deliveryAttempts, missionId: updated[0].mission_id || null,
-    leaseToken: grant.ok ? grant.leaseToken : null,
-    fencingVersion: grant.ok ? grant.fencingVersion : null,
-    serverTime: iso
-  };
+  return deliveryOutcome({
+    query, taskId, owner, leaseExpiresAt, iso, missionId: updated[0].mission_id || null
+  });
 }
 
 /** Deliver the oldest due queued task to an authenticated worker. Delivery is not execution. */
@@ -188,7 +253,10 @@ export async function acknowledgeTask({
   const atMs = clock.ms;
   const iso = clock.iso;
   const leaseExpiresAt = new Date(atMs + leaseMs).toISOString();
-  const current = await readTask({ query, taskId });
+  let current;
+  try { current = await readTask({ query, taskId }); } catch {
+    return { ok: false, code: "acknowledgement_outcome_uncertain", uncertain: true, retryable: true };
+  }
   if (!current.ok) return current;
   if (current.task.mission_id !== null && current.task.mission_id !== undefined) {
     const mission = await taskMissionActive({ query, missionId: current.task.mission_id });
@@ -211,6 +279,41 @@ export async function acknowledgeTask({
       [leaseExpiresAt, iso, String(taskId), String(owner), iso, String(receipt), ...grant.params]
     );
   } catch (error) {
+    let after;
+    try { after = await readTask({ query, taskId }); } catch {
+      return { ok: false, code: "acknowledgement_outcome_uncertain", uncertain: true, retryable: true };
+    }
+    if (!after.ok) return after;
+    let active = { ok: true };
+    try {
+      if (after.task.mission_id !== null && after.task.mission_id !== undefined) {
+        active = await taskMissionActive({ query, missionId: after.task.mission_id });
+      }
+    } catch {
+      return { ok: false, code: "acknowledgement_outcome_uncertain", uncertain: true, retryable: true, state: after.task.state };
+    }
+    if (!active.ok) return { ok: false, code: active.code || "mission_not_active", state: after.task.state };
+    if (String(after.task.lease_owner || "") === String(owner) && after.task.state === "acknowledged") {
+      let matches = false;
+      try { matches = await receiptMatches(query, taskId, receipt); } catch { matches = false; }
+      if (matches && after.task.lease_expires_at && String(after.task.lease_expires_at) > iso) {
+        let next = { ok: false };
+        try { next = await readLeaseGrant({ query, taskId }); } catch { next = { ok: false }; }
+        return {
+          ok: true, taskId: String(taskId), state: "acknowledged", receiptVerified: true,
+          leaseExpiresAt: after.task.lease_expires_at, replay: true, recovered: true, reconciled: true,
+          leaseToken: next.ok ? next.leaseToken : grant.leaseToken,
+          fencingVersion: next.ok ? next.fencingVersion : null,
+          serverTime: iso
+        };
+      }
+      if (matches && after.task.lease_expires_at && String(after.task.lease_expires_at) <= iso) {
+        return { ok: false, code: "lease_expired", state: "acknowledged" };
+      }
+    }
+    if (String(after.task.lease_owner || "") !== String(owner) && ["delivered", "acknowledged"].includes(after.task.state)) {
+      return { ok: false, code: "lease_not_held", state: after.task.state };
+    }
     return transitionFailure(error, "acknowledgement_transition_failed");
   }
   if (Array.isArray(updated) && updated.length === 1) {

@@ -1390,8 +1390,10 @@ export function createMissionRepository({ query, now = () => new Date().toISOStr
         (!targetApprovalId || String(item.payload?.approvalId || "") === String(targetApprovalId))
       );
       const expectedNonceDecision = decision === "approve" ? "approve" : decision === "reject" ? "reject" : null;
+      const expectedNonceStatus = decision === "revoke" ? "revoked" : "consumed";
       const nonceBound = nonceRecord
-        ? String(nonceRecord.mission_id) === String(missionId) &&
+        ? String(nonceRecord.status || "") === expectedNonceStatus &&
+          String(nonceRecord.mission_id) === String(missionId) &&
           (!targetApprovalId || String(nonceRecord.approval_id || "") === String(targetApprovalId)) &&
           (!expectedNonceDecision || String(nonceRecord.decision || "") === expectedNonceDecision)
         : false;
