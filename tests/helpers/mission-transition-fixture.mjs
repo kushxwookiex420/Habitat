@@ -11,22 +11,29 @@ const MIGRATION_0043 = readFileSync(
   new URL("../../migrations/0043_ax_approval_lifecycle_integrity.sql", import.meta.url),
   "utf8"
 );
+const MIGRATION_0044 = readFileSync(
+  new URL("../../migrations/0044_ax_approval_recovery_event_integrity.sql", import.meta.url),
+  "utf8"
+);
 
 export function applyMissionTransitionMigration(db) {
   db.exec(MIGRATION_0042);
   db.exec(MIGRATION_0043);
+  db.exec(MIGRATION_0044);
 }
 
 export function restoreMissionTransitionGuards(db) {
   db.exec(MIGRATION_0042);
   db.exec(MIGRATION_0043);
+  db.exec(MIGRATION_0044);
 }
 
 /** Run a fixture write with the approval metadata guard suspended to simulate legacy/hostile tampering. */
 export async function withMissionMetadataGuardSuspended(db, fn) {
   db.exec(
     "DROP TRIGGER IF EXISTS habitat_ax_missions_metadata_guard;\n" +
-    "DROP TRIGGER IF EXISTS habitat_ax_missions_metadata_audit;"
+    "DROP TRIGGER IF EXISTS habitat_ax_missions_metadata_audit;\n" +
+    "DROP TRIGGER IF EXISTS habitat_ax_missions_approval_ids_update;"
   );
   try {
     return await fn();
@@ -88,7 +95,8 @@ export function forceMissionRecord(db, id, record) {
 export function forceMissionRecordJson(db, id, recordJson) {
   db.exec(
     "DROP TRIGGER IF EXISTS habitat_ax_missions_metadata_guard;\n" +
-    "DROP TRIGGER IF EXISTS habitat_ax_missions_metadata_audit;"
+    "DROP TRIGGER IF EXISTS habitat_ax_missions_metadata_audit;\n" +
+    "DROP TRIGGER IF EXISTS habitat_ax_missions_approval_ids_update;"
   );
   try {
     db.prepare("UPDATE habitat_ax_missions SET record_json = ? WHERE id = ?").run(String(recordJson), String(id));

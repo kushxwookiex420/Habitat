@@ -97,7 +97,9 @@ export async function runMigrationChecks() {
       "habitat_ax_task_leases",
       "habitat_ax_task_execution_attempts",
       "habitat_ax_mission_transitions",
-      "habitat_ax_mission_outbox"
+      "habitat_ax_mission_outbox",
+      "habitat_ax_mission_intake_outbox",
+      "habitat_ax_mission_approval_ids"
     ]) {
       check("fresh table " + name, freshTables.includes(name));
     }
@@ -152,7 +154,8 @@ export async function runMigrationChecks() {
       "habitat_ax_task_escalations_status",
       "habitat_ax_task_execution_attempts_delivery",
       "habitat_ax_mission_transitions_status",
-      "habitat_ax_mission_outbox_mission"
+      "habitat_ax_mission_outbox_mission",
+      "habitat_ax_mission_intake_outbox_mission"
     ]) {
       check("fresh index " + name, freshIndexes.includes(name));
     }
@@ -185,7 +188,16 @@ export async function runMigrationChecks() {
       "habitat_ax_missions_delete_guard",
       "habitat_ax_mission_transitions_insert_guard",
       "habitat_ax_mission_transitions_update_guard",
-      "habitat_ax_mission_transitions_delete_guard"
+      "habitat_ax_mission_transitions_delete_guard",
+      "habitat_ax_missions_approval_ids_insert",
+      "habitat_ax_missions_approval_ids_update",
+      "habitat_ax_mission_approval_ids_insert_guard",
+      "habitat_ax_mission_intake_outbox_insert_guard",
+      "habitat_ax_mission_intake_outbox_update_guard",
+      "habitat_ax_mission_intake_outbox_delete_guard",
+      "habitat_ax_mission_outbox_mirror_insert",
+      "habitat_ax_mission_outbox_mirror_update",
+      "habitat_ax_mission_outbox_mirror_delete"
     ]) check("fresh trigger " + name, freshTriggers.includes(name));
     const escalationTriggerSql = (name) => fresh.prepare("SELECT sql FROM sqlite_master WHERE type = 'trigger' AND name = ?").get(name)?.sql || "";
     for (const name of [

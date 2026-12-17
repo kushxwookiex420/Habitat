@@ -100,14 +100,45 @@ export function validateInitialMissionStatus(status) {
   return { ok: true };
 }
 
+const APPROVAL_ID_PATTERN = /^\S{1,200}$/;
+
+/** One unique, non-empty, whitespace-free approval id. */
+export function validateApprovalIdentifier(value) {
+  if (typeof value !== "string" || !APPROVAL_ID_PATTERN.test(value)) {
+    return { ok: false, code: "mission_approval_id_invalid" };
+  }
+  return { ok: true, approvalId: value };
+}
+
+/** Approval ids must be valid and unique inside one mission. */
+export function validateApprovalIdentitySet(approvals) {
+  if (approvals === undefined || approvals === null) return { ok: true, approvalIds: [] };
+  if (!Array.isArray(approvals)) return { ok: false, code: "mission_approval_invalid" };
+  const seen = new Set();
+  for (const approval of approvals) {
+    if (!approval || typeof approval !== "object" || Array.isArray(approval)) {
+      return { ok: false, code: "mission_approval_invalid" };
+    }
+    const checked = validateApprovalIdentifier(approval.id);
+    if (!checked.ok) return { ok: false, code: "mission_approval_id_invalid", approvalId: approval.id ?? null };
+    if (seen.has(checked.approvalId)) {
+      return { ok: false, code: "mission_approval_id_duplicate", approvalId: checked.approvalId };
+    }
+    seen.add(checked.approvalId);
+  }
+  return { ok: true, approvalIds: [...seen] };
+}
+
 /**
- * Initial approval records must be pending and unsigned. Autoritative decisions are created only by
- * the canonical transition/metadata lifecycle.
+ * Initial approval records must be pending, unsigned and uniquely identified. Authoritative decisions
+ * are created only by the canonical transition/metadata lifecycle.
  */
 export function validateInitialMissionApprovals(record) {
   const approvals = record?.approvals;
   if (approvals === undefined || approvals === null) return { ok: true, approvals: [] };
   if (!Array.isArray(approvals)) return { ok: false, code: "mission_approval_invalid" };
+  const identities = validateApprovalIdentitySet(approvals);
+  if (!identities.ok) return identities;
   for (const approval of approvals) {
     if (!approval || typeof approval !== "object" || Array.isArray(approval)) {
       return { ok: false, code: "mission_approval_invalid" };
@@ -195,6 +226,10 @@ function onlyKeysChanged(change, allowed) {
 }
 
 export function validateApprovalMetadataChange({ currentRecord, nextRecord, event = null } = {}) {
+  const oldIdentities = validateApprovalIdentitySet(currentRecord?.approvals);
+  if (!oldIdentities.ok) return oldIdentities;
+  const newIdentities = validateApprovalIdentitySet(nextRecord?.approvals);
+  if (!newIdentities.ok) return newIdentities;
   const diff = approvalDiff(currentRecord, nextRecord);
   const eventType = event?.type || null;
   const payload = event && typeof event.payload === "object" && !Array.isArray(event.payload) ? event.payload : {};
@@ -245,27 +280,30 @@ export function validateApprovalMetadataChange({ currentRecord, nextRecord, even
     if (diff.changed.length === 0) {
       return { ok: false, code: "mission_approval_transition_denied", detail: "no_approval_change" };
     }
-    const approvalIds = [];
-    for (const change of diff.changed) {
-      const transition = validateApprovalTransition({
-        from: change.fromStatus,
-        to: change.toStatus,
-        decision: change.toDecision,
-        eventType
-      });
-      if (!transition.ok) return { ...transition, approvalId: change.id };
-      if (!onlyKeysChanged(change, REVOCATION_MUTABLE_KEYS)) {
-        return { ok: false, code: "mission_approval_metadata_immutable", approvalId: change.id, detail: "immutable_field_changed" };
-      }
-      if (typeof change.after.revokedAt !== "string" || !change.after.revokedAt.trim()) {
-        return { ok: false, code: "mission_approval_transition_denied", approvalId: change.id, detail: "revoked_at_required" };
-      }
-      if (typeof change.after.revokedBy !== "string" || !change.after.revokedBy.trim()) {
-        return { ok: false, code: "mission_approval_transition_denied", approvalId: change.id, detail: "revoked_by_required" };
-      }
-      approvalIds.push(change.id);
+    if (diff.changed.length !== 1) {
+      return { ok: false, code: "approval_ambiguous", detail: "single_approval_required" };
     }
-    return { ok: true, kind: "revoked", approvalIds, approvals: diff.changed.map(change => change.after) };
+    const change = diff.changed[0];
+    const transition = validateApprovalTransition({
+      from: change.fromStatus,
+      to: change.toStatus,
+      decision: change.toDecision,
+      eventType
+    });
+    if (!transition.ok) return { ...transition, approvalId: change.id };
+    if (!onlyKeysChanged(change, REVOCATION_MUTABLE_KEYS)) {
+      return { ok: false, code: "mission_approval_metadata_immutable", approvalId: change.id, detail: "immutable_field_changed" };
+    }
+    if (typeof change.after.revokedAt !== "string" || !change.after.revokedAt.trim()) {
+      return { ok: false, code: "mission_approval_transition_denied", approvalId: change.id, detail: "revoked_at_required" };
+    }
+    if (typeof change.after.revokedBy !== "string" || !change.after.revokedBy.trim()) {
+      return { ok: false, code: "mission_approval_transition_denied", approvalId: change.id, detail: "revoked_by_required" };
+    }
+    if (String(payload.approvalId ?? "") !== String(change.id)) {
+      return { ok: false, code: "mission_approval_event_invalid", approvalId: change.id, detail: "event_approval_mismatch" };
+    }
+    return { ok: true, kind: "revoked", approvalId: change.id, approvalIds: [change.id], approvals: [change.after] };
   }
   if (eventType === APPROVAL_EVENT_TYPES.rejected) {
     return { ok: false, code: "mission_approval_event_invalid", detail: "same_status_rejection_not_supported" };
@@ -281,6 +319,10 @@ export function validateApprovalMetadataChange({ currentRecord, nextRecord, even
 export function validateOwnerApprovalTransition({
   currentRecord, nextRecord, events = [], authority = null
 } = {}) {
+  const oldIdentities = validateApprovalIdentitySet(currentRecord?.approvals);
+  if (!oldIdentities.ok) return oldIdentities;
+  const newIdentities = validateApprovalIdentitySet(nextRecord?.approvals);
+  if (!newIdentities.ok) return newIdentities;
   if (nextRecord?.status === "running") return validateOwnerEvent({ currentRecord, nextRecord, events, authority, requiredEvent: APPROVAL_EVENT_TYPES.approved, expectedStatus: "approved", decision: "approve" });
   if (nextRecord?.status === "rejected") return validateOwnerEvent({ currentRecord, nextRecord, events, authority, requiredEvent: APPROVAL_EVENT_TYPES.rejected, expectedStatus: "rejected", decision: "reject" });
   return { ok: false, code: "mission_approval_transition_denied", detail: "owner_transition_target_invalid" };

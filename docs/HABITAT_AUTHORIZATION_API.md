@@ -57,10 +57,23 @@ require `Authorization: Bearer <HABITAT_AX_COMMAND_TOKEN>`; there is no anonymou
 No target means the single mission-scope authorization. Two matches return `approval_ambiguous`. Approval
 expiry is the signed `expiresAt`; the engine never extends it.
 
+Approval and revocation responses return only the safe mission projection: approval identity, task binding,
+status, decision, actor, timestamps, reason and the public parameter fingerprint. They never return `signed`,
+`mac`, `statement`, `rejectStatement`, raw nonce values, key material or internal ledger/outbox rows. Mission
+readback and event responses apply the same redaction, and diagnostic logs redact authorization internals.
+
+A retry of the exact same signed operation is resolved from durable nonce, ledger, mission and event evidence.
+If the outcome cannot be proven, the response is `{ ok: false, code: "approval_outcome_uncertain", uncertain: true,
+operationId }`; the nonce stays spent and the caller must reconcile rather than assume failure. A different
+operation cannot reuse a consumed nonce or a pending claim owned by another operation.
+
 ## Revoke
 
 `POST /ax/missions/:missionId/revoke` with `taskId` or `approvalId` (one is required) and optional `reason`.
-Returns `{ ok, revoked: [approvalId], mission }`. The record stays in history as `revoked`.
+Returns `{ ok, revoked: [approvalId], mission }` with the same safe mission projection. The record stays in
+history as `revoked`. Revocation targets exactly one uniquely identified approval, emits exactly one correlated
+`mission.approval_revoked` event, and updates the consumed nonce to `revoked` in the same database statement.
+Ambiguous multi-row revocation is refused; a missing or non-revoked nonce row is never reported as success.
 
 ## Refusal codes Habitat should render
 
@@ -69,6 +82,11 @@ Returns `{ ok, revoked: [approvalId], mission }`. The record stays in history as
 | `approval_not_required` | Mission is not awaiting this decision (already decided/terminal) |
 | `approval_not_found` | No authorization for that task/approval id |
 | `approval_ambiguous` | More than one authorization matched |
+| `approval_outcome_uncertain` | Commit outcome is unknown; nonce stays spent and durable evidence must be reconciled |
+| `approval_nonce_revoke_not_durable` | Revocation did not durably mark the consumed nonce revoked; no success is reported |
+| `mission_approval_id_invalid` / `mission_approval_id_duplicate` | Approval identifier is empty/malformed or duplicated within the mission |
+| `mission_approval_revocation_ambiguous` | A single statement attempted to revoke more than one approval |
+| `mission_intake_payload_conflict` | Same intake key reused with a different canonical payload |
 | `approval_pending` / `approval_rejected` / `approval_revoked` | Gate-level status at execution |
 | `approval_expired` | Approval expiry passed |
 | `approval_action_changed` | Task target/parameters changed after the grant |
@@ -90,9 +108,17 @@ returns pending and decided authorizations in record order with `status`, `decid
 `signature`. Mission-level evidence remains available from `GET /ax/missions/:missionId` (`tasks[].evidence`,
 `tasks[].error`) and the mission event stream.
 
+## Gateway delivery lifecycle
+
+Gateway mission, decision, status and recovery responses report delivery with separate durable-evidence fields:
+`approvalAccepted` (a durable approved/rejected decision exists), `deliveryPrepared` (the mission has tasks),
+`deliveryDispatched` (a task has an assignment, attempts, or execution status), `executionStarted` (a task is
+running/completed/failed, or durable execution evidence exists), and `executionCompleted` (mission status is
+`completed`). `executed` is the legacy alias for `executionStarted`. Approval alone never sets `executed`.
+
 ## What Habitat does not get
 
-- No signing key, no MAC values, no database records.
+- No signing key, no MAC values, no raw signatures, statements, nonce secrets or database records.
 - No plaintext or hashed nonce history either: replay state lives in the server-side registry, and the only
   nonce a client sees is the one in its own signed attestation.
 - No implicit "approve all" operation.

@@ -34,7 +34,7 @@ const MODE = String(process.argv[2] || "run").replace(/^--/, "");
 const ACCOUNT = "0123456789abcdef0123456789abcdef";
 const DATABASE = "11111111-2222-4333-8444-555555555555";
 const TOKEN = "local-shim-not-a-credential";
-const MIGRATIONS = ["0002_habitat_command_tasks.sql", "0011_ax_missions.sql", "0017_ax_approval_nonces.sql", "0030_ax_mission_graph.sql", "0042_ax_mission_transition_security.sql", "0043_ax_approval_lifecycle_integrity.sql"];
+const MIGRATIONS = ["0002_habitat_command_tasks.sql", "0011_ax_missions.sql", "0017_ax_approval_nonces.sql", "0030_ax_mission_graph.sql", "0042_ax_mission_transition_security.sql", "0043_ax_approval_lifecycle_integrity.sql", "0044_ax_approval_recovery_event_integrity.sql"];
 
 function openDb(dbPath) {
   const database = new DatabaseSync(dbPath);

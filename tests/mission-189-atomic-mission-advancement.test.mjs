@@ -36,7 +36,8 @@ const MIGRATIONS = [
   "0040_ax_execution_bridge_escalation.sql",
   "0041_ax_task_recoveries.sql",
   "0042_ax_mission_transition_security.sql",
-  "0043_ax_approval_lifecycle_integrity.sql"
+  "0043_ax_approval_lifecycle_integrity.sql",
+  "0044_ax_approval_recovery_event_integrity.sql"
 ];
 
 process.env.HABITAT_OWNER_ATTESTATION_KEY = OWNER_SECRET;
