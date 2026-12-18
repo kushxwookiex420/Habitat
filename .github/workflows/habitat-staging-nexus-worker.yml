@@ -1,12 +1,18 @@
-name: Habitat staging NEXUS worker (read-only)
+name: Habitat staging NEXUS worker (default-disabled)
 
-# This workflow lives on main because GitHub only schedules workflows from the
-# default branch. It checks out staging/integration and is hard-pinned to the
-# staging Render host and non-production D1 database. It never deploys.
+# Mission 209 default-branch containment. This workflow lives on main because GitHub only makes
+# schedules and manual dispatch available for a workflow on the default branch. It checks out the
+# owner-approved staging commit only inside the gated tick job and never deploys.
 #
-# Default is OFF. Scheduled execution requires the repository variable
-# HABITAT_STAGING_AUTONOMY_ENABLED=true. Manual execution requires an explicit
-# "staging" confirmation and run_once=true.
+# Default runtime state is DISABLED. No job sets NEXUS_RUNTIME_ENABLED=true and no environment
+# assignment can activate the runtime. The read-only gate job verifies repository, main ref,
+# trigger, exact staging authorization, distinct staging/production D1 ids and the expected staging
+# commit. Missing, empty, malformed or unexpected authorization denies execution. Mission 209 keeps
+# `execute=false` and `runtime_enabled=false` even when every authorization value is exact.
+#
+# Read-only diagnostics live only in the gate job. The single execution-capable tick job depends on
+# the gate, pins NEXUS_RUNTIME_ENABLED=false at job and step level, and is unreachable in Mission
+# 209. A later owner-approved mission must change policy and code before any runtime tick can run.
 on:
   schedule:
     - cron: "*/15 * * * *"
@@ -17,7 +23,7 @@ on:
         required: true
         type: string
       run_once:
-        description: "Run exactly one bounded read-only NEXUS tick"
+        description: "Request exactly one bounded NEXUS tick (disabled in Mission 209)"
         required: true
         type: boolean
         default: false
@@ -26,135 +32,136 @@ permissions:
   contents: read
 
 concurrency:
-  group: habitat-staging-nexus-readonly
+  group: habitat-staging-nexus-worker
   cancel-in-progress: false
 
 jobs:
-  tick:
-    if: >-
-      (github.event_name == 'schedule' && vars.HABITAT_STAGING_AUTONOMY_ENABLED == 'true') ||
-      (github.event_name == 'workflow_dispatch' && inputs.confirm_staging == 'staging' && inputs.run_once == true)
+  gate:
+    name: Default-disabled NEXUS worker gate (read-only)
     runs-on: ubuntu-latest
-    timeout-minutes: 8
+    timeout-minutes: 5
+    outputs:
+      execute: ${{ steps.gate.outputs.execute }}
+      authorization_satisfied: ${{ steps.gate.outputs.authorization_satisfied }}
+      runtime_enabled: ${{ steps.gate.outputs.runtime_enabled }}
+      expected_commit: ${{ steps.gate.outputs.expected_commit }}
+      gate_status: ${{ steps.gate.outputs.gate_status }}
     steps:
-      - name: Checkout the reviewed staging implementation
+      - name: Check out exact default-branch workflow source commit
         uses: actions/checkout@v4
         with:
-          ref: staging/integration
+          ref: ${{ github.sha }}
+          persist-credentials: false
+
+      - name: Verify checked-out gate source identity
+        env:
+          EXPECTED_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          actual="$(git rev-parse HEAD)"
+          if [ "$actual" != "$EXPECTED_SHA" ]; then
+            echo "::error::gate checkout commit does not match the triggering commit"
+            exit 1
+          fi
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Evaluate default-disabled NEXUS worker gate
+        id: gate
+        env:
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          GITHUB_REF: ${{ github.ref }}
+          GITHUB_EVENT_NAME: ${{ github.event_name }}
+          HABITAT_STAGING_EXECUTION_ENABLED: ${{ vars.HABITAT_STAGING_EXECUTION_ENABLED }}
+          HABITAT_STAGING_OWNER_APPROVED: ${{ vars.HABITAT_STAGING_OWNER_APPROVED }}
+          HABITAT_ENVIRONMENT: "staging"
+          STAGING_BASE_URL: "https://habitat-staging-e3ie.onrender.com"
+          HABITAT_STAGING_D1_DATABASE_ID: ${{ vars.HABITAT_STAGING_D1_DATABASE_ID }}
+          HABITAT_D1_DATABASE_ID: ${{ vars.HABITAT_D1_DATABASE_ID }}
+          HABITAT_EXPECTED_STAGING_COMMIT: ${{ vars.HABITAT_EXPECTED_STAGING_COMMIT }}
+          NEXUS_SCHEDULER_EXECUTION_AUTHORIZED: ${{ vars.NEXUS_SCHEDULER_EXECUTION_AUTHORIZED }}
+          NEXUS_MANUAL_RUN_TICK: ${{ github.event_name == 'workflow_dispatch' && inputs.confirm_staging == 'staging' && inputs.run_once == true && 'true' || 'false' }}
+        run: node scripts/mission-209-default-branch-gate.mjs --kind nexus --github-output --summary
+
+      - name: Preserve read-only gate diagnostics
+        if: always()
+        env:
+          GATE_STATUS: ${{ steps.gate.outputs.gate_status }}
+        run: |
+          set -euo pipefail
+          printf '{"status":"%s","execute":false,"runtimeEnabled":false,"networkUsed":false}\n' "${GATE_STATUS:-unknown}" > nexus-worker-gate.json
+
+      - name: Upload read-only gate diagnostics
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: nexus-worker-gate
+          path: nexus-worker-gate.json
+          if-no-files-found: warn
+          retention-days: 14
+
+  tick:
+    name: Gated NEXUS tick (disabled in Mission 209)
+    needs: gate
+    if: needs.gate.outputs.execute == 'true' && needs.gate.outputs.authorization_satisfied == 'true' && needs.gate.outputs.runtime_enabled == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    env:
+      HABITAT_ENVIRONMENT: "staging"
+      STAGING_SERVICE_URL: "https://habitat-staging-e3ie.onrender.com"
+      NEXUS_RUNTIME_ENABLED: "false"
+    steps:
+      - name: Check out the owner-approved staged source commit
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ vars.HABITAT_EXPECTED_STAGING_COMMIT }}
           path: habitat
           persist-credentials: false
 
-      - name: Verify staging service, deployed commit and safety boundary
+      - name: Verify checked-out staged source commit
         working-directory: habitat
         env:
-          HABITAT_BASE_URL: ${{ vars.HABITAT_BASE_URL }}
-        shell: bash
+          EXPECTED_COMMIT: ${{ vars.HABITAT_EXPECTED_STAGING_COMMIT }}
         run: |
           set -euo pipefail
-          expected_base="https://habitat-staging-e3ie.onrender.com"
-          base="${HABITAT_BASE_URL%/}"
-          [[ "$base" == "$expected_base" ]] || {
-            echo "::error::HABITAT_BASE_URL is not the exact staging service; refusing"
+          actual="$(git rev-parse HEAD)"
+          if [ "$actual" != "$EXPECTED_COMMIT" ]; then
+            echo "::error::staged checkout commit does not match the owner-approved expected commit"
             exit 1
-          }
-          expected_commit="$(git rev-parse HEAD)"
-          health="$(curl -fsS --max-time 180 "$base/health")"
-          actual_commit="$(printf '%s' "$health" | jq -r '.commit // empty')"
-          [[ "$actual_commit" == "$expected_commit" ]] || {
-            echo "::error::staging service is not deployed at the checked-out staging commit"
-            echo "expected commit: $expected_commit"
-            echo "deployed commit: ${actual_commit:-missing}"
-            exit 1
-          }
-          status="$(curl -fsS --max-time 120 "$base/system/status")"
-          printf '%s' "$status" | jq -e '
-            .environment.name == "staging" and
-            .environment.databaseGuardActive == true and
-            .secretsExposed == false
-          ' >/dev/null || {
-            echo "::error::staging environment or database guard could not be verified"
-            exit 1
-          }
-          echo "staging host, deployed commit, environment marker and database guard verified"
-          {
-            echo "## Staging target"
-            echo ""
-            echo "- Host: staging service only"
-            echo "- Deployed commit: `$actual_commit`"
-            echo "- Environment marker: staging"
-            echo "- Database guard: active"
-          } >> "$GITHUB_STEP_SUMMARY"
+          fi
 
-      - name: Verify staging D1 identity and existing worker tables (read only)
-        working-directory: habitat
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Verify staging target and production D1 exclusion
         env:
-          CF_ACCOUNT: ${{ vars.CLOUDFLARE_ACCOUNT_ID }}
-          CF_TOKEN: ${{ secrets.HABITAT_D1_API_TOKEN }}
           STAGING_DB: ${{ vars.HABITAT_STAGING_D1_DATABASE_ID }}
-          PRODUCTION_DB: ${{ vars.HABITAT_D1_DATABASE_ID }}
-        shell: bash
+          PROD_DB: ${{ vars.HABITAT_D1_DATABASE_ID }}
         run: |
           set -euo pipefail
-          account="$(printf '%s' "${CF_ACCOUNT:-}" | tr -d '[:space:]')"
-          token="${CF_TOKEN:-}"
-          staging="$(printf '%s' "${STAGING_DB:-}" | tr -d '[:space:]')"
-          production="$(printf '%s' "${PRODUCTION_DB:-}" | tr -d '[:space:]')"
           uuid_re='^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$'
-          account_re='^[0-9a-fA-F]{32}$'
-          [[ "$account" =~ $account_re ]] || { echo "::error::Cloudflare account configuration missing or malformed"; exit 1; }
-          [[ "$staging" =~ $uuid_re ]] || { echo "::error::staging D1 id missing or malformed"; exit 1; }
-          [[ "$production" =~ $uuid_re ]] || { echo "::error::production D1 id missing; cannot prove isolation"; exit 1; }
-          [[ "${staging,,}" != "${production,,}" ]] || { echo "::error::staging D1 equals production; refusing"; exit 1; }
-          [[ -n "$token" ]] || { echo "::error::D1 token missing"; exit 1; }
+          [[ "$STAGING_DB" =~ $uuid_re && "$PROD_DB" =~ $uuid_re ]] || { echo "::error::staging and production database ids must both be present"; exit 1; }
+          [[ "${STAGING_DB,,}" != "${PROD_DB,,}" ]] || { echo "::error::staging database id equals production; refusing"; exit 1; }
+          echo "staging target verified; runtime remains disabled"
 
-          query_d1() {
-            local sql="$1"
-            local payload
-            payload="$(jq -n --arg sql "$sql" '{sql:$sql}')"
-            curl -fsS --max-time 60 -X POST \
-              "https://api.cloudflare.com/client/v4/accounts/$account/d1/database/$staging/query" \
-              -H "Authorization: Bearer $token" \
-              -H "Content-Type: application/json" \
-              --data "$payload"
-          }
+      - name: Install runtime dependencies
+        working-directory: habitat
+        run: npm install --omit=dev --ignore-scripts --no-audit --no-fund
 
-          tables="$(query_d1 "SELECT name FROM sqlite_master WHERE type='table' AND name IN ('habitat_command_tasks','habitat_nexus_workers') ORDER BY name")"
-          printf '%s' "$tables" | jq -e '
-            .success == true and
-            ([.result[0].results[].name] | index("habitat_command_tasks") != null) and
-            ([.result[0].results[].name] | index("habitat_nexus_workers") != null)
-          ' >/dev/null || {
-            echo "::error::required staging worker tables are absent or unreadable; no worker tick was started"
-            exit 1
-          }
-
-          indexes="$(query_d1 "SELECT name FROM sqlite_master WHERE type='index' AND name IN ('habitat_command_tasks_status_updated_at','habitat_command_tasks_updated_at') ORDER BY name")"
-          printf '%s' "$indexes" | jq -e '
-            .success == true and
-            ([.result[0].results[].name] | index("habitat_command_tasks_status_updated_at") != null) and
-            ([.result[0].results[].name] | index("habitat_command_tasks_updated_at") != null)
-          ' >/dev/null || {
-            echo "::error::required staging task indexes are absent; refusing to let the worker run schema initialization"
-            exit 1
-          }
-
-          queue="$(query_d1 "SELECT status, COUNT(*) AS n FROM habitat_command_tasks GROUP BY status ORDER BY status")"
-          printf '%s' "$queue" | jq -e '.success == true' >/dev/null
-          printf '%s' "$queue" | jq -c '.result[0].results // []'
-          echo "staging D1 identity and existing task/worker tables verified; identifiers and credentials redacted"
-
-      - name: Run one bounded NEXUS tick using read-only adapters only
+      - name: Execute one runtime-disabled NEXUS tick (unreachable in Mission 209)
         working-directory: habitat
         env:
           CLOUDFLARE_ACCOUNT_ID: ${{ vars.CLOUDFLARE_ACCOUNT_ID }}
           HABITAT_D1_DATABASE_ID: ${{ vars.HABITAT_STAGING_D1_DATABASE_ID }}
           HABITAT_D1_API_TOKEN: ${{ secrets.HABITAT_D1_API_TOKEN }}
-          NEXUS_RUNTIME_ENABLED: "true"
+          NEXUS_RUNTIME_ENABLED: "false"
           NEXUS_FREE_ONLY: "true"
           NEXUS_MAX_ATTEMPTS: "3"
           NEXUS_HEARTBEAT_SECONDS: "60"
           NEXUS_STALE_QUEUE_SECONDS: "900"
-        shell: bash
         run: |
           set -euo pipefail
           node scripts/nexus-tick.mjs | tee nexus-tick-evidence.json
@@ -167,3 +174,12 @@ jobs:
           path: habitat/nexus-tick-evidence.json
           if-no-files-found: warn
           retention-days: 14
+
+      - name: Record failure without exposing credentials
+        if: failure()
+        run: |
+          {
+            echo "## NEXUS worker: FAILED"
+            echo ""
+            echo "The gated tick failed. Review this run's redacted logs; no credentials are shown."
+          } >> "$GITHUB_STEP_SUMMARY"
