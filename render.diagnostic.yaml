@@ -1,0 +1,30 @@
+# AX-M286 — dedicated diagnostic-only Render web service blueprint.
+# Non-production. $0 only: free plan, manual deploys, no auto-deploy, no shared
+# staging/production env, no database binding to staging/production D1.
+# Do not sync this blueprint until the owner has verified $0 eligibility and
+# approved the diagnostic branch and resource creation.
+services:
+  - type: web
+    name: habitat-diagnostic
+    runtime: node
+    region: oregon
+    plan: free
+    branch: mission/286-diagnostic-backend
+    rootDir: .
+    autoDeploy: false
+    buildCommand: npm --prefix diagnostic-backend run check
+    startCommand: node diagnostic-backend/server.mjs
+    healthCheckPath: /health
+    envVars:
+      - key: HABITAT_ENVIRONMENT
+        value: diagnostic-isolated
+      - key: HABITAT_DIAGNOSTIC_D1_DATABASE_ID
+        sync: false
+      - key: HABITAT_DIAGNOSTIC_D1_API_TOKEN
+        sync: false
+      - key: CLOUDFLARE_ACCOUNT_ID
+        sync: false
+      - key: DIAGNOSTIC_OPERATOR_TOKEN
+        sync: false
+      - key: HABITAT_DIAGNOSTIC_PUBLIC_URL
+        sync: false
