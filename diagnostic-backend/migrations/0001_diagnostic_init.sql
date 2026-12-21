@@ -20,6 +20,7 @@ CREATE TABLE IF NOT EXISTS diagnostic_pairings (
   created_at TEXT NOT NULL,
   expires_at TEXT NOT NULL,
   consumed_at TEXT,
+  consumed_by TEXT,
   reset_revoked INTEGER NOT NULL DEFAULT 0 CHECK (reset_revoked IN (0, 1))
 );
 

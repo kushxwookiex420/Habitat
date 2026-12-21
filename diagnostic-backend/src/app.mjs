@@ -148,14 +148,6 @@ function parseBearer(req) {
   return match ? match[1] : null;
 }
 
-function isOperatorRoute(name) {
-  return name === 'pairing_issue' || name === 'command_queue' || name === 'revoke';
-}
-
-function isDeviceRoute(name) {
-  return name === 'heartbeat' || name === 'command_poll' || name === 'command_result';
-}
-
 export function createDiagnosticApp({ config, repository, now = () => Date.now(), logger = defaultLogger }) {
   if (!config || !repository) throw new Error('config_and_repository_required');
 
@@ -728,12 +720,5 @@ export function createDiagnosticApp({ config, repository, now = () => Date.now()
     }
   }
 
-  return {
-    handler,
-    routes: ROUTES,
-    authenticateOperator,
-    authenticateDevice,
-    isOperatorRoute,
-    isDeviceRoute
-  };
+  return { handler, routes: ROUTES };
 }

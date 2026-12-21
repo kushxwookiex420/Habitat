@@ -13,7 +13,6 @@ export const DEVICE_ID_PATTERN =
   /^android-diag-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 export const TOKEN_PREFIX = 'axdiag_';
 export const TOKEN_PATTERN = /^axdiag_[A-Za-z0-9_-]{43}$/;
-export const GATEWAY_TOKEN_PREFIX = 'axg_';
 export const PAIRING_CODE_PATTERN = /^[A-Za-z0-9_-]{20,128}$/;
 export const COMMAND_ID_PATTERN =
   /^dc_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -39,11 +38,6 @@ export function isDiagnosticDeviceId(value) {
 
 export function isAllowedDiagnosticCommand(type) {
   return typeof type === 'string' && ALLOWED_DIAGNOSTIC_COMMANDS.has(type);
-}
-
-export function isForbiddenD1Id(value) {
-  const clean = typeof value === 'string' ? value.trim().toLowerCase() : '';
-  return clean === PRODUCTION_D1_ID || clean === STAGING_D1_ID;
 }
 
 export function hashDeviceToken(token) {

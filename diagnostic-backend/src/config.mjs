@@ -11,15 +11,6 @@ import {
   TOKEN_PREFIX
 } from './policy.mjs';
 
-export const DIAGNOSTIC_ENV_NAMES = Object.freeze([
-  'HABITAT_ENVIRONMENT',
-  'HABITAT_DIAGNOSTIC_D1_DATABASE_ID',
-  'HABITAT_DIAGNOSTIC_D1_API_TOKEN',
-  'CLOUDFLARE_ACCOUNT_ID',
-  'DIAGNOSTIC_OPERATOR_TOKEN',
-  'HABITAT_DIAGNOSTIC_PUBLIC_URL'
-]);
-
 export class DiagnosticConfigError extends Error {
   constructor(code) {
     super(code);
@@ -77,7 +68,7 @@ function validatePublicUrl(raw) {
   return 'https://' + validateHost(url.hostname);
 }
 
-export function loadDiagnosticConfig(env = process.env) {
+export function loadDiagnosticConfig(env) {
   const environment = read(env, 'HABITAT_ENVIRONMENT');
   if (!environment) throw new DiagnosticConfigError('missing_environment');
   if (environment !== ENVIRONMENT) throw new DiagnosticConfigError('environment_must_be_diagnostic_isolated');

@@ -56,6 +56,29 @@ export function createSqliteD1(schemaSql = SCHEMA_SQL) {
       const info = statement.run(...params);
       return { results: [], meta: { changes: Number(info.changes ?? 0) } };
     },
+    batch(statements) {
+      queryCount.n += statements.length;
+      db.exec('BEGIN IMMEDIATE');
+      try {
+        const out = [];
+        for (const item of statements) {
+          const sql = item.sql;
+          const params = Array.isArray(item.params) ? item.params : [];
+          const statement = db.prepare(sql);
+          if (/^\s*(SELECT|PRAGMA)\b/i.test(sql)) {
+            out.push({ results: statement.all(...params), meta: { changes: 0 } });
+          } else {
+            const info = statement.run(...params);
+            out.push({ results: [], meta: { changes: Number(info.changes ?? 0) } });
+          }
+        }
+        db.exec('COMMIT');
+        return out;
+      } catch (error) {
+        try { db.exec('ROLLBACK'); } catch { /* ignore rollback failure */ }
+        throw error;
+      }
+    },
     close() {
       db.close();
     }

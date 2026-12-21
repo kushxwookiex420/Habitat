@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { createDiagnosticRepository, REQUIRED_TABLES } from '../src/repository.mjs';
+import { createDiagnosticRepository, REQUIRED_INDEXES, REQUIRED_TABLES } from '../src/repository.mjs';
 import { createD1RestClient } from '../src/d1-rest.mjs';
 import { applySchema, loadSchemaStatements } from '../src/schema.mjs';
 import { createSqliteD1 } from './helpers.mjs';
@@ -10,6 +10,7 @@ test('real diagnostic schema creates only diagnostic tables', async () => {
   const repository = createDiagnosticRepository(d1);
   const schema = await repository.assertSchema();
   assert.deepEqual(schema.tables, [...REQUIRED_TABLES].sort());
+  assert.deepEqual(schema.indexes, [...REQUIRED_INDEXES].sort());
   const names = d1.raw
     .prepare("SELECT name FROM sqlite_master WHERE type = 'table' ORDER BY name")
     .all()
@@ -46,6 +47,20 @@ test('schema guard fails closed for missing or unexpected tables', async () => {
   const pollutedRepo = createDiagnosticRepository(polluted);
   await assert.rejects(() => pollutedRepo.assertSchema(), (error) => error.code === 'schema_unexpected_tables');
   polluted.close();
+});
+
+test('schema guard fails closed when a required index is missing or unexpected', async () => {
+  const missing = createSqliteD1();
+  missing.raw.exec('DROP INDEX idx_diagnostic_commands_one_pending');
+  const missingRepo = createDiagnosticRepository(missing);
+  await assert.rejects(() => missingRepo.assertSchema(), (error) => error.code === 'schema_index_missing');
+  missing.close();
+
+  const extra = createSqliteD1();
+  extra.raw.exec('CREATE INDEX unexpected_diagnostic_index ON diagnostic_devices(created_at)');
+  const extraRepo = createDiagnosticRepository(extra);
+  await assert.rejects(() => extraRepo.assertSchema(), (error) => error.code === 'schema_unexpected_indexes');
+  extra.close();
 });
 
 test('migration statements apply cleanly through the D1 query interface', async () => {

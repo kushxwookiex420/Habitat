@@ -167,9 +167,8 @@ test('static source proves no production/staging module, task, mission, or worke
     'policy.mjs': ['node:crypto'],
     'repository.mjs': ['node:crypto', './policy.mjs'],
     'schema.mjs': ['node:fs'],
-    'validate.mjs': ['node:policy.mjs'] // placeholder replaced below
+    'validate.mjs': ['./policy.mjs']
   };
-  allowedImportTargets['validate.mjs'] = ['./policy.mjs'];
   for (const [name, allowed] of Object.entries(allowedImportTargets)) {
     const code = stripComments(readFileSync(join(ROOT, 'src', name), 'utf8'));
     const imports = [...code.matchAll(/from\s+['"]([^'"]+)['"]/g)].map((m) => m[1]);
@@ -199,12 +198,16 @@ test('static source proves no production/staging module, task, mission, or worke
   const urls = [...d1RestCode.matchAll(/https?:\/\/[^\s'"`]+/g)].map((m) => m[0]);
   assert.deepEqual(urls, ['https://api.cloudflare.com/client/v4']);
 
-  for (const name of ['app.mjs', 'repository.mjs', 'schema.mjs', 'validate.mjs', 'policy.mjs']) {
+  for (const name of ['app.mjs', 'config.mjs', 'repository.mjs', 'schema.mjs', 'validate.mjs', 'policy.mjs']) {
     const code = stripComments(readFileSync(join(ROOT, 'src', name), 'utf8'));
     if (name === 'policy.mjs') {
       // Policy only carries the explicit production/staging host deny-list.
       const hosts = [...code.matchAll(/[a-z0-9-]+\.onrender\.com/g)].map((m) => m[0]).sort();
       assert.deepEqual(hosts, ['habitat-1-szzd.onrender.com', 'habitat-staging-e3ie.onrender.com']);
+    } else if (name === 'config.mjs') {
+      // Config only carries the generic onrender suffix check; concrete hosts come from policy.
+      assert.equal(code.includes('habitat-1-szzd'), false);
+      assert.equal(code.includes('habitat-staging'), false);
     } else {
       assert.equal(code.includes('onrender.com'), false, name + ' must not contain a hostname');
     }
