@@ -37,7 +37,9 @@ test("catalog size is bounded and malformed payloads fail closed", async () => {
     async readCatalog({ limit }) { return Array.from({ length: limit + 4 }, (_, i) => ({ id: String(i), title: "Item " + i })); }
   } } });
   assert.equal(result.providers.shopify.catalog.length, 2);
-  await assert.rejects(() => runDropPilotReadOnlyCycle({ now: () => NOW, providers: { shopify: { async readCatalog() { return { products: [] }; } } } }));
+  const malformed = await runDropPilotReadOnlyCycle({ now: () => NOW, providers: { shopify: { async readCatalog() { return { products: [] }; } } } });
+  assert.equal(malformed.providers.shopify.status, "read_failed");
+  assert.equal(malformed.providers.shopify.error, "catalog_response_invalid");
 });
 test("provider failures are isolated and partial results are discarded", async () => {
   const result = await runDropPilotReadOnlyCycle({ now: () => NOW, providers: {
