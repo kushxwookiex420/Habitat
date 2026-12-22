@@ -12,7 +12,7 @@ The separate product-demo renderer is for real product footage only. It requires
 
 - The batch script now defaults to the approved Render staging origin: `https://habitat-staging-e3ie.onrender.com`.
 - The script rejects production and every other host. It requires `HABITAT_AUTONOMOUS_SCHEDULER_TOKEN` and sends it only in the `x-habitat-scheduler-token` header to the authenticated staging renderer.
-- The batch is capped at five products (default three), includes only active catalog records with image/title/product URL, uses a price only from a fresh catalog snapshot with one unambiguous USD price, and never publishes.
+- The batch is capped at five products (default three), includes only active catalog records with positive total inventory and image/title/product URL, uses a price only from a fresh catalog snapshot with one unambiguous USD price, and never publishes.
 - Output is written to a local output directory by the invoking runner. The renderer's own artifact storage is temporary and may be lost on instance restart.
 - No product, inventory, price, order, payment, supplier, social-post, or publishing mutation is part of this workflow.
 
