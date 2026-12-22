@@ -74,3 +74,14 @@ Only after Stage B is independently tested and the owner approves activation:
 - Every completed write has a provider read-back proving the intended state.
 - Report exact commit/tree hashes, tests, audit findings, blockers, and READY / NOT READY classification.
 - Stop before merge, deployment, migrations, provisioning, or live credential setup.
+
+
+## Implementation checkpoint — read-only Shopify adapter
+
+- Added `drop-pilot-shopify-adapter.mjs`: read-only Shopify Admin GraphQL adapter using Habitat's existing encrypted token vault. It reads product listing fields and daily order totals only; it does not request customer, address, payment, fulfilment, or mutation data.
+- Adapter requires an existing saved Shopify token and explicit read scopes. It does not start OAuth, create a vault, or alter provider settings.
+- Added adapter contract tests in `tests/drop-pilot-shopify-adapter.test.mjs`; the repository's `npm test` script already discovers all `*.test.mjs` files, and `npm run check` now includes syntax checks for both DropPilot modules and their tests.
+- The generic cycle remains read-only and requires injected adapters. Shopify is the first concrete adapter. TikTok Shop and Metricool are intentionally reported unconfigured until their distinct credentials, scopes, and supported read APIs are proven in Habitat.
+- No test runtime was available through the current GitHub connector: no GitHub Actions run was returned for the latest commit. These tests are authored but **not yet executed**.
+- No scheduler callback is wired into the live server, no cron/worker is deployed, and no provider API was called. This branch remains 8 commits ahead of `staging/integration`, 0 behind; it has not been merged or deployed.
+- Next gate: execute the full test suite in an isolated staging checkout; then wire a bounded read-only cycle behind Habitat's existing durable scheduler and owner/service authorization, with no new D1 resource or migration.
