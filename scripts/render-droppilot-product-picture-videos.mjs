@@ -1,8 +1,9 @@
 import fs from "node:fs/promises";
 import path from "node:path";
+import { resolveDropPilotVideoConfig } from "../drop-pilot-video-config.mjs";
 
 const manifestPath = process.env.CATALOG_MANIFEST || "data/droppilot-active-product-video-manifest.json";
-const baseUrl = String(process.env.HABITAT_BASE_URL || "https://habitat-1-szzd.onrender.com").replace(/\/+$/, "");
+const { baseUrl, headers: authHeaders } = resolveDropPilotVideoConfig({ baseUrl: process.env.HABITAT_BASE_URL, schedulerToken: process.env.HABITAT_AUTONOMOUS_SCHEDULER_TOKEN });
 const outputDir = process.env.VIDEO_OUTPUT_DIR || "dist/product-picture-videos";
 const limit = Math.max(1, Math.min(5, Number.parseInt(process.env.VIDEO_BATCH_LIMIT || "3", 10) || 3));
 const maxCatalogAgeMs = 36 * 60 * 60 * 1000;
@@ -36,7 +37,7 @@ async function waitForRenderer() {
   let lastError = "renderer not ready";
   for (let attempt = 1; attempt <= 12; attempt++) {
     try {
-      const response = await fetch(baseUrl + "/product-image-video/status", { signal: AbortSignal.timeout(15000) });
+      const response = await fetch(baseUrl + "/product-image-video/status", { headers: authHeaders, signal: AbortSignal.timeout(15000) });
       const status = await response.json().catch(() => ({}));
       if (response.ok && status.ready === true) return status;
       lastError = "renderer status HTTP " + response.status + ": " + JSON.stringify(status).slice(0, 200);
@@ -76,7 +77,7 @@ for (const [index, product] of candidates.entries()) {
     }
     const response = await fetch(baseUrl + "/product-image-video/render", {
       method: "POST",
-      headers: { "content-type": "application/json" },
+      headers: { ...authHeaders, "content-type": "application/json" },
       body: JSON.stringify(body),
       signal: AbortSignal.timeout(180000)
     });
@@ -84,7 +85,7 @@ for (const [index, product] of candidates.entries()) {
     if (!response.ok || rendered.ok !== true || rendered.verified !== true || !rendered.artifactUrl) {
       throw new Error("Render failed HTTP " + response.status + ": " + String(rendered.error || rendered.note || JSON.stringify(rendered)).slice(0, 300));
     }
-    const artifactResponse = await fetch(new URL(rendered.artifactUrl, baseUrl), { signal: AbortSignal.timeout(60000) });
+    const artifactResponse = await fetch(new URL(rendered.artifactUrl, baseUrl), { headers: authHeaders, signal: AbortSignal.timeout(60000) });
     if (!artifactResponse.ok || !String(artifactResponse.headers.get("content-type") || "").includes("video/mp4")) {
       throw new Error("Verified artifact could not be downloaded as MP4.");
     }
