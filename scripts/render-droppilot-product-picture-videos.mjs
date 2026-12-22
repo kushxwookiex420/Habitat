@@ -15,6 +15,7 @@ const snapshotAt = Date.parse(manifest.generatedAt || "");
 const priceSnapshotFresh = Number.isFinite(snapshotAt) && Date.now() - snapshotAt >= 0 && Date.now() - snapshotAt <= maxCatalogAgeMs;
 const candidates = products.filter(product =>
   product.status === "ACTIVE" &&
+  Number(product.totalInventory) > 0 &&
   product.featuredImageUrl &&
   product.title &&
   product.productUrl
