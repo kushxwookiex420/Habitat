@@ -69,7 +69,8 @@ async function readProvider(name, adapter, nowIso, maxProducts) {
     result.status = result.connection?.connected === false ? "disconnected" : "read_ok";
   } catch (error) {
     result.status = "read_failed";
-    result.error = boundedText(error?.code || error?.message || "provider_read_failed", 160);
+    const code = String(error?.code || "provider_read_failed");
+    result.error = /^[a-z0-9_.-]{1,80}$/i.test(code) ? code : "provider_read_failed";
     result.catalog = [];
     result.metrics = [];
   }
