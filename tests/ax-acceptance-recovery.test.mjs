@@ -783,7 +783,7 @@ test("a blocked reason change between assessment and compare-and-set rolls back 
   }
 });
 
-test("a failure during the delivery compare-and-set rolls back the reserved record and leaves the baseline unchanged", async () => {
+test("a failure during the delivery compare-and-set keeps the reserved record and the retry converges without a second verifier call", async () => {
   let failed = false;
   const h = await fixture({
     verifier: () => ({ ok: true, evidence: proof() }),
@@ -801,18 +801,28 @@ test("a failure during the delivery compare-and-set rolls back the reserved reco
     assert.equal(interrupted.ok, false);
     assert.equal(interrupted.code, "recovery_delivery_write_failed");
     assert.equal(interrupted.retryable, true);
-    assert.equal(interrupted.rolledBack, true);
-    assertUnchanged(before, await h.snapshot(), "interrupted delivery write");
+    assert.equal(interrupted.rolledBack, false, "a write error never deletes the reservation");
+    assert.equal(interrupted.ambiguous, true);
+    assert.equal(interrupted.observedState, "blocked");
+    const middle = await h.snapshot();
+    assert.deepEqual(middle.task, before.task, "the blocked delivery is unchanged");
+    assert.equal(middle.recoveries.length, 1);
+    assert.equal(middle.recoveries[0].status, "reserved", "the reservation is kept for convergence");
+    assert.deepEqual(middle.mission, before.mission, "mission unchanged");
+    assert.deepEqual(middle.missionEvents, before.missionEvents, "no mission event");
 
     const retried = await h.recover();
     assert.equal(retried.ok, true, JSON.stringify(retried));
+    assert.equal(retried.repaired, true);
+    assert.equal(h.calls.verify, 1, "the stored proof is reused without another verifier call");
     const after = await h.snapshot();
     assert.equal(after.task.state, "completed");
     assert.equal(Number(after.task.attempts), 1);
     assert.equal(after.recoveries.length, 1);
     assert.equal(after.recoveries[0].status, "completed");
     assert.equal(after.mission.status, "completed");
-    assert.equal(after.missionEvents.length, 2);
+    assert.equal(Number(after.mission.version), 2);
+    assert.deepEqual(after.missionEvents.map((row) => row.type), ["task.external_verified", "mission.completed"]);
   } finally {
     h.db.close();
   }
@@ -1358,7 +1368,8 @@ test("a reservation is expired at its exact expires_at instant", async () => {
 test("a completed replay is refused when the mission drifted from completed or gained a pending approval", async () => {
   for (const item of [
     { name: "failed mission", status: "failed", approvals: [], cause: "mission_not_open" },
-    { name: "pending approval", status: "completed", approvals: [{ id: "late", status: "pending" }], cause: "mission_approval_not_approved" }
+    { name: "pending approval", status: "completed", approvals: [{ id: "late", status: "pending" }], cause: "mission_approval_not_approved" },
+    { name: "completed status with pending delivery task", status: "completed", taskStatus: "pending", approvals: [], cause: "mission_plan_already_completed" }
   ]) {
     const h = await fixture({ verifier: ({ commit }) => ({ ok: true, evidence: proof({ commitSha: commit }) }) });
     try {
@@ -1368,7 +1379,7 @@ test("a completed replay is refused when the mission drifted from completed or g
         status: item.status,
         version: 2,
         approvals: item.approvals,
-        tasks: [{ ...missionRecord().tasks[0], status: "completed", evidence: [JSON.stringify(proof())] }]
+        tasks: [{ ...missionRecord().tasks[0], status: item.taskStatus || "completed", evidence: [JSON.stringify(proof())] }]
       });
       await h.query(
         "UPDATE habitat_ax_missions SET status = ?, version = 2, record_json = ? WHERE id = ?",

@@ -317,10 +317,11 @@ function checkCompletedDelivery(task, proof) {
 }
 
 /**
- * After a delivery compare-and-set throws, the write may have committed before the error (for example
- * a timeout or reset on the way back). Re-read once before deciding whether the reserved record can
- * be rolled back. Only a confirmed unchanged row allows rollback; a possibly committed or unreadable
- * state keeps the reservation so a retry converges from durable evidence instead of losing it.
+ * After a delivery compare-and-set throws, the write is ambiguous: it may have committed before the
+ * error (for example a timeout or reset on the way back), and a concurrent duplicate request may
+ * also hold the same reservation. Re-read once only to describe the observed state. The reservation
+ * is never deleted here: it is the durable intent a retry resumes from, so a completed row is not
+ * stranded without a recovery record.
  */
 async function observeDeliveryWriteOutcome(query, taskId, proof) {
   const reread = await readTaskSafe(query, taskId);
@@ -364,18 +365,15 @@ async function closeFromReserved({ query, record, proof, proofText, nowIso, roll
         [proofText, nowIso, taskId, RECOVERY_MISSION_ID, directive, blockedNote, nowIso]
       );
     } catch (error) {
-      // The compare-and-set error is ambiguous: the row may already be completed. Roll back the
-      // reservation only when a re-read proves the delivery is still blocked; otherwise keep it so a
-      // later resume can finish from the stored proof without another verifier call.
+      // Any delivery-write exception is ambiguous and may race a duplicate caller. Never delete the
+      // reservation here. Keep it so a retry or resume can finish from the stored proof without
+      // another verifier call, or fail closed if the state is inconsistent.
       const observed = await observeDeliveryWriteOutcome(query, taskId, proof);
-      const keepReservation = !observed.known || observed.committed === true;
-      let rolledBack = false;
-      if (rollbackOnFailure && !keepReservation) rolledBack = await deleteReservedRecord(query, taskId, proofText);
-      if (schemaMissing(error)) return refuse("recovery_schema_missing", { rolledBack, ambiguous: keepReservation });
+      if (schemaMissing(error)) return refuse("recovery_schema_missing", { rolledBack: false, ambiguous: true });
       return refuse("recovery_delivery_write_failed", {
         retryable: true,
-        rolledBack,
-        ambiguous: keepReservation,
+        rolledBack: false,
+        ambiguous: true,
         observedState: observed.known ? (observed.committed ? "completed" : "blocked") : null
       });
     }
