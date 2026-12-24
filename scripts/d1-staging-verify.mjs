@@ -48,6 +48,7 @@ export function migrationFiles(rootDir) {
  * @param {string}  [input.rootDir]
  * @param {string}  [input.mode]      verify | migrate
  * @param {string}  [input.fromMigration] only apply files at or after this numeric prefix
+ * @param {string[]}[input.onlyFiles] exact file list to apply when supplied (scope fence)
  * @param {Function}[input.fetchImpl]
  * @param {Function}[input.log]       receives human progress lines
  */
@@ -56,6 +57,7 @@ export async function runD1StagingVerification({
   rootDir = process.cwd(),
   mode = "verify",
   fromMigration = null,
+  onlyFiles = null,
   fetchImpl = fetch,
   log = () => {}
 } = {}) {
@@ -127,6 +129,7 @@ export async function runD1StagingVerification({
   const applied = [];
   if (mode === "migrate") {
     for (const name of migrationFiles(rootDir)) {
+      if (Array.isArray(onlyFiles) && !onlyFiles.includes(name)) continue;
       if (fromMigration && Number(name.slice(0, 4)) < Number(fromMigration)) continue;
       const sql = readFileSync(path.join(rootDir, "migrations", name), "utf8");
       const outcome = await query(sql);

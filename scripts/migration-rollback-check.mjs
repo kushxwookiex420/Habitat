@@ -2,6 +2,7 @@ import { DatabaseSync } from "node:sqlite";
 import { readFile, readdir } from "node:fs/promises";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
+import { inspectAcceptanceRecoveryRollback } from "../ax-acceptance-recovery.mjs";
 
 /**
  * Rollback evidence for the P1 migrations.
@@ -449,7 +450,11 @@ export function capabilityEvidenceRollbackStatements() {
   ];
 }
 
-/** 0036 acceptance recovery record: additive, dropped before the pre-0008 comparison. */
+/**
+ * 0036 acceptance recovery record. This list is for the synthetic schema-comparison harness only.
+ * Production rollback policy is forward-only after the first record: callers must use
+ * inspectAcceptanceRecoveryRollback and refuse to drop a table that holds audit evidence.
+ */
 export const ACCEPTANCE_RECOVERY_TABLES = Object.freeze(["habitat_ax_acceptance_recoveries"]);
 export function acceptanceRecoveryRollbackStatements() {
   return ACCEPTANCE_RECOVERY_TABLES.map(name => "DROP TABLE IF EXISTS " + name);
@@ -573,7 +578,12 @@ export async function runRollbackChecks() {
     check("0010 rollback removes every workforce table and index",
       WORKFORCE_TABLES.every(name => !tables(db).includes(name)) &&
       WORKFORCE_INDEXES.every(name => objects(db).every(item => item !== "index:" + name)));
-    // 0036 is additive and must be dropped before the pre-0008 comparison.
+    // 0036 is additive and must be dropped before the pre-0008 comparison. Its production guard
+    // allows a drop only while the table is empty; this synthetic table has no recovery records.
+    const recoveryRollbackQuery = async (sql, params = []) => db.prepare(sql).all(...params);
+    const recoveryRollbackGuard = await inspectAcceptanceRecoveryRollback({ query: recoveryRollbackQuery });
+    check("0036 rollback guard allows dropping only an empty recovery record table",
+      recoveryRollbackGuard.ok === true && recoveryRollbackGuard.records === 0 && recoveryRollbackGuard.canDropTable === true);
     for (const statement of acceptanceRecoveryRollbackStatements()) db.exec(statement);
     check("0036 rollback removes the acceptance recovery record table",
       ACCEPTANCE_RECOVERY_TABLES.every(name => !tables(db).includes(name)));

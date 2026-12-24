@@ -25,6 +25,7 @@ import {
   RECOVERY_TASK_ID,
   RECOVERY_MISSION_ID,
   RECOVERY_COMMIT,
+  BLOCKED_REASON,
   OPEN_MISSION_STATES
 } from "./scripts/acceptance-recovery-assessment.mjs";
 import { DEFAULT_WORKFLOW_ALLOWLIST } from "./ax-ci-verifier.mjs";
@@ -35,6 +36,8 @@ export const ACCEPTANCE_RECOVERY_TABLE = "habitat_ax_acceptance_recoveries";
 export const RECOVERY_RECORD_STATES = Object.freeze(["reserved", "delivery_closed", "completed"]);
 export const RECOVERY_REPOSITORY = "kushxwookiex420/Habitat";
 export const VERIFICATION_MAX_AGE_MS = 5 * 60_000;
+export const RECOVERY_RESERVATION_TTL_MS = 15 * 60_000;
+export const RECOVERY_ROLLBACK_POLICY = "forward-only-after-first-record";
 const VERIFICATION_FUTURE_SKEW_MS = 60_000;
 const ACTIVE_TASK_STATES = Object.freeze(["prepared", "queued", "acknowledged", "dispatched", "running", "blocked"]);
 const MISSION_UNAVAILABLE_CODES = new Set([
@@ -48,6 +51,11 @@ const MISSION_UNAVAILABLE_CODES = new Set([
 
 function refuse(code, extra = {}) {
   return { ok: false, code, ...extra };
+}
+
+function partialState(closed, extra = {}) {
+  const { code: cause = null, ...rest } = closed || {};
+  return refuse("recovery_partial_state", { ...rest, cause, ...extra });
 }
 
 const text = (value) => String(value ?? "").trim();
@@ -124,16 +132,56 @@ function mapRecord(row) {
     attempts: Number(row.attempts),
     approval: row.approval,
     status: row.status,
+    missionVersion: Number(row.mission_version),
+    blockedReason: row.blocked_reason,
+    expiresAt: row.expires_at,
     proofJson: row.proof_json,
     createdAt: row.created_at,
     updatedAt: row.updated_at
   };
 }
 
+async function readActiveQueue(query) {
+  try {
+    const rows = await query(
+      "SELECT delivery_id, state FROM habitat_ax_task_deliveries WHERE delivery_id <> ? " +
+      "AND state IN (" + ACTIVE_TASK_STATES.map(() => "?").join(", ") + ") LIMIT 50",
+      [RECOVERY_TASK_ID, ...ACTIVE_TASK_STATES]
+    );
+    return { ok: true, queue: Array.isArray(rows) ? rows : [] };
+  } catch (error) {
+    if (schemaMissing(error)) return refuse("recovery_schema_missing");
+    return refuse("recovery_storage_unavailable", { retryable: true });
+  }
+}
+
+/**
+ * Rollback guard for 0036. A table with any recovery record is audit evidence and must not be
+ * dropped. Rollback is allowed only before the first record exists; after that the policy is
+ * forward-only and the evidence must be exported and retained.
+ */
+export async function inspectAcceptanceRecoveryRollback({ query } = {}) {
+  if (typeof query !== "function") return refuse("recovery_storage_unavailable", { retryable: false });
+  try {
+    const rows = await query("SELECT COUNT(*) AS count FROM " + ACCEPTANCE_RECOVERY_TABLE, []);
+    const count = Number(rows?.[0]?.count ?? 0);
+    if (!Number.isSafeInteger(count) || count < 0) return refuse("recovery_storage_unavailable", { retryable: true });
+    if (count > 0) {
+      return { ok: false, code: "recovery_audit_evidence_present", records: count, canDropTable: false, policy: RECOVERY_ROLLBACK_POLICY };
+    }
+    return { ok: true, records: 0, canDropTable: true, policy: RECOVERY_ROLLBACK_POLICY };
+  } catch (error) {
+    if (schemaMissing(error)) {
+      return { ok: true, tableAbsent: true, records: 0, canDropTable: true, policy: RECOVERY_ROLLBACK_POLICY };
+    }
+    return refuse("recovery_storage_unavailable", { retryable: true });
+  }
+}
+
 async function readRecoveryRecord(query, taskId) {
   try {
     const rows = await query(
-      "SELECT task_id, mission_id, commit_sha, attempts, approval, status, proof_json, created_at, updated_at " +
+      "SELECT task_id, mission_id, commit_sha, attempts, approval, status, mission_version, blocked_reason, expires_at, proof_json, created_at, updated_at " +
       "FROM " + ACCEPTANCE_RECOVERY_TABLE + " WHERE task_id = ? LIMIT 1",
       [String(taskId)]
     );
@@ -202,6 +250,10 @@ function checkMissionForRecovery(mission, { allowCompleted = false } = {}) {
   const plan = checkPlan(mission);
   if (!plan.ok) return plan;
   const task = plan.task;
+  const missionVersion = Number(mission.version);
+  if (!Number.isSafeInteger(missionVersion) || missionVersion < 1) {
+    return refuse("mission_version_invalid", { version: mission.version ?? null });
+  }
   const status = text(mission.status);
   const taskStatus = text(task.status);
   if (status === "completed") {
@@ -338,7 +390,11 @@ async function closeFromReserved({ query, record, proof, proofText, nowIso, roll
     if (!closed.ok) {
       let rolledBack = false;
       if (rollbackOnFailure) rolledBack = await deleteReservedRecord(query, taskId, proofText);
-      return refuse(rollbackOnFailure ? "recovery_state_conflict" : "recovery_partial_state", { ...closed, rolledBack });
+      if (rollbackOnFailure) {
+        const { code: cause = null, ...rest } = closed || {};
+        return refuse("recovery_state_conflict", { ...rest, cause, rolledBack });
+      }
+      return partialState(closed, { rolledBack });
     }
     const moved = await markRecordStatus(query, taskId, "reserved", "delivery_closed", nowIso);
     if (!moved.ok) return moved;
@@ -461,6 +517,100 @@ async function finishAfterDeliveryClosed({
   };
 }
 
+function validateReservationWindow(record, { nowMs, proof, maxAgeMs = VERIFICATION_MAX_AGE_MS }) {
+  const version = Number(record.missionVersion);
+  if (!Number.isSafeInteger(version) || version < 1) return refuse("recovery_reservation_invalid", { field: "missionVersion" });
+  if (typeof record.blockedReason !== "string" || !BLOCKED_REASON.test(record.blockedReason)) {
+    return refuse("recovery_reservation_invalid", { field: "blockedReason" });
+  }
+  const created = Date.parse(String(record.createdAt ?? ""));
+  const expires = Date.parse(String(record.expiresAt ?? ""));
+  if (!Number.isFinite(created) || !Number.isFinite(expires) || expires <= created ||
+      expires - created > RECOVERY_RESERVATION_TTL_MS) {
+    return refuse("recovery_reservation_invalid", { field: "window" });
+  }
+  const nowValue = Number(nowMs);
+  if (!Number.isFinite(nowValue)) return refuse("recovery_reservation_invalid", { field: "now" });
+  if (nowValue > expires) return refuse("recovery_reservation_expired", { expiresAt: record.expiresAt });
+  const verifiedAt = Date.parse(String(proof?.verifiedAt ?? ""));
+  if (!Number.isFinite(verifiedAt)) return refuse("recovery_reservation_invalid", { field: "proofVerifiedAt" });
+  const proofAgeAtReserve = created - verifiedAt;
+  if (proofAgeAtReserve > Number(maxAgeMs) || proofAgeAtReserve < -VERIFICATION_FUTURE_SKEW_MS) {
+    return refuse("recovery_reservation_proof_stale", { verifiedAt: proof.verifiedAt ?? null });
+  }
+  return { ok: true };
+}
+
+async function revalidateStoredReservationOnce({ query, missionRuntime, record, proof, ownerApproval, nowMs, status }) {
+  const taskFound = await readTaskSafe(query, RECOVERY_TASK_ID);
+  if (!taskFound.ok) return taskFound;
+  const missionFound = await readMissionSafe(missionRuntime, RECOVERY_MISSION_ID);
+  if (!missionFound.ok) return missionFound;
+  const task = taskFound.task;
+  const mission = missionFound.mission;
+  const missionId = text(mission.missionId || mission.id);
+  if (missionId !== RECOVERY_MISSION_ID) return refuse("mission_identity_mismatch", { missionId: missionId || null });
+  const currentVersion = Number(mission.version);
+  const reservedVersion = Number(record.missionVersion);
+
+  if (text(task.state) === "completed" && (status === "reserved" || status === "delivery_closed")) {
+    const closed = checkCompletedDelivery(task, proof);
+    if (!closed.ok) return partialState(closed, { state: task.state ?? null });
+    const gate = checkMissionForRecovery(mission, { allowCompleted: true });
+    if (!gate.ok) return gate;
+    if (gate.completed) {
+      if (!(currentVersion > reservedVersion)) {
+        return refuse("recovery_reservation_mission_changed", {
+          expectedVersion: reservedVersion, actualVersion: Number.isFinite(currentVersion) ? currentVersion : null
+        });
+      }
+    } else if (currentVersion !== reservedVersion) {
+      return refuse("recovery_reservation_mission_changed", {
+        expectedVersion: reservedVersion, actualVersion: Number.isFinite(currentVersion) ? currentVersion : null
+      });
+    }
+    return { ok: true, task, mission, missionCompleted: gate.completed };
+  }
+
+  if (status === "delivery_closed") return refuse("recovery_partial_state", { state: task.state ?? null });
+  if (text(task.state) !== "blocked") return refuse("recovery_partial_state", { state: task.state ?? null });
+
+  const queueFound = await readActiveQueue(query);
+  if (!queueFound.ok) return queueFound;
+  const assessment = assessBlockedAcceptanceRecovery({
+    task,
+    mission,
+    queue: queueFound.queue,
+    commit: RECOVERY_COMMIT,
+    ownerApproval,
+    recoveryRecord: null,
+    now: () => new Date(nowMs).toISOString()
+  });
+  if (!assessment.ok) return refuse(assessment.code, { resume: true, evidence: assessment.evidence ?? null });
+  if (text(task.last_error) !== record.blockedReason) {
+    return refuse("recovery_reservation_conflict", { field: "blockedReason" });
+  }
+  const openGate = checkMissionForRecovery(mission, { allowCompleted: false });
+  if (!openGate.ok) return openGate;
+  if (currentVersion !== reservedVersion) {
+    return refuse("recovery_reservation_mission_changed", {
+      expectedVersion: reservedVersion, actualVersion: Number.isFinite(currentVersion) ? currentVersion : null
+    });
+  }
+  return { ok: true, task, mission, missionCompleted: false };
+}
+
+async function revalidateStoredReservation(args) {
+  const first = await revalidateStoredReservationOnce(args);
+  if (first.ok) return first;
+  // A concurrent resume can close the delivery and advance the mission between the two reads.
+  // Re-read once before refusing a snapshot that changed under us; real drift still refuses.
+  if (["recovery_reservation_mission_changed", "mission_not_open", "recovery_partial_state"].includes(text(first.code))) {
+    return revalidateStoredReservationOnce(args);
+  }
+  return first;
+}
+
 async function handleExistingRecord({
   query, missionRuntime, record, ownerApproval, now
 }) {
@@ -468,7 +618,10 @@ async function handleExistingRecord({
   const status = text(record.status);
   if (text(record.taskId) !== RECOVERY_TASK_ID || text(record.missionId) !== RECOVERY_MISSION_ID ||
       lower(record.commit) !== RECOVERY_COMMIT || Number(record.attempts) !== 1 ||
-      text(record.approval) !== RECOVERY_APPROVAL || !RECOVERY_RECORD_STATES.includes(status)) {
+      text(record.approval) !== RECOVERY_APPROVAL || !RECOVERY_RECORD_STATES.includes(status) ||
+      !Number.isSafeInteger(Number(record.missionVersion)) || Number(record.missionVersion) < 1 ||
+      typeof record.blockedReason !== "string" || record.blockedReason.length === 0 ||
+      typeof record.expiresAt !== "string" || record.expiresAt.length === 0) {
     return refuse("recovery_record_conflict", { status: status || null });
   }
   const proof = parseProof(record.proofJson);
@@ -476,21 +629,21 @@ async function handleExistingRecord({
   if (!proofCheck.ok) return refuse("recovery_record_conflict", { cause: proofCheck.code });
   const proofText = typeof record.proofJson === "string" ? record.proofJson : JSON.stringify(proof);
 
-  if (status === "reserved") {
-    const closed = await closeFromReserved({
-      query, record, proof, proofText, nowIso: now(), rollbackOnFailure: false
+  if (status === "reserved" || status === "delivery_closed") {
+    const nowMs = Date.parse(String(now()));
+    const windowCheck = validateReservationWindow(record, { nowMs, proof });
+    if (!windowCheck.ok) return windowCheck;
+    const revalidated = await revalidateStoredReservation({
+      query, missionRuntime, record, proof, ownerApproval, nowMs, status
     });
-    if (!closed.ok) return closed;
-    return finishAfterDeliveryClosed({
-      query, missionRuntime, record, proof, before: derivedBefore(), now, repaired: true, replay: false
-    });
-  }
-
-  if (status === "delivery_closed") {
-    const current = await readTaskSafe(query, RECOVERY_TASK_ID);
-    if (!current.ok) return current;
-    const closed = checkCompletedDelivery(current.task, proof);
-    if (!closed.ok) return refuse("recovery_partial_state", closed);
+    if (!revalidated.ok) return revalidated;
+    if (status === "reserved") {
+      const closed = await closeFromReserved({
+        query, record, proof, proofText, nowIso: new Date(nowMs).toISOString(), rollbackOnFailure: false,
+        expectedBlockedNote: record.blockedReason
+      });
+      if (!closed.ok) return closed;
+    }
     return finishAfterDeliveryClosed({
       query, missionRuntime, record, proof, before: derivedBefore(), now, repaired: true, replay: false
     });
@@ -501,9 +654,12 @@ async function handleExistingRecord({
   const current = await readTaskSafe(query, RECOVERY_TASK_ID);
   if (!current.ok) return current;
   const closed = checkCompletedDelivery(current.task, proof);
-  if (!closed.ok) return refuse("recovery_partial_state", closed);
+  if (!closed.ok) return partialState(closed, { state: current.task.state ?? null });
   const missionAfter = await readMissionSafe(missionRuntime, RECOVERY_MISSION_ID);
   if (!missionAfter.ok) return missionAfter;
+  if (!(Number(missionAfter.mission.version) > Number(record.missionVersion))) {
+    return refuse("recovery_record_conflict", { cause: "mission_version" });
+  }
   const validated = validateRecoveryEvidence({
     before: derivedBefore(),
     after: current.task,
@@ -567,21 +723,12 @@ export async function recoverBlockedAcceptance({
   if (!current.ok) return current;
   const missionFound = await readMissionSafe(missionRuntime, RECOVERY_MISSION_ID);
   if (!missionFound.ok) return missionFound;
-  let queue = [];
-  try {
-    queue = await query(
-      "SELECT delivery_id, state FROM habitat_ax_task_deliveries WHERE delivery_id <> ? " +
-      "AND state IN (" + ACTIVE_TASK_STATES.map(() => "?").join(", ") + ") LIMIT 50",
-      [RECOVERY_TASK_ID, ...ACTIVE_TASK_STATES]
-    );
-  } catch (error) {
-    if (schemaMissing(error)) return refuse("recovery_schema_missing");
-    return refuse("recovery_storage_unavailable", { retryable: true });
-  }
+  const queueFound = await readActiveQueue(query);
+  if (!queueFound.ok) return queueFound;
   const assessment = assessBlockedAcceptanceRecovery({
     task: current.task,
     mission: missionFound.mission,
-    queue: Array.isArray(queue) ? queue : [],
+    queue: queueFound.queue,
     commit: sha,
     ownerApproval,
     recoveryRecord: null,
@@ -616,14 +763,25 @@ export async function recoverBlockedAcceptance({
   }
   const proofText = bounded.text;
   const at = now();
+  const atMs = Date.parse(String(at));
+  if (!Number.isFinite(atMs)) return refuse("recovery_verification_stale");
+  const reservationVersion = Number(missionFound.mission.version);
+  if (!Number.isSafeInteger(reservationVersion) || reservationVersion < 1) {
+    return refuse("mission_version_invalid", { version: missionFound.mission.version ?? null });
+  }
+  const blockedReason = current.task.last_error;
+  if (typeof blockedReason !== "string" || !BLOCKED_REASON.test(blockedReason)) {
+    return refuse("blocked_reason_not_recoverable", { lastError: blockedReason ?? null });
+  }
+  const expiresAt = new Date(atMs + RECOVERY_RESERVATION_TTL_MS).toISOString();
 
   let insertedRows;
   try {
     insertedRows = await query(
       "INSERT INTO " + ACCEPTANCE_RECOVERY_TABLE + " " +
-      "(task_id, mission_id, commit_sha, attempts, approval, status, proof_json, created_at, updated_at) " +
-      "VALUES (?, ?, ?, 1, ?, 'reserved', ?, ?, ?) RETURNING task_id",
-      [RECOVERY_TASK_ID, RECOVERY_MISSION_ID, RECOVERY_COMMIT, RECOVERY_APPROVAL, proofText, at, at]
+      "(task_id, mission_id, commit_sha, attempts, approval, status, mission_version, blocked_reason, expires_at, proof_json, created_at, updated_at) " +
+      "VALUES (?, ?, ?, 1, ?, 'reserved', ?, ?, ?, ?, ?, ?) RETURNING task_id",
+      [RECOVERY_TASK_ID, RECOVERY_MISSION_ID, RECOVERY_COMMIT, RECOVERY_APPROVAL, reservationVersion, blockedReason, expiresAt, proofText, at, at]
     );
   } catch (error) {
     if (schemaMissing(error)) return refuse("recovery_schema_missing");
@@ -652,6 +810,10 @@ export async function recoverBlockedAcceptance({
     attempts: 1,
     approval: RECOVERY_APPROVAL,
     status: "reserved",
+    missionVersion: reservationVersion,
+    blockedReason,
+    expiresAt,
+    createdAt: at,
     proofJson: proofText
   };
   const closed = await closeFromReserved({

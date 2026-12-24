@@ -17,10 +17,15 @@
 --   completed        mission advancement is confirmed and the recovery is terminal
 --
 -- `proof_json` is the bounded gateway CI verifier proof, stored in the same compact JSON form as
--- the delivery completion proof.
+-- the delivery completion proof. `mission_version`, `blocked_reason` and `expires_at` bind the
+-- reservation to the assessed mission version, blocked reason and a short expiry window so a resume
+-- revalidates durable state instead of trusting the stored assessment.
 --
--- Rollback (safe, additive-only):
---   DROP TABLE IF EXISTS habitat_ax_acceptance_recoveries;
+-- Rollback policy: forward-only after the first record exists. Before any record exists the empty
+-- table may be dropped. Once a recovery record exists it is audit evidence: rollback must not drop
+-- it. Export and retain the recovery record, and use a separately approved forward migration for
+-- any schema change. See `inspectAcceptanceRecoveryRollback` in `ax-acceptance-recovery.mjs`.
+--   Empty table only: DROP TABLE IF EXISTS habitat_ax_acceptance_recoveries;
 CREATE TABLE IF NOT EXISTS habitat_ax_acceptance_recoveries (
   task_id TEXT NOT NULL PRIMARY KEY,
   mission_id TEXT NOT NULL,
@@ -28,6 +33,9 @@ CREATE TABLE IF NOT EXISTS habitat_ax_acceptance_recoveries (
   attempts INTEGER NOT NULL CHECK (attempts = 1),
   approval TEXT NOT NULL,
   status TEXT NOT NULL CHECK (status IN ('reserved', 'delivery_closed', 'completed')),
+  mission_version INTEGER NOT NULL CHECK (mission_version >= 1),
+  blocked_reason TEXT NOT NULL CHECK (length(blocked_reason) > 0),
+  expires_at TEXT NOT NULL CHECK (length(expires_at) >= 20),
   proof_json TEXT NOT NULL,
   created_at TEXT NOT NULL,
   updated_at TEXT NOT NULL

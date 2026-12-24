@@ -19,6 +19,8 @@ import { migrationFiles, runD1StagingVerification } from "./d1-staging-verify.mj
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const ACCOUNT_ID = /^[0-9a-f]{32}$/i;
 export const FROM_MIGRATION = "0010";
+export const RECOVERY_MIGRATION = "0036_ax_acceptance_recoveries.sql";
+export const LEGACY_SCOPE_CEILING = 35;
 export const EXPECTED_TABLES = Object.freeze([
   "habitat_ax_worker_adapters", "habitat_ax_workers", "habitat_ax_worker_assignments",
   "habitat_ax_worker_results", "habitat_ax_worker_audit", "habitat_ax_missions",
@@ -295,22 +297,52 @@ export async function runStagingMigration({ env = process.env, fetchImpl = fetch
   const expected = trimmed(env.STAGING_MIGRATE_EXPECT)
     ? trimmed(env.STAGING_MIGRATE_EXPECT).split(",").map((name) => name.trim()).filter(Boolean)
     : null;
-  // 0034 and 0035 are exact-scope approvals: the operator must state every file the approval
-  // covers. Refuse an unstated scope rather than applying every later file that happens to exist.
-  if ((from === "0034" || from === "0035") && !expected) {
-    const required = from === "0034"
-      ? "0034_ax_acceptance_claims.sql,0035_ax_tick_run_capabilities.sql,0036_ax_acceptance_recoveries.sql"
-      : "0035_ax_tick_run_capabilities.sql,0036_ax_acceptance_recoveries.sql";
+  // Existing scopes stop at 0035. Recovery migration 0036 has its own exact scope (from=0036) and
+  // is never added automatically to an earlier, broader or unstated scope. 0034 and 0035 are
+  // exact-scope approvals: the operator must state every file the approval covers.
+  const allFiles = migrationFiles(rootDir);
+  const fromNumber = Number(from);
+  let scoped;
+  if (from === "0036") {
+    if (!expected) {
+      return {
+        ok: false,
+        code: "scope_violation",
+        error: "STAGING_MIGRATE_FROM=0036 requires STAGING_MIGRATE_EXPECT=" + RECOVERY_MIGRATION + "; nothing was written.",
+        mode: "migrate",
+        target: targetIdentity,
+        scope: { from, expected: null, selected: [] }
+      };
+    }
+    scoped = allFiles.filter((name) => name === RECOVERY_MIGRATION);
+  } else if (fromNumber < 36) {
+    if ((from === "0034" || from === "0035") && !expected) {
+      const required = from === "0034"
+        ? "0034_ax_acceptance_claims.sql,0035_ax_tick_run_capabilities.sql"
+        : "0035_ax_tick_run_capabilities.sql";
+      return {
+        ok: false,
+        code: "scope_violation",
+        error: "STAGING_MIGRATE_FROM=" + from + " requires STAGING_MIGRATE_EXPECT=" + required + "; nothing was written.",
+        mode: "migrate",
+        target: targetIdentity,
+        scope: { from, expected: null, selected: [] }
+      };
+    }
+    scoped = allFiles.filter((name) => {
+      const number = Number(name.slice(0, 4));
+      return number >= fromNumber && number <= LEGACY_SCOPE_CEILING;
+    });
+  } else {
     return {
       ok: false,
-      code: "scope_violation",
-      error: "STAGING_MIGRATE_FROM=" + from + " requires STAGING_MIGRATE_EXPECT=" + required + "; nothing was written.",
+      code: "invalid_migration_scope",
+      error: "STAGING_MIGRATE_FROM must not be later than 0036; nothing was written.",
       mode: "migrate",
       target: targetIdentity,
-      scope: { from, expected: null, selected: [] }
+      scope: { from, expected: expected || null, selected: [] }
     };
   }
-  const scoped = migrationFiles(rootDir).filter((name) => Number(name.slice(0, 4)) >= Number(from));
   const scope = { from, expected: expected || null, selected: scoped };
   if (expected && (scoped.length !== expected.length || scoped.some((name, index) => name !== expected[index]))) {
     return {
@@ -347,13 +379,26 @@ export async function runStagingMigration({ env = process.env, fetchImpl = fetch
   const chainMissing = missingChainPrerequisites(scoped, existingTables, existingIndexes);
   chainMissing.tables = chainMissing.tables.filter((name) => !scopedCreatedTables.has(name));
   chainMissing.indexes = chainMissing.indexes.filter((name) => !scopedCreatedIndexes.has(name));
+  // Prerequisites for this exact scope: every expected table/index that is neither created by this
+  // run nor owned by a later migration. This keeps a 0036-only run from skipping 0034/0035 or the
+  // 0025 delivery ledger, while legacy scopes still do not require the later 0036 table.
+  const preflightCeiling = scoped.reduce((max, name) => Math.max(max, Number(name.slice(0, 4))), 0);
+  const preflightLaterTables = new Set();
+  const preflightLaterIndexes = new Set();
+  for (const [name, created] of Object.entries(MIGRATION_CREATES)) {
+    if (Number(name.slice(0, 4)) <= preflightCeiling) continue;
+    for (const table of created.tables) preflightLaterTables.add(table);
+    for (const index of created.indexes) preflightLaterIndexes.add(index);
+  }
+  const requiredBeforeTables = EXPECTED_TABLES.filter((name) => !scopedCreatedTables.has(name) && !preflightLaterTables.has(name));
+  const requiredBeforeIndexes = EXPECTED_INDEXES.filter((name) => !scopedCreatedIndexes.has(name) && !preflightLaterIndexes.has(name));
   const missingTablesBeforeWrite = [...new Set([
-    ...REQUIRED_PREMIGRATION_TABLES.filter((name) => !existingTables.has(name) && !scopedCreatedTables.has(name)),
+    ...requiredBeforeTables.filter((name) => !existingTables.has(name)),
     ...(preflight.after.missingP1Tables || []).filter((name) => !scopedCreatedTables.has(name)),
     ...chainMissing.tables
   ])];
   const missingIndexesBeforeWrite = [...new Set([
-    ...REQUIRED_PREMIGRATION_INDEXES.filter((name) => !existingIndexes.has(name) && !scopedCreatedIndexes.has(name)),
+    ...requiredBeforeIndexes.filter((name) => !existingIndexes.has(name)),
     ...chainMissing.indexes
   ])];
   if (missingTablesBeforeWrite.length || missingIndexesBeforeWrite.length) {
@@ -393,7 +438,7 @@ export async function runStagingMigration({ env = process.env, fetchImpl = fetch
     retention: "Cloudflare D1 Time Travel retention applies; execute restore within the account's retention window."
   };
 
-  const report = await runD1StagingVerification({ env, mode: "migrate", fromMigration: from, fetchImpl, rootDir, log });
+  const report = await runD1StagingVerification({ env, mode: "migrate", fromMigration: from, onlyFiles: scoped, fetchImpl, rootDir, log });
   if (!report.ok) {
     return {
       ...withoutDatabaseId(report),

@@ -21,7 +21,14 @@ export const RECOVERY_MISSION_ID = "msn_18f69f41d544628896237746";
 export const RECOVERY_COMMIT = "2b032217b2ee876413ba904813112746567339a8";
 export const BLOCKED_REASON = /^ci\.status waiting: [1-9][0-9]* workflow run\(s\) are not complete$/;
 export const ACTIVE_TASK_STATES = Object.freeze(["prepared", "queued", "acknowledged", "dispatched", "running", "blocked"]);
-export const OPEN_MISSION_STATES = Object.freeze(["planned", "queued", "working", "awaiting_approval", "blocked"]);
+// Engine mission states that may be advanced to completed by the pure delivery recovery. `running`
+// is accepted because the canonical mission runtime accepts it and derives `completed` after the
+// one external delivery task completes; the recovery mission gate still requires all approvals,
+// green tests, full criteria coverage and one external delivery task. `blocked` is accepted for the
+// pinned blocked-acceptance case. All other engine states are refused (see MISSION_STATUSES in
+// ax-mission-engine.mjs); a completed mission is accepted only on repair with its delivery task
+// already completed.
+export const OPEN_MISSION_STATES = Object.freeze(["planned", "running", "blocked"]);
 
 function refuse(code, evidence = null) {
   return { ok: false, code, evidence };

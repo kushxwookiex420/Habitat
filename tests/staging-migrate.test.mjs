@@ -14,13 +14,16 @@ const TOKEN = "staging-secret-token-never-print";
 const BOOKMARK = "0000001a-00000000-0000-0000-0000-000000000000";
 const SCOPE_0034 = {
   STAGING_MIGRATE_FROM: "0034",
-  // 0035 is part of the same pending tail. The runner has no hardcoded file list: the operator
-  // names every file the approval covers, and the scope check compares that list with the directory.
-  STAGING_MIGRATE_EXPECT: "0034_ax_acceptance_claims.sql,0035_ax_tick_run_capabilities.sql,0036_ax_acceptance_recoveries.sql"
+  // Existing approved scopes stop at 0035; 0036 is never added automatically.
+  STAGING_MIGRATE_EXPECT: "0034_ax_acceptance_claims.sql,0035_ax_tick_run_capabilities.sql"
 };
 const SCOPE_0035 = {
   STAGING_MIGRATE_FROM: "0035",
-  STAGING_MIGRATE_EXPECT: "0035_ax_tick_run_capabilities.sql,0036_ax_acceptance_recoveries.sql"
+  STAGING_MIGRATE_EXPECT: "0035_ax_tick_run_capabilities.sql"
+};
+const SCOPE_0036 = {
+  STAGING_MIGRATE_FROM: "0036",
+  STAGING_MIGRATE_EXPECT: "0036_ax_acceptance_recoveries.sql"
 };
 
 /** Count writes and restore-point reads so a refusal can be shown to send neither. */
@@ -165,7 +168,11 @@ test("a timestamp restore point is verified and all numbered migrations are appl
   const restorePointRead = sim.calls.find((call) => call.method === "GET");
   assert.ok(restorePointRead.url.includes("timestamp=" + encodeURIComponent(report.recovery.timestamp)));
   assert.equal(JSON.stringify(report).includes(BOOKMARK), false, "bookmark values are never persisted in workflow evidence");
-  assert.deepEqual(report.applied, migrationFiles(process.cwd()).filter((name) => Number(name.slice(0, 4)) >= Number(FROM_MIGRATION)));
+  assert.deepEqual(report.applied, migrationFiles(process.cwd()).filter((name) => {
+    const number = Number(name.slice(0, 4));
+    return number >= Number(FROM_MIGRATION) && number <= 35;
+  }));
+  assert.equal(report.applied.includes("0036_ax_acceptance_recoveries.sql"), false, "0036 is not added automatically to the legacy scope");
   assert.ok(report.applied.every((name) => Number(name.slice(0, 4)) >= 10));
   assert.deepEqual(report.missingTables, []);
   assert.deepEqual(report.missingIndexes, []);
@@ -183,16 +190,16 @@ test("an explicit scope applies only the authorised files", async () => {
     env: {
       ...env(),
       STAGING_MIGRATE_FROM: "0020",
-      STAGING_MIGRATE_EXPECT: "0020_ax_browser.sql,0021_ax_cockpit.sql,0022_ax_opportunities.sql,0023_ax_work_orders.sql,0024_chatgpt_submissions.sql,0025_ax_task_deliveries.sql,0026_ax_run_checkpoints.sql,0027_ax_wake_admissions.sql,0028_ax_tick_runs.sql,0029_ax_supervisor.sql,0030_ax_mission_graph.sql,0031_ax_provider_executions.sql,0032_ax_artifacts.sql,0033_ax_scheduler_fencing.sql,0034_ax_acceptance_claims.sql,0035_ax_tick_run_capabilities.sql,0036_ax_acceptance_recoveries.sql"
+      STAGING_MIGRATE_EXPECT: "0020_ax_browser.sql,0021_ax_cockpit.sql,0022_ax_opportunities.sql,0023_ax_work_orders.sql,0024_chatgpt_submissions.sql,0025_ax_task_deliveries.sql,0026_ax_run_checkpoints.sql,0027_ax_wake_admissions.sql,0028_ax_tick_runs.sql,0029_ax_supervisor.sql,0030_ax_mission_graph.sql,0031_ax_provider_executions.sql,0032_ax_artifacts.sql,0033_ax_scheduler_fencing.sql,0034_ax_acceptance_claims.sql,0035_ax_tick_run_capabilities.sql"
     },
     fetchImpl: sim.fetchImpl,
     rootDir: process.cwd()
   });
   assert.equal(report.ok, true, JSON.stringify(report));
   assert.equal(report.fromMigration, "0020");
-  assert.deepEqual(report.applied, ["0020_ax_browser.sql", "0021_ax_cockpit.sql", "0022_ax_opportunities.sql", "0023_ax_work_orders.sql", "0024_chatgpt_submissions.sql", "0025_ax_task_deliveries.sql", "0026_ax_run_checkpoints.sql", "0027_ax_wake_admissions.sql", "0028_ax_tick_runs.sql", "0029_ax_supervisor.sql", "0030_ax_mission_graph.sql", "0031_ax_provider_executions.sql", "0032_ax_artifacts.sql", "0033_ax_scheduler_fencing.sql", "0034_ax_acceptance_claims.sql", "0035_ax_tick_run_capabilities.sql", "0036_ax_acceptance_recoveries.sql"]);
+  assert.deepEqual(report.applied, ["0020_ax_browser.sql", "0021_ax_cockpit.sql", "0022_ax_opportunities.sql", "0023_ax_work_orders.sql", "0024_chatgpt_submissions.sql", "0025_ax_task_deliveries.sql", "0026_ax_run_checkpoints.sql", "0027_ax_wake_admissions.sql", "0028_ax_tick_runs.sql", "0029_ax_supervisor.sql", "0030_ax_mission_graph.sql", "0031_ax_provider_executions.sql", "0032_ax_artifacts.sql", "0033_ax_scheduler_fencing.sql", "0034_ax_acceptance_claims.sql", "0035_ax_tick_run_capabilities.sql"]);
   const ddl = sim.calls.filter((call) => call.method === "POST" && /CREATE (TABLE|INDEX)/i.test(call.sql || ""));
-  assert.equal(ddl.length, 17, "one statement batch per scoped migration file, nothing else");
+  assert.equal(ddl.length, 16, "one statement batch per scoped migration file, nothing else");
   assert.deepEqual(report.missingTables, []);
   assert.deepEqual(report.missingIndexes, []);
 });
@@ -203,13 +210,13 @@ test("an exact 0024-only scope never includes earlier migrations", async () => {
     env: {
       ...env(),
       STAGING_MIGRATE_FROM: "0024",
-      STAGING_MIGRATE_EXPECT: "0024_chatgpt_submissions.sql,0025_ax_task_deliveries.sql,0026_ax_run_checkpoints.sql,0027_ax_wake_admissions.sql,0028_ax_tick_runs.sql,0029_ax_supervisor.sql,0030_ax_mission_graph.sql,0031_ax_provider_executions.sql,0032_ax_artifacts.sql,0033_ax_scheduler_fencing.sql,0034_ax_acceptance_claims.sql,0035_ax_tick_run_capabilities.sql,0036_ax_acceptance_recoveries.sql"
+      STAGING_MIGRATE_EXPECT: "0024_chatgpt_submissions.sql,0025_ax_task_deliveries.sql,0026_ax_run_checkpoints.sql,0027_ax_wake_admissions.sql,0028_ax_tick_runs.sql,0029_ax_supervisor.sql,0030_ax_mission_graph.sql,0031_ax_provider_executions.sql,0032_ax_artifacts.sql,0033_ax_scheduler_fencing.sql,0034_ax_acceptance_claims.sql,0035_ax_tick_run_capabilities.sql"
     },
     fetchImpl: sim.fetchImpl,
     rootDir: process.cwd()
   });
   assert.equal(report.ok, true, JSON.stringify(report));
-  assert.deepEqual(report.applied, ["0024_chatgpt_submissions.sql", "0025_ax_task_deliveries.sql", "0026_ax_run_checkpoints.sql", "0027_ax_wake_admissions.sql", "0028_ax_tick_runs.sql", "0029_ax_supervisor.sql", "0030_ax_mission_graph.sql", "0031_ax_provider_executions.sql", "0032_ax_artifacts.sql", "0033_ax_scheduler_fencing.sql", "0034_ax_acceptance_claims.sql", "0035_ax_tick_run_capabilities.sql", "0036_ax_acceptance_recoveries.sql"]);
+  assert.deepEqual(report.applied, ["0024_chatgpt_submissions.sql", "0025_ax_task_deliveries.sql", "0026_ax_run_checkpoints.sql", "0027_ax_wake_admissions.sql", "0028_ax_tick_runs.sql", "0029_ax_supervisor.sql", "0030_ax_mission_graph.sql", "0031_ax_provider_executions.sql", "0032_ax_artifacts.sql", "0033_ax_scheduler_fencing.sql", "0034_ax_acceptance_claims.sql", "0035_ax_tick_run_capabilities.sql"]);
   assert.deepEqual(report.missingTables, []);
   assert.deepEqual(report.missingIndexes, []);
 });
@@ -226,7 +233,7 @@ test("a scope that does not match the authorised list refuses before the bookmar
   assert.equal(sim.calls.length, 0, "no bookmark request and no SQL");
 });
 
-test("a 0034 scope applies exactly the three authorised migrations and records redacted evidence", async () => {
+test("a 0034 scope applies exactly the two authorised migrations and records redacted evidence", async () => {
   const sim = d1Sim();
   const report = await runStagingMigration({
     env: { ...env(), ...SCOPE_0034 },
@@ -234,23 +241,23 @@ test("a 0034 scope applies exactly the three authorised migrations and records r
     rootDir: process.cwd()
   });
   assert.equal(report.ok, true, JSON.stringify(report));
-  assert.deepEqual(report.applied, ["0034_ax_acceptance_claims.sql", "0035_ax_tick_run_capabilities.sql", "0036_ax_acceptance_recoveries.sql"]);
+  assert.deepEqual(report.applied, ["0034_ax_acceptance_claims.sql", "0035_ax_tick_run_capabilities.sql"]);
   assert.deepEqual(report.scope, {
     from: "0034",
-    expected: ["0034_ax_acceptance_claims.sql", "0035_ax_tick_run_capabilities.sql", "0036_ax_acceptance_recoveries.sql"],
-    selected: ["0034_ax_acceptance_claims.sql", "0035_ax_tick_run_capabilities.sql", "0036_ax_acceptance_recoveries.sql"]
+    expected: ["0034_ax_acceptance_claims.sql", "0035_ax_tick_run_capabilities.sql"],
+    selected: ["0034_ax_acceptance_claims.sql", "0035_ax_tick_run_capabilities.sql"]
   });
   assert.equal(report.target.environment, "staging");
   assert.match(report.target.databaseFingerprint, /^[a-f0-9]{16}$/);
   assert.equal(report.restorePoint.verified, true);
   assert.match(report.restorePoint.timestamp, /^\d{4}-\d{2}-\d{2}T/);
-  assert.deepEqual(report.result, { ok: true, code: null, applied: ["0034_ax_acceptance_claims.sql", "0035_ax_tick_run_capabilities.sql", "0036_ax_acceptance_recoveries.sql"] });
+  assert.deepEqual(report.result, { ok: true, code: null, applied: ["0034_ax_acceptance_claims.sql", "0035_ax_tick_run_capabilities.sql"] });
   const serialised = JSON.stringify(report);
   assert.equal(serialised.includes(STAGING), false, "the raw target database id is not in evidence");
   assert.equal(serialised.includes(ACCOUNT), false, "the account id is not in evidence");
   assert.equal(serialised.includes(TOKEN), false, "the token is not in evidence");
   const ddl = sim.calls.filter((call) => call.method === "POST" && /CREATE (TABLE|INDEX)/i.test(call.sql || ""));
-  assert.equal(ddl.length, 3, "only the 0034, 0035 and 0036 statement batches are applied");
+  assert.equal(ddl.length, 2, "only the 0034 and 0035 statement batches are applied");
 });
 
 test("a 0034-only run refuses a broader start scope before any network request", async () => {
@@ -400,7 +407,7 @@ test("a 0035-only run refuses when the tick-run table it references is missing",
   assert.equal(audit.bookmarkGets, 0, "no restore point was requested");
 });
 
-test("an existing tick-run table lets a 0035 scope apply exactly the authorised tail", async () => {
+test("an existing tick-run table lets a 0035-only run apply exactly 0035", async () => {
   const sim = d1Sim();
   const report = await runStagingMigration({
     env: { ...env(), ...SCOPE_0035 },
@@ -408,12 +415,12 @@ test("an existing tick-run table lets a 0035 scope apply exactly the authorised 
     rootDir: process.cwd()
   });
   assert.equal(report.ok, true, JSON.stringify(report));
-  assert.deepEqual(report.applied, ["0035_ax_tick_run_capabilities.sql", "0036_ax_acceptance_recoveries.sql"]);
+  assert.deepEqual(report.applied, ["0035_ax_tick_run_capabilities.sql"]);
   assert.equal(report.scope.from, "0035");
-  assert.deepEqual(report.scope.selected, ["0035_ax_tick_run_capabilities.sql", "0036_ax_acceptance_recoveries.sql"]);
+  assert.deepEqual(report.scope.selected, ["0035_ax_tick_run_capabilities.sql"]);
   assert.equal(report.restorePoint.verified, true);
   const ddl = sim.calls.filter((call) => call.method === "POST" && /CREATE (TABLE|INDEX)/i.test(call.sql || ""));
-  assert.equal(ddl.length, 2, "only the 0035 and 0036 statement batches are applied");
+  assert.equal(ddl.length, 1, "only the 0035 statement batch is applied");
   assert.equal(sim.calls.filter((call) => call.method === "GET").length, 1, "the restore point is read once, after preflight");
   assert.ok(sim.objects.has("table:habitat_ax_tick_run_capabilities"));
   assert.ok(sim.objects.has("index:habitat_ax_tick_run_capabilities_updated"));
@@ -431,10 +438,11 @@ test("the 0035 evidence table and index are not required before migration", asyn
     rootDir: process.cwd()
   });
   assert.equal(report.ok, true, JSON.stringify(report));
-  assert.deepEqual(report.applied, ["0034_ax_acceptance_claims.sql", "0035_ax_tick_run_capabilities.sql", "0036_ax_acceptance_recoveries.sql"]);
+  assert.deepEqual(report.applied, ["0034_ax_acceptance_claims.sql", "0035_ax_tick_run_capabilities.sql"]);
   assert.deepEqual(report.missingTables, []);
   assert.deepEqual(report.missingIndexes, []);
   assert.ok(sim.objects.has("table:habitat_ax_tick_run_capabilities"), "0035 creates the evidence table");
+  assert.equal(report.applied.includes("0036_ax_acceptance_recoveries.sql"), false, "0036 is not added to the 0034 scope");
   assert.ok(sim.objects.has("index:habitat_ax_tick_run_capabilities_updated"), "0035 creates the evidence index");
 });
 
@@ -442,8 +450,10 @@ test("0034 and 0035 accept only the exact authorised scope", async () => {
   const refused = [
     { from: "0034", expect: "0034_ax_acceptance_claims.sql" },
     { from: "0034", expect: "0035_ax_tick_run_capabilities.sql,0036_ax_acceptance_recoveries.sql,0034_ax_acceptance_claims.sql" },
+    { from: "0034", expect: "0034_ax_acceptance_claims.sql,0035_ax_tick_run_capabilities.sql,0036_ax_acceptance_recoveries.sql" },
     { from: "0034", expect: "" },
     { from: "0035", expect: "0034_ax_acceptance_claims.sql,0035_ax_tick_run_capabilities.sql,0036_ax_acceptance_recoveries.sql" },
+    { from: "0035", expect: "0035_ax_tick_run_capabilities.sql,0036_ax_acceptance_recoveries.sql" },
     { from: "0035", expect: "" }
   ];
   for (const item of refused) {
@@ -458,6 +468,102 @@ test("0034 and 0035 accept only the exact authorised scope", async () => {
     assert.match(report.error, /nothing was written/);
     assert.equal(sim.calls.length, 0, "no bookmark request and no SQL");
   }
+});
+
+test("an exact 0036-only scope applies only the recovery migration", async () => {
+  const sim = d1Sim({ omit: ["habitat_ax_acceptance_recoveries"] });
+  assert.equal(sim.objects.has("table:habitat_ax_acceptance_recoveries"), false);
+  const report = await runStagingMigration({
+    env: { ...env(), ...SCOPE_0036 },
+    fetchImpl: sim.fetchImpl,
+    rootDir: process.cwd()
+  });
+  assert.equal(report.ok, true, JSON.stringify(report));
+  assert.equal(report.fromMigration, "0036");
+  assert.deepEqual(report.applied, ["0036_ax_acceptance_recoveries.sql"]);
+  assert.deepEqual(report.scope, {
+    from: "0036",
+    expected: ["0036_ax_acceptance_recoveries.sql"],
+    selected: ["0036_ax_acceptance_recoveries.sql"]
+  });
+  assert.ok(sim.objects.has("table:habitat_ax_acceptance_recoveries"));
+  assert.deepEqual(report.missingTables, []);
+  assert.deepEqual(report.missingIndexes, []);
+  const creates = sim.calls.filter((call) => call.method === "POST" && /CREATE TABLE/i.test(call.sql || ""));
+  assert.equal(creates.length, 1, "only one migration batch is sent");
+  assert.match(creates[0].sql, /habitat_ax_acceptance_recoveries/);
+  assert.equal(creates[0].sql.includes("CREATE TABLE IF NOT EXISTS habitat_ax_tick_run_capabilities"), false);
+});
+
+test("0036 requires its exact separately approved scope and never expands automatically", async () => {
+  const refused = [
+    { from: "0036", expect: "", code: "scope_violation" },
+    { from: "0036", expect: "0036_ax_acceptance_recoveries.sql,0035_ax_tick_run_capabilities.sql", code: "scope_violation" },
+    { from: "0036", expect: "0035_ax_tick_run_capabilities.sql", code: "scope_violation" },
+    { from: "0037", expect: "0036_ax_acceptance_recoveries.sql", code: "invalid_migration_scope" }
+  ];
+  for (const item of refused) {
+    const sim = d1Sim();
+    const report = await runStagingMigration({
+      env: { ...env(), STAGING_MIGRATE_FROM: item.from, STAGING_MIGRATE_EXPECT: item.expect },
+      fetchImpl: sim.fetchImpl,
+      rootDir: process.cwd()
+    });
+    assert.equal(report.ok, false, item.from + " scope " + JSON.stringify(item.expect));
+    assert.equal(report.code, item.code, item.from + " scope " + JSON.stringify(item.expect));
+    assert.match(report.error, /nothing was written/);
+    assert.equal(sim.calls.length, 0, "no bookmark request and no SQL");
+  }
+});
+
+test("a full or legacy scope never expands to 0036", async () => {
+  const scopes = [
+    {},
+    {
+      STAGING_MIGRATE_FROM: "0024",
+      STAGING_MIGRATE_EXPECT: "0024_chatgpt_submissions.sql,0025_ax_task_deliveries.sql,0026_ax_run_checkpoints.sql,0027_ax_wake_admissions.sql,0028_ax_tick_runs.sql,0029_ax_supervisor.sql,0030_ax_mission_graph.sql,0031_ax_provider_executions.sql,0032_ax_artifacts.sql,0033_ax_scheduler_fencing.sql,0034_ax_acceptance_claims.sql,0035_ax_tick_run_capabilities.sql"
+    }
+  ];
+  for (const scope of scopes) {
+    const sim = d1Sim({ omit: ["habitat_ax_acceptance_recoveries"] });
+    const report = await runStagingMigration({
+      env: { ...env(), ...scope },
+      fetchImpl: sim.fetchImpl,
+      rootDir: process.cwd()
+    });
+    assert.equal(report.ok, true, JSON.stringify(report));
+    assert.equal(report.applied.includes("0036_ax_acceptance_recoveries.sql"), false);
+    assert.equal(sim.objects.has("table:habitat_ax_acceptance_recoveries"), false);
+    assert.equal(sim.calls.some((call) => call.method === "POST" && /habitat_ax_acceptance_recoveries/.test(call.sql || "")), false,
+      "no 0036 DDL is sent for a legacy scope");
+  }
+});
+
+test("a 0036 scope refuses an earlier migration or missing prerequisite before any write", async () => {
+  const sim = d1Sim({ omit: ["habitat_ax_tick_run_capabilities", "habitat_ax_acceptance_recoveries"] });
+  const audit = auditWrites(sim);
+  const report = await runStagingMigration({
+    env: { ...env(), ...SCOPE_0036 },
+    fetchImpl: audit.fetchImpl,
+    rootDir: process.cwd()
+  });
+  assert.equal(report.ok, false, JSON.stringify(report));
+  assert.equal(report.code, "preflight_schema_incomplete");
+  assert.ok((report.missing?.tables || []).includes("habitat_ax_tick_run_capabilities"));
+  assert.equal(audit.writes, 0);
+  assert.equal(audit.bookmarkGets, 0);
+});
+
+test("a 0036 scope still refuses the production target before any request", async () => {
+  const sim = d1Sim();
+  const report = await runStagingMigration({
+    env: { ...env(), ...SCOPE_0036, STAGING_D1_DATABASE_ID: PRODUCTION },
+    fetchImpl: sim.fetchImpl,
+    rootDir: process.cwd()
+  });
+  assert.equal(report.ok, false);
+  assert.equal(report.code, "staging_is_production");
+  assert.equal(sim.calls.length, 0);
 });
 
 test("a 0035 scope still refuses the production target before any request", async () => {
@@ -487,7 +593,7 @@ test("a missing 0022/0023 prerequisite aborts before the bookmark and before any
     return inner(url, options);
   };
   const report = await runStagingMigration({
-    env: { ...env(), STAGING_MIGRATE_FROM: "0024", STAGING_MIGRATE_EXPECT: "0024_chatgpt_submissions.sql,0025_ax_task_deliveries.sql,0026_ax_run_checkpoints.sql,0027_ax_wake_admissions.sql,0028_ax_tick_runs.sql,0029_ax_supervisor.sql,0030_ax_mission_graph.sql,0031_ax_provider_executions.sql,0032_ax_artifacts.sql,0033_ax_scheduler_fencing.sql,0034_ax_acceptance_claims.sql,0035_ax_tick_run_capabilities.sql,0036_ax_acceptance_recoveries.sql" },
+    env: { ...env(), STAGING_MIGRATE_FROM: "0024", STAGING_MIGRATE_EXPECT: "0024_chatgpt_submissions.sql,0025_ax_task_deliveries.sql,0026_ax_run_checkpoints.sql,0027_ax_wake_admissions.sql,0028_ax_tick_runs.sql,0029_ax_supervisor.sql,0030_ax_mission_graph.sql,0031_ax_provider_executions.sql,0032_ax_artifacts.sql,0033_ax_scheduler_fencing.sql,0034_ax_acceptance_claims.sql,0035_ax_tick_run_capabilities.sql" },
     fetchImpl,
     rootDir: process.cwd()
   });
@@ -513,7 +619,7 @@ async function runScopedWithOmit(omit) {
     return inner(url, options);
   };
   const report = await runStagingMigration({
-    env: { ...env(), STAGING_MIGRATE_FROM: "0024", STAGING_MIGRATE_EXPECT: "0024_chatgpt_submissions.sql,0025_ax_task_deliveries.sql,0026_ax_run_checkpoints.sql,0027_ax_wake_admissions.sql,0028_ax_tick_runs.sql,0029_ax_supervisor.sql,0030_ax_mission_graph.sql,0031_ax_provider_executions.sql,0032_ax_artifacts.sql,0033_ax_scheduler_fencing.sql,0034_ax_acceptance_claims.sql,0035_ax_tick_run_capabilities.sql,0036_ax_acceptance_recoveries.sql" },
+    env: { ...env(), STAGING_MIGRATE_FROM: "0024", STAGING_MIGRATE_EXPECT: "0024_chatgpt_submissions.sql,0025_ax_task_deliveries.sql,0026_ax_run_checkpoints.sql,0027_ax_wake_admissions.sql,0028_ax_tick_runs.sql,0029_ax_supervisor.sql,0030_ax_mission_graph.sql,0031_ax_provider_executions.sql,0032_ax_artifacts.sql,0033_ax_scheduler_fencing.sql,0034_ax_acceptance_claims.sql,0035_ax_tick_run_capabilities.sql" },
     fetchImpl,
     rootDir: process.cwd()
   });

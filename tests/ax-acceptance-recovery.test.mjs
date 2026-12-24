@@ -11,9 +11,13 @@ import { runningControls } from "./helpers/running-controls.mjs";
 import {
   recoverBlockedAcceptance,
   validateRecoveryProof,
+  inspectAcceptanceRecoveryRollback,
   ACCEPTANCE_RECOVERY_MIGRATION,
-  ACCEPTANCE_RECOVERY_TABLE
+  ACCEPTANCE_RECOVERY_TABLE,
+  RECOVERY_RESERVATION_TTL_MS,
+  RECOVERY_ROLLBACK_POLICY
 } from "../ax-acceptance-recovery.mjs";
+import { MISSION_STATUSES } from "../ax-mission-engine.mjs";
 import {
   RECOVERY_APPROVAL,
   RECOVERY_TASK_ID,
@@ -91,6 +95,31 @@ function missionRecord(overrides = {}) {
     updatedAt: OLD_ISO,
     ...overrides
   };
+}
+
+async function seedRecovery(h, overrides = {}) {
+  const createdAt = overrides.createdAt || NOW_ISO;
+  const status = overrides.status || "reserved";
+  const row = {
+    taskId: TASK_ID,
+    missionId: MISSION_ID,
+    commit: SHA,
+    attempts: 1,
+    approval: RECOVERY_APPROVAL,
+    status,
+    missionVersion: 1,
+    blockedReason: NOTE,
+    expiresAt: overrides.expiresAt || new Date(Date.parse(createdAt) + RECOVERY_RESERVATION_TTL_MS).toISOString(),
+    proofJson: JSON.stringify(overrides.proof || proof()),
+    createdAt,
+    updatedAt: overrides.updatedAt || createdAt
+  };
+  await h.query(
+    "INSERT INTO " + ACCEPTANCE_RECOVERY_TABLE + " (task_id, mission_id, commit_sha, attempts, approval, status, mission_version, blocked_reason, expires_at, proof_json, created_at, updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+    [row.taskId, row.missionId, row.commit, row.attempts, row.approval, row.status, row.missionVersion,
+      row.blockedReason, row.expiresAt, row.proofJson, row.createdAt, row.updatedAt]
+  );
+  return row;
 }
 
 async function fixture({
@@ -180,7 +209,7 @@ async function fixture({
     tasks: await query("SELECT delivery_id, state, attempts, lease_owner, lease_expires_at, mission_id, last_error, updated_at FROM habitat_ax_task_deliveries ORDER BY delivery_id"),
     mission: (await query("SELECT id, status, version, record_json FROM habitat_ax_missions WHERE id = ?", [MISSION_ID]))[0],
     missionEvents: await query("SELECT seq, type FROM habitat_ax_mission_events WHERE mission_id = ? ORDER BY seq", [MISSION_ID]),
-    recoveries: await query("SELECT task_id, mission_id, commit_sha, attempts, approval, status, proof_json FROM " + ACCEPTANCE_RECOVERY_TABLE + " ORDER BY task_id")
+    recoveries: await query("SELECT task_id, mission_id, commit_sha, attempts, approval, status, mission_version, blocked_reason, expires_at, proof_json FROM " + ACCEPTANCE_RECOVERY_TABLE + " ORDER BY task_id")
   });
 
   const recover = (overrides = {}) => recoverBlockedAcceptance({
@@ -215,13 +244,21 @@ test("0036 creates the unique recovery record table and is idempotent and additi
   db.exec(sql);
   db.exec(sql);
   const insert = db.prepare(
-    "INSERT INTO " + ACCEPTANCE_RECOVERY_TABLE + " (task_id, mission_id, commit_sha, attempts, approval, status, proof_json, created_at, updated_at) VALUES (?,?,?,?,?,?,?,?,?)"
+    "INSERT INTO " + ACCEPTANCE_RECOVERY_TABLE + " (task_id, mission_id, commit_sha, attempts, approval, status, mission_version, blocked_reason, expires_at, proof_json, created_at, updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)"
   );
-  insert.run(TASK_ID, MISSION_ID, SHA, 1, RECOVERY_APPROVAL, "reserved", "{}", NOW_ISO, NOW_ISO);
-  assert.throws(() => insert.run(TASK_ID, MISSION_ID, SHA, 1, RECOVERY_APPROVAL, "reserved", "{}", NOW_ISO, NOW_ISO), /UNIQUE|PRIMARY KEY/i);
-  assert.throws(() => insert.run("tsk_second", MISSION_ID, SHA, 2, RECOVERY_APPROVAL, "reserved", "{}", NOW_ISO, NOW_ISO), /CHECK/i);
-  assert.throws(() => insert.run("tsk_third", MISSION_ID, SHA, 1, RECOVERY_APPROVAL, "other", "{}", NOW_ISO, NOW_ISO), /CHECK/i);
-  assert.throws(() => insert.run("tsk_fourth", MISSION_ID, "short", 1, RECOVERY_APPROVAL, "reserved", "{}", NOW_ISO, NOW_ISO), /CHECK/i);
+  const add = (taskId, over = {}) => insert.run(
+    taskId, over.missionId || MISSION_ID, over.commit || SHA, over.attempts ?? 1, over.approval || RECOVERY_APPROVAL,
+    over.status || "reserved", over.missionVersion ?? 1, over.blockedReason ?? NOTE,
+    over.expiresAt || "2026-12-12T20:45:00.000Z", over.proofJson || "{}", NOW_ISO, NOW_ISO
+  );
+  add(TASK_ID);
+  assert.throws(() => add(TASK_ID), /UNIQUE|PRIMARY KEY/i);
+  assert.throws(() => add("tsk_second", { attempts: 2 }), /CHECK/i);
+  assert.throws(() => add("tsk_third", { status: "other" }), /CHECK/i);
+  assert.throws(() => add("tsk_fourth", { commit: "short" }), /CHECK/i);
+  assert.throws(() => add("tsk_fifth", { missionVersion: 0 }), /CHECK/i);
+  assert.throws(() => add("tsk_sixth", { blockedReason: "" }), /CHECK/i);
+  assert.throws(() => add("tsk_seventh", { expiresAt: "short" }), /CHECK/i);
   db.close();
 });
 
@@ -262,6 +299,9 @@ test("valid recovery closes the delivery with attempts 1, clears only the lease 
     assert.equal(Number(after.recoveries[0].attempts), 1);
     assert.equal(after.recoveries[0].approval, RECOVERY_APPROVAL);
     assert.equal(after.recoveries[0].status, "completed");
+    assert.equal(Number(after.recoveries[0].mission_version), 1);
+    assert.equal(after.recoveries[0].blocked_reason, NOTE);
+    assert.equal(after.recoveries[0].expires_at, new Date(NOW + RECOVERY_RESERVATION_TTL_MS).toISOString());
 
     const missionRow = await h.query("SELECT id, status, version, record_json FROM habitat_ax_missions WHERE id = ?", [MISSION_ID]);
     assert.equal(missionRow[0].status, "completed");
@@ -564,10 +604,7 @@ test("concurrent recovery attempts converge on one record, one close and one mis
 test("a reserved record left by a crash resumes from the stored proof without another verifier call", async () => {
   const h = await fixture({ verifier: () => { throw new Error("verifier must not be called on resume"); } });
   try {
-    await h.query(
-      "INSERT INTO " + ACCEPTANCE_RECOVERY_TABLE + " (task_id, mission_id, commit_sha, attempts, approval, status, proof_json, created_at, updated_at) VALUES (?,?,?,?,?,?,?,?,?)",
-      [TASK_ID, MISSION_ID, SHA, 1, RECOVERY_APPROVAL, "reserved", JSON.stringify(proof()), OLD_ISO, OLD_ISO]
-    );
+    await seedRecovery(h, {});
     const before = await h.snapshot();
     assert.equal(before.task.state, "blocked");
     const result = await h.recover();
@@ -592,10 +629,7 @@ test("a reserved record with an already completed delivery resumes without rewri
   const h = await fixture({ verifier: () => { throw new Error("verifier must not be called on resume"); } });
   try {
     const proofText = JSON.stringify(proof());
-    await h.query(
-      "INSERT INTO " + ACCEPTANCE_RECOVERY_TABLE + " (task_id, mission_id, commit_sha, attempts, approval, status, proof_json, created_at, updated_at) VALUES (?,?,?,?,?,?,?,?,?)",
-      [TASK_ID, MISSION_ID, SHA, 1, RECOVERY_APPROVAL, "reserved", proofText, OLD_ISO, OLD_ISO]
-    );
+    await seedRecovery(h, {});
     await h.query(
       "UPDATE habitat_ax_task_deliveries SET state = 'completed', last_error = ?, lease_expires_at = NULL, updated_at = ? WHERE delivery_id = ?",
       [proofText, NOW_ISO, TASK_ID]
@@ -621,6 +655,7 @@ test("a reserved record with an already completed delivery resumes without rewri
 test("a delivery_closed record with an already completed mission finishes without another mission advance or event", async () => {
   const completedMission = missionRecord({
     status: "completed",
+    version: 2,
     tasks: [{ ...missionRecord().tasks[0], status: "completed", evidence: [JSON.stringify(proof())] }]
   });
   const h = await fixture({
@@ -634,10 +669,7 @@ test("a delivery_closed record with an already completed mission finishes withou
     })
   });
   try {
-    await h.query(
-      "INSERT INTO " + ACCEPTANCE_RECOVERY_TABLE + " (task_id, mission_id, commit_sha, attempts, approval, status, proof_json, created_at, updated_at) VALUES (?,?,?,?,?,?,?,?,?)",
-      [TASK_ID, MISSION_ID, SHA, 1, RECOVERY_APPROVAL, "delivery_closed", JSON.stringify(proof()), OLD_ISO, OLD_ISO]
-    );
+    await seedRecovery(h, { status: "delivery_closed", missionVersion: 1 });
     const before = await h.snapshot();
     const result = await h.recover();
     assert.equal(result.ok, true, JSON.stringify(result));
@@ -874,6 +906,262 @@ test("a missing recovery table fails closed as schema missing", async () => {
   } finally {
     h.db.close();
   }
+});
+
+/* ---------------------------------------------- mission state handling ---------------------------------------------- */
+
+test("mission state gate supports planned, running and blocked and refuses every other state", async () => {
+  const supported = ["planned", "running", "blocked"];
+  for (const status of supported) {
+    const h = await fixture({
+      mission: missionRecord({ status }),
+      verifier: ({ commit }) => ({ ok: true, evidence: proof({ commitSha: commit }) })
+    });
+    try {
+      const result = await h.recover();
+      assert.equal(result.ok, true, status + ": " + JSON.stringify(result));
+      const after = await h.snapshot();
+      assert.equal(after.mission.status, "completed", status + " advances through the canonical runtime");
+      assert.equal(Number(after.mission.version), 2);
+      assert.equal(after.task.state, "completed");
+      assert.equal(Number(after.task.attempts), 1);
+      assert.deepEqual(after.missionEvents.map((row) => row.type), ["task.external_verified", "mission.completed"]);
+    } finally {
+      h.db.close();
+    }
+  }
+  const refusedEngine = MISSION_STATUSES.filter((status) => status !== "completed" && !supported.includes(status));
+  assert.equal(supported.length + refusedEngine.length + 1, MISSION_STATUSES.length,
+    "every engine mission status is partitioned into supported, refused, or completed-repair");
+  const refused = [
+    ...refusedEngine,
+    "completed", "queued", "working", "awaiting_approval", "paused", ""
+  ];
+  for (const status of refused) {
+    const h = await fixture({
+      mission: missionRecord({ status }),
+      verifier: () => { throw new Error("verifier must not be called for mission status " + status); }
+    });
+    try {
+      const before = await h.snapshot();
+      const result = await h.recover();
+      assert.equal(result.ok, false, status);
+      assert.equal(result.code, "mission_not_open", status + ": " + JSON.stringify(result));
+      assert.equal(h.calls.verify, 0, status);
+      assertUnchanged(before, await h.snapshot(), "mission state " + status);
+    } finally {
+      h.db.close();
+    }
+  }
+});
+
+/* ---------------------------------------------- reserved resume safety ---------------------------------------------- */
+
+test("reserved resume revalidates evidence, delivery reason, identity, approvals and mission version", async () => {
+  const cases = [
+    {
+      name: "changed stored proof commit",
+      setup: async (h) => { await seedRecovery(h, { proof: proof({ commitSha: "c".repeat(40) }) }); },
+      code: "recovery_record_conflict"
+    },
+    {
+      name: "changed delivery evidence after close",
+      setup: async (h) => {
+        await seedRecovery(h, {});
+        await h.query(
+          "UPDATE habitat_ax_task_deliveries SET state = 'completed', last_error = ?, lease_expires_at = NULL WHERE delivery_id = ?",
+          [JSON.stringify(proof({ runId: 999 })), TASK_ID]
+        );
+      },
+      code: "recovery_partial_state"
+    },
+    {
+      name: "changed blocked reason",
+      setup: async (h) => {
+        await seedRecovery(h, {});
+        await h.query(
+          "UPDATE habitat_ax_task_deliveries SET last_error = ? WHERE delivery_id = ?",
+          ["ci.status waiting: 2 workflow run(s) are not complete", TASK_ID]
+        );
+      },
+      code: "recovery_reservation_conflict"
+    },
+    {
+      name: "stored proof stale at reservation",
+      setup: async (h) => {
+        await seedRecovery(h, {
+          createdAt: "2026-12-12T20:26:00.000Z",
+          expiresAt: "2026-12-12T20:41:00.000Z",
+          proof: proof({ verifiedAt: "2026-12-12T20:00:00.000Z" })
+        });
+      },
+      code: "recovery_reservation_proof_stale"
+    },
+    {
+      name: "wrong owner approval phrase",
+      args: { ownerApproval: "recover" },
+      setup: async (h) => { await seedRecovery(h, {}); },
+      code: "owner_approval_required"
+    },
+    {
+      name: "changed mission approvals",
+      mission: missionRecord({ approvals: [{ id: "a1", status: "approved" }] }),
+      setup: async (h) => {
+        await seedRecovery(h, {});
+        const changed = missionRecord({ approvals: [{ id: "a1", status: "pending" }] });
+        await h.query("UPDATE habitat_ax_missions SET record_json = ? WHERE id = ?", [JSON.stringify(changed), MISSION_ID]);
+      },
+      code: "mission_approval_not_approved"
+    },
+    {
+      name: "changed mission version",
+      setup: async (h) => {
+        await seedRecovery(h, {});
+        const changed = missionRecord({ version: 2 });
+        await h.query("UPDATE habitat_ax_missions SET version = ?, record_json = ? WHERE id = ?", [2, JSON.stringify(changed), MISSION_ID]);
+      },
+      code: "recovery_reservation_mission_changed"
+    },
+    {
+      name: "other active work",
+      setup: async (h) => {
+        await seedRecovery(h, {});
+        await h.query(
+          "INSERT INTO habitat_ax_task_deliveries (delivery_id, source, github_delivery_id, actor_id, issue_number, kind, directive, state, attempts, lease_owner, lease_expires_at, mission_id, last_error, created_at, updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+          ["tsk_other_blocked", "github", "github:tsk_other_blocked", "244590000", 149, "ci.status", "/habitat-task ci.status " + SHA,
+            "blocked", 1, null, null, null, "other blocked work", OLD_ISO, OLD_ISO]
+        );
+      },
+      code: "other_active_work"
+    }
+  ];
+  for (const item of cases) {
+    const h = await fixture({
+      mission: item.mission || missionRecord(),
+      verifier: () => { throw new Error("verifier must not be called on resume: " + item.name); }
+    });
+    try {
+      await item.setup(h);
+      const before = await h.snapshot();
+      const result = await h.recover(item.args || {});
+      assert.equal(result.ok, false, item.name + ": " + JSON.stringify(result));
+      assert.equal(result.code, item.code, item.name + ": " + JSON.stringify(result));
+      assert.equal(h.calls.verify, 0, item.name);
+      assertUnchanged(before, await h.snapshot(), item.name);
+    } finally {
+      h.db.close();
+    }
+  }
+});
+
+test("an expired pending reservation fails closed for reserved and delivery_closed records", async () => {
+  for (const status of ["reserved", "delivery_closed"]) {
+    const h = await fixture({
+      task: status === "delivery_closed"
+        ? { state: "completed", lease_expires_at: null, last_error: JSON.stringify(proof()) }
+        : {},
+      verifier: () => { throw new Error("verifier must not be called on an expired reservation"); }
+    });
+    try {
+      await seedRecovery(h, {
+        status,
+        createdAt: "2026-12-12T20:14:30.000Z",
+        expiresAt: "2026-12-12T20:29:30.000Z",
+        proof: proof({ verifiedAt: "2026-12-12T20:14:00.000Z" })
+      });
+      const before = await h.snapshot();
+      const result = await h.recover();
+      assert.equal(result.ok, false, status);
+      assert.equal(result.code, "recovery_reservation_expired", status + ": " + JSON.stringify(result));
+      assert.equal(h.calls.verify, 0, status);
+      assertUnchanged(before, await h.snapshot(), status + " expired reservation");
+    } finally {
+      h.db.close();
+    }
+  }
+});
+
+test("duplicate reserved resume is idempotent and concurrent resumes converge", async () => {
+  const h = await fixture({ verifier: () => { throw new Error("verifier must not be called on resume"); } });
+  try {
+    await seedRecovery(h, {});
+    const first = await h.recover();
+    assert.equal(first.ok, true, JSON.stringify(first));
+    assert.equal(first.repaired, true);
+    const middle = await h.snapshot();
+    const second = await h.recover();
+    assert.equal(second.ok, true, JSON.stringify(second));
+    assert.equal(second.replay, true);
+    const after = await h.snapshot();
+    assert.deepEqual(after.task, middle.task, "the delivery is not written again");
+    assert.deepEqual(after.recoveries, middle.recoveries, "no second recovery write");
+    assert.deepEqual(after.missionEvents, middle.missionEvents, "no second mission event");
+    assert.equal(after.missionEvents.length, 2);
+    assert.equal(after.mission.status, "completed");
+    assert.equal(Number(after.mission.version), 2);
+    assert.equal(h.calls.verify, 0);
+  } finally {
+    h.db.close();
+  }
+  const h2 = await fixture({ verifier: () => { throw new Error("verifier must not be called on resume"); } });
+  try {
+    await seedRecovery(h2, {});
+    const [left, right] = await Promise.all([h2.recover(), h2.recover()]);
+    assert.equal(left.ok, true, JSON.stringify(left));
+    assert.equal(right.ok, true, JSON.stringify(right));
+    const after = await h2.snapshot();
+    assert.equal(after.task.state, "completed");
+    assert.equal(Number(after.task.attempts), 1);
+    assert.equal(after.task.lease_expires_at, null);
+    assert.equal(after.recoveries.length, 1);
+    assert.equal(after.recoveries[0].status, "completed");
+    assert.equal(after.mission.status, "completed");
+    assert.equal(Number(after.mission.version), 2);
+    assert.deepEqual(after.missionEvents.map((row) => row.type), ["task.external_verified", "mission.completed"]);
+    assert.equal(h2.calls.verify, 0);
+  } finally {
+    h2.db.close();
+  }
+});
+
+/* ---------------------------------------------- rollback evidence guard ---------------------------------------------- */
+
+test("rollback guard refuses to drop recovery audit evidence once any record exists", async () => {
+  const h = await fixture({ verifier: ({ commit }) => ({ ok: true, evidence: proof({ commitSha: commit }) }) });
+  try {
+    assert.equal(RECOVERY_ROLLBACK_POLICY, "forward-only-after-first-record");
+    const empty = await inspectAcceptanceRecoveryRollback({ query: h.query });
+    assert.equal(empty.ok, true);
+    assert.equal(empty.records, 0);
+    assert.equal(empty.canDropTable, true);
+
+    await seedRecovery(h, {});
+    const reserved = await inspectAcceptanceRecoveryRollback({ query: h.query });
+    assert.equal(reserved.ok, false);
+    assert.equal(reserved.code, "recovery_audit_evidence_present");
+    assert.equal(reserved.records, 1);
+    assert.equal(reserved.canDropTable, false);
+    assert.equal((await h.snapshot()).recoveries.length, 1, "the guard does not change or drop the record");
+
+    const done = await h.recover();
+    assert.equal(done.ok, true, JSON.stringify(done));
+    const completed = await inspectAcceptanceRecoveryRollback({ query: h.query });
+    assert.equal(completed.ok, false);
+    assert.equal(completed.code, "recovery_audit_evidence_present");
+    assert.equal(completed.records, 1);
+    assert.equal(completed.canDropTable, false);
+    const after = await h.snapshot();
+    assert.equal(after.recoveries.length, 1);
+    assert.equal(after.recoveries[0].status, "completed");
+  } finally {
+    h.db.close();
+  }
+  const db = new DatabaseSync(":memory:");
+  const absent = await inspectAcceptanceRecoveryRollback({ query: queryFrom(db) });
+  assert.equal(absent.ok, true);
+  assert.equal(absent.tableAbsent, true);
+  assert.equal(absent.canDropTable, true);
+  db.close();
 });
 
 /* ---------------------------------------------- proof validation unit checks ---------------------------------------------- */
