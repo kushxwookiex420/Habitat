@@ -688,6 +688,37 @@ test("a mission version conflict converges when a concurrent writer completed th
   }
 });
 
+test("a blocked reason change after assessment is refused even when the re-read reason is non-empty", async () => {
+  let drifted = false;
+  const h = await fixture({
+    verifier: () => ({ ok: true, evidence: proof() }),
+    wrapQuery: (base) => async (sql, params = []) => {
+      const result = await base(sql, params);
+      if (!drifted && /^INSERT INTO habitat_ax_acceptance_recoveries/.test(sql.trim())) {
+        drifted = true;
+        await base("UPDATE habitat_ax_task_deliveries SET last_error = ? WHERE delivery_id = ?", [NOTE + " (changed after assessment)", TASK_ID]);
+      }
+      return result;
+    }
+  });
+  try {
+    const before = await h.snapshot();
+    const result = await h.recover();
+    assert.equal(result.ok, false, JSON.stringify(result));
+    assert.equal(result.code, "recovery_state_changed");
+    assert.equal(result.rolledBack, true);
+    const after = await h.snapshot();
+    assert.equal(after.task.state, "blocked", "the drifted delivery is not closed");
+    assert.equal(Number(after.task.attempts), 1);
+    assert.equal(after.task.lease_expires_at, before.task.lease_expires_at);
+    assert.equal(after.recoveries.length, 0, "the reserved record is rolled back");
+    assert.deepEqual(after.mission, before.mission, "mission unchanged");
+    assert.deepEqual(after.missionEvents, before.missionEvents, "no mission event");
+  } finally {
+    h.db.close();
+  }
+});
+
 test("a blocked reason change between assessment and compare-and-set rolls back the reserved record", async () => {
   let drifted = false;
   const h = await fixture({

@@ -264,7 +264,7 @@ function checkCompletedDelivery(task, proof) {
   return { ok: true };
 }
 
-async function closeFromReserved({ query, record, proof, proofText, nowIso, rollbackOnFailure }) {
+async function closeFromReserved({ query, record, proof, proofText, nowIso, rollbackOnFailure, expectedBlockedNote = null }) {
   const taskId = RECOVERY_TASK_ID;
   const current = await readTaskSafe(query, taskId);
   if (!current.ok) return current;
@@ -272,7 +272,10 @@ async function closeFromReserved({ query, record, proof, proofText, nowIso, roll
 
   if (text(task.state) === "blocked") {
     const directive = "/habitat-task ci.status " + lower(record.commit);
-    const blockedNote = task.last_error;
+    // A fresh recovery binds the exact blocked reason that passed assessment before verification.
+    // A resume from a stored reserved record does not re-assess, so it binds the current blocked
+    // reason from this read; the row must still be blocked, attempts 1 and within the lease fence.
+    const blockedNote = expectedBlockedNote !== null ? expectedBlockedNote : task.last_error;
     if (typeof blockedNote !== "string" || blockedNote.length === 0) {
       let rolledBack = false;
       if (rollbackOnFailure) rolledBack = await deleteReservedRecord(query, taskId, proofText);
@@ -652,7 +655,8 @@ export async function recoverBlockedAcceptance({
     proofJson: proofText
   };
   const closed = await closeFromReserved({
-    query, record, proof, proofText, nowIso: now(), rollbackOnFailure: true
+    query, record, proof, proofText, nowIso: now(), rollbackOnFailure: true,
+    expectedBlockedNote: current.task.last_error
   });
   if (!closed.ok) return closed;
 
