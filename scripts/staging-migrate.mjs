@@ -86,24 +86,9 @@ export const EXPECTED_INDEXES = Object.freeze([
   "habitat_ax_artifact_verifications_state"
 ]);
 
-// The runner's postcondition requires the complete pre-existing AX schema plus the P1
-// finance tables. Verify every one before any write, excluding only the objects the chain's own
-// migrations create (0024/0025/0028/0034/0035/0036) — a table this run is about to create cannot also
-// be a prerequisite of the run. In particular the 0035 evidence table and index and the 0036
-// recovery record are not required before their migrations are applied.
-export const REQUIRED_PREMIGRATION_TABLES = Object.freeze(
-  EXPECTED_TABLES.filter((name) => ![
-    "habitat_ax_chatgpt_submissions",
-    "habitat_ax_acceptance_claims",
-    "habitat_ax_task_deliveries",
-    "habitat_ax_tick_runs",
-    "habitat_ax_tick_run_capabilities",
-    "habitat_ax_acceptance_recoveries"
-  ].includes(name))
-);
-export const REQUIRED_PREMIGRATION_INDEXES = Object.freeze(
-  EXPECTED_INDEXES.filter((name) => name !== "habitat_ax_chatgpt_submissions_mission" && name !== "habitat_ax_acceptance_claims_mission" && name !== "habitat_ax_tick_run_capabilities_updated" && !name.startsWith("habitat_ax_task_deliveries_") && !name.startsWith("habitat_ax_tick_runs_"))
-);
+// Preflight and readiness prerequisites are computed per exact scope from EXPECTED_TABLES and
+// EXPECTED_INDEXES, excluding objects the selected migrations create and objects owned by later
+// migrations. A table a run is about to create is never also its own prerequisite.
 
 // Migrations 0022, 0023 and 0024 form a dependency chain. A run scoped to 0024 skips the
 // earlier files, so every object those files create must be proven to exist first. Resolution is

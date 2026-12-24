@@ -912,14 +912,23 @@ test("a missing recovery table fails closed as schema missing", async () => {
 
 test("mission state gate supports planned, running and blocked and refuses every other state", async () => {
   const supported = ["planned", "running", "blocked"];
-  for (const status of supported) {
+  const scenarios = [
+    { status: "planned", planStatus: "pending" },
+    { status: "running", planStatus: "pending" },
+    { status: "blocked", planStatus: "pending" },
+    { status: "blocked", planStatus: "blocked" }
+  ];
+  for (const { status, planStatus } of scenarios) {
     const h = await fixture({
-      mission: missionRecord({ status }),
+      mission: missionRecord({
+        status,
+        tasks: [{ ...missionRecord().tasks[0], status: planStatus }]
+      }),
       verifier: ({ commit }) => ({ ok: true, evidence: proof({ commitSha: commit }) })
     });
     try {
       const result = await h.recover();
-      assert.equal(result.ok, true, status + ": " + JSON.stringify(result));
+      assert.equal(result.ok, true, status + "/" + planStatus + ": " + JSON.stringify(result));
       const after = await h.snapshot();
       assert.equal(after.mission.status, "completed", status + " advances through the canonical runtime");
       assert.equal(Number(after.mission.version), 2);
@@ -1033,6 +1042,35 @@ test("reserved resume revalidates evidence, delivery reason, identity, approvals
         );
       },
       code: "other_active_work"
+    },
+    {
+      name: "changed mission identity",
+      setup: async (h) => {
+        await seedRecovery(h, {});
+        const other = missionRecord({ id: "msn_other_mission" });
+        await h.query("UPDATE habitat_ax_missions SET record_json = ? WHERE id = ?", [JSON.stringify(other), MISSION_ID]);
+      },
+      code: "mission_identity_mismatch"
+    },
+    {
+      name: "changed mission status",
+      setup: async (h) => {
+        await seedRecovery(h, {});
+        const failed = missionRecord({ status: "failed" });
+        await h.query("UPDATE habitat_ax_missions SET status = ?, record_json = ? WHERE id = ?", ["failed", JSON.stringify(failed), MISSION_ID]);
+      },
+      code: "mission_not_open"
+    },
+    {
+      name: "changed delivery state",
+      setup: async (h) => {
+        await seedRecovery(h, {});
+        await h.query(
+          "UPDATE habitat_ax_task_deliveries SET state = 'running', lease_expires_at = ? WHERE delivery_id = ?",
+          ["2026-12-12T20:40:00.000Z", TASK_ID]
+        );
+      },
+      code: "recovery_partial_state"
     }
   ];
   for (const item of cases) {
@@ -1051,6 +1089,42 @@ test("reserved resume revalidates evidence, delivery reason, identity, approvals
     } finally {
       h.db.close();
     }
+  }
+});
+
+test("a reserved record with an already completed delivery and mission finishes without another mission write or event", async () => {
+  const completedMission = missionRecord({
+    status: "completed",
+    version: 2,
+    tasks: [{ ...missionRecord().tasks[0], status: "completed", evidence: [JSON.stringify(proof())] }]
+  });
+  const h = await fixture({
+    mission: completedMission,
+    task: { state: "completed", lease_expires_at: null, last_error: JSON.stringify(proof()) },
+    verifier: () => { throw new Error("verifier must not be called on resume"); },
+    wrapRuntime: (runtime) => ({
+      ...runtime,
+      mission: (id) => runtime.mission(id),
+      recordDeliveryOutcome: async () => { throw new Error("completed mission must not be advanced again"); }
+    })
+  });
+  try {
+    await seedRecovery(h, { status: "reserved", missionVersion: 1 });
+    const before = await h.snapshot();
+    const result = await h.recover();
+    assert.equal(result.ok, true, JSON.stringify(result));
+    assert.equal(result.repaired, true);
+    assert.equal(result.missionStatus, "completed");
+    assert.equal(h.calls.verify, 0);
+    const after = await h.snapshot();
+    assert.deepEqual(after.task, before.task, "the delivery is not written again");
+    assert.deepEqual(after.mission, before.mission, "the mission is not written again");
+    assert.deepEqual(after.missionEvents, before.missionEvents, "no mission event is emitted again");
+    assert.equal(after.missionEvents.length, 0);
+    assert.equal(after.recoveries.length, 1);
+    assert.equal(after.recoveries[0].status, "completed");
+  } finally {
+    h.db.close();
   }
 });
 

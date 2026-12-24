@@ -324,9 +324,9 @@ async function closeFromReserved({ query, record, proof, proofText, nowIso, roll
 
   if (text(task.state) === "blocked") {
     const directive = "/habitat-task ci.status " + lower(record.commit);
-    // A fresh recovery binds the exact blocked reason that passed assessment before verification.
-    // A resume from a stored reserved record does not re-assess, so it binds the current blocked
-    // reason from this read; the row must still be blocked, attempts 1 and within the lease fence.
+    // A fresh recovery and a reserved resume both bind the blocked reason that passed assessment:
+    // the caller passes it as `expectedBlockedNote`. The fallback is only for a caller that has no
+    // stored reason; the row must still be blocked, attempts 1 and within the lease fence.
     const blockedNote = expectedBlockedNote !== null ? expectedBlockedNote : task.last_error;
     if (typeof blockedNote !== "string" || blockedNote.length === 0) {
       let rolledBack = false;
