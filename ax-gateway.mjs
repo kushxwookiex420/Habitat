@@ -8,6 +8,7 @@ import {
 import { admitOnce, admissionKeyFor } from "./ax-admission.mjs";
 import { DELIVERY_EVIDENCE_MAX, blockMissionTask, boundedDeliveryEvidence, claimExpectedTask, claimNextTask, claimTask, completeTask, deliveryFailure, githubIntakeConfig, intakeGithubEvent, listTasks, prepareMissionTask, promoteMissionTask, readTask, recordProgress, renewLease, startTask, verifyGithubSignature } from "./ax-task-deliveries.mjs";
 import { bridgeDeliveryToCommand } from "./ax-command-intake.mjs";
+import { recoverBlockedAcceptance } from "./ax-acceptance-recovery.mjs";
 import { isProviderAgentDirective } from "./ax-agent-task-worker.mjs";
 
 /**
@@ -67,6 +68,21 @@ const RETRYABLE_ADVANCE_CODES = new Set([
  * as transient; a permanent one is a 409 with `retryable: false`, so the worker stops instead of retrying a
  * mission that can never accept the outcome. Neither is ever reported as a success.
  */
+/** HTTP mapping for the owner-gated blocked-acceptance recovery refusals. */
+function recoveryFailureStatus(result) {
+  const code = String(result?.code || "");
+  if (["task_not_found", "mission_not_found"].includes(code)) return 404;
+  if (code === "owner_approval_required") return 403;
+  if (code === "delivery_evidence_too_large") return 413;
+  if ([
+    "ci_verifier_unavailable", "ci_verification_unavailable", "ci_verifier_invalid_response", "ci_run_not_terminal",
+    "recovery_schema_missing", "recovery_storage_unavailable", "mission_lifecycle_unavailable",
+    "missions_disabled", "missions_unconfigured", "missions_schema_missing", "missions_worker_unavailable", "missions_not_initialized"
+  ].includes(code)) return 503;
+  if (result?.retryable === true) return code.startsWith("mission_") ? 502 : 503;
+  return 409;
+}
+
 export function advanceFailureResponse(code, persistenceCode = null) {
   const primary = String(code || "mission_advance_failed");
   const retryable = RETRYABLE_ADVANCE_CODES.has(primary) ||
@@ -887,6 +903,33 @@ export function registerAxGateway(app, {
       missionStatus: advanced.missionStatus || null,
       missionSkipped: advanced.skipped === true
     }, 200, "task_completed");
+  });
+
+  // Owner-gated one-time pure recovery for the one blocked acceptance delivery from Mission 083.
+  // It is not a claim, requeue or retry and is never called by a worker or scheduler. It needs the
+  // missions:write scope (it advances the linked mission), the exact owner approval phrase, the
+  // exact pinned task/mission/commit, and independent CI verification. A duplicate request returns
+  // the stored terminal read-back without a second write or second mission event.
+  route("post", "/ax/v1/tasks/:id/recover", "missions:write", async (req, res) => {
+    const body = req.body || {};
+    const recovered = await recoverBlockedAcceptance({
+      query: repository.query,
+      taskId: req.params.id,
+      missionId: body.missionId,
+      commit: body.commit,
+      ownerApproval: body.ownerApproval,
+      ciVerifier,
+      missionRuntime,
+      now: () => new Date(now()).toISOString()
+    });
+    if (!recovered.ok) {
+      const code = recovered.code || "recovery_refused";
+      return fail(res, req, recoveryFailureStatus(recovered), code, {
+        retryable: recovered.retryable === true,
+        taskId: req.params.id
+      });
+    }
+    return ok(res, req, recovered, 200, recovered.replay ? "blocked_acceptance_recovery_replay" : "blocked_acceptance_recovered");
   });
 
   route("get", "/ax/v1/tasks/:id", "tasks:write", async (req, res) => {
@@ -2054,6 +2097,7 @@ export const OPENAPI = Object.freeze({
     "/ax/v1/tasks/{id}/progress": { post: { tags: ["tasks"], operationId: "recordTaskProgress", summary: "Record progress or park the task as blocked", parameters: [{ $ref: "#/components/parameters/nonce" }, { $ref: "#/components/parameters/timestamp" }, { name: "id", in: "path", required: true, schema: { type: "string" } }], requestBody: { required: false, content: { "application/json": { schema: { type: "object", properties: { note: { type: "string" }, blocked: { type: "boolean" }, missionId: { type: "string" } } } } } }, responses: { 202: jsonResponse("Progress recorded"), 401: jsonResponse("Unauthenticated"), 403: jsonResponse("Missing tasks:write"), 409: jsonResponse("Lease not held or expired") } } },
     "/ax/v1/tasks/{id}/renew": { post: { tags: ["tasks"], operationId: "renewTaskLease", summary: "Extend a live lease", parameters: [{ $ref: "#/components/parameters/nonce" }, { $ref: "#/components/parameters/timestamp" }, { name: "id", in: "path", required: true, schema: { type: "string" } }], responses: { 200: jsonResponse("Renewed", { ...OK_ENVELOPE, additionalProperties: true }), 401: jsonResponse("Unauthenticated"), 403: jsonResponse("Missing tasks:write"), 409: jsonResponse("Lease expired or held by another worker") } } },
     "/ax/v1/tasks/{id}/complete": { post: { tags: ["tasks"], operationId: "completeTask", summary: "Complete or fail a task with structured evidence", description: "Terminal and one-way; requires a live lease held by the authenticated worker.", parameters: [{ $ref: "#/components/parameters/nonce" }, { $ref: "#/components/parameters/timestamp" }, { name: "id", in: "path", required: true, schema: { type: "string" } }], requestBody: { required: false, content: { "application/json": { schema: { type: "object", properties: { outcome: { type: "string", enum: ["completed", "failed"] }, evidence: { type: "object" }, missionId: { type: "string" } } } } } }, responses: { 200: jsonResponse("Terminal state recorded"), 401: jsonResponse("Unauthenticated"), 403: jsonResponse("Missing tasks:write"), 409: jsonResponse("Not running under this worker") } } },
+    "/ax/v1/tasks/{id}/recover": { post: { tags: ["tasks"], operationId: "recoverBlockedAcceptance", summary: "Owner-gated one-time pure recovery for the one blocked acceptance delivery", description: "Exact pinned task, mission and commit; exact owner approval phrase; independent gateway CI re-verification; one compare-and-set from blocked to completed that keeps attempts at 1, clears only the expired lease, writes one unique recovery record and advances the linked mission only when task and approval conditions hold. A duplicate request replays the stored terminal state without a second write or mission event.", parameters: [{ $ref: "#/components/parameters/nonce" }, { $ref: "#/components/parameters/timestamp" }, { name: "id", in: "path", required: true, schema: { type: "string" } }], requestBody: { required: true, content: { "application/json": { schema: { type: "object", required: ["missionId", "commit", "ownerApproval"], properties: { missionId: { type: "string" }, commit: { type: "string" }, ownerApproval: { type: "string" } } } } } }, responses: { 200: jsonResponse("Recovered or replayed", { ...OK_ENVELOPE, additionalProperties: true }), ...errorResponses({ 400: 1, 401: 1, 403: 1, 404: 1, 409: 1, 413: 1, 429: 1, 502: 1, 503: 1 }) } } },
     "/ax/v1/consult": { post: { tags: ["cockpit"], operationId: "submitConsultation", summary: "Ask the configured reasoning provider for a review; 202 means stored and queued, not answered", parameters: [{ $ref: "#/components/parameters/nonce" }, { $ref: "#/components/parameters/timestamp" }], requestBody: { required: true, content: { "application/json": { schema: { type: "object", required: ["kind", "prompt"], properties: { kind: { type: "string", enum: ["architecture_review", "code_review", "debugging", "research", "analysis", "task_request", "recommendation"] }, prompt: { type: "string", maxLength: 8000 }, origin: { type: "string", enum: ["ax", "nexus", "chatgpt", "supervisor", "owner"] }, depth: { type: "integer", minimum: 0, maximum: 2, description: "Recursion guard: a consultation at the maximum depth cannot ask for another one." }, lineage: { type: "array", items: { type: "string" } }, context: { type: "object" } } } } } }, responses: { 202: jsonResponse("Queued", { ...OK_ENVELOPE, additionalProperties: true }), ...errorResponses({ 400: 1, 401: 1, 403: 1, 409: 1, 423: 1, 429: 1, 503: 1 }) } } },
     "/ax/v1/consults": { get: { tags: ["cockpit"], operationId: "listConsultations", summary: "Stored consultations with status, provider and timestamps", parameters: [{ name: "status", in: "query", required: false, schema: { type: "string" } }, { name: "limit", in: "query", required: false, schema: { type: "integer", minimum: 1, maximum: 100 } }], responses: { 200: jsonResponse("Consultations", { ...OK_ENVELOPE, additionalProperties: true }), ...errorResponses({ 401: 1, 403: 1, 429: 1, 503: 1 }) } } },
     "/ax/v1/consults/{id}": { get: { tags: ["cockpit"], operationId: "getConsultation", summary: "One consultation and its stored answer", parameters: [{ name: "id", in: "path", required: true, schema: { type: "string" } }], responses: { 200: jsonResponse("Consultation", { ...OK_ENVELOPE, additionalProperties: true }), ...errorResponses({ 401: 1, 403: 1, 404: 1, 429: 1, 503: 1 }) } } },

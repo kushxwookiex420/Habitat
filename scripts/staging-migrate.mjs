@@ -39,6 +39,8 @@ export const EXPECTED_TABLES = Object.freeze([
   "habitat_ax_acceptance_claims",
   // 0035 per-run capability evidence
   "habitat_ax_tick_run_capabilities",
+  // 0036 one-time acceptance recovery record
+  "habitat_ax_acceptance_recoveries",
   // 0025 GitHub task delivery ledger
   "habitat_ax_task_deliveries",
   // 0026 durable run checkpoints
@@ -84,16 +86,17 @@ export const EXPECTED_INDEXES = Object.freeze([
 
 // The runner's postcondition requires the complete pre-existing AX schema plus the P1
 // finance tables. Verify every one before any write, excluding only the objects the chain's own
-// migrations create (0024/0025/0028/0034/0035) — a table this run is about to create cannot also
-// be a prerequisite of the run. In particular the 0035 evidence table and index are not required
-// before 0035 is applied.
+// migrations create (0024/0025/0028/0034/0035/0036) — a table this run is about to create cannot also
+// be a prerequisite of the run. In particular the 0035 evidence table and index and the 0036
+// recovery record are not required before their migrations are applied.
 export const REQUIRED_PREMIGRATION_TABLES = Object.freeze(
   EXPECTED_TABLES.filter((name) => ![
     "habitat_ax_chatgpt_submissions",
     "habitat_ax_acceptance_claims",
     "habitat_ax_task_deliveries",
     "habitat_ax_tick_runs",
-    "habitat_ax_tick_run_capabilities"
+    "habitat_ax_tick_run_capabilities",
+    "habitat_ax_acceptance_recoveries"
   ].includes(name))
 );
 export const REQUIRED_PREMIGRATION_INDEXES = Object.freeze(
@@ -124,6 +127,10 @@ export const MIGRATION_CREATES = Object.freeze({
   "0035_ax_tick_run_capabilities.sql": Object.freeze({
     tables: Object.freeze(["habitat_ax_tick_run_capabilities"]),
     indexes: Object.freeze(["habitat_ax_tick_run_capabilities_updated"])
+  }),
+  "0036_ax_acceptance_recoveries.sql": Object.freeze({
+    tables: Object.freeze(["habitat_ax_acceptance_recoveries"]),
+    indexes: Object.freeze([])
   }),
   "0025_ax_task_deliveries.sql": Object.freeze({
     tables: Object.freeze(["habitat_ax_task_deliveries"]),
@@ -292,8 +299,8 @@ export async function runStagingMigration({ env = process.env, fetchImpl = fetch
   // covers. Refuse an unstated scope rather than applying every later file that happens to exist.
   if ((from === "0034" || from === "0035") && !expected) {
     const required = from === "0034"
-      ? "0034_ax_acceptance_claims.sql,0035_ax_tick_run_capabilities.sql"
-      : "0035_ax_tick_run_capabilities.sql";
+      ? "0034_ax_acceptance_claims.sql,0035_ax_tick_run_capabilities.sql,0036_ax_acceptance_recoveries.sql"
+      : "0035_ax_tick_run_capabilities.sql,0036_ax_acceptance_recoveries.sql";
     return {
       ok: false,
       code: "scope_violation",
