@@ -1238,11 +1238,163 @@ test("rollback guard refuses to drop recovery audit evidence once any record exi
   db.close();
 });
 
+/* ---------------------------------------------- AX-M357 hardening ---------------------------------------------- */
+
+test("an ambiguous delivery write that committed despite an error keeps the reservation and a retry converges", async () => {
+  let thrown = false;
+  const h = await fixture({
+    verifier: ({ commit }) => ({ ok: true, evidence: proof({ commitSha: commit }) }),
+    wrapQuery: (base) => async (sql, params = []) => {
+      if (!thrown && /^UPDATE habitat_ax_task_deliveries SET state = 'completed'/.test(sql.trim())) {
+        thrown = true;
+        await base(sql, params);
+        throw new Error("injected timeout after the delivery write committed");
+      }
+      return base(sql, params);
+    }
+  });
+  try {
+    const before = await h.snapshot();
+    const interrupted = await h.recover();
+    assert.equal(interrupted.ok, false);
+    assert.equal(interrupted.code, "recovery_delivery_write_failed");
+    assert.equal(interrupted.retryable, true);
+    assert.equal(interrupted.rolledBack, false, "a possibly committed write must not delete its reservation");
+    assert.equal(interrupted.ambiguous, true);
+    assert.equal(interrupted.observedState, "completed");
+
+    const middle = await h.snapshot();
+    assert.equal(middle.task.state, "completed", "the committed delivery is observed");
+    assert.equal(Number(middle.task.attempts), 1);
+    assert.equal(middle.task.lease_expires_at, null);
+    assert.notDeepEqual(middle.task, before.task);
+    assert.equal(middle.recoveries.length, 1);
+    assert.equal(middle.recoveries[0].status, "reserved", "the reservation is kept for convergence");
+    assert.equal(middle.mission.status, "planned");
+    assert.equal(middle.missionEvents.length, 0);
+
+    const retried = await h.recover();
+    assert.equal(retried.ok, true, JSON.stringify(retried));
+    assert.equal(retried.repaired, true);
+    assert.equal(h.calls.verify, 1, "the stored proof is reused without another verifier call");
+    const after = await h.snapshot();
+    assert.deepEqual(after.task, middle.task, "the delivery is not written a second time");
+    assert.equal(after.recoveries.length, 1);
+    assert.equal(after.recoveries[0].status, "completed");
+    assert.equal(after.mission.status, "completed");
+    assert.equal(Number(after.mission.version), 2);
+    assert.deepEqual(after.missionEvents.map((row) => row.type), ["task.external_verified", "mission.completed"]);
+  } finally {
+    h.db.close();
+  }
+});
+
+test("an unreadable delivery state after a write error keeps the reservation and a retry converges", async () => {
+  let thrown = false;
+  let blind = false;
+  const h = await fixture({
+    verifier: ({ commit }) => ({ ok: true, evidence: proof({ commitSha: commit }) }),
+    wrapQuery: (base) => async (sql, params = []) => {
+      if (!thrown && /^UPDATE habitat_ax_task_deliveries SET state = 'completed'/.test(sql.trim())) {
+        thrown = true;
+        throw new Error("injected delivery write timeout");
+      }
+      if (thrown && !blind) {
+        blind = true;
+        throw new Error("injected read failure after the write error");
+      }
+      return base(sql, params);
+    }
+  });
+  try {
+    const interrupted = await h.recover();
+    assert.equal(interrupted.ok, false);
+    assert.equal(interrupted.code, "recovery_delivery_write_failed");
+    assert.equal(interrupted.retryable, true);
+    assert.equal(interrupted.rolledBack, false);
+    assert.equal(interrupted.ambiguous, true);
+    assert.equal(interrupted.observedState, null);
+    const middle = await h.snapshot();
+    assert.equal(middle.task.state, "blocked", "the unreadable row was not assumed changed");
+    assert.equal(middle.recoveries.length, 1);
+    assert.equal(middle.recoveries[0].status, "reserved");
+    assert.equal(middle.missionEvents.length, 0);
+
+    const retried = await h.recover();
+    assert.equal(retried.ok, true, JSON.stringify(retried));
+    assert.equal(retried.repaired, true);
+    assert.equal(h.calls.verify, 1, "the stored proof is reused without another verifier call");
+    const after = await h.snapshot();
+    assert.equal(after.task.state, "completed");
+    assert.equal(Number(after.task.attempts), 1);
+    assert.equal(after.recoveries.length, 1);
+    assert.equal(after.recoveries[0].status, "completed");
+    assert.equal(after.mission.status, "completed");
+    assert.deepEqual(after.missionEvents.map((row) => row.type), ["task.external_verified", "mission.completed"]);
+  } finally {
+    h.db.close();
+  }
+});
+
+test("a reservation is expired at its exact expires_at instant", async () => {
+  const h = await fixture({ verifier: () => { throw new Error("verifier must not be called on an expired reservation"); } });
+  try {
+    await seedRecovery(h, {
+      createdAt: "2026-12-12T20:15:00.000Z",
+      expiresAt: NOW_ISO,
+      proof: proof({ verifiedAt: "2026-12-12T20:14:30.000Z" })
+    });
+    const before = await h.snapshot();
+    const result = await h.recover();
+    assert.equal(result.ok, false);
+    assert.equal(result.code, "recovery_reservation_expired", JSON.stringify(result));
+    assert.equal(h.calls.verify, 0);
+    assertUnchanged(before, await h.snapshot(), "exact-expiry reservation");
+  } finally {
+    h.db.close();
+  }
+});
+
+test("a completed replay is refused when the mission drifted from completed or gained a pending approval", async () => {
+  for (const item of [
+    { name: "failed mission", status: "failed", approvals: [], cause: "mission_not_open" },
+    { name: "pending approval", status: "completed", approvals: [{ id: "late", status: "pending" }], cause: "mission_approval_not_approved" }
+  ]) {
+    const h = await fixture({ verifier: ({ commit }) => ({ ok: true, evidence: proof({ commitSha: commit }) }) });
+    try {
+      const first = await h.recover();
+      assert.equal(first.ok, true, JSON.stringify(first));
+      const drifted = missionRecord({
+        status: item.status,
+        version: 2,
+        approvals: item.approvals,
+        tasks: [{ ...missionRecord().tasks[0], status: "completed", evidence: [JSON.stringify(proof())] }]
+      });
+      await h.query(
+        "UPDATE habitat_ax_missions SET status = ?, version = 2, record_json = ? WHERE id = ?",
+        [item.status, JSON.stringify(drifted), MISSION_ID]
+      );
+      const before = await h.snapshot();
+      const replay = await h.recover();
+      assert.equal(replay.ok, false, item.name + ": " + JSON.stringify(replay));
+      assert.equal(replay.code, "recovery_record_conflict", item.name);
+      assert.equal(replay.cause, item.cause, item.name);
+      assert.equal(h.calls.verify, 1, item.name + ": the replay never calls the verifier");
+      assertUnchanged(before, await h.snapshot(), item.name);
+    } finally {
+      h.db.close();
+    }
+  }
+});
+
 /* ---------------------------------------------- proof validation unit checks ---------------------------------------------- */
 
 test("validateRecoveryProof enforces repository, workflow, run id, conclusion, commit and freshness", () => {
   assert.equal(validateRecoveryProof(proof(), { nowMs: NOW, maxAgeMs: 300_000 }).ok, true);
-  assert.equal(validateRecoveryProof(proof(), { nowMs: NOW + 301_000, maxAgeMs: 300_000 }).code, "recovery_verification_stale");
+  assert.equal(validateRecoveryProof(proof({ verifiedAt: new Date(NOW + 60_000).toISOString() }), { nowMs: NOW, maxAgeMs: 300_000 }).ok, true, "60 seconds of future skew is allowed");
+  assert.equal(validateRecoveryProof(proof({ verifiedAt: new Date(NOW + 61_000).toISOString() }), { nowMs: NOW, maxAgeMs: 300_000 }).code, "recovery_verification_stale", "more than 60 seconds future is stale");
+      assert.equal(validateRecoveryProof(proof(), { nowMs: NOW + 300_000, maxAgeMs: 300_000 }).ok, true, "exactly 5 minutes old is still fresh");
+    assert.equal(validateRecoveryProof(proof(), { nowMs: NOW + 300_001, maxAgeMs: 300_000 }).code, "recovery_verification_stale");
   assert.equal(validateRecoveryProof(proof(), { nowMs: "not-a-date", maxAgeMs: 300_000 }).code, "recovery_verification_stale");
   assert.equal(validateRecoveryProof(proof(), { nowMs: null, maxAgeMs: 300_000 }).code, "recovery_verification_stale");
   assert.equal(validateRecoveryProof(proof(), { maxAgeMs: null }).ok, true, "a stored proof is not aged out");

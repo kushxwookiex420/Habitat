@@ -316,6 +316,28 @@ function checkCompletedDelivery(task, proof) {
   return { ok: true };
 }
 
+/**
+ * After a delivery compare-and-set throws, the write may have committed before the error (for example
+ * a timeout or reset on the way back). Re-read once before deciding whether the reserved record can
+ * be rolled back. Only a confirmed unchanged row allows rollback; a possibly committed or unreadable
+ * state keeps the reservation so a retry converges from durable evidence instead of losing it.
+ */
+async function observeDeliveryWriteOutcome(query, taskId, proof) {
+  const reread = await readTaskSafe(query, taskId);
+  if (!reread.ok) return { known: false, committed: false };
+  const task = reread.task;
+  if (text(task.state) === "completed" && Number(task.attempts) === 1 &&
+      text(task.mission_id) === RECOVERY_MISSION_ID && !task.lease_expires_at &&
+      sameProof(task.evidence, proof)) {
+    return { known: true, committed: true };
+  }
+  if (text(task.state) === "blocked" && Number(task.attempts) === 1 &&
+      text(task.mission_id) === RECOVERY_MISSION_ID) {
+    return { known: true, committed: false };
+  }
+  return { known: false, committed: false };
+}
+
 async function closeFromReserved({ query, record, proof, proofText, nowIso, rollbackOnFailure, expectedBlockedNote = null }) {
   const taskId = RECOVERY_TASK_ID;
   const current = await readTaskSafe(query, taskId);
@@ -342,10 +364,20 @@ async function closeFromReserved({ query, record, proof, proofText, nowIso, roll
         [proofText, nowIso, taskId, RECOVERY_MISSION_ID, directive, blockedNote, nowIso]
       );
     } catch (error) {
+      // The compare-and-set error is ambiguous: the row may already be completed. Roll back the
+      // reservation only when a re-read proves the delivery is still blocked; otherwise keep it so a
+      // later resume can finish from the stored proof without another verifier call.
+      const observed = await observeDeliveryWriteOutcome(query, taskId, proof);
+      const keepReservation = !observed.known || observed.committed === true;
       let rolledBack = false;
-      if (rollbackOnFailure) rolledBack = await deleteReservedRecord(query, taskId, proofText);
-      if (schemaMissing(error)) return refuse("recovery_schema_missing", { rolledBack });
-      return refuse("recovery_delivery_write_failed", { retryable: true, rolledBack });
+      if (rollbackOnFailure && !keepReservation) rolledBack = await deleteReservedRecord(query, taskId, proofText);
+      if (schemaMissing(error)) return refuse("recovery_schema_missing", { rolledBack, ambiguous: keepReservation });
+      return refuse("recovery_delivery_write_failed", {
+        retryable: true,
+        rolledBack,
+        ambiguous: keepReservation,
+        observedState: observed.known ? (observed.committed ? "completed" : "blocked") : null
+      });
     }
     if (rws(rows)) {
       const moved = await markRecordStatus(query, taskId, "reserved", "delivery_closed", nowIso);
@@ -531,7 +563,7 @@ function validateReservationWindow(record, { nowMs, proof, maxAgeMs = VERIFICATI
   }
   const nowValue = Number(nowMs);
   if (!Number.isFinite(nowValue)) return refuse("recovery_reservation_invalid", { field: "now" });
-  if (nowValue > expires) return refuse("recovery_reservation_expired", { expiresAt: record.expiresAt });
+  if (nowValue >= expires) return refuse("recovery_reservation_expired", { expiresAt: record.expiresAt });
   const verifiedAt = Date.parse(String(proof?.verifiedAt ?? ""));
   if (!Number.isFinite(verifiedAt)) return refuse("recovery_reservation_invalid", { field: "proofVerifiedAt" });
   const proofAgeAtReserve = created - verifiedAt;
@@ -660,6 +692,12 @@ async function handleExistingRecord({
   if (!(Number(missionAfter.mission.version) > Number(record.missionVersion))) {
     return refuse("recovery_record_conflict", { cause: "mission_version" });
   }
+  // A completed record may only replay when the mission is still a valid completed mission with
+  // every approval approved and its one external delivery task completed. A later drift to failed,
+  // rejected or approval_required must not be reported as a successful replay.
+  const replayGate = checkMissionForRecovery(missionAfter.mission, { allowCompleted: true });
+  if (!replayGate.ok) return refuse("recovery_record_conflict", { cause: replayGate.code });
+  if (!replayGate.completed) return refuse("recovery_record_conflict", { cause: "mission_not_completed" });
   const validated = validateRecoveryEvidence({
     before: derivedBefore(),
     after: current.task,
