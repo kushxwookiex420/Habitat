@@ -588,6 +588,138 @@ test("a reserved record left by a crash resumes from the stored proof without an
 
 /* ---------------------------------------------- interruption and rollback ---------------------------------------------- */
 
+test("a reserved record with an already completed delivery resumes without rewriting it or calling the verifier", async () => {
+  const h = await fixture({ verifier: () => { throw new Error("verifier must not be called on resume"); } });
+  try {
+    const proofText = JSON.stringify(proof());
+    await h.query(
+      "INSERT INTO " + ACCEPTANCE_RECOVERY_TABLE + " (task_id, mission_id, commit_sha, attempts, approval, status, proof_json, created_at, updated_at) VALUES (?,?,?,?,?,?,?,?,?)",
+      [TASK_ID, MISSION_ID, SHA, 1, RECOVERY_APPROVAL, "reserved", proofText, OLD_ISO, OLD_ISO]
+    );
+    await h.query(
+      "UPDATE habitat_ax_task_deliveries SET state = 'completed', last_error = ?, lease_expires_at = NULL, updated_at = ? WHERE delivery_id = ?",
+      [proofText, NOW_ISO, TASK_ID]
+    );
+    const before = await h.snapshot();
+    assert.equal(before.task.state, "completed");
+    const result = await h.recover();
+    assert.equal(result.ok, true, JSON.stringify(result));
+    assert.equal(result.repaired, true);
+    assert.equal(h.calls.verify, 0, "the stored proof is reused");
+    const after = await h.snapshot();
+    assert.deepEqual(after.task, before.task, "the completed delivery is not written again");
+    assert.equal(after.recoveries.length, 1);
+    assert.equal(after.recoveries[0].status, "completed");
+    assert.equal(after.mission.status, "completed");
+    assert.equal(Number(after.mission.version), 2);
+    assert.deepEqual(after.missionEvents.map((row) => row.type), ["task.external_verified", "mission.completed"]);
+  } finally {
+    h.db.close();
+  }
+});
+
+test("a delivery_closed record with an already completed mission finishes without another mission advance or event", async () => {
+  const completedMission = missionRecord({
+    status: "completed",
+    tasks: [{ ...missionRecord().tasks[0], status: "completed", evidence: [JSON.stringify(proof())] }]
+  });
+  const h = await fixture({
+    mission: completedMission,
+    task: { state: "completed", lease_expires_at: null, last_error: JSON.stringify(proof()) },
+    verifier: () => { throw new Error("verifier must not be called on resume"); },
+    wrapRuntime: (runtime) => ({
+      ...runtime,
+      mission: (id) => runtime.mission(id),
+      recordDeliveryOutcome: async () => { throw new Error("completed mission must not be advanced again"); }
+    })
+  });
+  try {
+    await h.query(
+      "INSERT INTO " + ACCEPTANCE_RECOVERY_TABLE + " (task_id, mission_id, commit_sha, attempts, approval, status, proof_json, created_at, updated_at) VALUES (?,?,?,?,?,?,?,?,?)",
+      [TASK_ID, MISSION_ID, SHA, 1, RECOVERY_APPROVAL, "delivery_closed", JSON.stringify(proof()), OLD_ISO, OLD_ISO]
+    );
+    const before = await h.snapshot();
+    const result = await h.recover();
+    assert.equal(result.ok, true, JSON.stringify(result));
+    assert.equal(result.repaired, true);
+    assert.equal(result.missionStatus, "completed");
+    assert.equal(h.calls.verify, 0);
+    const after = await h.snapshot();
+    assert.deepEqual(after.task, before.task, "the delivery is not written again");
+    assert.deepEqual(after.mission, before.mission, "the mission is not written again");
+    assert.deepEqual(after.missionEvents, before.missionEvents, "no mission event is emitted again");
+    assert.equal(after.missionEvents.length, 0);
+    assert.equal(after.recoveries.length, 1);
+    assert.equal(after.recoveries[0].status, "completed");
+  } finally {
+    h.db.close();
+  }
+});
+
+test("a mission version conflict converges when a concurrent writer completed the mission", async () => {
+  const h = await fixture({
+    verifier: ({ commit }) => ({ ok: true, evidence: proof({ commitSha: commit }) }),
+    wrapRuntime: (runtime) => ({
+      ...runtime,
+      mission: (id) => runtime.mission(id),
+      recordDeliveryOutcome: async (input) => {
+        const applied = await runtime.recordDeliveryOutcome(input);
+        assert.equal(applied.ok, true, "the concurrent writer applied the mission outcome");
+        return { ok: false, code: "mission_state_persist_failed", persistenceCode: "mission_version_conflict" };
+      }
+    })
+  });
+  try {
+    const result = await h.recover();
+    assert.equal(result.ok, true, JSON.stringify(result));
+    assert.equal(result.repaired, false);
+    assert.equal(result.missionStatus, "completed");
+    assert.equal(h.calls.verify, 1);
+    const after = await h.snapshot();
+    assert.equal(after.task.state, "completed");
+    assert.equal(Number(after.task.attempts), 1);
+    assert.equal(after.recoveries.length, 1);
+    assert.equal(after.recoveries[0].status, "completed");
+    assert.equal(after.mission.status, "completed");
+    assert.equal(Number(after.mission.version), 2, "the mission is advanced once");
+    assert.deepEqual(after.missionEvents.map((row) => row.type), ["task.external_verified", "mission.completed"]);
+  } finally {
+    h.db.close();
+  }
+});
+
+test("a blocked reason change between assessment and compare-and-set rolls back the reserved record", async () => {
+  let drifted = false;
+  const h = await fixture({
+    verifier: () => ({ ok: true, evidence: proof() }),
+    wrapQuery: (base) => async (sql, params = []) => {
+      if (!drifted && /^UPDATE habitat_ax_task_deliveries SET state = 'completed'/.test(sql.trim())) {
+        drifted = true;
+        await base("UPDATE habitat_ax_task_deliveries SET last_error = ? WHERE delivery_id = ?", [NOTE + " (changed)", TASK_ID]);
+      }
+      return base(sql, params);
+    }
+  });
+  try {
+    const before = await h.snapshot();
+    const result = await h.recover();
+    assert.equal(result.ok, false, JSON.stringify(result));
+    assert.equal(result.code, "recovery_state_changed");
+    assert.equal(result.rolledBack, true);
+    const after = await h.snapshot();
+    assert.equal(after.task.state, "blocked", "the drifted delivery is not closed");
+    assert.equal(Number(after.task.attempts), 1);
+    assert.equal(after.task.lease_expires_at, before.task.lease_expires_at);
+    assert.equal(after.recoveries.length, 0, "the reserved record is rolled back");
+    assert.deepEqual(after.tasks.find((row) => row.delivery_id !== TASK_ID), undefined);
+    assert.deepEqual(after.mission, before.mission, "mission unchanged");
+    assert.deepEqual(after.missionEvents, before.missionEvents, "no mission event");
+    assert.equal(after.missionEvents.length, 0);
+  } finally {
+    h.db.close();
+  }
+});
+
 test("a failure during the delivery compare-and-set rolls back the reserved record and leaves the baseline unchanged", async () => {
   let failed = false;
   const h = await fixture({
@@ -718,6 +850,8 @@ test("a missing recovery table fails closed as schema missing", async () => {
 test("validateRecoveryProof enforces repository, workflow, run id, conclusion, commit and freshness", () => {
   assert.equal(validateRecoveryProof(proof(), { nowMs: NOW, maxAgeMs: 300_000 }).ok, true);
   assert.equal(validateRecoveryProof(proof(), { nowMs: NOW + 301_000, maxAgeMs: 300_000 }).code, "recovery_verification_stale");
+  assert.equal(validateRecoveryProof(proof(), { nowMs: "not-a-date", maxAgeMs: 300_000 }).code, "recovery_verification_stale");
+  assert.equal(validateRecoveryProof(proof(), { nowMs: null, maxAgeMs: 300_000 }).code, "recovery_verification_stale");
   assert.equal(validateRecoveryProof(proof(), { maxAgeMs: null }).ok, true, "a stored proof is not aged out");
   assert.equal(validateRecoveryProof(proof({ repository: "other/repo" })).code, "recovery_proof_repository_invalid");
   assert.equal(validateRecoveryProof(proof({ workflow: "x.yml" })).code, "recovery_workflow_not_allowed");

@@ -103,7 +103,10 @@ export function validateRecoveryProof(proof, {
   }
   const verifiedAt = Date.parse(String(proof.verifiedAt ?? ""));
   if (!Number.isFinite(verifiedAt)) return refuse("recovery_verification_stale", { verifiedAt: proof.verifiedAt ?? null });
-  if (maxAgeMs !== null && maxAgeMs !== undefined && Number.isFinite(Number(nowMs))) {
+  if (maxAgeMs !== null && maxAgeMs !== undefined) {
+    if (!Number.isFinite(Number(nowMs))) {
+      return refuse("recovery_verification_stale", { verifiedAt: proof.verifiedAt ?? null });
+    }
     const age = Number(nowMs) - verifiedAt;
     if (age > Number(maxAgeMs) || age < -VERIFICATION_FUTURE_SKEW_MS) {
       return refuse("recovery_verification_stale", { verifiedAt: proof.verifiedAt ?? null });
@@ -269,13 +272,19 @@ async function closeFromReserved({ query, record, proof, proofText, nowIso, roll
 
   if (text(task.state) === "blocked") {
     const directive = "/habitat-task ci.status " + lower(record.commit);
+    const blockedNote = task.last_error;
+    if (typeof blockedNote !== "string" || blockedNote.length === 0) {
+      let rolledBack = false;
+      if (rollbackOnFailure) rolledBack = await deleteReservedRecord(query, taskId, proofText);
+      return refuse("recovery_state_inconsistent", { state: "blocked", rolledBack });
+    }
     let rows;
     try {
       rows = await query(
         "UPDATE habitat_ax_task_deliveries SET state = 'completed', last_error = ?, lease_expires_at = NULL, updated_at = ? " +
         "WHERE delivery_id = ? AND mission_id = ? AND state = 'blocked' AND attempts = 1 AND kind = 'ci.status' " +
-        "AND directive = ? AND (lease_expires_at IS NULL OR lease_expires_at <= ?) RETURNING delivery_id",
-        [proofText, nowIso, taskId, RECOVERY_MISSION_ID, directive, nowIso]
+        "AND directive = ? AND last_error = ? AND (lease_expires_at IS NULL OR lease_expires_at <= ?) RETURNING delivery_id",
+        [proofText, nowIso, taskId, RECOVERY_MISSION_ID, directive, blockedNote, nowIso]
       );
     } catch (error) {
       let rolledBack = false;
