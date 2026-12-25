@@ -190,7 +190,7 @@ jobs:
                 String(record.status ?? "") === status && Number(record.version) === version,
               statusOpen: ["planned", "running", "blocked"].includes(status),
               versionValid: Number.isSafeInteger(version) && version >= 1,
-              approvalsAllApproved: approvals !== null && approvals.length > 0 && approvals.every((a) => String(a?.status) === "approved"),
+              approvalsAllApproved: approvals !== null && approvals.every((a) => String(a?.status) === "approved") && tasks.every((task) => task?.approvalRequired !== true || approvals.some((a) => String(a?.taskId ?? "") === String(task?.id ?? "") && String(a?.status) === "approved")),
               planSingleDelivery: tasks.length === 1 && planTask !== null && String(planTask.id) === "delivery",
               planExternal: planTask?.external === true,
               planNotTerminal: !["completed", "failed"].includes(String(planTask?.status || "")),
