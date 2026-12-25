@@ -1,0 +1,529 @@
+name: Staging migration 0036 (owner dispatch, fixed scope)
+
+# AX-M374 migration release candidate. Not added to the repository and not dispatched.
+# Fixed scope: only migrations/0036_ax_acceptance_recoveries.sql. The workflow file lives on
+# current main (base ef87779782adaa2ef8750d571c82589d5a1cfd04); the job checks out the exact
+# verified M358 source commit 5fb5d0d7c3be46c1b5299935775097dc523574b2, which must be published
+# to this repository before dispatch. It verifies the checkout commit, tree and file hashes,
+# validates Gate 1 backup evidence (B2 resolves a Time Travel bookmark; B1 verifies owner-supplied
+# export evidence), runs a fresh read-only
+# preflight, lets scripts/staging-migrate.mjs take its own restore point and apply only 0036,
+# then runs a read-only post-verify. Expected schema: pre 91/109/200, post 92/109/201. It cannot
+# deploy, call Render, create a client, send a recovery request, or retry. Missing source, backup
+# evidence, unknown version, unexpected schema or failed verification stops with no DDL.
+# Rollback policy: forward-only after the first recovery record; no automatic restore.
+
+on:
+  workflow_dispatch:
+    inputs:
+      confirm:
+        description: "Type apply-staging-migration-0036 to apply only migration 0036 to staging"
+        required: true
+        type: string
+      backup_mode:
+        description: "Gate 1 backup evidence: b2-time-travel-bookmark or b1-verified-export"
+        required: true
+        type: choice
+        options:
+          - "b2-time-travel-bookmark"
+          - "b1-verified-export"
+      backup_confirmation:
+        description: "Type accept-time-travel-only for B2 or accept-verified-export for B1"
+        required: true
+        type: string
+      backup_timestamp:
+        description: "UTC ISO timestamp of the Gate 1 bookmark (B2, within 7 days) or export (B1, not in future); not a bookmark ID"
+        required: true
+        type: string
+      backup_sha256:
+        description: "B1 only: verified export SHA-256 (64 lowercase hex); leave empty for B2"
+        required: false
+        type: string
+        default: ""
+      backup_bytes:
+        description: "B1 only: verified export byte size (positive integer); leave empty for B2"
+        required: false
+        type: string
+        default: ""
+
+permissions:
+  contents: read
+
+concurrency:
+  # Shared across all three AX-M360 staging D1 workflows so read-ops, migration and recovery cannot overlap.
+  group: habitat-staging-d1-operations
+  cancel-in-progress: false
+
+jobs:
+  migrate:
+    name: Apply staging migration 0036 once
+    if: >-
+      github.event_name == 'workflow_dispatch' &&
+      github.repository == 'kushxwookiex420/Habitat' &&
+      github.ref == 'refs/heads/main' &&
+      github.actor == 'kushxwookiex420'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Guard dispatch, exact phrase, backup inputs and pinned staging identity
+        shell: bash
+        env:
+          CONFIRM: ${{ inputs.confirm }}
+          BACKUP_MODE: ${{ inputs.backup_mode }}
+          BACKUP_CONFIRMATION: ${{ inputs.backup_confirmation }}
+          BACKUP_TIMESTAMP: ${{ inputs.backup_timestamp }}
+          BACKUP_SHA256: ${{ inputs.backup_sha256 }}
+          BACKUP_BYTES: ${{ inputs.backup_bytes }}
+          ACTOR: ${{ github.actor }}
+          REF: ${{ github.ref }}
+          REPO: ${{ github.repository }}
+          STAGING: ${{ vars.HABITAT_STAGING_D1_DATABASE_ID }}
+          PRODUCTION: ${{ vars.HABITAT_D1_DATABASE_ID }}
+          ACCOUNT: ${{ vars.CLOUDFLARE_ACCOUNT_ID }}
+        run: |
+          set -euo pipefail
+          if [ "${ACTOR:-}" != "kushxwookiex420" ]; then echo "::error::only the repository owner may dispatch this workflow"; exit 1; fi
+          if [ "${REF:-}" != "refs/heads/main" ] || [ "${REPO:-}" != "kushxwookiex420/Habitat" ]; then echo "::error::workflow must be dispatched from main in the pinned repository"; exit 1; fi
+          if [ "${CONFIRM:-}" != "apply-staging-migration-0036" ]; then echo "::error::confirmation phrase must be exactly apply-staging-migration-0036; nothing was sent"; exit 1; fi
+          case "${BACKUP_MODE:-}" in
+            b2-time-travel-bookmark) expected_backup="accept-time-travel-only" ;;
+            b1-verified-export) expected_backup="accept-verified-export" ;;
+            *) echo "::error::backup_mode must be b2-time-travel-bookmark or b1-verified-export; nothing was sent"; exit 1 ;;
+          esac
+          if [ "${BACKUP_CONFIRMATION:-}" != "$expected_backup" ]; then echo "::error::backup_confirmation phrase does not match the selected backup mode; nothing was sent"; exit 1; fi
+          if ! [[ "${BACKUP_TIMESTAMP:-}" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\.[0-9]{1,3})?Z$ ]]; then echo "::error::backup_timestamp must be a UTC ISO timestamp; nothing was sent"; exit 1; fi
+          if [ "$BACKUP_MODE" = "b1-verified-export" ]; then
+            if ! [[ "${BACKUP_SHA256:-}" =~ ^[0-9a-f]{64}$ ]]; then echo "::error::B1 backup_sha256 must be 64 lowercase hex; nothing was sent"; exit 1; fi
+            if ! [[ "${BACKUP_BYTES:-}" =~ ^[1-9][0-9]{0,11}$ ]]; then echo "::error::B1 backup_bytes must be a positive integer; nothing was sent"; exit 1; fi
+          else
+            if [ -n "${BACKUP_SHA256:-}" ] || [ -n "${BACKUP_BYTES:-}" ]; then echo "::error::B2 must not include export hash or bytes; nothing was sent"; exit 1; fi
+          fi
+          if [ "${STAGING:-}" != "0fdf1ac9-65a3-4e83-8042-f3fa52282068" ]; then echo "::error::staging database id is not the pinned staging UUID; nothing was sent"; exit 1; fi
+          if [ "${PRODUCTION:-}" != "3a906029-bc64-4e2a-b648-163e34a2d502" ]; then echo "::error::production guard id is not the pinned production UUID; nothing was sent"; exit 1; fi
+          if ! [[ "${ACCOUNT:-}" =~ ^[0-9a-fA-F]{32}$ ]]; then echo "::error::CLOUDFLARE_ACCOUNT_ID is missing or malformed; nothing was sent"; exit 1; fi
+          echo "guard ok: owner dispatch, main ref, exact 0036 phrase, pinned staging target differs from pinned production guard, backup inputs present for $BACKUP_MODE"
+
+      - name: Check out the exact verified M358 source commit
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: 5fb5d0d7c3be46c1b5299935775097dc523574b2
+          persist-credentials: false
+          fetch-depth: 1
+
+      - name: Use Node 22
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: "22"
+
+      - name: Verify exact checkout, tree and fixed migration file hashes
+        shell: bash
+        run: |
+          set -euo pipefail
+          head="$(git rev-parse HEAD)"
+          if [ "$head" != "5fb5d0d7c3be46c1b5299935775097dc523574b2" ]; then echo "::error::checked-out commit is not the verified M358 source; nothing was sent"; exit 1; fi
+          tree="$(git rev-parse 'HEAD^{tree}')"
+          if [ "$tree" != "d935e8c7a1d5858db215b138413f4c890e4f7360" ]; then echo "::error::checked-out tree is not the verified M358 source tree; nothing was sent"; exit 1; fi
+          check_hash() {
+            actual="$(sha256sum "$1" | cut -d' ' -f1)"
+            if [ "$actual" != "$2" ]; then echo "::error::file hash mismatch for $1; nothing was sent"; exit 1; fi
+          }
+          check_hash migrations/0036_ax_acceptance_recoveries.sql a6c0747b3571aaf8decf2266508d3876f60026cc27cd736262af039074908a7b
+          check_hash scripts/staging-migrate.mjs e95731a96833e7105e77a68c44b2b3e400e4ba1030c721132d510f8a871854d3
+          check_hash scripts/d1-staging-verify.mjs 0416e8a624eedfe633e04349d791aa3c6cf810948c6fa02b01e22f5105450305
+          check_hash scripts/migration-rollback-check.mjs 80ca46ce0ca622760f0fcf59fb5de903d0facd28643dcb8b232598e0ef1ed6b4
+          check_hash ax-acceptance-recovery.mjs a1bfc17f8eced536800606286a63b36bee3b7ff8c9ba214352362f23b83b6c27
+          echo "source commit, tree and fixed M358 file hashes match"
+
+      - name: Read-only preflight before 0036
+        id: preflight
+        shell: bash
+        env:
+          CONFIRM: ${{ inputs.confirm }}
+          BACKUP_MODE: ${{ inputs.backup_mode }}
+          BACKUP_CONFIRMATION: ${{ inputs.backup_confirmation }}
+          BACKUP_TIMESTAMP: ${{ inputs.backup_timestamp }}
+          BACKUP_SHA256: ${{ inputs.backup_sha256 }}
+          BACKUP_BYTES: ${{ inputs.backup_bytes }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ vars.CLOUDFLARE_ACCOUNT_ID }}
+          HABITAT_D1_API_TOKEN: ${{ secrets.HABITAT_D1_API_TOKEN }}
+          STAGING_D1_DATABASE_ID: ${{ vars.HABITAT_STAGING_D1_DATABASE_ID }}
+          PRODUCTION_D1_DATABASE_ID: ${{ vars.HABITAT_D1_DATABASE_ID }}
+        run: |
+          set -euo pipefail
+          node --input-type=module <<'NODE' > 0036-preflight.json
+          import { createHash } from "node:crypto";
+          import { EXPECTED_TABLES, EXPECTED_INDEXES } from "./scripts/staging-migrate.mjs";
+          import { P1_TABLES } from "./scripts/migration-rollback-check.mjs";
+
+          const env = process.env;
+          const STAGING = "0fdf1ac9-65a3-4e83-8042-f3fa52282068";
+          const PRODUCTION = "3a906029-bc64-4e2a-b648-163e34a2d502";
+          const PINS = { delivery: "tsk_54cdfeb5-3bba-4f9a-ac52-0f971578c810", mission: "msn_18f69f41d544628896237746", ciCommit: "2b032217b2ee876413ba904813112746567339a8", directive: "/habitat-task ci.status 2b032217b2ee876413ba904813112746567339a8" };
+          const RECOVERY = "habitat_ax_acceptance_recoveries";
+          const RUNTIME_TABLES = ["habitat_secret_vault"];
+          const BACKUP_MODES = { "b2-time-travel-bookmark": "accept-time-travel-only", "b1-verified-export": "accept-verified-export" };
+          const BACKUP_TIMESTAMP_RE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,3})?Z$/;
+          const BACKUP_SHA256_RE = /^[0-9a-f]{64}$/;
+          const BACKUP_BYTES_RE = /^[1-9][0-9]{0,11}$/;
+          const FORBIDDEN = /\b(insert|update|delete|replace|create|alter|drop|attach|detach|vacuum|reindex|analyze|begin|commit|rollback|savepoint|upsert|truncate|grant|revoke|load_extension|writable_schema)\b/i;
+          const out = { workflow: "staging-migrate-0036", step: "preflight", generatedAt: new Date().toISOString(), ok: false, error: null, checks: {}, baseline: null };
+          const finish = (ok, code = null) => { out.ok = ok; out.error = ok ? null : code; process.stdout.write(JSON.stringify(out, null, 2) + "\n"); process.exitCode = ok ? 0 : 1; };
+          const safeText = (v, max = 120) => { const s = String(v ?? "").replace(/[\u0000-\u001f\u007f]/g, " ").replace(/\s+/g, " ").trim(); return s ? s.slice(0, max) : null; };
+          const isIso = (v) => typeof v === "string" && Number.isFinite(Date.parse(v));
+          function resultItem(payload) {
+            const r = payload?.result;
+            return Array.isArray(r) ? (r[0] || null) : (r && typeof r === "object" ? r : null);
+          }
+          function validateBackupEvidence(env) {
+            const mode = String(env.BACKUP_MODE || "").trim();
+            const confirmation = String(env.BACKUP_CONFIRMATION || "").trim();
+            const timestamp = String(env.BACKUP_TIMESTAMP || "").trim();
+            const sha256 = String(env.BACKUP_SHA256 || "").trim().toLowerCase();
+            const bytes = String(env.BACKUP_BYTES || "").trim();
+            if (!(mode in BACKUP_MODES)) return { ok: false, code: "backup_mode_invalid" };
+            if (confirmation !== BACKUP_MODES[mode]) return { ok: false, code: "backup_confirmation_mismatch" };
+            if (!BACKUP_TIMESTAMP_RE.test(timestamp)) return { ok: false, code: "backup_timestamp_invalid" };
+            const timestampMs = Date.parse(timestamp);
+            const now = Date.now();
+            if (!Number.isFinite(timestampMs)) return { ok: false, code: "backup_timestamp_invalid" };
+            if (timestampMs > now + 60000) return { ok: false, code: "backup_timestamp_in_future" };
+            const bookmarkMode = mode === "b2-time-travel-bookmark";
+            if (bookmarkMode && now - timestampMs > 7 * 86400000) return { ok: false, code: "backup_evidence_outside_retention" };
+            if (mode === "b1-verified-export") {
+              if (!BACKUP_SHA256_RE.test(sha256)) return { ok: false, code: "backup_export_sha256_invalid" };
+              if (!BACKUP_BYTES_RE.test(bytes)) return { ok: false, code: "backup_export_bytes_invalid" };
+            } else if (sha256 || bytes) {
+              return { ok: false, code: "backup_export_fields_not_allowed_for_bookmark_mode" };
+            }
+            return {
+              ok: true, mode, confirmationMatched: true, timestamp,
+              bookmarkMode, retentionDays: bookmarkMode ? 7 : null,
+              retentionUntilUtc: bookmarkMode ? new Date(timestampMs + 7 * 86400000).toISOString() : null,
+              exportSha256: bookmarkMode ? null : sha256,
+              exportBytes: bookmarkMode ? null : Number(bytes),
+              ownerAttested: true, exportVerifiedByWorkflow: false
+            };
+          }
+          function credentials() {
+            const account = String(env.CLOUDFLARE_ACCOUNT_ID || "").trim();
+            const token = String(env.HABITAT_D1_API_TOKEN || "").trim();
+            if (!/^[0-9a-f]{32}$/i.test(account)) return { ok: false, code: "account_id_malformed" };
+            if (!token) return { ok: false, code: "d1_token_missing" };
+            if (String(env.STAGING_D1_DATABASE_ID || "").trim() !== STAGING) return { ok: false, code: "staging_id_not_pinned" };
+            if (String(env.PRODUCTION_D1_DATABASE_ID || "").trim() !== PRODUCTION) return { ok: false, code: "production_guard_not_pinned" };
+            if (String(env.CONFIRM || "") !== "apply-staging-migration-0036") return { ok: false, code: "confirmation_mismatch" };
+            if (env.GITHUB_ACTOR !== "kushxwookiex420" || env.GITHUB_REF !== "refs/heads/main" || env.GITHUB_REPOSITORY !== "kushxwookiex420/Habitat") return { ok: false, code: "actor_or_ref_not_allowed" };
+            return { ok: true, account, token };
+          }
+          function assertReadOnly(sql) {
+            const text = String(sql || "").trim();
+            return !!text && text.length <= 4000 && /^SELECT\s/i.test(text) && !text.includes(";") && !text.includes("--") && !text.includes("/*") && !FORBIDDEN.test(text);
+          }
+          async function cf(creds, method, path, body) {
+            let res;
+            try {
+              res = await fetch("https://api.cloudflare.com/client/v4" + path, { method, headers: { authorization: "Bearer " + creds.token, ...(body ? { "content-type": "application/json" } : {}) }, body: body ? JSON.stringify(body) : undefined, redirect: "error", signal: AbortSignal.timeout(20000) });
+            } catch { return { ok: false, code: "cloudflare_unreachable" }; }
+            let payload = null; try { payload = await res.json(); } catch {}
+            if (!res.ok || payload?.success === false) return { ok: false, code: "cloudflare_http_" + res.status };
+            return { ok: true, payload };
+          }
+          async function readRows(creds, sql, params = []) {
+            if (!assertReadOnly(sql)) return { ok: false, code: "read_only_guard_refused" };
+            const res = await cf(creds, "POST", "/accounts/" + creds.account + "/d1/database/" + STAGING + "/query", { sql, params });
+            if (!res.ok) return res;
+            const rows = Array.isArray(res.payload?.result) ? res.payload.result.flatMap((i) => Array.isArray(i?.results) ? i.results : []) : [];
+            return { ok: true, rows };
+          }
+          function checkMission(row) {
+            if (!row) return { ok: false, code: "mission_missing" };
+            let rec; try { rec = JSON.parse(String(row.record_json || "")); } catch { return { ok: false, code: "mission_record_invalid" }; }
+            const tasks = Array.isArray(rec?.tasks) ? rec.tasks : [];
+            const t = tasks[0] || null;
+            const approvals = Array.isArray(rec?.approvals) ? rec.approvals : null;
+            const criteria = Array.isArray(rec?.acceptanceCriteria) ? rec.acceptanceCriteria : null;
+            const covered = Array.isArray(t?.criteria) ? t.criteria.map(Number) : [];
+            const checks = {
+              recordMatchesColumns: String(rec?.id ?? rec?.missionId ?? "") === String(row.id ?? "") && String(rec?.status ?? "") === String(row.status ?? "") && Number(rec?.version) === Number(row.version),
+              statusOpen: ["planned", "running", "blocked"].includes(String(row.status || "")),
+              versionValid: Number.isSafeInteger(Number(row.version)) && Number(row.version) >= 1,
+              approvalsAllApproved: approvals !== null && approvals.every((a) => String(a?.status) === "approved") && tasks.every((task) => task?.approvalRequired !== true || approvals.some((a) => String(a?.taskId ?? "") === String(task?.id ?? "") && String(a?.status) === "approved")),
+              oneExternalDeliveryTask: tasks.length === 1 && String(t?.id) === "delivery" && t?.external === true,
+              planNotTerminal: !["completed", "failed"].includes(String(t?.status || "")),
+              testsGreen: !!t?.tests && Number(t.tests.failed) === 0,
+              criteriaCovered: criteria !== null && criteria.every((_, i) => covered.includes(i))
+            };
+            return { ok: Object.values(checks).every(Boolean), code: Object.values(checks).every(Boolean) ? null : "mission_state_mismatch", checks, summary: { id: safeText(row.id, 80), status: safeText(row.status, 20), version: Number(row.version), planTaskCount: tasks.length, approvalsCount: approvals ? approvals.length : null, createdAt: isIso(row.created_at) ? row.created_at : null, updatedAt: isIso(row.updated_at) ? row.updated_at : null, recordSha256: createHash("sha256").update(String(row.record_json || "")).digest("hex") } };
+          }
+          async function run() {
+            const creds = credentials();
+            if (!creds.ok) return finish(false, creds.code);
+            const backup = validateBackupEvidence(env);
+            if (!backup.ok) return finish(false, backup.code);
+            const metaRes = await cf(creds, "GET", "/accounts/" + creds.account + "/d1/database/" + STAGING);
+            if (!metaRes.ok) return finish(false, metaRes.code);
+            const item = resultItem(metaRes.payload);
+            const metaOk = !!item && String(item.name || "") === "ax-nexus-habitat-nonprod" && String(item.uuid || "").toLowerCase() === STAGING && item.version === "production";
+            out.checks.identityVersion = metaOk;
+            if (!metaOk) return finish(false, "identity_or_version_mismatch");
+            let bookmarkChecked = false;
+            let bookmarkPresent = null;
+            if (backup.bookmarkMode) {
+              bookmarkChecked = true;
+              const bookmarkRes = await cf(creds, "GET", "/accounts/" + creds.account + "/d1/database/" + STAGING + "/time_travel/bookmark?timestamp=" + encodeURIComponent(backup.timestamp));
+              const bookmarkItem = bookmarkRes.ok ? resultItem(bookmarkRes.payload) : null;
+              bookmarkPresent = bookmarkRes.ok && typeof bookmarkItem?.bookmark === "string" && bookmarkItem.bookmark.trim().length > 0;
+              out.checks.backupEvidence = bookmarkPresent;
+              if (!bookmarkPresent) return finish(false, "backup_unavailable");
+            } else {
+              out.checks.backupEvidence = true;
+            }
+            out.baseline = { backup: { ...backup, bookmarkChecked, bookmarkPresent, bookmarkIdStored: false } };
+            const schemaRes = await readRows(creds, "SELECT type, name FROM sqlite_master WHERE type IN ('table','index') AND name LIKE 'habitat%' ORDER BY type, name");
+            if (!schemaRes.ok) return finish(false, schemaRes.code);
+            const objects = schemaRes.rows.map((r) => ({ type: String(r.type), name: String(r.name) }));
+            const tables = objects.filter((o) => o.type === "table").map((o) => o.name);
+            const indexes = objects.filter((o) => o.type === "index").map((o) => o.name);
+            const expectedTables = [...new Set([...EXPECTED_TABLES.filter((n) => n !== RECOVERY), ...P1_TABLES, ...RUNTIME_TABLES])];
+            const missingTables = expectedTables.filter((n) => !tables.includes(n));
+            const missingIndexes = EXPECTED_INDEXES.filter((n) => !indexes.includes(n));
+            const recoveryPresent = tables.includes(RECOVERY);
+            const secretVaultPresent = tables.includes("habitat_secret_vault");
+            const schemaOk = tables.length === 91 && indexes.length === 109 && objects.length === 200 && missingTables.length === 0 && missingIndexes.length === 0 && !recoveryPresent && secretVaultPresent;
+            out.checks.schemaBaseline = schemaOk;
+            out.baseline.schema = { tableCount: tables.length, indexCount: indexes.length, objectCount: objects.length, recoveryTablePresent: recoveryPresent, secretVaultPresent, missingTables, missingIndexes };
+            if (!schemaOk) return finish(false, !secretVaultPresent ? "habitat_secret_vault_missing" : recoveryPresent ? "recovery_table_already_present" : "schema_preflight_mismatch");
+            const dRes = await readRows(creds, "SELECT delivery_id, mission_id, kind, directive, state, attempts, lease_owner, lease_expires_at, last_error, created_at, updated_at FROM habitat_ax_task_deliveries WHERE delivery_id = ?", [PINS.delivery]);
+            if (!dRes.ok) return finish(false, dRes.code);
+            if (dRes.rows.length !== 1) return finish(false, "delivery_row_count_mismatch");
+            const d = dRes.rows[0];
+            const leaseActive = !!d.lease_expires_at && Date.parse(String(d.lease_expires_at)) > Date.now();
+            const dOk = String(d.mission_id) === PINS.mission && String(d.kind) === "ci.status" && String(d.directive) === PINS.directive && String(d.state) === "blocked" && Number(d.attempts) === 1 && !leaseActive && /^ci\.status waiting: [1-9][0-9]* workflow run\(s\) are not complete$/.test(String(d.last_error || "")) && isIso(d.created_at) && isIso(d.updated_at);
+            out.checks.pinnedDelivery = dOk;
+            out.baseline.delivery = { delivery_id: PINS.delivery, mission_id: PINS.mission, kind: "ci.status", directive: PINS.directive, state: String(d.state), attempts: Number(d.attempts), lease_owner: safeText(d.lease_owner, 80), lease_expires_at: isIso(d.lease_expires_at) ? d.lease_expires_at : null, last_error: safeText(d.last_error, 120), created_at: d.created_at, updated_at: d.updated_at };
+            if (!dOk) return finish(false, "delivery_state_mismatch");
+            const activeRes = await readRows(creds, "SELECT delivery_id, state FROM habitat_ax_task_deliveries WHERE delivery_id <> ? AND state IN ('prepared','queued','acknowledged','dispatched','running','blocked') ORDER BY delivery_id", [PINS.delivery]);
+            if (!activeRes.ok) return finish(false, activeRes.code);
+            out.checks.noOtherActiveDeliveries = activeRes.rows.length === 0;
+            out.baseline.otherActiveDeliveries = activeRes.rows.length;
+            if (activeRes.rows.length !== 0) return finish(false, "other_active_delivery_present");
+            const mRes = await readRows(creds, "SELECT id, status, version, record_json, created_at, updated_at FROM habitat_ax_missions WHERE id = ?", [PINS.mission]);
+            if (!mRes.ok) return finish(false, mRes.code);
+            if (mRes.rows.length !== 1) return finish(false, "mission_row_count_mismatch");
+            const mission = checkMission(mRes.rows[0]);
+            out.checks.pinnedMission = mission.ok;
+            out.baseline.mission = mission.summary ? { ...mission.summary, checks: mission.checks } : null;
+            if (!mission.ok) return finish(false, mission.code || "mission_state_mismatch");
+            const evRes = await readRows(creds, "SELECT COALESCE(MAX(seq),0) AS max_seq, COUNT(*) AS n FROM habitat_ax_mission_events");
+            const evPins = await readRows(creds, "SELECT type, COUNT(*) AS n FROM habitat_ax_mission_events WHERE mission_id = ? GROUP BY type ORDER BY type", [PINS.mission]);
+            if (!evRes.ok) return finish(false, evRes.code);
+            if (!evPins.ok) return finish(false, evPins.code);
+            const types = evPins.rows.map((r) => ({ type: String(r.type), n: Number(r.n) }));
+            const terminal = types.filter((e) => ["task.external_verified", "mission.completed"].includes(e.type) && e.n > 0);
+            out.baseline.events = { maxSeq: Number(evRes.rows[0]?.max_seq || 0), total: Number(evRes.rows[0]?.n || 0), pinnedTypes: types };
+            out.checks.noExistingTerminalEvents = terminal.length === 0;
+            if (terminal.length) return finish(false, "terminal_events_already_present");
+            const clientsRes = await readRows(creds, "SELECT id, label, scopes, revoked_at, expires_at, last_used_at, created_at FROM habitat_ax_gateway_clients ORDER BY id");
+            const noncesRes = await readRows(creds, "SELECT COUNT(*) AS n FROM habitat_ax_gateway_nonces");
+            const ratesRes = await readRows(creds, "SELECT client_id, window_start, count FROM habitat_ax_gateway_rate_limits ORDER BY client_id, window_start");
+            const auditRes = await readRows(creds, "SELECT COALESCE(MAX(seq),0) AS max_seq, COUNT(*) AS n FROM habitat_ax_gateway_audit");
+            if (!clientsRes.ok) return finish(false, clientsRes.code);
+            if (!noncesRes.ok) return finish(false, noncesRes.code);
+            if (!ratesRes.ok) return finish(false, ratesRes.code);
+            if (!auditRes.ok) return finish(false, auditRes.code);
+            const clientSnapshot = clientsRes.rows.map((r) => ({ id: safeText(r.id, 20), label: safeText(r.label, 80), scopes: safeText(r.scopes, 200), revokedAt: isIso(r.revoked_at) ? r.revoked_at : null, expiresAt: isIso(r.expires_at) ? r.expires_at : null, lastUsedAt: isIso(r.last_used_at) ? r.last_used_at : null, createdAt: isIso(r.created_at) ? r.created_at : null }));
+            const rateLimitSnapshot = ratesRes.rows.map((r) => ({ clientId: safeText(r.client_id, 20), windowStart: Number(r.window_start), count: Number(r.count) }));
+            const ownerRecovery = clientSnapshot.filter((c) => c.label === "owner-recovery").length;
+            out.baseline.gateway = { clientCount: clientSnapshot.length, clients: clientSnapshot, ownerRecoveryClients: ownerRecovery, nonceCount: Number(noncesRes.rows[0]?.n || 0), rateLimitRows: rateLimitSnapshot.length, rateLimits: rateLimitSnapshot, auditMaxSeq: Number(auditRes.rows[0]?.max_seq || 0), auditCount: Number(auditRes.rows[0]?.n || 0) };
+            out.checks.noPreexistingOwnerRecoveryClient = ownerRecovery === 0;
+            if (ownerRecovery !== 0) return finish(false, "owner_recovery_client_already_exists");
+            const tickRes = await readRows(creds, "SELECT COUNT(*) AS n FROM habitat_ax_tick_runs WHERE finished_at IS NULL OR outcome = 'running'");
+            if (!tickRes.ok) return finish(false, tickRes.code);
+            out.checks.noActiveTickRun = Number(tickRes.rows[0]?.n || 0) === 0;
+            if (!out.checks.noActiveTickRun) return finish(false, "active_tick_run_present");
+            return finish(true);
+          }
+          try { await run(); } catch { finish(false, "unexpected_error"); }
+          NODE
+
+      - name: Apply only migration 0036 and take fresh restore point
+        id: apply
+        shell: bash
+        env:
+          CLOUDFLARE_ACCOUNT_ID: ${{ vars.CLOUDFLARE_ACCOUNT_ID }}
+          HABITAT_D1_API_TOKEN: ${{ secrets.HABITAT_D1_API_TOKEN }}
+          STAGING_D1_DATABASE_ID: ${{ vars.HABITAT_STAGING_D1_DATABASE_ID }}
+          PRODUCTION_D1_DATABASE_ID: ${{ vars.HABITAT_D1_DATABASE_ID }}
+          STAGING_MIGRATE_FROM: "0036"
+          STAGING_MIGRATE_EXPECT: "0036_ax_acceptance_recoveries.sql"
+        run: |
+          set -euo pipefail
+          node scripts/staging-migrate.mjs > staging-migration-0036-evidence.json
+
+      - name: Read-only post-verify after 0036 (never retries DDL)
+        if: always() && steps.preflight.outcome == 'success'
+        shell: bash
+        env:
+          CLOUDFLARE_ACCOUNT_ID: ${{ vars.CLOUDFLARE_ACCOUNT_ID }}
+          HABITAT_D1_API_TOKEN: ${{ secrets.HABITAT_D1_API_TOKEN }}
+          STAGING_D1_DATABASE_ID: ${{ vars.HABITAT_STAGING_D1_DATABASE_ID }}
+          PRODUCTION_D1_DATABASE_ID: ${{ vars.HABITAT_D1_DATABASE_ID }}
+        run: |
+          set -euo pipefail
+          node --input-type=module <<'NODE' > 0036-post-verify.json
+          import { readFileSync, existsSync } from "node:fs";
+          import { createHash } from "node:crypto";
+          import { EXPECTED_TABLES, EXPECTED_INDEXES } from "./scripts/staging-migrate.mjs";
+          import { P1_TABLES } from "./scripts/migration-rollback-check.mjs";
+
+          const env = process.env;
+          const STAGING = "0fdf1ac9-65a3-4e83-8042-f3fa52282068";
+          const PRODUCTION = "3a906029-bc64-4e2a-b648-163e34a2d502";
+          const RECOVERY = "habitat_ax_acceptance_recoveries";
+          const RUNTIME_TABLES = ["habitat_secret_vault"];
+          const COLUMNS = [
+            ["task_id", "TEXT"], ["mission_id", "TEXT"], ["commit_sha", "TEXT"], ["attempts", "INTEGER"],
+            ["approval", "TEXT"], ["status", "TEXT"], ["mission_version", "INTEGER"], ["blocked_reason", "TEXT"],
+            ["expires_at", "TEXT"], ["proof_json", "TEXT"], ["created_at", "TEXT"], ["updated_at", "TEXT"]
+          ];
+          const FORBIDDEN = /\b(insert|update|delete|replace|create|alter|drop|attach|detach|vacuum|reindex|analyze|begin|commit|rollback|savepoint|upsert|truncate|grant|revoke|load_extension|writable_schema)\b/i;
+          const out = { workflow: "staging-migrate-0036", step: "post-verify", generatedAt: new Date().toISOString(), ok: false, error: null, checks: {}, observed: null };
+          const finish = (ok, code = null) => { out.ok = ok; out.error = ok ? null : code; process.stdout.write(JSON.stringify(out, null, 2) + "\n"); process.exitCode = ok ? 0 : 1; };
+          const safeText = (v, max = 120) => { const s = String(v ?? "").replace(/[\u0000-\u001f\u007f]/g, " ").replace(/\s+/g, " ").trim(); return s ? s.slice(0, max) : null; };
+          const isIso = (v) => typeof v === "string" && Number.isFinite(Date.parse(v));
+          function assertReadOnly(sql) {
+            const text = String(sql || "").trim();
+            return !!text && text.length <= 4000 && /^SELECT\s/i.test(text) && !text.includes(";") && !text.includes("--") && !text.includes("/*") && !FORBIDDEN.test(text);
+          }
+          async function cf(creds, method, path, body) {
+            let res;
+            try { res = await fetch("https://api.cloudflare.com/client/v4" + path, { method, headers: { authorization: "Bearer " + creds.token, ...(body ? { "content-type": "application/json" } : {}) }, body: body ? JSON.stringify(body) : undefined, redirect: "error", signal: AbortSignal.timeout(20000) }); }
+            catch { return { ok: false, code: "cloudflare_unreachable" }; }
+            let payload = null; try { payload = await res.json(); } catch {}
+            if (!res.ok || payload?.success === false) return { ok: false, code: "cloudflare_http_" + res.status };
+            return { ok: true, payload };
+          }
+          async function readRows(creds, sql, params = []) {
+            if (!assertReadOnly(sql)) return { ok: false, code: "read_only_guard_refused" };
+            const res = await cf(creds, "POST", "/accounts/" + creds.account + "/d1/database/" + STAGING + "/query", { sql, params });
+            if (!res.ok) return res;
+            return { ok: true, rows: Array.isArray(res.payload?.result) ? res.payload.result.flatMap((i) => Array.isArray(i?.results) ? i.results : []) : [] };
+          }
+          async function run() {
+            const account = String(env.CLOUDFLARE_ACCOUNT_ID || "").trim();
+            const token = String(env.HABITAT_D1_API_TOKEN || "").trim();
+            if (!/^[0-9a-f]{32}$/i.test(account)) return finish(false, "account_id_malformed");
+            if (!token) return finish(false, "d1_token_missing");
+            if (String(env.STAGING_D1_DATABASE_ID || "").trim() !== STAGING) return finish(false, "staging_id_not_pinned");
+            if (String(env.PRODUCTION_D1_DATABASE_ID || "").trim() !== PRODUCTION) return finish(false, "production_guard_not_pinned");
+            let baseline = null;
+            if (existsSync("0036-preflight.json")) {
+              try { const parsed = JSON.parse(readFileSync("0036-preflight.json", "utf8")); if (parsed?.ok === true && parsed?.baseline) baseline = parsed.baseline; } catch {}
+            }
+            if (!baseline) return finish(false, "preflight_baseline_unavailable");
+            const preBackup = baseline.backup || {};
+            const preBackupMode = String(preBackup.mode || "");
+            const preBackupModeOk = ["b2-time-travel-bookmark", "b1-verified-export"].includes(preBackupMode);
+            const preBackupBookmarkOk = preBackupMode === "b2-time-travel-bookmark" ? preBackup.bookmarkChecked === true && preBackup.bookmarkPresent === true : preBackup.bookmarkChecked === false && preBackup.bookmarkPresent === null;
+            const preBackupExportOk = preBackupMode === "b1-verified-export" ? /^[0-9a-f]{64}$/.test(String(preBackup.exportSha256 || "")) && Number.isSafeInteger(preBackup.exportBytes) && preBackup.exportBytes > 0 : preBackup.exportSha256 === null && preBackup.exportBytes === null;
+            out.checks.preflightBackupEvidencePresent = preBackupModeOk && preBackupBookmarkOk && preBackupExportOk && preBackup.confirmationMatched === true && isIso(preBackup.timestamp) && preBackup.ownerAttested === true && preBackup.bookmarkIdStored === false;
+            let applyReport = null;
+            if (existsSync("staging-migration-0036-evidence.json")) {
+              try { applyReport = JSON.parse(readFileSync("staging-migration-0036-evidence.json", "utf8")); } catch { applyReport = null; }
+            }
+            const targetFingerprint = createHash("sha256").update(STAGING).digest("hex").slice(0, 16);
+            out.checks.applyOutputExact = !!applyReport && applyReport.ok === true && applyReport.mode === "migrate" && applyReport.scope?.from === "0036" && Array.isArray(applyReport.scope?.expected) && applyReport.scope.expected.length === 1 && applyReport.scope.expected[0] === "0036_ax_acceptance_recoveries.sql" && Array.isArray(applyReport.scope?.selected) && applyReport.scope.selected.length === 1 && applyReport.scope.selected[0] === "0036_ax_acceptance_recoveries.sql" && Array.isArray(applyReport.applied) && applyReport.applied.length === 1 && applyReport.applied[0] === "0036_ax_acceptance_recoveries.sql" && applyReport.restorePoint?.verified === true && isIso(applyReport.restorePoint?.timestamp) && applyReport.restorePoint?.timestamp === applyReport.recovery?.timestamp && applyReport.target?.environment === "staging" && applyReport.target?.databaseFingerprint === targetFingerprint && applyReport.productionIdDiffers === true && Array.isArray(applyReport.missingTables) && applyReport.missingTables.length === 0 && Array.isArray(applyReport.missingIndexes) && applyReport.missingIndexes.length === 0;
+            const creds = { account, token };
+            const metaRes = await cf(creds, "GET", "/accounts/" + account + "/d1/database/" + STAGING);
+            if (!metaRes.ok) return finish(false, metaRes.code);
+            const item = Array.isArray(metaRes.payload?.result) ? metaRes.payload.result[0] : metaRes.payload?.result;
+            out.checks.identityVersion = !!item && String(item.name || "") === "ax-nexus-habitat-nonprod" && String(item.uuid || "").toLowerCase() === STAGING && item.version === "production";
+            const schemaRes = await readRows(creds, "SELECT type, name FROM sqlite_master WHERE type IN ('table','index') AND name LIKE 'habitat%' ORDER BY type, name");
+            if (!schemaRes.ok) return finish(false, schemaRes.code);
+            const objects = schemaRes.rows.map((r) => ({ type: String(r.type), name: String(r.name) }));
+            const tables = objects.filter((o) => o.type === "table").map((o) => o.name);
+            const indexes = objects.filter((o) => o.type === "index").map((o) => o.name);
+            const expectedTables = [...new Set([...EXPECTED_TABLES, ...P1_TABLES, ...RUNTIME_TABLES])];
+            const missingTables = expectedTables.filter((n) => !tables.includes(n));
+            const missingIndexes = EXPECTED_INDEXES.filter((n) => !indexes.includes(n));
+            const recoveryPresent = tables.includes(RECOVERY);
+            const secretVaultPresent = tables.includes("habitat_secret_vault");
+            out.observed = { schema: { tableCount: tables.length, indexCount: indexes.length, objectCount: objects.length, recoveryTablePresent: recoveryPresent, secretVaultPresent, missingTables, missingIndexes } };
+            out.checks.schemaCounts = tables.length === 92 && indexes.length === 109 && objects.length === 201;
+            out.checks.allExpectedObjects = missingTables.length === 0 && missingIndexes.length === 0;
+            out.checks.recoveryTablePresent = recoveryPresent;
+            out.checks.secretVaultPresent = secretVaultPresent;
+            if (!recoveryPresent) return finish(false, "recovery_table_absent");
+            if (!secretVaultPresent) return finish(false, "habitat_secret_vault_absent");
+            const colsRes = await readRows(creds, "SELECT cid, name, type, \"notnull\" AS not_null, pk FROM pragma_table_info('habitat_ax_acceptance_recoveries') ORDER BY cid");
+            if (!colsRes.ok) return finish(false, colsRes.code);
+            const cols = colsRes.rows.map((r) => ({ cid: Number(r.cid), name: String(r.name), type: String(r.type), notNull: Number(r.not_null), pk: Number(r.pk) }));
+            const colsExact = cols.length === COLUMNS.length && COLUMNS.every(([name, type], i) => cols[i] && cols[i].name === name && cols[i].type.toUpperCase() === type && cols[i].notNull === 1 && cols[i].pk === (name === "task_id" ? 1 : 0));
+            out.observed.columns = cols;
+            out.checks.columnsExact = colsExact;
+            const sqlRes = await readRows(creds, "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'habitat_ax_acceptance_recoveries'");
+            if (!sqlRes.ok) return finish(false, sqlRes.code);
+            const tableSql = String(sqlRes.rows[0]?.sql || "");
+            const checkCount = (tableSql.match(/\bCHECK\s*\(/gi) || []).length;
+            out.observed.tableSqlSha256 = tableSql ? createHash("sha256").update(tableSql).digest("hex") : null;
+            out.observed.checkCount = checkCount;
+            out.checks.sixChecks = checkCount === 6;
+            const rowRes = await readRows(creds, "SELECT COUNT(*) AS n FROM habitat_ax_acceptance_recoveries");
+            if (!rowRes.ok) return finish(false, rowRes.code);
+            const recoveryRows = Number(rowRes.rows[0]?.n || 0);
+            out.observed.recoveryRows = recoveryRows;
+            out.checks.zeroRows = recoveryRows === 0;
+            const idxRes = await readRows(creds, "SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = 'habitat_ax_acceptance_recoveries' AND name LIKE 'habitat%' ORDER BY name");
+            if (!idxRes.ok) return finish(false, idxRes.code);
+            out.observed.namedIndexesOnRecovery = idxRes.rows.map((r) => String(r.name));
+            out.checks.noNewNamedIndex = idxRes.rows.length === 0;
+
+            const dRes = await readRows(creds, "SELECT delivery_id, mission_id, kind, directive, state, attempts, lease_owner, lease_expires_at, last_error, created_at, updated_at FROM habitat_ax_task_deliveries WHERE delivery_id = ?", [baseline.delivery.delivery_id]);
+            if (!dRes.ok) return finish(false, dRes.code);
+            const d = dRes.rows[0] || null;
+            const deliveryUnchanged = !!d && String(d.mission_id) === baseline.delivery.mission_id && String(d.kind) === baseline.delivery.kind && String(d.directive) === baseline.delivery.directive && String(d.state) === baseline.delivery.state && Number(d.attempts) === baseline.delivery.attempts && (safeText(d.lease_owner, 80) || null) === baseline.delivery.lease_owner && (isIso(d.lease_expires_at) ? d.lease_expires_at : null) === baseline.delivery.lease_expires_at && safeText(d.last_error, 120) === baseline.delivery.last_error && d.created_at === baseline.delivery.created_at && d.updated_at === baseline.delivery.updated_at;
+            out.checks.pinnedDeliveryUnchanged = deliveryUnchanged;
+            const activeRes = await readRows(creds, "SELECT delivery_id, state FROM habitat_ax_task_deliveries WHERE delivery_id <> ? AND state IN ('prepared','queued','acknowledged','dispatched','running','blocked')", [baseline.delivery.delivery_id]);
+            if (!activeRes.ok) return finish(false, activeRes.code);
+            out.checks.noOtherActiveDeliveries = activeRes.rows.length === baseline.otherActiveDeliveries;
+            const mRes = await readRows(creds, "SELECT id, status, version, record_json, created_at, updated_at FROM habitat_ax_missions WHERE id = ?", [baseline.mission.id]);
+            if (!mRes.ok) return finish(false, mRes.code);
+            const m = mRes.rows[0] || null;
+            const missionRecordShaMatches = !!m && createHash("sha256").update(String(m.record_json || "")).digest("hex") === baseline.mission.recordSha256;
+            const missionUnchanged = !!m && String(m.status) === baseline.mission.status && Number(m.version) === baseline.mission.version && m.created_at === baseline.mission.createdAt && m.updated_at === baseline.mission.updatedAt && missionRecordShaMatches;
+            out.checks.pinnedMissionSchemaStateUnchanged = missionUnchanged;
+            const evRes = await readRows(creds, "SELECT COALESCE(MAX(seq),0) AS max_seq, COUNT(*) AS n FROM habitat_ax_mission_events");
+            const evPins = await readRows(creds, "SELECT type, COUNT(*) AS n FROM habitat_ax_mission_events WHERE mission_id = ? GROUP BY type ORDER BY type", [baseline.mission.id]);
+            if (!evRes.ok) return finish(false, evRes.code);
+            if (!evPins.ok) return finish(false, evPins.code);
+            const eventsUnchanged = Number(evRes.rows[0]?.max_seq || 0) === baseline.events.maxSeq && Number(evRes.rows[0]?.n || 0) === baseline.events.total && JSON.stringify(evPins.rows.map((r) => ({ type: String(r.type), n: Number(r.n) }))) === JSON.stringify(baseline.events.pinnedTypes);
+            out.checks.eventsUnchanged = eventsUnchanged;
+            const clientsRes = await readRows(creds, "SELECT id, label, scopes, revoked_at, expires_at, last_used_at, created_at FROM habitat_ax_gateway_clients ORDER BY id");
+            const noncesRes = await readRows(creds, "SELECT COUNT(*) AS n FROM habitat_ax_gateway_nonces");
+            const ratesRes = await readRows(creds, "SELECT client_id, window_start, count FROM habitat_ax_gateway_rate_limits ORDER BY client_id, window_start");
+            const auditRes = await readRows(creds, "SELECT COALESCE(MAX(seq),0) AS max_seq, COUNT(*) AS n FROM habitat_ax_gateway_audit");
+            if (!clientsRes.ok) return finish(false, clientsRes.code);
+            if (!noncesRes.ok) return finish(false, noncesRes.code);
+            if (!ratesRes.ok) return finish(false, ratesRes.code);
+            if (!auditRes.ok) return finish(false, auditRes.code);
+            const postClients = clientsRes.rows.map((r) => ({ id: safeText(r.id, 20), label: safeText(r.label, 80), scopes: safeText(r.scopes, 200), revokedAt: isIso(r.revoked_at) ? r.revoked_at : null, expiresAt: isIso(r.expires_at) ? r.expires_at : null, lastUsedAt: isIso(r.last_used_at) ? r.last_used_at : null, createdAt: isIso(r.created_at) ? r.created_at : null }));
+            const postRates = ratesRes.rows.map((r) => ({ clientId: safeText(r.client_id, 20), windowStart: Number(r.window_start), count: Number(r.count) }));
+            const gatewayUnchanged = JSON.stringify(postClients) === JSON.stringify(baseline.gateway.clients) && JSON.stringify(postRates) === JSON.stringify(baseline.gateway.rateLimits) && Number(noncesRes.rows[0]?.n || 0) === baseline.gateway.nonceCount && Number(auditRes.rows[0]?.max_seq || 0) === baseline.gateway.auditMaxSeq && Number(auditRes.rows[0]?.n || 0) === baseline.gateway.auditCount;
+            out.checks.gatewayUntouched = gatewayUnchanged;
+            const allOk = Object.values(out.checks).every(Boolean);
+            return finish(allOk, allOk ? null : "post_verify_mismatch");
+          }
+          try { await run(); } catch { finish(false, "unexpected_error"); }
+          NODE
+
+      - name: Upload sanitized 0036 evidence
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: staging-migration-0036-evidence
+          path: |
+            staging-migration-0036-evidence.json
+            0036-preflight.json
+            0036-post-verify.json
+          if-no-files-found: warn
+          retention-days: 14
