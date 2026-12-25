@@ -1,0 +1,348 @@
+name: Staging D1 read-only operations (owner dispatch)
+
+# PROPOSED DRAFT for AX-M360. Not added to the repository and not dispatched.
+# Read-only modes only: version (metadata GET), audit (fixed SELECTs), bookmark (resolve a
+# Time Travel bookmark at a fresh timestamp; the bookmark id never leaves process memory).
+# The existing HABITAT_D1_API_TOKEN is an account-wide D1 Edit token. No DDL, export, restore,
+# client creation, deploy or recovery request exists in this file.
+
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: "Read-only mode: version, audit or bookmark"
+        required: true
+        type: choice
+        options: ["version", "audit", "bookmark"]
+      confirm:
+        description: "Type the exact phrase for the selected mode"
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  # Shared across all three AX-M360 staging D1 workflows so read-ops, migration and recovery cannot overlap.
+  group: habitat-staging-d1-operations
+  cancel-in-progress: false
+
+jobs:
+  read-ops:
+    name: Staging D1 read-only operation
+    if: >-
+      github.event_name == 'workflow_dispatch' &&
+      github.repository == 'kushxwookiex420/Habitat' &&
+      github.ref == 'refs/heads/main' &&
+      github.actor == 'kushxwookiex420'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Guard inputs and pinned staging identity
+        shell: bash
+        env:
+          MODE: ${{ inputs.mode }}
+          CONFIRM: ${{ inputs.confirm }}
+          ACTOR: ${{ github.actor }}
+          REF: ${{ github.ref }}
+          REPO: ${{ github.repository }}
+          STAGING: ${{ vars.HABITAT_STAGING_D1_DATABASE_ID }}
+          PRODUCTION: ${{ vars.HABITAT_D1_DATABASE_ID }}
+          ACCOUNT: ${{ vars.CLOUDFLARE_ACCOUNT_ID }}
+        run: |
+          set -euo pipefail
+          case "${MODE:-}" in
+            version) expected="verify-staging-d1-version" ;;
+            audit) expected="audit-staging-d1-readonly" ;;
+            bookmark) expected="capture-staging-d1-bookmark" ;;
+            *) echo "::error::mode must be version, audit or bookmark; nothing was sent"; exit 1 ;;
+          esac
+          if [ "${ACTOR:-}" != "kushxwookiex420" ]; then echo "::error::only the repository owner may dispatch this workflow"; exit 1; fi
+          if [ "${REF:-}" != "refs/heads/main" ] || [ "${REPO:-}" != "kushxwookiex420/Habitat" ]; then echo "::error::workflow must be dispatched from main in the pinned repository"; exit 1; fi
+          if [ "${CONFIRM:-}" != "${expected}" ]; then echo "::error::confirmation phrase does not match the selected mode; nothing was sent"; exit 1; fi
+          uuid_re='^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$'
+          if [ "${STAGING:-}" != "0fdf1ac9-65a3-4e83-8042-f3fa52282068" ]; then echo "::error::staging database id is not the pinned staging UUID; nothing was sent"; exit 1; fi
+          if [ "${PRODUCTION:-}" != "3a906029-bc64-4e2a-b648-163e34a2d502" ]; then echo "::error::production guard id is not the pinned production UUID; nothing was sent"; exit 1; fi
+          if ! [[ "${ACCOUNT:-}" =~ ^[0-9a-fA-F]{32}$ ]]; then echo "::error::CLOUDFLARE_ACCOUNT_ID is missing or malformed; nothing was sent"; exit 1; fi
+          echo "guard ok: owner dispatch, main ref, exact mode phrase, pinned staging target differs from pinned production guard"
+
+      - name: Run the selected read-only mode
+        shell: bash
+        env:
+          MODE: ${{ inputs.mode }}
+          CONFIRM: ${{ inputs.confirm }}
+          ACTOR: ${{ github.actor }}
+          REF: ${{ github.ref }}
+          REPO: ${{ github.repository }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ vars.CLOUDFLARE_ACCOUNT_ID }}
+          HABITAT_D1_API_TOKEN: ${{ secrets.HABITAT_D1_API_TOKEN }}
+          STAGING_D1_DATABASE_ID: ${{ vars.HABITAT_STAGING_D1_DATABASE_ID }}
+          PRODUCTION_D1_DATABASE_ID: ${{ vars.HABITAT_D1_DATABASE_ID }}
+        run: |
+          set -euo pipefail
+          node --input-type=module <<'NODE' > staging-d1-read-ops.json
+          const env = process.env;
+          const STAGING = "0fdf1ac9-65a3-4e83-8042-f3fa52282068";
+          const PRODUCTION = "3a906029-bc64-4e2a-b648-163e34a2d502";
+          const ACCOUNT_RE = /^[0-9a-f]{32}$/i;
+          const PINS = {
+            delivery: "tsk_54cdfeb5-3bba-4f9a-ac52-0f971578c810",
+            mission: "msn_18f69f41d544628896237746",
+            ciCommit: "2b032217b2ee876413ba904813112746567339a8",
+            directive: "/habitat-task ci.status 2b032217b2ee876413ba904813112746567339a8"
+          };
+          const EXPECTED_TABLES = ["habitat_ax_worker_adapters","habitat_ax_workers","habitat_ax_worker_assignments","habitat_ax_worker_results","habitat_ax_worker_audit","habitat_ax_missions","habitat_ax_mission_events","habitat_ax_gateway_clients","habitat_ax_gateway_nonces","habitat_ax_gateway_audit","habitat_ax_heartbeat_state","habitat_ax_heartbeat_events","habitat_ax_heartbeat_deliveries","habitat_ax_gateway_rate_limits","habitat_ax_mcp_subscriptions","habitat_ax_mcp_verifications","habitat_ax_mcp_events","habitat_ax_mcp_deliveries","habitat_ax_mcp_delivery_leases","habitat_ax_browser_sessions","habitat_ax_browser_actions","habitat_ax_browser_captures","habitat_ax_consults","habitat_ax_work_sessions","habitat_ax_session_checkpoints","habitat_ax_session_decisions","habitat_ax_session_facts","habitat_ax_supervisor_incidents","habitat_ax_control_flags","habitat_ax_chatgpt_submissions","habitat_ax_acceptance_claims","habitat_ax_tick_run_capabilities","habitat_ax_acceptance_recoveries","habitat_ax_task_deliveries","habitat_ax_run_checkpoints","habitat_ax_wake_admissions","habitat_ax_tick_runs","habitat_ax_provider_executions","habitat_ax_artifact_objects","habitat_ax_artifact_chunks","habitat_ax_artifact_manifests","habitat_ax_artifact_verifications"];
+          const EXPECTED_INDEXES = ["habitat_ax_workers_specialty","habitat_ax_worker_assignments_active_task","habitat_ax_worker_assignments_agent","habitat_ax_worker_results_task","habitat_ax_worker_audit_action","habitat_ax_missions_status","habitat_ax_mission_events_mission","habitat_ax_gateway_clients_token","habitat_ax_heartbeat_events_dedupe","habitat_ax_heartbeat_events_pending","habitat_ax_mcp_subscriptions_identity","habitat_ax_mcp_events_event_id","habitat_ax_mcp_events_name_seq","habitat_ax_mcp_deliveries_identity","habitat_ax_mcp_deliveries_due","habitat_ax_mcp_delivery_leases_expiry","habitat_ax_browser_sessions_client","habitat_ax_browser_sessions_state","habitat_ax_browser_actions_session","habitat_ax_browser_actions_decision","habitat_ax_browser_captures_session","habitat_ax_consults_client","habitat_ax_consults_status","habitat_ax_session_checkpoints_session","habitat_ax_session_decisions_session","habitat_ax_session_facts_session","habitat_ax_supervisor_incidents_status","habitat_ax_supervisor_incidents_severity","habitat_ax_chatgpt_submissions_mission","habitat_ax_acceptance_claims_mission","habitat_ax_tick_run_capabilities_updated","habitat_ax_task_deliveries_due","habitat_ax_task_deliveries_mission","habitat_ax_run_checkpoints_thread","habitat_ax_wake_admissions_agent","habitat_ax_wake_admissions_task","habitat_ax_wake_admissions_one_claim","habitat_ax_tick_runs_lane_started","habitat_ax_tick_runs_lane_outcome_started","habitat_ax_provider_executions_provider_state","habitat_ax_provider_executions_task","habitat_ax_artifact_objects_created","habitat_ax_artifact_manifests_created","habitat_ax_artifact_verifications_state"];
+          const MODE_CONFIRM = { version: "verify-staging-d1-version", audit: "audit-staging-d1-readonly", bookmark: "capture-staging-d1-bookmark" };
+          const FORBIDDEN = /\b(insert|update|delete|replace|create|alter|drop|attach|detach|vacuum|reindex|analyze|begin|commit|rollback|savepoint|upsert|truncate|grant|revoke|load_extension|writable_schema)\b/i;
+
+          const out = {
+            workflow: "staging-d1-read-ops", mode: env.MODE || null, generatedAt: new Date().toISOString(),
+            ok: false, error: null, target: { stagingUuidPinned: true, productionGuardDiffers: true },
+            checks: {}, data: null
+          };
+          const finish = (ok, code = null) => {
+            out.ok = ok; out.error = ok ? null : code;
+            process.stdout.write(JSON.stringify(out, null, 2) + "\n");
+            process.exitCode = ok ? 0 : 1;
+          };
+          const safeText = (value, max = 120) => {
+            const s = String(value ?? "").replace(/[\u0000-\u001f\u007f]/g, " ").replace(/\s+/g, " ").trim();
+            return s ? s.slice(0, max) : null;
+          };
+          const isIso = (v) => typeof v === "string" && Number.isFinite(Date.parse(v));
+          const queryParams = () => {
+            const account = String(env.CLOUDFLARE_ACCOUNT_ID || "").trim();
+            const token = String(env.HABITAT_D1_API_TOKEN || "").trim();
+            const staging = String(env.STAGING_D1_DATABASE_ID || "").trim();
+            const production = String(env.PRODUCTION_D1_DATABASE_ID || "").trim();
+            if (account !== account.trim() || !ACCOUNT_RE.test(account)) return { ok: false, code: "account_id_malformed" };
+            if (!token) return { ok: false, code: "d1_token_missing" };
+            if (staging !== STAGING) return { ok: false, code: "staging_id_not_pinned" };
+            if (production !== PRODUCTION) return { ok: false, code: "production_guard_not_pinned" };
+            return { ok: true, account, token };
+          };
+          function assertReadOnly(sql) {
+            if (typeof sql !== "string") return false;
+            const text = sql.trim();
+            if (!text || text.length > 4000 || text.includes(";") || text.includes("--") || text.includes("/*")) return false;
+            if (!/^SELECT\s/i.test(text)) return false;
+            return !FORBIDDEN.test(text);
+          }
+          async function cf(creds, method, path, body) {
+            let response;
+            try {
+              response = await fetch("https://api.cloudflare.com/client/v4" + path, {
+                method,
+                headers: { authorization: "Bearer " + creds.token, ...(body ? { "content-type": "application/json" } : {}) },
+                body: body ? JSON.stringify(body) : undefined,
+                redirect: "error",
+                signal: AbortSignal.timeout(20000)
+              });
+            } catch { return { ok: false, code: "cloudflare_unreachable" }; }
+            let payload = null;
+            try { payload = await response.json(); } catch {}
+            if (!response.ok || payload?.success === false) return { ok: false, code: "cloudflare_http_" + response.status };
+            return { ok: true, payload };
+          }
+          function resultItem(payload) {
+            const r = payload?.result;
+            return Array.isArray(r) ? (r[0] || null) : (r && typeof r === "object" ? r : null);
+          }
+          async function metadata(creds) {
+            const res = await cf(creds, "GET", "/accounts/" + creds.account + "/d1/database/" + STAGING);
+            if (!res.ok) return res;
+            const item = resultItem(res.payload);
+            if (!item) return { ok: false, code: "metadata_invalid" };
+            const version = typeof item.version === "string" ? item.version : null;
+            const nameMatch = String(item.name || "") === "ax-nexus-habitat-nonprod";
+            const uuidMatch = String(item.uuid || "").toLowerCase() === STAGING;
+            return { ok: true, version, nameMatch, uuidMatch };
+          }
+          async function readRows(creds, sql, params = []) {
+            if (!assertReadOnly(sql)) return { ok: false, code: "read_only_guard_refused" };
+            const res = await cf(creds, "POST", "/accounts/" + creds.account + "/d1/database/" + STAGING + "/query", { sql, params });
+            if (!res.ok) return res;
+            const rows = [];
+            const result = res.payload?.result;
+            if (Array.isArray(result)) {
+              for (const item of result) {
+                if (Array.isArray(item?.results)) rows.push(...item.results);
+              }
+            }
+            return { ok: true, rows };
+          }
+          function missionSummary(row) {
+            if (!row) return { ok: false, code: "mission_missing" };
+            let record = null;
+            try { record = JSON.parse(String(row.record_json || "")); } catch { return { ok: false, code: "mission_record_invalid" }; }
+            if (!record || typeof record !== "object" || Array.isArray(record)) return { ok: false, code: "mission_record_invalid" };
+            const id = record.id ?? record.missionId;
+            const status = String(row.status || "");
+            const version = Number(row.version);
+            const tasks = Array.isArray(record.tasks) ? record.tasks : [];
+            const approvals = Array.isArray(record.approvals) ? record.approvals : null;
+            const criteria = Array.isArray(record.acceptanceCriteria) ? record.acceptanceCriteria : null;
+            const planTask = tasks[0] || null;
+            const covered = Array.isArray(planTask?.criteria) ? planTask.criteria.map(Number) : [];
+            const checks = {
+              recordMatchesColumns: String(id ?? "") === String(row.id ?? "") &&
+                String(record.status ?? "") === status && Number(record.version) === version,
+              statusOpen: ["planned", "running", "blocked"].includes(status),
+              versionValid: Number.isSafeInteger(version) && version >= 1,
+              approvalsAllApproved: approvals !== null && approvals.length > 0 && approvals.every((a) => String(a?.status) === "approved"),
+              planSingleDelivery: tasks.length === 1 && planTask !== null && String(planTask.id) === "delivery",
+              planExternal: planTask?.external === true,
+              planNotTerminal: !["completed", "failed"].includes(String(planTask?.status || "")),
+              testsGreen: !!planTask?.tests && Number(planTask.tests.failed) === 0,
+              criteriaCovered: criteria !== null && criteria.every((_, index) => covered.includes(index))
+            };
+            return {
+              ok: Object.values(checks).every(Boolean),
+              code: Object.values(checks).every(Boolean) ? null : "mission_state_mismatch",
+              checks,
+              summary: {
+                id: safeText(row.id, 80), status: safeText(status, 20), version: Number.isSafeInteger(version) ? version : null,
+                createdAt: isIso(row.created_at) ? row.created_at : null, updatedAt: isIso(row.updated_at) ? row.updated_at : null,
+                planTaskCount: tasks.length, approvalsCount: approvals ? approvals.length : null
+              }
+            };
+          }
+          async function run() {
+            const creds = queryParams();
+            if (!creds.ok) return finish(false, creds.code);
+            if (MODE_CONFIRM[env.MODE] !== String(env.CONFIRM || "")) return finish(false, "confirmation_mismatch");
+            if (env.GITHUB_ACTOR !== "kushxwookiex420" || env.GITHUB_REF !== "refs/heads/main" || env.GITHUB_REPOSITORY !== "kushxwookiex420/Habitat") {
+              return finish(false, "actor_or_ref_not_allowed");
+            }
+            const meta = await metadata(creds);
+            if (!meta.ok) return finish(false, meta.code);
+            out.data = { identity: { nameMatch: meta.nameMatch, uuidMatch: meta.uuidMatch, version: meta.version, checkedAt: new Date().toISOString() } };
+            const identityOk = meta.nameMatch && meta.uuidMatch && meta.version === "production";
+            out.checks.identityAndVersion = identityOk;
+            if (!identityOk) return finish(false, "identity_or_version_mismatch");
+
+            if (env.MODE === "version") return finish(true);
+
+            if (env.MODE === "bookmark") {
+              const timestamp = new Date().toISOString();
+              const res = await cf(creds, "GET", "/accounts/" + creds.account + "/d1/database/" + STAGING + "/time_travel/bookmark?timestamp=" + encodeURIComponent(timestamp));
+              if (!res.ok) return finish(false, res.code);
+              const item = resultItem(res.payload);
+              const bookmarkPresent = typeof item?.bookmark === "string" && item.bookmark.trim().length > 0;
+              out.checks.restorePointResolved = bookmarkPresent;
+              out.checks.bookmarkIdNeverOutput = true;
+              const retentionUntilUtc = new Date(Date.parse(timestamp) + 7 * 86400000).toISOString();
+              out.data.bookmark = { timestamp, retentionDays: 7, retentionUntilUtc, bookmarkPresent, bookmarkIdStored: false };
+              return finish(bookmarkPresent, bookmarkPresent ? null : "bookmark_missing");
+            }
+
+            if (env.MODE !== "audit") return finish(false, "mode_not_allowed");
+
+            const schemaRes = await readRows(creds, "SELECT type, name FROM sqlite_master WHERE type IN ('table','index') AND name LIKE 'habitat%' ORDER BY type, name");
+            if (!schemaRes.ok) return finish(false, schemaRes.code);
+            const objects = schemaRes.rows.map((r) => ({ type: String(r.type || ""), name: String(r.name || "") }));
+            const tables = objects.filter((o) => o.type === "table").map((o) => o.name);
+            const indexes = objects.filter((o) => o.type === "index").map((o) => o.name);
+            const expectedTables = EXPECTED_TABLES.filter((n) => n !== "habitat_ax_acceptance_recoveries");
+            const missingTables = expectedTables.filter((n) => !tables.includes(n));
+            const missingIndexes = EXPECTED_INDEXES.filter((n) => !indexes.includes(n));
+            const recoveryTablePresent = tables.includes("habitat_ax_acceptance_recoveries");
+            out.data.schema = {
+              tableCount: tables.length, indexCount: indexes.length, objectCount: objects.length,
+              recoveryTablePresent, missingExpectedTables: missingTables, missingExpectedIndexes: missingIndexes
+            };
+            const countsOk = tables.length === 90 && indexes.length === 109 && objects.length === 199;
+            out.checks.schemaCounts = countsOk;
+            out.checks.expectedObjectsPresent = missingTables.length === 0 && missingIndexes.length === 0;
+            out.checks.recoveryTableAbsentBefore0036 = !recoveryTablePresent;
+            if (!countsOk || missingTables.length || missingIndexes.length || recoveryTablePresent) return finish(false, "schema_baseline_mismatch");
+
+            const deliveryRes = await readRows(creds, "SELECT delivery_id, mission_id, kind, directive, state, attempts, lease_owner, lease_expires_at, last_error, created_at, updated_at FROM habitat_ax_task_deliveries WHERE delivery_id = ?", [PINS.delivery]);
+            if (!deliveryRes.ok) return finish(false, deliveryRes.code);
+            if (deliveryRes.rows.length !== 1) { out.checks.deliveryPinned = false; return finish(false, "delivery_row_count_mismatch"); }
+            const d = deliveryRes.rows[0];
+            const leaseActive = !!d.lease_expires_at && Date.parse(String(d.lease_expires_at)) > Date.now();
+            const blockedPattern = /^ci\.status waiting: [1-9][0-9]* workflow run\(s\) are not complete$/;
+            const deliveryChecks = {
+              missionMatch: String(d.mission_id) === PINS.mission,
+              kindCiStatus: String(d.kind) === "ci.status",
+              directiveMatch: String(d.directive) === PINS.directive,
+              stateBlocked: String(d.state) === "blocked",
+              attemptsOne: Number(d.attempts) === 1,
+              leaseNotActive: !leaseActive,
+              lastErrorMatches: blockedPattern.test(String(d.last_error || "")),
+              timestampsValid: isIso(d.created_at) && isIso(d.updated_at)
+            };
+            out.checks.deliveryPinned = Object.values(deliveryChecks).every(Boolean);
+            out.data.delivery = {
+              deliveryId: safeText(d.delivery_id, 80), missionId: safeText(d.mission_id, 80), kind: safeText(d.kind, 20),
+              directive: safeText(d.directive, 120), state: safeText(d.state, 20), attempts: Number(d.attempts),
+              leaseOwner: safeText(d.lease_owner, 80), leaseExpiresAt: isIso(d.lease_expires_at) ? d.lease_expires_at : null,
+              lastError: safeText(d.last_error, 120), createdAt: d.created_at, updatedAt: d.updated_at,
+              leaseActive, checks: deliveryChecks
+            };
+            if (!out.checks.deliveryPinned) return finish(false, "delivery_state_mismatch");
+
+            const activeRes = await readRows(creds, "SELECT delivery_id, state FROM habitat_ax_task_deliveries WHERE delivery_id <> ? AND state IN ('prepared','queued','acknowledged','dispatched','running','blocked') ORDER BY delivery_id", [PINS.delivery]);
+            if (!activeRes.ok) return finish(false, activeRes.code);
+            out.data.otherActiveDeliveries = activeRes.rows.map((r) => ({ deliveryId: safeText(r.delivery_id, 80), state: safeText(r.state, 20) }));
+            out.checks.noOtherActiveDeliveries = activeRes.rows.length === 0;
+            if (!out.checks.noOtherActiveDeliveries) return finish(false, "other_active_delivery_present");
+
+            const missionRes = await readRows(creds, "SELECT id, status, version, record_json, created_at, updated_at FROM habitat_ax_missions WHERE id = ?", [PINS.mission]);
+            if (!missionRes.ok) return finish(false, missionRes.code);
+            if (missionRes.rows.length !== 1) return finish(false, "mission_row_count_mismatch");
+            const mission = missionSummary(missionRes.rows[0]);
+            out.data.mission = mission.summary ? { ...mission.summary, checks: mission.checks } : { checks: mission.checks };
+            out.checks.missionState = mission.ok;
+            if (!mission.ok) return finish(false, mission.code || "mission_state_mismatch");
+
+            const eventsRes = await readRows(creds, "SELECT COALESCE(MAX(seq),0) AS max_seq, COUNT(*) AS n FROM habitat_ax_mission_events");
+            if (!eventsRes.ok) return finish(false, eventsRes.code);
+            const pinnedEvents = await readRows(creds, "SELECT type, COUNT(*) AS n FROM habitat_ax_mission_events WHERE mission_id = ? GROUP BY type ORDER BY type", [PINS.mission]);
+            if (!pinnedEvents.ok) return finish(false, pinnedEvents.code);
+            const eventTypes = pinnedEvents.rows.map((r) => ({ type: safeText(r.type, 60), n: Number(r.n) }));
+            const duplicateEvents = eventTypes.filter((e) => ["task.external_verified", "mission.completed"].includes(e.type) && e.n > 0);
+            out.data.events = { maxSeq: Number(eventsRes.rows[0]?.max_seq || 0), total: Number(eventsRes.rows[0]?.n || 0), pinnedTypes: eventTypes, duplicateTerminalEvents: duplicateEvents };
+            out.checks.noExistingTerminalEvents = duplicateEvents.length === 0;
+            if (!out.checks.noExistingTerminalEvents) return finish(false, "terminal_events_already_present");
+
+            const clientsRes = await readRows(creds, "SELECT id, label, scopes, revoked_at, expires_at, last_used_at, created_at FROM habitat_ax_gateway_clients ORDER BY created_at, id");
+            if (!clientsRes.ok) return finish(false, clientsRes.code);
+            const clients = clientsRes.rows.map((r) => ({
+              id: safeText(r.id, 20), label: safeText(r.label, 80), scopes: safeText(r.scopes, 200),
+              revokedAt: isIso(r.revoked_at) ? r.revoked_at : null, expiresAt: isIso(r.expires_at) ? r.expires_at : null,
+              lastUsedAt: isIso(r.last_used_at) ? r.last_used_at : null, createdAt: isIso(r.created_at) ? r.created_at : null
+            }));
+            const activeMissionWriters = clients.filter((c) => (c.scopes || "").split(/\s+/).includes("missions:write") &&
+              !c.revokedAt && (!c.expiresAt || Date.parse(c.expiresAt) > Date.now()));
+            const ownerRecoveryCount = clients.filter((c) => c.label === "owner-recovery").length;
+            const nonces = await readRows(creds, "SELECT COUNT(*) AS n FROM habitat_ax_gateway_nonces");
+            const rates = await readRows(creds, "SELECT COUNT(*) AS n FROM habitat_ax_gateway_rate_limits");
+            const audit = await readRows(creds, "SELECT COALESCE(MAX(seq),0) AS max_seq, COUNT(*) AS n FROM habitat_ax_gateway_audit");
+            if (!nonces.ok) return finish(false, nonces.code);
+            if (!rates.ok) return finish(false, rates.code);
+            if (!audit.ok) return finish(false, audit.code);
+            out.data.gateway = {
+              clientCount: clients.length, ownerRecoveryClients: ownerRecoveryCount,
+              activeMissionWriters: activeMissionWriters.map((c) => ({ id: c.id, label: c.label, scopes: c.scopes })),
+              nonceCount: Number(nonces.rows[0]?.n || 0), rateLimitRows: Number(rates.rows[0]?.n || 0),
+              auditMaxSeq: Number(audit.rows[0]?.max_seq || 0), auditCount: Number(audit.rows[0]?.n || 0)
+            };
+            out.checks.noPreexistingOwnerRecoveryClient = ownerRecoveryCount === 0;
+            if (!out.checks.noPreexistingOwnerRecoveryClient) return finish(false, "owner_recovery_client_already_exists");
+            return finish(true);
+          }
+          try { await run(); }
+          catch { finish(false, "unexpected_error"); }
+          NODE
+
+      - name: Upload sanitized evidence
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: staging-d1-read-ops
+          path: staging-d1-read-ops.json
+          if-no-files-found: warn
+          retention-days: 7
