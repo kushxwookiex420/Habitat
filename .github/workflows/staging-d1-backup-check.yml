@@ -1,0 +1,220 @@
+name: Staging D1 backup timestamp check (owner dispatch, read-only)
+
+# One-time read-only verification of the approved B2 Time Travel timestamp.
+# It performs one metadata GET and at most one Time Travel bookmark GET.
+# It has no D1 SQL, no writes, no restore, no export, and never outputs the bookmark ID.
+
+on:
+  workflow_dispatch:
+    inputs:
+      confirm:
+        description: "Type verify-staging-d1-backup to check the pinned B2 bookmark timestamp"
+        required: true
+        type: string
+      timestamp:
+        description: "Exact approved UTC timestamp: 2026-12-25T15:54:11.280Z"
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  # Shared across staging D1 operations so this read-only check cannot overlap migration or recovery.
+  group: habitat-staging-d1-operations
+  cancel-in-progress: false
+
+jobs:
+  backup-check:
+    name: Staging D1 backup timestamp check
+    if: >-
+      github.event_name == 'workflow_dispatch' &&
+      github.repository == 'kushxwookiex420/Habitat' &&
+      github.ref == 'refs/heads/main' &&
+      github.actor == 'kushxwookiex420'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Guard inputs and pinned staging identity
+        shell: bash
+        env:
+          CONFIRM: ${{ inputs.confirm }}
+          TIMESTAMP: ${{ inputs.timestamp }}
+          ACTOR: ${{ github.actor }}
+          REF: ${{ github.ref }}
+          REPO: ${{ github.repository }}
+          STAGING: ${{ vars.HABITAT_STAGING_D1_DATABASE_ID }}
+          PRODUCTION: ${{ vars.HABITAT_D1_DATABASE_ID }}
+          ACCOUNT: ${{ vars.CLOUDFLARE_ACCOUNT_ID }}
+        run: |
+          set -euo pipefail
+          if [ "${ACTOR:-}" != "kushxwookiex420" ]; then echo "::error::only the repository owner may dispatch this workflow"; exit 1; fi
+          if [ "${REF:-}" != "refs/heads/main" ] || [ "${REPO:-}" != "kushxwookiex420/Habitat" ]; then echo "::error::workflow must be dispatched from main in the pinned repository"; exit 1; fi
+          if [ "${CONFIRM:-}" != "verify-staging-d1-backup" ]; then echo "::error::confirmation phrase must be exactly verify-staging-d1-backup; nothing was sent"; exit 1; fi
+          if [ "${TIMESTAMP:-}" != "2026-12-25T15:54:11.280Z" ]; then echo "::error::timestamp must be exactly the approved B2 timestamp 2026-12-25T15:54:11.280Z; nothing was sent"; exit 1; fi
+          if [ "${STAGING:-}" != "0fdf1ac9-65a3-4e83-8042-f3fa52282068" ]; then echo "::error::staging database id is not the pinned staging UUID; nothing was sent"; exit 1; fi
+          if [ "${PRODUCTION:-}" != "3a906029-bc64-4e2a-b648-163e34a2d502" ]; then echo "::error::production guard id is not the pinned production UUID; nothing was sent"; exit 1; fi
+          if [ "${STAGING:-}" = "${PRODUCTION:-}" ]; then echo "::error::staging target must differ from the production guard; nothing was sent"; exit 1; fi
+          if ! [[ "${ACCOUNT:-}" =~ ^[0-9a-fA-F]{32}$ ]]; then echo "::error::CLOUDFLARE_ACCOUNT_ID is missing or malformed; nothing was sent"; exit 1; fi
+          echo "guard ok: owner dispatch, main ref, exact confirm, exact approved timestamp, pinned staging UUID, distinct production guard"
+
+      - name: Read-only Time Travel bookmark check
+        shell: bash
+        env:
+          CONFIRM: ${{ inputs.confirm }}
+          TIMESTAMP: ${{ inputs.timestamp }}
+          GITHUB_ACTOR: ${{ github.actor }}
+          GITHUB_REF: ${{ github.ref }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ vars.CLOUDFLARE_ACCOUNT_ID }}
+          HABITAT_D1_API_TOKEN: ${{ secrets.HABITAT_D1_API_TOKEN }}
+          STAGING_D1_DATABASE_ID: ${{ vars.HABITAT_STAGING_D1_DATABASE_ID }}
+          PRODUCTION_D1_DATABASE_ID: ${{ vars.HABITAT_D1_DATABASE_ID }}
+        run: |
+          set -euo pipefail
+          node --input-type=module <<'NODE' > staging-d1-backup-check.json
+          const env = process.env;
+          const STAGING = "0fdf1ac9-65a3-4e83-8042-f3fa52282068";
+          const STAGING_NAME = "ax-nexus-habitat-nonprod";
+          const PRODUCTION = "3a906029-bc64-4e2a-b648-163e34a2d502";
+          const APPROVED_TIMESTAMP = "2026-12-25T15:54:11.280Z";
+          const CONFIRM_PHRASE = "verify-staging-d1-backup";
+          const RETENTION_DAYS = 7;
+          const ACCOUNT_RE = /^[0-9a-f]{32}$/i;
+          const TIMESTAMP_RE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,3})?Z$/;
+          const RETENTION_UNTIL = new Date(Date.parse(APPROVED_TIMESTAMP) + RETENTION_DAYS * 86400000).toISOString();
+
+          const out = {
+            workflow: "staging-d1-backup-check",
+            mode: "backup-check",
+            generatedAt: new Date().toISOString(),
+            ok: false,
+            error: null,
+            target: { stagingUuidPinned: true, productionGuardRejected: true },
+            checks: {},
+            data: {
+              database: { nameMatch: null, uuidMatch: null, versionProduction: null, identityMatched: null },
+              timestamp: { requested: null, formatValid: false, approved: false, withinRetention: false },
+              bookmark: { present: null },
+              retention: { retentionDays: RETENTION_DAYS, windowStartUtc: APPROVED_TIMESTAMP, windowEndUtc: RETENTION_UNTIL, computed: true, apiReturned: null }
+            }
+          };
+          const finish = (ok, code = null) => {
+            out.ok = ok;
+            out.error = ok ? null : code;
+            out.checks.bookmarkIdNeverOutput = true;
+            process.stdout.write(JSON.stringify(out, null, 2) + "\n");
+            process.exitCode = ok ? 0 : 1;
+          };
+          const safeText = (value, max = 120) => {
+            const s = String(value ?? "").replace(/[\u0000-\u001f\u007f]/g, " ").replace(/\s+/g, " ").trim();
+            return s ? s.slice(0, max) : null;
+          };
+          const resultItem = (payload) => {
+            const r = payload?.result;
+            return Array.isArray(r) ? (r[0] || null) : (r && typeof r === "object" ? r : null);
+          };
+          const RETENTION_FIELDS = [
+            ["expiresAt", ["expiresAt", "expires_at", "bookmarkExpiresAt", "bookmark_expires_at"]],
+            ["retentionDays", ["retentionDays", "retention_days"]],
+            ["retentionUntilUtc", ["retentionUntilUtc", "retention_until_utc", "retentionUntil", "retention_until"]]
+          ];
+          function apiRetention(payload) {
+            const item = resultItem(payload);
+            const sources = [item, payload].filter((x) => x && typeof x === "object" && !Array.isArray(x));
+            const found = {};
+            for (const [outKey, keys] of RETENTION_FIELDS) {
+              for (const src of sources) {
+                for (const k of keys) {
+                  if (!Object.hasOwn(src, k)) continue;
+                  const v = src[k];
+                  const okNum = outKey === "retentionDays" && Number.isSafeInteger(v) && v >= 1 && v <= 3650;
+                  const okStr = typeof v === "string" && /^[0-9A-Za-z:+.\- ]{1,64}$/.test(v);
+                  if (okNum || (outKey !== "retentionDays" && okStr)) { found[outKey] = v; break; }
+                }
+                if (Object.hasOwn(found, outKey)) break;
+              }
+            }
+            return Object.keys(found).length ? found : null;
+          }
+          async function cf(creds, path) {
+            let res;
+            try {
+              res = await fetch("https://api.cloudflare.com/client/v4" + path, {
+                method: "GET",
+                headers: { authorization: "Bearer " + creds.token },
+                redirect: "error",
+                signal: AbortSignal.timeout(20000)
+              });
+            } catch { return { ok: false, code: "cloudflare_unreachable" }; }
+            let payload = null;
+            try { payload = await res.json(); } catch {}
+            if (!res.ok) return { ok: false, code: "cloudflare_http_" + res.status };
+            if (!payload || payload.success !== true) return { ok: false, code: payload?.success === false ? "cloudflare_api_failure" : "cloudflare_invalid_response" };
+            return { ok: true, payload };
+          }
+          async function run() {
+            const account = String(env.CLOUDFLARE_ACCOUNT_ID || "").trim();
+            const token = String(env.HABITAT_D1_API_TOKEN || "").trim();
+            const staging = String(env.STAGING_D1_DATABASE_ID || "").trim();
+            const production = String(env.PRODUCTION_D1_DATABASE_ID || "").trim();
+            if (String(env.CONFIRM || "") !== CONFIRM_PHRASE) return finish(false, "confirmation_mismatch");
+            if (env.GITHUB_ACTOR !== "kushxwookiex420" || env.GITHUB_REF !== "refs/heads/main" || env.GITHUB_REPOSITORY !== "kushxwookiex420/Habitat") {
+              return finish(false, "actor_or_ref_not_allowed");
+            }
+            const requested = String(env.TIMESTAMP ?? "");
+            out.data.timestamp.requested = safeText(requested, 40);
+            if (!TIMESTAMP_RE.test(requested)) return finish(false, "timestamp_invalid");
+            out.data.timestamp.formatValid = true;
+            out.checks.timestampFormatValid = true;
+            if (requested !== APPROVED_TIMESTAMP) return finish(false, "timestamp_not_approved");
+            out.data.timestamp.approved = true;
+            out.checks.timestampApproved = true;
+            const timestampMs = Date.parse(requested);
+            const nowMs = Date.now();
+            if (!Number.isFinite(timestampMs)) return finish(false, "timestamp_invalid");
+            if (timestampMs > nowMs) return finish(false, "timestamp_in_future");
+            if (nowMs - timestampMs > RETENTION_DAYS * 86400000) return finish(false, "backup_evidence_outside_retention");
+            out.data.timestamp.withinRetention = true;
+            out.checks.timestampWithinRetention = true;
+            if (account !== account.trim() || !ACCOUNT_RE.test(account)) return finish(false, "account_id_malformed");
+            if (!token) return finish(false, "d1_token_missing");
+            if (staging === PRODUCTION) return finish(false, "production_guard_rejected");
+            if (staging !== STAGING) return finish(false, "staging_id_not_pinned");
+            if (production !== PRODUCTION) return finish(false, "production_guard_not_pinned");
+            const creds = { account, token };
+
+            const metaRes = await cf(creds, "/accounts/" + account + "/d1/database/" + STAGING);
+            if (!metaRes.ok) return finish(false, metaRes.code);
+            const item = resultItem(metaRes.payload);
+            if (!item) return finish(false, "metadata_invalid");
+            const nameMatch = String(item.name || "") === STAGING_NAME;
+            const uuidMatch = String(item.uuid || "").toLowerCase() === STAGING;
+            const versionProduction = item.version === "production";
+            const identityMatched = nameMatch && uuidMatch && versionProduction;
+            out.data.database = { nameMatch, uuidMatch, versionProduction, identityMatched };
+            out.checks.databaseIdentityMatched = identityMatched;
+            if (!identityMatched) return finish(false, "identity_or_version_mismatch");
+
+            out.checks.bookmarkLookupAttempted = true;
+            const bookmarkRes = await cf(creds, "/accounts/" + account + "/d1/database/" + STAGING + "/time_travel/bookmark?timestamp=" + encodeURIComponent(APPROVED_TIMESTAMP));
+            if (!bookmarkRes.ok) return finish(false, bookmarkRes.code);
+            out.data.retention.apiReturned = apiRetention(bookmarkRes.payload);
+            const bookmarkItem = resultItem(bookmarkRes.payload);
+            const bookmarkPresent = typeof bookmarkItem?.bookmark === "string" && bookmarkItem.bookmark.trim().length > 0;
+            out.data.bookmark.present = bookmarkPresent;
+            out.checks.bookmarkPresent = bookmarkPresent;
+            if (!bookmarkPresent) return finish(false, "bookmark_missing");
+            return finish(true);
+          }
+          try { await run(); } catch { finish(false, "unexpected_error"); }
+          NODE
+
+      - name: Upload sanitized evidence
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: staging-d1-backup-check
+          path: staging-d1-backup-check.json
+          if-no-files-found: warn
+          retention-days: 7
