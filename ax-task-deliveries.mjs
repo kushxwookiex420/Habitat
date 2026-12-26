@@ -232,9 +232,27 @@ export async function prepareMissionTask({
   return { ok: true, taskId: row.delivery_id, state: row.state, missionId: row.mission_id || null, replay: true };
 }
 
+/** Mandatory fail-closed sweeper fence check for direct promotion and explicit claim paths. */
+async function checkDeliveryFence(fenceCheck) {
+  if (typeof fenceCheck !== "function") return { ok: false, code: "delivery_fence_unavailable" };
+  let observation;
+  try {
+    observation = await fenceCheck();
+  } catch {
+    return { ok: false, code: "delivery_fence_unreadable" };
+  }
+  if (!observation || typeof observation !== "object" || observation.readable !== true) {
+    return { ok: false, code: "delivery_fence_unreadable" };
+  }
+  if (observation.enabled !== true) return { ok: false, code: "delivery_fenced" };
+  return { ok: true };
+}
+
 /** Promote prepared intent to a claimable queued task and bind its durable mission id. */
-export async function promoteMissionTask({ query, taskId, missionId, now = () => new Date().toISOString() } = {}) {
+export async function promoteMissionTask({ query, taskId, missionId, fenceCheck = null, now = () => new Date().toISOString() } = {}) {
   if (!taskId || !missionId) return { ok: false, code: "mission_task_arguments_required" };
+  const fence = await checkDeliveryFence(fenceCheck);
+  if (!fence.ok) return fence;
   const updated = await query(
     "UPDATE habitat_ax_task_deliveries SET state = 'queued', mission_id = ?, updated_at = ?, last_error = NULL " +
     "WHERE delivery_id = ? AND state IN ('prepared', 'blocked') RETURNING delivery_id",
@@ -266,7 +284,9 @@ export async function blockMissionTask({ query, taskId, missionId, reason, now =
  * terminal after the grace window; it stays visible with evidence instead of being stranded or
  * executed later without its approval check.
  */
-export async function reconcilePreparedTasks({ query, now = () => new Date().toISOString(), maxAgeMs = 15 * 60_000 } = {}) {
+export async function reconcilePreparedTasks({ query, now = () => new Date().toISOString(), maxAgeMs = 15 * 60_000, fenceCheck = null } = {}) {
+  const fence = await checkDeliveryFence(fenceCheck);
+  if (!fence.ok) return fence;
   const at = Date.parse(now());
   const cutoff = new Date(at - Math.max(60_000, Number(maxAgeMs) || 900_000)).toISOString();
   const nowIso = now();
@@ -331,9 +351,11 @@ export async function readTask({ query, taskId } = {}) {
  * acknowledged → running two-phase lifecycle.
  */
 export async function claimTask({
-  query, taskId, owner, leaseMs = 120000, now = () => Date.now()
+  query, taskId, owner, leaseMs = 120000, now = () => Date.now(), fenceCheck = null
 } = {}) {
   if (!taskId || !owner) return { ok: false, code: "claim_arguments_required" };
+  const fence = await checkDeliveryFence(fenceCheck);
+  if (!fence.ok) return fence;
   const at = Number(now());
   const iso = new Date(at).toISOString();
   const lease = new Date(at + leaseMs).toISOString();
@@ -385,15 +407,40 @@ export async function claimExpectedTask({
   return { ok: false, code: "task_not_claimable", state: task.state };
 }
 
-/** Progress is a durable write while running; it can also park a task in `blocked`. */
-export async function recordProgress({ query, taskId, owner, state = "running", note, missionId, now = () => new Date().toISOString() } = {}) {
+/**
+ * Progress is a durable write while running; it can also park a task in `blocked`.
+ * A `blocked` task is never resumed here: only the fenced explicit claim path may move it to
+ * `running`. A blocked resume attempt still checks the durable fence first, so closed, unavailable,
+ * malformed, or unreadable fence state returns the same fail-closed error as an explicit claim.
+ */
+export async function recordProgress({ query, taskId, owner, state = "running", note, missionId, now = () => new Date().toISOString(), fenceCheck = null } = {}) {
   if (!taskId || !owner) return { ok: false, code: "progress_arguments_required" };
   if (!["running", "blocked"].includes(state)) return { ok: false, code: "progress_state_invalid" };
+  const at = now();
+  const noteText = note ? String(note).slice(0, 500) : null;
+
+  if (state === "running") {
+    // Normal progress on an already-running task does not need the task-sweeper fence.
+    const running = await query(
+      "UPDATE habitat_ax_task_deliveries SET state = 'running', last_error = ?, mission_id = COALESCE(?, mission_id), updated_at = ? " +
+      "WHERE delivery_id = ? AND lease_owner = ? AND state = 'running' AND lease_expires_at > ? RETURNING delivery_id",
+      [noteText, missionId || null, at, String(taskId), String(owner), at]
+    );
+    if (Array.isArray(running) && running.length === 1) return { ok: true, taskId: String(taskId), state };
+    const current = await readTask({ query, taskId });
+    if (current.ok && current.task?.state === "blocked" && String(current.task.lease_owner || "") === String(owner)) {
+      const fence = await checkDeliveryFence(fenceCheck);
+      if (!fence.ok) return fence;
+      // Even with an open fence, a worker must not resume its own blocked task through progress.
+      // The fenced explicit claim path is the only blocked -> running transition.
+    }
+    return { ok: false, code: "task_not_running" };
+  }
+
   const updated = await query(
-    "UPDATE habitat_ax_task_deliveries SET state = ?, last_error = ?, mission_id = COALESCE(?, mission_id), updated_at = ? " +
-    "WHERE delivery_id = ? AND lease_owner = ? AND state IN ('running', 'blocked') " +
-    "AND lease_expires_at > ? RETURNING delivery_id",
-    [state, note ? String(note).slice(0, 500) : null, missionId || null, now(), String(taskId), String(owner), now()]
+    "UPDATE habitat_ax_task_deliveries SET state = 'blocked', last_error = ?, mission_id = COALESCE(?, mission_id), updated_at = ? " +
+    "WHERE delivery_id = ? AND lease_owner = ? AND state IN ('running', 'blocked') AND lease_expires_at > ? RETURNING delivery_id",
+    [noteText, missionId || null, at, String(taskId), String(owner), at]
   );
   if (!Array.isArray(updated) || updated.length !== 1) return { ok: false, code: "task_not_running" };
   return { ok: true, taskId: String(taskId), state };
@@ -465,12 +512,36 @@ export async function sweepExpiredLeases({ query, now = () => new Date().toISOSt
  *   HABITAT_GITHUB_REPO             exact "owner/name" repository
  *   HABITAT_GITHUB_ISSUES           comma-separated issue/PR numbers allowed to carry directives
  */
+export const GITHUB_INTAKE_FLAG = "HABITAT_GITHUB_WEBHOOK_INTAKE_ENABLED";
+
 export const INTAKE_ENV = Object.freeze({
   secret: "HABITAT_GITHUB_WEBHOOK_SECRET",
   actorIds: "HABITAT_GITHUB_ACTOR_IDS",
   repo: "HABITAT_GITHUB_REPO",
   issues: "HABITAT_GITHUB_ISSUES"
 });
+
+/** Exact-true flag; any other value keeps webhook intake closed. */
+export function githubIntakeEnabled(env = process.env) {
+  return String(env?.[GITHUB_INTAKE_FLAG] ?? "").trim().toLowerCase() === "true";
+}
+
+/**
+ * Presence-only intake status. Names only: never a secret value, actor id, repo or issue number.
+ * A value that is present but malformed is reported as missing so the route fails closed.
+ */
+export function githubIntakeStatus(env = process.env) {
+  const missing = [];
+  const secret = String(env?.[INTAKE_ENV.secret] || "").trim();
+  const repo = String(env?.[INTAKE_ENV.repo] || "").trim();
+  const actorIds = String(env?.[INTAKE_ENV.actorIds] || "").split(",").map(value => value.trim()).filter(Boolean);
+  const issues = String(env?.[INTAKE_ENV.issues] || "").split(",").map(value => value.trim()).filter(Boolean);
+  if (!secret) missing.push(INTAKE_ENV.secret);
+  if (!repo || !/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(repo)) missing.push(INTAKE_ENV.repo);
+  if (!actorIds.length || actorIds.some(value => !/^\d+$/.test(value))) missing.push(INTAKE_ENV.actorIds);
+  if (!issues.length || issues.some(value => !/^\d+$/.test(value))) missing.push(INTAKE_ENV.issues);
+  return { flagEnabled: githubIntakeEnabled(env), configured: missing.length === 0, missing };
+}
 
 export function githubIntakeConfig(env = {}) {
   const secret = String(env[INTAKE_ENV.secret] || "").trim();

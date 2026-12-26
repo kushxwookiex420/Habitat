@@ -59,7 +59,7 @@ const HANDLERS = { "queue.inspect": queueInspect, "ci.status": ciStatus };
 /**
  * One bounded worker tick. Returns a machine-readable outcome; never throws for task-level errors.
  */
-export async function runWorker({ query, workerId, env = {}, fetchImpl = globalThis.fetch, now = () => new Date().toISOString(), timeoutMs = HANDLER_TIMEOUT_MS, checkpoints, claimTaskId = null, stopAfterObserve = false, finishOwned = false, resumeOwned = false, leaseMs = null } = {}) {
+export async function runWorker({ query, workerId, env = {}, fetchImpl = globalThis.fetch, now = () => new Date().toISOString(), timeoutMs = HANDLER_TIMEOUT_MS, checkpoints, claimTaskId = null, stopAfterObserve = false, finishOwned = false, resumeOwned = false, leaseMs = null, fenceCheck = null } = {}) {
   if (!workerId) return { ok: false, code: "worker_id_missing" };
   const { executeOnce, createAdapter, createMemoryCheckpoints } = await import("./ax-runtime.mjs");
   const store = checkpoints || createMemoryCheckpoints();
@@ -84,7 +84,7 @@ export async function runWorker({ query, workerId, env = {}, fetchImpl = globalT
   });
 
   const toolHandlers = Object.fromEntries(SUPPORTED_KINDS.map((kind) => [kind, async () => (produced && produced.outcome && produced.outcome.result) || {}]));
-  const outcome = await executeOnce({ query, workerId, agentId: "habitat-worker", adapter, checkpoints: store, toolHandlers, now, timeoutMs, claimTaskId, stopAfterObserve, finishOwned, resumeOwned, leaseMs });
+  const outcome = await executeOnce({ query, workerId, agentId: "habitat-worker", adapter, checkpoints: store, toolHandlers, now, timeoutMs, claimTaskId, stopAfterObserve, finishOwned, resumeOwned, leaseMs, fenceCheck });
 
   // Keep the admission row in step with the ledger; a missing table simply means intake never ran.
   try {

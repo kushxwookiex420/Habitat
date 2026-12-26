@@ -16,6 +16,7 @@ import {
   readTask, recordProgress, renewLease, sweepExpiredLeases, verifyGithubSignature
 } from "../ax-task-deliveries.mjs";
 
+const openTaskFence = async () => ({ readable: true, enabled: true });
 const SECRET = "acceptance-webhook-secret";
 const ACTOR = 332042516;
 const ALLOW = { allowActorIds: [ACTOR], allowRepo: "kushxwookiex420/Habitat", allowIssues: [149] };
@@ -65,9 +66,9 @@ async function main() {
   const afterReplay = await query("SELECT COUNT(*) AS n FROM habitat_ax_task_deliveries");
   check("replayed delivery is idempotent", replay.replay === true && replay.taskId === created.taskId && Number(afterReplay[0].n) === 1);
 
-  const claimed = await claimTask({ query, taskId: created.taskId, owner: "worker.acceptance" });
+  const claimed = await claimTask({ fenceCheck: openTaskFence, query, taskId: created.taskId, owner: "worker.acceptance" });
   check("task is atomically claimed with a lease", claimed.ok && claimed.state === "running" && claimed.attempts === 1, claimed.leaseExpiresAt);
-  check("a second worker cannot claim the live lease", (await claimTask({ query, taskId: created.taskId, owner: "worker.other" })).code === "task_not_claimable");
+  check("a second worker cannot claim the live lease", (await claimTask({ fenceCheck: openTaskFence, query, taskId: created.taskId, owner: "worker.other" })).code === "task_not_claimable");
 
   const progress = await recordProgress({ query, taskId: created.taskId, owner: "worker.acceptance", note: "acceptance progress" });
   check("progress is recorded durably", progress.ok);
@@ -88,7 +89,7 @@ async function main() {
   if (!failing.ok) throw new Error("failure-path intake refused: " + JSON.stringify(failing));
   let clock = Date.parse("2026-12-06T00:00:00Z");
   for (let attempt = 0; attempt < 3; attempt += 1) {
-    await claimTask({ query, taskId: failing.taskId, owner: "worker." + attempt, leaseMs: 1000, now: () => clock });
+    await claimTask({ fenceCheck: openTaskFence, query, taskId: failing.taskId, owner: "worker." + attempt, leaseMs: 1000, now: () => clock });
     clock += 5000;
     await sweepExpiredLeases({ query, now: () => new Date(clock).toISOString() });
   }
@@ -108,7 +109,7 @@ async function main() {
   const blockedWrite = await recordProgress({ query, taskId: firstNext.taskId, owner: "worker.next", state: "blocked", note: "owner approval required" });
   check("a blocked task is recorded durably", blockedWrite.ok && blockedWrite.state === "blocked");
   check("claim-next never returns a blocked task", (await claimNextTask({ query, owner: "worker.fourth" })).code === "no_claimable_task");
-  check("a blocked task resumes only through an explicit claim", (await claimTask({ query, taskId: firstNext.taskId, owner: "worker.resume" })).ok);
+  check("a blocked task resumes only through an explicit claim", (await claimTask({ fenceCheck: openTaskFence, query, taskId: firstNext.taskId, owner: "worker.resume" })).ok);
   const resumed = await readTask({ query, taskId: firstNext.taskId });
   check("attempts stay consistent across reclaim", resumed.task.state === "running" && resumed.task.attempts === 2, "attempts=" + resumed.task.attempts);
   check("a stale owner cannot complete a reclaimed task", (await completeTask({ query, taskId: firstNext.taskId, owner: "worker.next", state: "completed" })).ok === false);

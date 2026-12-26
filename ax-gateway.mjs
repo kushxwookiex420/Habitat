@@ -6,7 +6,7 @@ import {
   acceptanceClaimKey, claimAcceptance, takeoverAcceptanceClaim, ACCEPTANCE_CLAIM_TTL_MS
 } from "./ax-chatgpt-contract.mjs";
 import { admitOnce, admissionKeyFor } from "./ax-admission.mjs";
-import { DELIVERY_EVIDENCE_MAX, blockMissionTask, boundedDeliveryEvidence, claimExpectedTask, claimNextTask, claimTask, completeTask, deliveryFailure, githubIntakeConfig, intakeGithubEvent, listTasks, prepareMissionTask, promoteMissionTask, readTask, recordProgress, renewLease, startTask, verifyGithubSignature } from "./ax-task-deliveries.mjs";
+import { DELIVERY_EVIDENCE_MAX, blockMissionTask, boundedDeliveryEvidence, claimExpectedTask, claimNextTask, claimTask, completeTask, deliveryFailure, githubIntakeConfig, githubIntakeStatus, intakeGithubEvent, listTasks, prepareMissionTask, promoteMissionTask, readTask, recordProgress, renewLease, startTask, verifyGithubSignature } from "./ax-task-deliveries.mjs";
 import { bridgeDeliveryToCommand } from "./ax-command-intake.mjs";
 import { isProviderAgentDirective } from "./ax-agent-task-worker.mjs";
 
@@ -257,6 +257,12 @@ export function registerAxGateway(app, {
   // delivery whose directive is the explicit `command adapter=… -- objective` form is queued as a
   // typed command task. Absent keeps intake exactly as before: a delivery row and nothing else.
   commandEngine = null,
+  // Durable writer fence for GitHub webhook intake. Absent or unreadable fails closed: the route
+  // answers 503 before checking config or signature, and never writes a task row.
+  githubIntakeFenceCheck = null,
+  // Durable sweeper fence for direct blocked-delivery promotion and explicit claim paths. Absent or
+  // unreadable fails closed before any task write.
+  taskSweeperFenceCheck = null,
   ownerVerifier = null,
   rateLimit = { windowMs: 60_000, max: 60 },
   now = () => Date.now(),
@@ -553,6 +559,16 @@ export function registerAxGateway(app, {
   // the parser received, so no re-serialised body can ever satisfy the check.
   app.post("/ax/v1/github/events", async (req, res) => {
     try {
+      // Double default-off gate: env flag (exact true) plus the durable writer fence, both checked
+      // before the intake config or signature so a closed or unreadable fence performs no write.
+      const intakeStatus = githubIntakeStatus(process.env);
+      if (!intakeStatus.flagEnabled) return res.status(503).json({ ok: false, error: "intake_disabled" });
+      let fence = null;
+      if (typeof githubIntakeFenceCheck === "function") {
+        try { fence = await githubIntakeFenceCheck(); } catch { fence = null; }
+      }
+      if (!fence || fence.readable !== true) return res.status(503).json({ ok: false, error: "intake_fence_unreadable" });
+      if (fence.enabled !== true) return res.status(503).json({ ok: false, error: "intake_fenced" });
       const config = githubIntakeConfig(process.env);
       if (!config.ok) return res.status(503).json({ ok: false, error: config.code });
       if (typeof req.rawBody !== "string") return res.status(400).json({ ok: false, error: "raw_body_unavailable" });
@@ -724,8 +740,11 @@ export function registerAxGateway(app, {
   });
 
   route("post", "/ax/v1/tasks/:id/claim", "tasks:write", async (req, res) => {
-    const claimed = await claimTask({ query: repository.query, taskId: req.params.id, owner: taskOwner(req), now });
-    if (!claimed.ok) return fail(res, req, claimed.code === "task_not_found" ? 404 : 409, claimed.code || "task_not_claimable");
+    const claimed = await claimTask({ query: repository.query, taskId: req.params.id, owner: taskOwner(req), now, fenceCheck: taskSweeperFenceCheck });
+    if (!claimed.ok) {
+      const fenceRefused = ["delivery_fenced", "delivery_fence_unreadable", "delivery_fence_unavailable"].includes(claimed.code);
+      return fail(res, req, fenceRefused ? 503 : claimed.code === "task_not_found" ? 404 : 409, claimed.code || "task_not_claimable");
+    }
     return ok(res, req, claimed, 200, "claimed");
   });
 
@@ -738,9 +757,13 @@ export function registerAxGateway(app, {
       state: body.blocked === true ? "blocked" : "running",
       note: body.note,
       missionId: body.missionId,
-      now: () => new Date(now()).toISOString()
+      now: () => new Date(now()).toISOString(),
+      fenceCheck: taskSweeperFenceCheck
     });
-    if (!recorded.ok) return fail(res, req, 409, recorded.code || "task_not_running");
+    if (!recorded.ok) {
+      const fenceRefused = ["delivery_fenced", "delivery_fence_unreadable", "delivery_fence_unavailable"].includes(recorded.code);
+      return fail(res, req, fenceRefused ? 503 : 409, recorded.code || "task_not_running");
+    }
     return ok(res, req, recorded, 202, "progress_recorded");
   });
 
@@ -1099,13 +1122,15 @@ export function registerAxGateway(app, {
         query: repository.query,
         taskId: prepared.taskId,
         missionId: submitted.missionId,
+        fenceCheck: taskSweeperFenceCheck,
         now: () => new Date(now()).toISOString()
       });
     } catch {
       return fail(res, req, 503, "chatgpt_task_storage_unavailable", { missionId: submitted.missionId });
     }
     if (!task.ok) {
-      return fail(res, req, task.code === "delivery_mission_mismatch" ? 409 : 503, task.code || "chatgpt_task_not_promoted", { missionId: submitted.missionId });
+      const fenceRefused = ["delivery_fenced", "delivery_fence_unreadable", "delivery_fence_unavailable"].includes(task.code);
+      return fail(res, req, fenceRefused ? 503 : task.code === "delivery_mission_mismatch" ? 409 : 503, task.code || "chatgpt_task_not_promoted", { missionId: submitted.missionId });
     }
     return ok(res, req, {
       missionId: submitted.missionId,

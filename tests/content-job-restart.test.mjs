@@ -11,7 +11,7 @@ const OWNER = { authorization: "Bearer test-content-token" };
 function makeApp(repository) {
   const app = express();
   app.use(express.json());
-  registerContentEngine(app, {
+  const contentEngine = registerContentEngine(app, {
     nowIso: () => new Date().toISOString(),
     makeTaskId: () => "task-test-" + Math.random().toString(36).slice(2),
     taskStore: new Map(),
@@ -30,6 +30,9 @@ function makeApp(repository) {
     contentJobRepository: repository,
     secretVault: null
   });
+  // This suite exercises the enabled autonomous route; the M399 default-paused fence is opened
+  // explicitly here (the fail-closed default is covered in tests/ax-m399-control-plane.test.mjs).
+  contentEngine.applyAutonomousFence(true);
   return app;
 }
 

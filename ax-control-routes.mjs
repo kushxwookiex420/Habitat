@@ -37,6 +37,14 @@ const CONTROL_STATUS_BY_CODE = Object.freeze({
   unauthorized: 401,
   control_unavailable: 503,
   scheduler_unavailable: 503,
+  writer_control_unavailable: 503,
+  writer_fence_unavailable: 503,
+  writer_fence_read_failed: 503,
+  writer_fence_write_failed: 503,
+  writer_fence_key_invalid: 400,
+  writer_invalid: 400,
+  writer_fence_enabled_invalid: 400,
+  writer_readback_unavailable: 503,
   cockpit_unavailable: 503,
   audit_unavailable: 503,
   task_store_unavailable: 503,
@@ -108,7 +116,7 @@ export function registerControlRoutes(app, deps = {}) {
   if (!app || typeof app.get !== "function" || typeof app.post !== "function") {
     throw new Error("registerControlRoutes needs an app with get() and post().");
   }
-  const { controls = null, scheduler = null, cockpit = null, audit = null, engine = null, taskRepository = null, exceptions = null, readiness = null, avatar = null, acceptance = null, log = console } = deps;
+  const { controls = null, scheduler = null, writerControls = null, cockpit = null, audit = null, engine = null, taskRepository = null, exceptions = null, readiness = null, avatar = null, acceptance = null, log = console } = deps;
 
   const auth = typeof deps.requireAx === "function"
     ? deps.requireAx
@@ -240,6 +248,39 @@ export function registerControlRoutes(app, deps = {}) {
   });
 
   // -------------------------------------------------------------------------------- scheduler
+  // ------------------------------------------------------------------- writer fences (owner)
+  route("post", "/ax/command/control/writer-fence", [auth, owner], async (req, res) => {
+    if (!writerControls || typeof writerControls.setFence !== "function") {
+      return unavailable(res, "writer_control_unavailable", "Writer controls are not mounted on this service.");
+    }
+    const body = req?.body && typeof req.body === "object" ? req.body : {};
+    const writer = String(body.writer || "").trim();
+    if (!["taskSweeper", "githubIntake", "contentAutonomous"].includes(writer)) {
+      return res.status(400).json({ ok: false, code: "writer_invalid", error: "writer must be taskSweeper, githubIntake or contentAutonomous." });
+    }
+    if (typeof body.enabled !== "boolean") {
+      return res.status(400).json({ ok: false, code: "writer_fence_enabled_invalid", error: "enabled must be a boolean." });
+    }
+    const outcome = await writerControls.setFence({ writer, enabled: body.enabled, reason: reasonOf(req), by: actorOf(req) });
+    if (!outcome?.ok) return replyOutcome(res, outcome);
+    let audited = false;
+    if (controls && typeof controls.audit === "function") {
+      try {
+        const recorded = await controls.audit({
+          event: "writer.fence.set",
+          actor: actorOf(req),
+          subject: "writer:" + writer,
+          detail: (body.enabled ? "enabled" : "disabled") + (reasonOf(req) ? ": " + reasonOf(req) : ""),
+          outcome: "applied"
+        });
+        audited = recorded !== null && recorded?.ok !== false;
+      } catch (error) {
+        log?.warn?.("CONTROL_ROUTE: writer fence audit failed: " + String(error?.message || error).slice(0, 160));
+      }
+    }
+    return res.json({ ok: true, action: "writer-fence", writer, fence: outcome.fence, status: outcome.status, audited });
+  });
+
   route("post", "/ax/command/control/scheduler", [auth, owner], async (req, res) => {
     if (!scheduler || typeof scheduler.configure !== "function") return unavailable(res, "scheduler_unavailable", "The bounded scheduler is not mounted on this service.");
     const body = req?.body && typeof req.body === "object" ? req.body : {};

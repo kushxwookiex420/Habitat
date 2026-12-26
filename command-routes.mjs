@@ -138,6 +138,7 @@ export function registerUniversalCommandRoutes(app, {
   // that would mutate owner state without a durable store must not exist.
   controls = null,
   scheduler = null,
+  writerControls = null,
   cockpitProvider = null,
   exceptionProvider = null,
   // Mission 057: the owner readiness report, the AX presence state and the sandboxed acceptance
@@ -2250,6 +2251,7 @@ export function registerUniversalCommandRoutes(app, {
       requireOwnerDevice,
       controls,
       scheduler,
+      writerControls,
       cockpit: cockpitProvider ? { load: cockpitProvider } : null,
       exceptions: exceptionProvider || null,
       readiness: readiness || null,

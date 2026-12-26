@@ -27,6 +27,7 @@ function db() {
 const SECRET = "test-webhook-secret";
 const REPO = "kushxwookiex420/Habitat";
 const ACTOR_ID = 244590000;
+const openTaskFence = async () => ({ readable: true, enabled: true });
 const ALLOW = { allowActorIds: [ACTOR_ID], allowRepo: REPO, allowIssues: [149, 148] };
 
 let delivery = 0;
@@ -89,11 +90,11 @@ test("a receipt is not an execution acknowledgment and a claim is exclusive", as
   const task = await intakeGithubEvent({ query, event: "issue_comment", deliveryId: nextDelivery(), payload: payload(), ...ALLOW });
   const before = await readTask({ query, taskId: task.taskId });
   assert.equal(before.task.state, "queued");
-  const first = await claimTask({ query, taskId: task.taskId, owner: "worker-a" });
+  const first = await claimTask({ fenceCheck: openTaskFence, query, taskId: task.taskId, owner: "worker-a" });
   assert.equal(first.ok, true);
   assert.equal(first.state, "running");
   assert.equal(first.attempts, 1);
-  const second = await claimTask({ query, taskId: task.taskId, owner: "worker-b" });
+  const second = await claimTask({ fenceCheck: openTaskFence, query, taskId: task.taskId, owner: "worker-b" });
   assert.equal(second.ok, false);
   assert.equal(second.code, "task_not_claimable");
 });
@@ -237,7 +238,7 @@ test("two independent processes racing on one file produce one winner and no sid
 test("progress is durable and only the lease owner can write it", async () => {
   const { query } = db();
   const task = await intakeGithubEvent({ query, event: "issue_comment", deliveryId: nextDelivery(), payload: payload(), ...ALLOW });
-  await claimTask({ query, taskId: task.taskId, owner: "worker-a" });
+  await claimTask({ fenceCheck: openTaskFence, query, taskId: task.taskId, owner: "worker-a" });
   assert.equal((await recordProgress({ query, taskId: task.taskId, owner: "worker-b", note: "nope" })).ok, false);
   const parked = await recordProgress({ query, taskId: task.taskId, owner: "worker-a", state: "blocked", note: "needs owner approval" });
   assert.equal(parked.ok, true);
@@ -249,7 +250,7 @@ test("progress is durable and only the lease owner can write it", async () => {
 test("completion is terminal and cannot be rewritten", async () => {
   const { query } = db();
   const task = await intakeGithubEvent({ query, event: "issue_comment", deliveryId: nextDelivery(), payload: payload(), ...ALLOW });
-  await claimTask({ query, taskId: task.taskId, owner: "worker-a" });
+  await claimTask({ fenceCheck: openTaskFence, query, taskId: task.taskId, owner: "worker-a" });
   const done = await completeTask({ query, taskId: task.taskId, owner: "worker-a", state: "completed", evidence: "commit 2d89e7b0, 49 tests" });
   assert.equal(done.ok, true);
   const again = await completeTask({ query, taskId: task.taskId, owner: "worker-a", state: "failed", evidence: "late" });
@@ -265,12 +266,12 @@ test("an expired lease requeues the same task and does not duplicate it", async 
   const { query } = db();
   const task = await intakeGithubEvent({ query, event: "issue_comment", deliveryId: nextDelivery(), payload: payload(), ...ALLOW });
   const at = Date.parse("2026-12-06T00:00:00Z");
-  await claimTask({ query, taskId: task.taskId, owner: "worker-a", leaseMs: 1000, now: () => at });
+  await claimTask({ fenceCheck: openTaskFence, query, taskId: task.taskId, owner: "worker-a", leaseMs: 1000, now: () => at });
   const swept = await sweepExpiredLeases({ query, now: () => new Date(at + 5000).toISOString() });
   assert.deepEqual(swept.requeued, [task.taskId]);
   const rows = await query("SELECT COUNT(*) AS n FROM habitat_ax_task_deliveries");
   assert.equal(Number(rows[0].n), 1);
-  const reclaimed = await claimTask({ query, taskId: task.taskId, owner: "worker-b", now: () => at + 6000 });
+  const reclaimed = await claimTask({ fenceCheck: openTaskFence, query, taskId: task.taskId, owner: "worker-b", now: () => at + 6000 });
   assert.equal(reclaimed.ok, true);
   assert.equal(reclaimed.attempts, 2);
 });
@@ -281,7 +282,7 @@ test("a lease that keeps expiring becomes timed_out at the retry limit", async (
   let clock = Date.parse("2026-12-06T00:00:00Z");
   let last = null;
   for (let attempt = 0; attempt < 3; attempt += 1) {
-    const claimed = await claimTask({ query, taskId: task.taskId, owner: "worker-" + attempt, leaseMs: 1000, now: () => clock });
+    const claimed = await claimTask({ fenceCheck: openTaskFence, query, taskId: task.taskId, owner: "worker-" + attempt, leaseMs: 1000, now: () => clock });
     assert.equal(claimed.ok, true);
     clock += 5000;
     last = await sweepExpiredLeases({ query, now: () => new Date(clock).toISOString() });
@@ -289,7 +290,7 @@ test("a lease that keeps expiring becomes timed_out at the retry limit", async (
   assert.deepEqual(last.timedOut, [task.taskId], "the third expiry reaches the retry limit");
   const read = await readTask({ query, taskId: task.taskId });
   assert.equal(read.task.state, "timed_out");
-  assert.equal((await claimTask({ query, taskId: task.taskId, owner: "worker-z" })).ok, false);
+  assert.equal((await claimTask({ fenceCheck: openTaskFence, query, taskId: task.taskId, owner: "worker-z" })).ok, false);
 });
 
 test("authorization uses the numeric actor id, not the login", () => {
@@ -330,7 +331,7 @@ test("an expired lease cannot progress, renew or complete, and a null expiry fai
   const { query, database } = db();
   const taskId = await queuedTask(query);
   const at = Date.parse("2026-12-06T00:00:00Z");
-  await claimTask({ query, taskId, owner: "worker-a", leaseMs: 1000, now: () => at });
+  await claimTask({ fenceCheck: openTaskFence, query, taskId, owner: "worker-a", leaseMs: 1000, now: () => at });
   const later = at + 10_000;
   assert.equal((await recordProgress({ query, taskId, owner: "worker-a", note: "late", now: () => new Date(later).toISOString() })).code, "task_not_running");
   assert.equal((await renewLease({ query, taskId, owner: "worker-a", now: () => later })).code, "lease_not_held");
@@ -345,7 +346,7 @@ test("a live lease can be renewed and the original owner keeps writing", async (
   const { query } = db();
   const taskId = await queuedTask(query);
   const at = Date.parse("2026-12-06T00:00:00Z");
-  await claimTask({ query, taskId, owner: "worker-a", leaseMs: 1000, now: () => at });
+  await claimTask({ fenceCheck: openTaskFence, query, taskId, owner: "worker-a", leaseMs: 1000, now: () => at });
   const renewed = await renewLease({ query, taskId, owner: "worker-a", leaseMs: 60_000, now: () => at + 500 });
   assert.equal(renewed.ok, true);
   const written = await recordProgress({ query, taskId, owner: "worker-a", note: "still mine", now: () => new Date(at + 2000).toISOString() });
@@ -405,10 +406,10 @@ test("start requires the authenticated lease owner, a live lease, and succeeds o
 test("a blocked task is not silently handed out by claim-next", async () => {
   const { query } = db();
   const taskId = await queuedTask(query);
-  await claimTask({ query, taskId, owner: "worker-a" });
+  await claimTask({ fenceCheck: openTaskFence, query, taskId, owner: "worker-a" });
   await recordProgress({ query, taskId, owner: "worker-a", state: "blocked", note: "needs approval" });
   assert.equal((await claimNextTask({ query, owner: "worker-b" })).code, "no_claimable_task");
-  const explicit = await claimTask({ query, taskId, owner: "worker-b" });
+  const explicit = await claimTask({ fenceCheck: openTaskFence, query, taskId, owner: "worker-b" });
   assert.equal(explicit.ok, true, "an explicit claim by id resumes blocked work");
 });
 
@@ -416,7 +417,7 @@ test("task listing filters by state and paginates within bounds", async () => {
   const { query } = db();
   await queuedTask(query, "delivery-l1");
   const running = await queuedTask(query, "delivery-l2");
-  await claimTask({ query, taskId: running, owner: "worker-a" });
+  await claimTask({ fenceCheck: openTaskFence, query, taskId: running, owner: "worker-a" });
   const queuedList = await listTasks({ query, state: "queued" });
   assert.equal(queuedList.ok, true);
   assert.equal(queuedList.tasks.length, 1);

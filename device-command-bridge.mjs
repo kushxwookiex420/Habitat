@@ -169,6 +169,9 @@ export function registerDeviceCommandBridge(app, {
   workforceRunner = null,
   // Mission pipeline provider: () => { submit, run, get } or null. Absent, the mission routes answer 503.
   missions = null,
+  // AX-M399 durable writer fence owner supplied by the composition root. Absent, the writer-fence
+  // route answers 503 and changes nothing.
+  writerControls = null,
   // Mission coordination, also invoked under the scheduler lease. The runtime refuses when its flag
   // is off, so passing it is attachment, not activation.
   missionTick = null,
@@ -1239,6 +1242,7 @@ export function registerDeviceCommandBridge(app, {
       // mounted; with one they are authenticated exactly like every other command route.
       controls,
       scheduler: boundedScheduler,
+      writerControls,
       cockpitProvider,
       exceptionProvider,
       readiness: { load: readinessProvider },

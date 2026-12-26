@@ -29,7 +29,9 @@ import { createMissionRuntime } from "./ax-mission-runtime.mjs";
 import { registerAxGateway, gatewayEnabled, GATEWAY_FLAG, resolveClientToken } from "./ax-gateway.mjs";
 import { createGithubCiVerifier } from "./ax-ci-verifier.mjs";
 import { createTaskSweeper, resolveSweeperConfig } from "./ax-task-sweeper.mjs";
-import { reconcilePreparedTasks, sweepExpiredLeases } from "./ax-task-deliveries.mjs";
+import { githubIntakeStatus, reconcilePreparedTasks, sweepExpiredLeases } from "./ax-task-deliveries.mjs";
+import { createWriterFenceStore } from "./ax-writer-fences.mjs";
+import { createWriterControls } from "./ax-writer-controls.mjs";
 import { createShutdownHandler } from "./ax-shutdown.mjs";
 import { createMcpEventsServer, registerMcpEvents, mcpEnabled, MCP_FLAG, MCP_SCOPE } from "./ax-mcp-events.mjs";
 import { createD1McpRepository, MCP_MIGRATION } from "./d1-mcp-repository.mjs";
@@ -277,23 +279,34 @@ if (mcpEvents) {
     mcpDispatchTimer.unref?.();
   });
 }
+// AX-M399 single writer-control owner. Created after the content engine mounts; the closures below
+// read it at request/start time. Until it starts, fences are unreadable and every writer stays off.
+let writerControls = null;
+
 // Recovery supervisor: disabled unless explicitly enabled, and refused outright on an invalid
 // interval. A missing table or a transient D1 error is logged as a code and swallowed.
 const sweeperConfig = resolveSweeperConfig(process.env);
 if (!sweeperConfig.ok) console.warn("AX_TASK_SWEEPER_CONFIG_INVALID", sweeperConfig.code);
+// One durable fence reader for the sweeper, direct promotion/explicit claim paths and reconciliation.
+const taskSweeperFenceCheck = async () => writerControls
+  ? writerControls.checkTaskSweeperFence()
+  : { readable: false, enabled: false, state: "unknown", code: "writer_controls_unavailable" };
 const taskSweeper = createTaskSweeper({
   query: gatewayRepository && typeof gatewayRepository.query === "function" ? gatewayRepository.query : null,
   enabled: sweeperConfig.enabled,
   intervalMs: sweeperConfig.intervalMs,
+  // Each sweep fails closed unless the durable writer fence is readable and explicitly enabled.
+  fenceCheck: taskSweeperFenceCheck,
   // Lease recovery and durable-intent reconciliation share one guarded, serialised sweep.
   sweep: async ({ query, now }) => {
     const leases = await sweepExpiredLeases({ query, now });
-    const prepared = await reconcilePreparedTasks({ query, now });
+    const prepared = await reconcilePreparedTasks({ query, now, fenceCheck: taskSweeperFenceCheck });
     return { ...leases, prepared };
   },
   log: console
 });
-postSealStarts.push(() => taskSweeper.start());
+// No post-seal start here: writerControls.start() reads the durable fence once after the D1 seal
+// and only then applies timer state.
 let httpServer = null;
 const shutdown = createShutdownHandler({
   stopSweeper: () => taskSweeper.stop(),
@@ -466,6 +479,11 @@ registerAxGateway(app, {
   commandEngine: String(process.env.HABITAT_GITHUB_COMMAND_BRIDGE || "").toLowerCase() === "true"
     ? () => deviceCommandBridge.commandEngine()
     : null,
+  // Durable GitHub intake fence, read per request. Absent controls fail closed.
+  githubIntakeFenceCheck: async () => writerControls
+    ? writerControls.checkGithubIntakeFence()
+    : { readable: false, enabled: false, state: "unknown", code: "writer_controls_unavailable" },
+  taskSweeperFenceCheck,
   ownerVerifier,
   // Completion of a `ci.status` task needs a terminal successful workflow run for the exact commit.
   // Without a read token this still works against the public API, within its rate limit.
@@ -504,7 +522,13 @@ const deviceCommandBridge = registerDeviceCommandBridge(app, {
   workforceIntake: workforceRuntime.intake,
   workforceRunner: workforceRuntime.run,
   missions: workforceRuntime.missions,
-  missionTick: missionRuntime.advance
+  missionTick: missionRuntime.advance,
+  // Lazy holder: writerControls is created after the content engine mounts.
+  writerControls: {
+    setFence: (args) => writerControls
+      ? writerControls.setFence(args)
+      : Promise.resolve({ ok: false, code: "writer_control_unavailable" })
+  }
 });
 chatCommandAuthorizer = createChatCommandAuthorizer({ env: process.env, deviceBridge: deviceCommandBridge });
 
@@ -2164,6 +2188,7 @@ async function collectSystemStatus() {
     }
   }
 
+  const writerControlsStatus = writerControls ? await writerControls.status() : null;
   return buildSystemStatus({
     env: process.env,
     version: process.env.HABITAT_VERSION || "0.5.0",
@@ -2214,6 +2239,8 @@ async function collectSystemStatus() {
       enabled: mcpEnabled(), configured: mcpEvents !== null, flag: MCP_FLAG, scope: MCP_SCOPE,
       secretEncryption: { configured: mcpEncryption.ok === true, activeKeyId: mcpEncryption.ok ? mcpEncryption.activeKeyId : null }
     },
+    // Single writer-control observation: controls plus the canonical writer inventory.
+    writerControls: writerControlsStatus,
     routes: {
       chat: true,
       // These routes are registered by registerDeviceCommandBridge regardless of credentials or
@@ -2894,6 +2921,17 @@ registerShopifyOAuth(app, secretVault);
 // or content service token) and refuses owner-only actions to non-owner credentials; the publish
 // routes add a verified owner-device proof before any approval or upload.
 const contentEngine = registerContentEngine(app, { nowIso, makeTaskId, taskStore, workerRegistry, brainChat, contentJobRepository, secretVault, getDispatchLeaseRepository: () => dispatchLeaseReady ? dispatchLeaseRepository : null, authorizeRequest: chatCommandAuthorizer.authorize, requireOwnerPublish: ownerAuthority.requireOwner, modelSlot: (route) => modelSlot("content." + route) });
+// Writer fences live in the existing 0021 control_flags table through the cockpit repository.
+// Missing migration/storage yields unreadable fences, which keep every writer off.
+const writerFenceStore = createWriterFenceStore({ repository: cockpitRepository });
+writerControls = createWriterControls({
+  fences: writerFenceStore,
+  taskSweeper,
+  contentEngine,
+  githubIntakeStatus,
+  env: process.env,
+  routeMounted: true
+});
 
 /*
  * AX DIRECT VERIFICATION ENDPOINT
@@ -2989,6 +3027,12 @@ contentStorageReady = contentStorageInit?.durable === true;
 // on a runtime write is therefore never retried, and the scheduler/ledger contracts stay unchanged.
 d1StartupFetch.seal();
 console.log("D1_STARTUP_RETRY_SEALED", JSON.stringify({ sealed: d1StartupFetch.isSealed() }));
+// AX-M399 startup order: seal, then one durable fence read and apply before any task-sweeper or
+// content timer can exist. A missing or unreadable fence leaves both writers off.
+if (writerControls) {
+  try { await writerControls.start(); }
+  catch (error) { console.warn("WRITER_CONTROLS_START_FAILED", String(error?.message || error).slice(0, 160)); }
+}
 // Every timer and background worker starts after the seal, so none of them can issue a retried
 // request. Sealing is therefore independent of how long startup takes.
 for (const start of postSealStarts) {

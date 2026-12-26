@@ -1129,20 +1129,49 @@ export function registerContentEngine(app, deps) {
     ? Math.max(60, configuredAutonomousIntervalMinutes)
     : 0;
   const inProcessSchedulerEnabled = String(process.env.HABITAT_AUTONOMOUS_IN_PROCESS_SCHEDULER || "").toLowerCase() === "true";
-  if (autonomousIntervalMinutes > 0 && inProcessSchedulerEnabled) {
-    const objective = String(process.env.HABITAT_AUTONOMOUS_OBJECTIVE || "Create the next best ViceCityFiles short-form content mission.").trim();
-    const project = String(process.env.HABITAT_AUTONOMOUS_PROJECT || "ViceCityFiles").trim();
-    const platform = String(process.env.HABITAT_AUTONOMOUS_PLATFORM || "tiktok").trim().toLowerCase();
-    const publicBase = String(process.env.HABITAT_PUBLIC_URL || "https://habitat-1-szzd.onrender.com").replace(/\/$/, "");
-    let autonomousMissionRunning = false;
-    console.log("AX_AUTONOMOUS_BOOT", JSON.stringify({
-      enabled:true, intervalMinutes:autonomousIntervalMinutes, project, platform, publicBase, bootAt:nowIso()
-    }));
-    const runAutonomous = async () => {
-      if (autonomousMissionRunning) {
-        console.log("AX_AUTONOMOUS_TICK_SKIPPED", JSON.stringify({reason:"mission already running",at:nowIso()}));
-        return;
-      }
+  const objective = String(process.env.HABITAT_AUTONOMOUS_OBJECTIVE || "Create the next best ViceCityFiles short-form content mission.").trim();
+  const project = String(process.env.HABITAT_AUTONOMOUS_PROJECT || "ViceCityFiles").trim();
+  const platform = String(process.env.HABITAT_AUTONOMOUS_PLATFORM || "tiktok").trim().toLowerCase();
+  const publicBase = String(process.env.HABITAT_PUBLIC_URL || "https://habitat-1-szzd.onrender.com").replace(/\/$/, "");
+  let autonomousMissionRunning = false;
+  let autonomousTimer = null;
+  // Default is unreadable/paused: registration creates no timer and the route refuses until the
+  // owner fence read succeeds with enabled=true. writerControls applies the fence after the D1 seal.
+  let autonomousFence = { readable:false, enabled:false };
+  const autonomousFenceAllows = () => autonomousFence.readable === true && autonomousFence.enabled === true;
+
+  const stopAutonomousTimer = () => {
+    if (autonomousTimer) clearInterval(autonomousTimer);
+    autonomousTimer = null;
+  };
+
+  const autonomousStatus = () => {
+    const routeTokenConfigured = Boolean(String(process.env.HABITAT_AUTONOMOUS_SCHEDULER_TOKEN || "").trim());
+    const fenceReadable = autonomousFence.readable === true;
+    const fenceEnabled = fenceReadable && autonomousFence.enabled === true;
+    return {
+      observed:true,
+      source:"system_status",
+      configuredScheduler:autonomousIntervalMinutes > 0,
+      inProcessRequested:inProcessSchedulerEnabled,
+      routeTokenConfigured,
+      fenceReadable,
+      fenceEnabled,
+      effectiveEnabled:autonomousIntervalMinutes > 0 && inProcessSchedulerEnabled && fenceReadable && fenceEnabled,
+      timerRunning:autonomousTimer !== null,
+      routeEnabled:routeTokenConfigured && fenceReadable && fenceEnabled
+    };
+  };
+
+  const runAutonomous = async () => {
+    if (!autonomousFenceAllows()) {
+      console.log("AX_AUTONOMOUS_TICK_SKIPPED", JSON.stringify({reason:"writer fence paused or unreadable",at:nowIso()}));
+      return;
+    }
+    if (autonomousMissionRunning) {
+      console.log("AX_AUTONOMOUS_TICK_SKIPPED", JSON.stringify({reason:"mission already running",at:nowIso()}));
+      return;
+    }
       const leaseRepository = typeof getDispatchLeaseRepository === "function" ? getDispatchLeaseRepository() : null;
       if (!leaseRepository || typeof leaseRepository.acquire !== "function") {
         console.error("AX_AUTONOMOUS_TICK_SKIPPED", JSON.stringify({reason:"durable dispatch lease unavailable; refusing uncoordinated dispatch",project,platform,at:nowIso()}));
@@ -1207,17 +1236,33 @@ export function registerContentEngine(app, deps) {
         // again after the first request completed.
       }
     };
-    const interval = setInterval(runAutonomous, autonomousIntervalMinutes * 60 * 1000);
-    interval.unref?.();
+  const startAutonomousTimer = () => {
+    if (autonomousTimer) return;
+    if (!(autonomousIntervalMinutes > 0 && inProcessSchedulerEnabled && autonomousFenceAllows())) return;
+    autonomousTimer = setInterval(runAutonomous, autonomousIntervalMinutes * 60 * 1000);
+    autonomousTimer.unref?.();
     console.log("AX_AUTONOMOUS_SCHEDULER_POLICY", JSON.stringify({
       firstRun:"after full interval (no boot-time dispatch)",
       minimumIntervalMinutes:60,
       configuredIntervalMinutes:configuredAutonomousIntervalMinutes,
-      effectiveIntervalMinutes:autonomousIntervalMinutes
+      effectiveIntervalMinutes:autonomousIntervalMinutes,
+      fenceProtected:true
     }));
-  }
+  };
 
-  if (autonomousIntervalMinutes > 0 && !inProcessSchedulerEnabled) {
+  const applyAutonomousFence = (enabled, { readable = true } = {}) => {
+    const isReadable = readable === true;
+    autonomousFence = { readable:isReadable, enabled:isReadable && enabled === true };
+    if (autonomousFenceAllows()) startAutonomousTimer();
+    else stopAutonomousTimer();
+    return autonomousStatus();
+  };
+
+  if (autonomousIntervalMinutes > 0 && inProcessSchedulerEnabled) {
+    console.log("AX_AUTONOMOUS_BOOT", JSON.stringify({
+      enabled:false, pendingWriterFence:true, intervalMinutes:autonomousIntervalMinutes, project, platform, publicBase, bootAt:nowIso()
+    }));
+  } else if (autonomousIntervalMinutes > 0) {
     console.log("AX_AUTONOMOUS_SCHEDULER_DISABLED", JSON.stringify({
       reason:"in-process scheduling is opt-in; use the external GitHub Actions scheduler to survive free-instance sleep",
       configuredIntervalMinutes:configuredAutonomousIntervalMinutes
@@ -1236,6 +1281,10 @@ export function registerContentEngine(app, deps) {
     if (expectedBytes.length !== suppliedBytes.length || !crypto.timingSafeEqual(expectedBytes, suppliedBytes)) {
       return res.status(401).json({ ok:false, error:"unauthorized autonomous scheduler request" });
     }
+    // Writer fence gate before any job or dispatch lease write. Unreadable or disabled fence
+    // refuses with 503, never a silent success.
+    if (autonomousFence.readable !== true) return res.status(503).json({ ok:false, error:"content_autonomous_fence_unreadable" });
+    if (autonomousFence.enabled !== true) return res.status(503).json({ ok:false, error:"content_autonomous_fenced" });
     // JSON remains the primary contract. Accept query fallbacks for external
     // schedulers in case an intermediary delivers the request without its body.
     const objective = String(req.body?.objective || req.query?.objective || req.get("x-habitat-objective") || "").trim();
@@ -1392,6 +1441,8 @@ export function registerContentEngine(app, deps) {
 
 
   return {
+    autonomousStatus,
+    applyAutonomousFence,
     async initialize() {
       if (!contentJobRepository) {
         console.warn("CONTENT_JOB_STORAGE: memory-only — D1 credentials are not configured");

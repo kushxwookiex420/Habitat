@@ -158,7 +158,7 @@ export async function verifyRun({ query, taskId, now = () => new Date().toISOStr
 export async function executeOnce({
   query, coordinator, agentId, adapter, checkpoints, wakeKey, toolHandlers = {}, approvedTools = [],
   workerId, now = () => new Date().toISOString(), timeoutMs = 20000, approve = false,
-  renewEveryMs = 5000, renewLeaseFn = renewLease, claimTaskId = null, stopAfterObserve = false, finishOwned = false, leaseMs = null, resumeOwned = false
+  renewEveryMs = 5000, renewLeaseFn = renewLease, claimTaskId = null, stopAfterObserve = false, finishOwned = false, leaseMs = null, resumeOwned = false, fenceCheck = null
 } = {}) {
   const wake = coordinator
     ? coordinator.admit({ source: "runtime", key: wakeKey || workerId, agentId })
@@ -174,7 +174,7 @@ export async function executeOnce({
     if (current.task.lease_owner !== workerId) return { ok: false, status: "not_owner", code: "lease_not_owned", taskId: claimTaskId };
     claim = { ok: true, taskId: current.task.delivery_id || claimTaskId };
   } else if (claimTaskId) {
-    claim = await claimTask({ query, taskId: claimTaskId, owner: workerId, now: () => Date.parse(now()), ...leaseArgs });
+    claim = await claimTask({ query, taskId: claimTaskId, owner: workerId, now: () => Date.parse(now()), fenceCheck, ...leaseArgs });
   } else {
     claim = await claimNextTask({ query, owner: workerId, now: () => Date.parse(now()), ...leaseArgs });
   }

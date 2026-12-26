@@ -120,7 +120,8 @@ test("every route is mounted behind the Ax credential", () => {
     "POST /ax/command/control/reset",
     "POST /ax/command/control/resume",
     "POST /ax/command/control/scheduler",
-    "POST /ax/command/control/stop"
+    "POST /ax/command/control/stop",
+    "POST /ax/command/control/writer-fence"
   ]);
   for (const route of app.routes) {
     assert.equal(route.handlers[0], requireAx, route.path + " must authenticate first");

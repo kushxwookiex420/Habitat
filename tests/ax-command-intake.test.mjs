@@ -27,6 +27,7 @@ import {
  * HTTP shape. This is NOT a live Cloudflare D1 test and proves nothing about a deployment.
  */
 
+const openTaskFence = async () => ({ readable: true, enabled: true });
 const ACTOR = 332042516;
 const REPO = "kushxwookiex420/Habitat";
 const ISSUE = 149;
@@ -159,7 +160,7 @@ test("a dispatched delivery cannot be claimed by either legacy path", async () =
   const intake = await accept(query, "delivery-bridge-exclusive", DIRECTIVE);
   await bridgeDeliveryToCommand({ query, engine, taskId: intake.taskId, deliveryId: "delivery-bridge-exclusive" });
 
-  const byId = await claimTask({ query, taskId: intake.taskId, owner: "legacy-worker" });
+  const byId = await claimTask({ fenceCheck: openTaskFence, query, taskId: intake.taskId, owner: "legacy-worker" });
   assert.equal(byId.ok, false);
   assert.equal(byId.code, "task_not_claimable");
   assert.equal(byId.state, "dispatched");
@@ -180,7 +181,7 @@ test("concurrent bridge and legacy claims never produce two execution lanes", as
     const intake = await accept(query, deliveryId, DIRECTIVE);
     const [bridge, claim] = await Promise.all([
       bridgeDeliveryToCommand({ query, engine, taskId: intake.taskId, deliveryId }),
-      claimTask({ query, taskId: intake.taskId, owner: "legacy-worker-" + index })
+      claimTask({ fenceCheck: openTaskFence, query, taskId: intake.taskId, owner: "legacy-worker-" + index })
     ]);
     const delivery = (await readTask({ query, taskId: intake.taskId })).task;
     const tasks = (await repository.list({ limit: 100 }))
@@ -211,7 +212,7 @@ test("a legacy claim that lands between the bridge's read and its reservation wi
     if (!claimed && /^\s*select/i.test(sql) && /FROM habitat_ax_task_deliveries/i.test(sql)) {
       claimed = true;
       // A legacy worker claims the row in the window after the bridge read it.
-      await claimTask({ query, taskId: intake.taskId, owner: "legacy-interleaved" });
+      await claimTask({ fenceCheck: openTaskFence, query, taskId: intake.taskId, owner: "legacy-interleaved" });
     }
     return rows;
   };
@@ -453,6 +454,7 @@ function gatewayHarness({ query, engine }) {
     enabled: true,
     repository: { query },
     commandEngine: engine,
+    githubIntakeFenceCheck: async () => ({ readable: true, enabled: true }),
     now: () => Date.parse("2026-12-06T00:00:00.000Z"),
     log: quiet
   });
@@ -485,8 +487,10 @@ test("the real webhook route queues the command task when an engine is attached"
     HABITAT_GITHUB_WEBHOOK_SECRET: process.env.HABITAT_GITHUB_WEBHOOK_SECRET,
     HABITAT_GITHUB_ACTOR_IDS: process.env.HABITAT_GITHUB_ACTOR_IDS,
     HABITAT_GITHUB_REPO: process.env.HABITAT_GITHUB_REPO,
-    HABITAT_GITHUB_ISSUES: process.env.HABITAT_GITHUB_ISSUES
+    HABITAT_GITHUB_ISSUES: process.env.HABITAT_GITHUB_ISSUES,
+    HABITAT_GITHUB_WEBHOOK_INTAKE_ENABLED: process.env.HABITAT_GITHUB_WEBHOOK_INTAKE_ENABLED
   };
+  process.env.HABITAT_GITHUB_WEBHOOK_INTAKE_ENABLED = "true";
   process.env.HABITAT_GITHUB_WEBHOOK_SECRET = "bridge-test-secret";
   process.env.HABITAT_GITHUB_ACTOR_IDS = String(ACTOR);
   process.env.HABITAT_GITHUB_REPO = REPO;
@@ -533,8 +537,10 @@ test("without an attached engine the webhook keeps its delivery-only response", 
     HABITAT_GITHUB_WEBHOOK_SECRET: process.env.HABITAT_GITHUB_WEBHOOK_SECRET,
     HABITAT_GITHUB_ACTOR_IDS: process.env.HABITAT_GITHUB_ACTOR_IDS,
     HABITAT_GITHUB_REPO: process.env.HABITAT_GITHUB_REPO,
-    HABITAT_GITHUB_ISSUES: process.env.HABITAT_GITHUB_ISSUES
+    HABITAT_GITHUB_ISSUES: process.env.HABITAT_GITHUB_ISSUES,
+    HABITAT_GITHUB_WEBHOOK_INTAKE_ENABLED: process.env.HABITAT_GITHUB_WEBHOOK_INTAKE_ENABLED
   };
+  process.env.HABITAT_GITHUB_WEBHOOK_INTAKE_ENABLED = "true";
   process.env.HABITAT_GITHUB_WEBHOOK_SECRET = "bridge-test-secret";
   process.env.HABITAT_GITHUB_ACTOR_IDS = String(ACTOR);
   process.env.HABITAT_GITHUB_REPO = REPO;

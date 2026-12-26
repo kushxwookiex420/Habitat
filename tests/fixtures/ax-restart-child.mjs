@@ -10,6 +10,7 @@ import { readFileSync } from "node:fs";
 import { intakeGithubEvent, claimNextTask, claimTask, completeTask, readTask, recordProgress, renewLease, startTask, sweepExpiredLeases } from "../../ax-task-deliveries.mjs";
 import { createSqliteCheckpoints } from "../../ax-checkpoint-store.mjs";
 
+const openTaskFence = async () => ({ readable: true, enabled: true });
 const [phase, dbPath, workerId] = process.argv.slice(2);
 const db = new DatabaseSync(dbPath);
 db.exec(readFileSync(new URL("../../migrations/0025_ax_task_deliveries.sql", import.meta.url), "utf8"));
@@ -38,7 +39,7 @@ if (phase === "a") {
   const taskId = (await query("SELECT delivery_id FROM habitat_ax_task_deliveries LIMIT 1"))[0].delivery_id;
   await new Promise((resolve) => setTimeout(resolve, 1500));
   const swept = await sweepExpiredLeases({ query });
-  const claim = await claimTask({ query, taskId, owner: workerId });
+  const claim = await claimTask({ fenceCheck: openTaskFence, query, taskId, owner: workerId });
   const previous = await checkpoints.load(taskId);
   // Ownership follows a verified lease, never a guess: transfer only after the claim succeeded.
   const transferred = claim.ok

@@ -19,6 +19,7 @@ import { validateSubmission, reserveSubmission } from "../ax-chatgpt-contract.mj
 import { claimNextTask, completeTask, readTask, recordProgress, reconcilePreparedTasks, startTask, sweepExpiredLeases } from "../ax-task-deliveries.mjs";
 
 const quiet = { log() {}, warn() {}, error() {} };
+const openTaskFence = async () => ({ readable: true, enabled: true });
 const NOW = Date.parse("2026-11-24T18:00:00.000Z");
 const now = () => NOW;
 const SECRET = "owner-attestation-test-secret-0123456789";
@@ -36,7 +37,7 @@ const executors = {
   "verifier-adapter": async () => ({ ok: true, evidence: ["independent 1/1"], tests: { ran: 1, passed: 1, failed: 0 } })
 };
 
-async function harness({ gatewayEnabled = true, rateLimit = { windowMs: 60_000, max: 60 }, executors: executorOverride = null, ciVerifier = null, wrapRuntime = null } = {}) {
+async function harness({ gatewayEnabled = true, rateLimit = { windowMs: 60_000, max: 60 }, executors: executorOverride = null, ciVerifier = null, wrapRuntime = null, githubIntakeFenceCheck = async () => ({ readable: true, enabled: true }), taskSweeperFenceCheck = openTaskFence } = {}) {
   const db = new DatabaseSync(":memory:");
   db.exec(readFileSync(new URL("../migrations/0025_ax_task_deliveries.sql", import.meta.url), "utf8"));
   const query = queryFrom(db);
@@ -95,6 +96,8 @@ async function harness({ gatewayEnabled = true, rateLimit = { windowMs: 60_000, 
     heartbeat,
     ownerVerifier,
     ciVerifier,
+    githubIntakeFenceCheck,
+    taskSweeperFenceCheck,
     rateLimit,
     now,
     log: quiet,
@@ -967,7 +970,7 @@ test("the reconciler promotes a prepared task once its mission is executable", a
       "VALUES ('tsk_ready', 'chatgpt', 'chatgpt:c:ready', 'c', NULL, 'ci.status', '/habitat-task ci.status a46f6dc2', 'prepared', 'msn_ready', ?, ?)",
       [at, at]
     );
-    const reconciled = await reconcilePreparedTasks({ query: h.query, now: () => at });
+    const reconciled = await reconcilePreparedTasks({ query: h.query, now: () => at, fenceCheck: openTaskFence });
     assert.deepEqual(reconciled.promoted, ["tsk_ready"]);
     assert.equal((await h.query("SELECT state FROM habitat_ax_task_deliveries WHERE delivery_id = 'tsk_ready'"))[0].state, "queued");
   } finally {
@@ -985,7 +988,7 @@ test("a prepared task whose mission was never promoted becomes terminal, not str
       "VALUES ('tsk_orphan', 'chatgpt', 'chatgpt:c:k', 'c', NULL, 'ci.status', '/habitat-task ci.status a46f6dc2', 'prepared', NULL, ?, ?)",
       [old, old]
     );
-    const reconciled = await reconcilePreparedTasks({ query: h.query, now: () => new Date(NOW).toISOString(), maxAgeMs: 15 * 60_000 });
+    const reconciled = await reconcilePreparedTasks({ query: h.query, now: () => new Date(NOW).toISOString(), maxAgeMs: 15 * 60_000, fenceCheck: openTaskFence });
     assert.deepEqual(reconciled.expired, ["tsk_orphan"]);
     const row = (await h.query("SELECT state, last_error FROM habitat_ax_task_deliveries WHERE delivery_id = 'tsk_orphan'"))[0];
     assert.equal(row.state, "timed_out");
@@ -1229,8 +1232,10 @@ test("github intake verifies the exact bytes and creates exactly one queued task
     HABITAT_GITHUB_WEBHOOK_SECRET: process.env.HABITAT_GITHUB_WEBHOOK_SECRET,
     HABITAT_GITHUB_ACTOR_IDS: process.env.HABITAT_GITHUB_ACTOR_IDS,
     HABITAT_GITHUB_REPO: process.env.HABITAT_GITHUB_REPO,
-    HABITAT_GITHUB_ISSUES: process.env.HABITAT_GITHUB_ISSUES
+    HABITAT_GITHUB_ISSUES: process.env.HABITAT_GITHUB_ISSUES,
+    HABITAT_GITHUB_WEBHOOK_INTAKE_ENABLED: process.env.HABITAT_GITHUB_WEBHOOK_INTAKE_ENABLED
   };
+  process.env.HABITAT_GITHUB_WEBHOOK_INTAKE_ENABLED = "true";
   process.env.HABITAT_GITHUB_WEBHOOK_SECRET = WEBHOOK_SECRET;
   process.env.HABITAT_GITHUB_ACTOR_IDS = "332042516";
   process.env.HABITAT_GITHUB_REPO = "kushxwookiex420/Habitat";
@@ -1422,8 +1427,10 @@ test("the real webhook route admits a delivery exactly once and preserves its co
     HABITAT_GITHUB_WEBHOOK_SECRET: process.env.HABITAT_GITHUB_WEBHOOK_SECRET,
     HABITAT_GITHUB_ACTOR_IDS: process.env.HABITAT_GITHUB_ACTOR_IDS,
     HABITAT_GITHUB_REPO: process.env.HABITAT_GITHUB_REPO,
-    HABITAT_GITHUB_ISSUES: process.env.HABITAT_GITHUB_ISSUES
+    HABITAT_GITHUB_ISSUES: process.env.HABITAT_GITHUB_ISSUES,
+    HABITAT_GITHUB_WEBHOOK_INTAKE_ENABLED: process.env.HABITAT_GITHUB_WEBHOOK_INTAKE_ENABLED
   };
+  process.env.HABITAT_GITHUB_WEBHOOK_INTAKE_ENABLED = "true";
   process.env.HABITAT_GITHUB_WEBHOOK_SECRET = WEBHOOK_SECRET;
   process.env.HABITAT_GITHUB_ACTOR_IDS = "332042516";
   process.env.HABITAT_GITHUB_REPO = "kushxwookiex420/Habitat";

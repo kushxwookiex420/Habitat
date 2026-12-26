@@ -101,6 +101,7 @@ export async function createMission020Stack({ ciVerifier = null, advanceFailure 
     repository: gatewayRepo,
     missionRuntime: exposed,
     ownerVerifier,
+    taskSweeperFenceCheck: async () => ({ readable: true, enabled: true }),
     ciVerifier: ciVerifier || (async ({ commit }) => ({
       ok: true,
       evidence: {

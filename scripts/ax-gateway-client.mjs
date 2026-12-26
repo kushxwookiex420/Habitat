@@ -37,6 +37,9 @@ import { pathToFileURL } from "node:url";
 import { GATEWAY_SCOPES, issueClientToken } from "../ax-gateway.mjs";
 import { createD1GatewayRepository } from "../d1-gateway-repository.mjs";
 import { PRODUCTION_D1_DATABASE_ID } from "../staging-guard.mjs";
+import { HEARTBEAT_LABEL, HEARTBEAT_PROVISION_CONFIRM, HEARTBEAT_SCOPES, validateHeartbeatScopes } from "../ax-writer-inventory.mjs";
+
+export { HEARTBEAT_LABEL, HEARTBEAT_PROVISION_CONFIRM, HEARTBEAT_SCOPES, validateHeartbeatScopes };
 
 /** The only database this tool may ever write to. Hard-pinned, not env-overridable. */
 export const STAGING_D1_DATABASE_ID = "0fdf1ac9-65a3-4e83-8042-f3fa52282068";
@@ -237,6 +240,141 @@ export async function provisionMissionClient({
   return { ok: true, clientId: issued.clientId, scopes: scopeCheck.scopes, token: issued.token, tokenShownOnce: true };
 }
 
+function normaliseClientScopes(client) {
+  const raw = client?.scopes;
+  if (Array.isArray(raw)) return raw.map(scope => String(scope).trim()).filter(Boolean);
+  if (typeof raw === "string") return raw.trim().split(/\s+/).filter(Boolean);
+  return null;
+}
+
+function clientDate(client, camel, snake) {
+  const value = client?.[camel] ?? client?.[snake] ?? null;
+  return value === undefined ? null : value;
+}
+
+/** Strict inventory readback: a partial or malformed list is never treated as complete. */
+function heartbeatClientInventoryComplete(clients) {
+  if (!Array.isArray(clients)) return false;
+  const seen = new Set();
+  for (const client of clients) {
+    if (!client || typeof client !== "object" || Array.isArray(client)) return false;
+    const id = typeof client.id === "string" ? client.id.trim() : "";
+    if (!CLIENT_ID.test(id) || seen.has(id)) return false;
+    seen.add(id);
+    const label = typeof client.label === "string" ? client.label.trim() : "";
+    if (!label || label.length > 80) return false;
+    const scopes = normaliseClientScopes(client);
+    if (!scopes || scopes.length === 0 || scopes.some(scope => !GATEWAY_SCOPES.includes(scope))) return false;
+    const createdAt = clientDate(client, "createdAt", "created_at");
+    if (typeof createdAt !== "string" || !Number.isFinite(Date.parse(createdAt))) return false;
+    for (const [camel, snake] of [["revokedAt", "revoked_at"], ["expiresAt", "expires_at"], ["lastUsedAt", "last_used_at"]]) {
+      const value = clientDate(client, camel, snake);
+      if (value !== null && (typeof value !== "string" || !Number.isFinite(Date.parse(value)))) return false;
+    }
+    if (typeof client.tokenHash !== "string" || !/^[0-9a-f]{64}$/.test(client.tokenHash)) return false;
+  }
+  return true;
+}
+
+function activeHeartbeatRows(clients, nowMs) {
+  return (Array.isArray(clients) ? clients : []).filter(client => {
+    if (!client || typeof client !== "object") return false;
+    const revokedAt = clientDate(client, "revokedAt", "revoked_at");
+    const expiresAt = clientDate(client, "expiresAt", "expires_at");
+    if (revokedAt) return false;
+    if (expiresAt && Date.parse(expiresAt) <= nowMs) return false;
+    const scopes = normaliseClientScopes(client) || [];
+    const exact = scopes.length === HEARTBEAT_SCOPES.length && HEARTBEAT_SCOPES.every(scope => scopes.includes(scope));
+    return client.label === HEARTBEAT_LABEL || exact;
+  });
+}
+
+/**
+ * Issue the single least-privilege heartbeat writer. Fixed label and exact scopes; refuses a
+ * duplicate active heartbeat client; writes the admin audit row `client:provision-heartbeat`.
+ * Provisioning fails closed when inventory is unavailable or incomplete, and independently verifies
+ * the created row's identity, token hash, exact scopes, and active state by a second inventory read.
+ * The plaintext token is returned once and never stored or logged.
+ */
+export async function provisionHeartbeatClient({
+  repository,
+  scopes = HEARTBEAT_SCOPES,
+  confirm = "",
+  env = {},
+  databaseId,
+  now = () => Date.now()
+} = {}) {
+  const target = resolveTarget({ env, databaseId });
+  if (!target.ok) return { ok: false, code: target.code, ...(target.expected ? { expected: target.expected } : {}) };
+  if (String(confirm || "").trim() !== HEARTBEAT_PROVISION_CONFIRM) return { ok: false, code: "owner_approval_required" };
+  const scopeCheck = validateHeartbeatScopes(scopes);
+  if (!scopeCheck.ok) return { ok: false, code: scopeCheck.code, ...(scopeCheck.unknown ? { unknown: scopeCheck.unknown } : {}) };
+  if (!repository || typeof repository.createClient !== "function") return { ok: false, code: "gateway_repository_required" };
+
+  const nowMs = Number(now());
+  if (!Number.isFinite(nowMs)) return { ok: false, code: "provisioning_time_invalid" };
+  if (typeof repository.listClients !== "function") return { ok: false, code: "heartbeat_client_inventory_unavailable" };
+  let existing;
+  try {
+    existing = await repository.listClients();
+  } catch {
+    return { ok: false, code: "heartbeat_client_inventory_unreadable" };
+  }
+  if (!Array.isArray(existing)) return { ok: false, code: "heartbeat_client_inventory_unreadable" };
+  if (activeHeartbeatRows(existing, nowMs).length > 0) return { ok: false, code: "heartbeat_client_already_active" };
+  if (!heartbeatClientInventoryComplete(existing)) return { ok: false, code: "heartbeat_client_inventory_incomplete" };
+
+  const issued = await issueClientToken({ repository, label: HEARTBEAT_LABEL, scopes: scopeCheck.scopes });
+  if (!issued.ok) return { ok: false, code: issued.code };
+
+  async function failPostVerification(code) {
+    if (typeof repository.revokeClient === "function") {
+      try {
+        await repository.revokeClient(issued.clientId, { reason: "post-provisioning verification failed" });
+      } catch { /* the caller still gets a refusal, never a token */ }
+    }
+    return { ok: false, code };
+  }
+
+  let after;
+  try {
+    after = await repository.listClients();
+  } catch {
+    return failPostVerification("heartbeat_post_verify_inventory_unreadable");
+  }
+  if (!Array.isArray(after)) return failPostVerification("heartbeat_post_verify_inventory_unreadable");
+  if (!heartbeatClientInventoryComplete(after)) return failPostVerification("heartbeat_post_verify_inventory_incomplete");
+  const createdRows = after.filter(client => client.id === issued.clientId);
+  if (createdRows.length !== 1) return failPostVerification("heartbeat_post_verify_identity_mismatch");
+  const created = createdRows[0];
+  if (created.label !== HEARTBEAT_LABEL || created.tokenHash !== hashForVerification(issued.token)) {
+    return failPostVerification("heartbeat_post_verify_identity_mismatch");
+  }
+  const createdScopes = normaliseClientScopes(created) || [];
+  if (createdScopes.length !== HEARTBEAT_SCOPES.length || !HEARTBEAT_SCOPES.every(scope => createdScopes.includes(scope))) {
+    return failPostVerification("heartbeat_post_verify_scope_mismatch");
+  }
+  const createdRevoked = clientDate(created, "revokedAt", "revoked_at");
+  const createdExpires = clientDate(created, "expiresAt", "expires_at");
+  if (createdRevoked || (createdExpires && Date.parse(createdExpires) <= nowMs)) {
+    return failPostVerification("heartbeat_post_verify_not_active");
+  }
+  const activeHeartbeats = activeHeartbeatRows(after, nowMs);
+  if (activeHeartbeats.length !== 1 || activeHeartbeats[0].id !== issued.clientId) {
+    return failPostVerification("heartbeat_post_verify_duplicate_or_mismatch");
+  }
+
+  await repository.appendAudit?.({
+    clientId: issued.clientId,
+    method: "ADMIN",
+    path: "client:provision-heartbeat",
+    status: 201,
+    outcome: "created",
+    detail: { scopes: scopeCheck.scopes, label: HEARTBEAT_LABEL, database: "staging" }
+  });
+  return { ok: true, clientId: issued.clientId, label: HEARTBEAT_LABEL, scopes: scopeCheck.scopes, token: issued.token, tokenShownOnce: true, verified: true };
+}
+
 /** Revoke by client id. The plaintext token is not needed and is not accepted. */
 export async function revokeClientById({ repository, clientId, confirm = "", env = {}, databaseId, reason = "owner requested" } = {}) {
   const target = resolveTarget({ env, databaseId });
@@ -402,6 +540,38 @@ async function main() {
     return;
   }
 
+  if (args.command === "provision-heartbeat") {
+    // CI logs are retained; never print a newly minted credential into a workflow log.
+    if (String(env.CI || "").trim()) {
+      process.stderr.write(JSON.stringify({ ok: false, code: "refusing_to_print_token_in_ci" }) + "\n");
+      process.exitCode = 1;
+      return;
+    }
+    const target = resolveTarget({ env });
+    if (!target.ok) {
+      process.stderr.write(JSON.stringify({ ok: false, code: target.code }) + "\n");
+      process.exitCode = 1;
+      return;
+    }
+    const repository = repositoryFromEnv(target);
+    const result = await provisionHeartbeatClient({ repository, confirm: args.confirm, env });
+    if (!result.ok) {
+      process.stderr.write(JSON.stringify({ ok: false, code: result.code }) + "\n");
+      process.exitCode = 1;
+      return;
+    }
+    process.stderr.write(JSON.stringify({
+      ok: true,
+      clientId: result.clientId,
+      label: result.label,
+      scopes: result.scopes,
+      database: "staging",
+      instruction: "stdout is the one-time heartbeat writer token; pipe it into a secret store. Never paste it into chat or a commit."
+    }) + "\n");
+    process.stdout.write(result.token + "\n");
+    return;
+  }
+
   if (args.command === "revoke") {
     const target = resolveTarget({ env });
     if (!target.ok) {
@@ -423,6 +593,7 @@ async function main() {
       "node scripts/ax-gateway-client.mjs provision --confirm " + PROVISION_CONFIRM + " | gh secret set AX_GATEWAY_READ_TOKEN",
       "node scripts/ax-gateway-client.mjs provision-task-worker --confirm " + TASK_WORKER_PROVISION_CONFIRM,
       "node scripts/ax-gateway-client.mjs provision-mission --confirm " + MISSION_PROVISION_CONFIRM,
+      "node scripts/ax-gateway-client.mjs provision-heartbeat --confirm " + HEARTBEAT_PROVISION_CONFIRM,
       "node scripts/ax-gateway-client.mjs revoke --client gw-xxxxxxxxxxxx --confirm " + REVOKE_CONFIRM
     ]
   }) + "\n");

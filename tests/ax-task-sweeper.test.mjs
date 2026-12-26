@@ -5,6 +5,7 @@ import { readFileSync } from "node:fs";
 import { createTaskSweeper, resolveSweepInterval, sweeperEnabled, MIN_SWEEP_INTERVAL_MS } from "../ax-task-sweeper.mjs";
 import { claimTask, intakeGithubEvent, readTask } from "../ax-task-deliveries.mjs";
 
+const openTaskFence = async () => ({ readable: true, enabled: true });
 const quiet = { warn: () => {}, log: () => {} };
 
 function ledger() {
@@ -97,7 +98,7 @@ test("an expired lease is requeued by the sweeper and times out at the retry lim
   let clock = Date.parse("2026-12-06T00:00:00Z");
   const sweeper = createTaskSweeper({ enabled: true, query, now: () => clock, log: quiet });
   for (let attempt = 0; attempt < 3; attempt += 1) {
-    await claimTask({ query, taskId: task.taskId, owner: "worker-" + attempt, leaseMs: 1000, now: () => clock });
+    await claimTask({ fenceCheck: openTaskFence, query, taskId: task.taskId, owner: "worker-" + attempt, leaseMs: 1000, now: () => clock });
     clock += 5000;
     await sweeper.sweepOnce();
   }

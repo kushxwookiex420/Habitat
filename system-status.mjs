@@ -323,7 +323,10 @@ export function buildSystemStatus({
   scheduler = null,
   // Durable provider execution. Supplied by the process that attached the runtime; absent means not
   // mounted, never a healthy assumption. Never contains a credential or a database id.
-  providerGateway = null
+  providerGateway = null,
+  // AX-M399 single writer-control observation {controls, inventory}. Absent stays unknown and the
+  // inventory evaluator reports every required writer as missing; nothing is assumed stopped.
+  writerControls = null
 } = {}) {
   const items = classifyWorkers({ registry, tasks, now });
   const counts = summarizeWorkerCounts(items);
@@ -375,6 +378,12 @@ export function buildSystemStatus({
         detail: "Routes are reported from this process's mount facts; a missing route is reported, never assumed."
       },
       authentication: auth,
+      writerControls: writerControls && typeof writerControls === "object" && writerControls.controls && typeof writerControls.controls === "object"
+        ? writerControls.controls
+        : null,
+      writerInventory: writerControls && typeof writerControls === "object" && writerControls.inventory && typeof writerControls.inventory === "object"
+        ? writerControls.inventory
+        : { ok: false, complete: false, required: [], fenced: [], unfenced: [], unknown: [], missing: [], malformed: [], blockers: ["writer_controls_unavailable"], code: "writer_controls_unavailable" },
       // Ledger counts only: what the caller's task list actually contains, by status.
       tasks: summarizeTaskStates(tasks),
       // Which environment this process was labelled as, and whether the production-database guard
