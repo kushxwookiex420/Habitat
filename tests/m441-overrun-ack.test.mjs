@@ -160,7 +160,7 @@ test("M441-H02 proof validation rejects tamper, expiry, actor mismatch and malfo
 });
 
 test("M441-H03 nonce repository is single-use, fail-closed and has no release path", async () => {
-  const db = createSqliteAckDatabase();
+  const db = createSqliteAckClaimsDatabase();
   const query = sqliteQuery(db);
   const repo = createSchedulerOverrunAckRepository({ query });
   assert.deepEqual(await repo.verifySchema(), { ok: true, table: SCHEDULER_ACK_TABLE });
@@ -182,20 +182,30 @@ test("M441-H03 nonce repository is single-use, fail-closed and has no release pa
     nowMs: now
   });
   const record = makeRecord(facts, proof, new Date(now).toISOString());
-  assert.deepEqual(await repo.consumeAcknowledgement(record), { ok: true, nonce: proof.nonce, ackKey: proof.ackKey });
-  assert.deepEqual(await repo.consumeAcknowledgement(record), { ok: false, code: "overrun_ack_replayed" });
+  assert.deepEqual(await repo.beginAcknowledgement(record), { ok: true, nonce: proof.nonce, ackKey: proof.ackKey, state: "pending" });
+  assert.deepEqual(await repo.beginAcknowledgement(record), { ok: false, code: "overrun_ack_replayed" });
   assert.equal(countRows(db), 1);
+  assert.equal(countRows(db, "habitat_ax_scheduler_overrun_ack_confirmations"), 0, "pending acknowledgement is not confirmed yet");
+  assert.deepEqual(await repo.confirmAcknowledgement({ nonce: proof.nonce, ackKey: proof.ackKey, statementHash: proof.statementHash, confirmedAt: new Date(now).toISOString() }), {
+    ok: true, nonce: proof.nonce, ackKey: proof.ackKey, statementHash: proof.statementHash,
+    confirmedAt: new Date(now).toISOString(), state: "confirmed"
+  });
+  assert.equal(countRows(db, "habitat_ax_scheduler_overrun_ack_confirmations"), 1);
+  assert.deepEqual(await repo.confirmAcknowledgement({ nonce: proof.nonce, ackKey: proof.ackKey, statementHash: proof.statementHash, confirmedAt: new Date(now).toISOString() }), { ok: false, code: "overrun_ack_replayed" });
 
-  assert.deepEqual(await repo.consumeAcknowledgement({}), { ok: false, code: "overrun_ack_replay_unavailable" });
-  assert.deepEqual(await repo.consumeAcknowledgement(null), { ok: false, code: "overrun_ack_replay_unavailable" });
-  assert.deepEqual(await repo.consumeAcknowledgement({ ...record, operation: "other" }), { ok: false, code: "overrun_ack_replay_unavailable" });
-  assert.deepEqual(await repo.consumeAcknowledgement({ ...record, nonce: "new-nonce-0000000000", ackKey: "bad" }), { ok: false, code: "overrun_ack_replay_unavailable" });
+  assert.deepEqual(await repo.beginAcknowledgement({}), { ok: false, code: "overrun_ack_replay_unavailable" });
+  assert.deepEqual(await repo.beginAcknowledgement(null), { ok: false, code: "overrun_ack_replay_unavailable" });
+  assert.deepEqual(await repo.beginAcknowledgement({ ...record, operation: "other" }), { ok: false, code: "overrun_ack_replay_unavailable" });
+  assert.deepEqual(await repo.beginAcknowledgement({ ...record, nonce: "new-nonce-0000000000", ackKey: "bad" }), { ok: false, code: "overrun_ack_replay_unavailable" });
 
   const broken = createSchedulerOverrunAckRepository({ query: async () => { throw new Error("db down"); } });
   assert.deepEqual(await broken.verifySchema(), { ok: false, code: "overrun_ack_replay_unavailable" });
-  assert.deepEqual(await broken.consumeAcknowledgement(record), { ok: false, code: "overrun_ack_replay_unavailable" });
+  assert.deepEqual(await broken.verifyConfirmationSchema(), { ok: false, code: "overrun_ack_confirmation_unavailable" });
+  assert.deepEqual(await broken.beginAcknowledgement(record), { ok: false, code: "overrun_ack_replay_unavailable" });
+  assert.deepEqual(await broken.confirmAcknowledgement({ nonce: proof.nonce, ackKey: proof.ackKey, statementHash: proof.statementHash, confirmedAt: new Date(now).toISOString() }), { ok: false, code: "overrun_ack_confirmation_unavailable" });
   const noQuery = createSchedulerOverrunAckRepository();
-  assert.deepEqual(await noQuery.consumeAcknowledgement(record), { ok: false, code: "overrun_ack_replay_unavailable" });
+  assert.deepEqual(await noQuery.beginAcknowledgement(record), { ok: false, code: "overrun_ack_replay_unavailable" });
+  assert.deepEqual(await noQuery.confirmAcknowledgement({}), { ok: false, code: "overrun_ack_confirmation_unavailable" });
 
   const emptyDb = createSqliteAckDatabase();
   const emptyRepo = createSchedulerOverrunAckRepository({ query: sqliteQuery(emptyDb) });
@@ -220,7 +230,7 @@ test("M441-H04 concurrent nonce consumption in local SQLite admits exactly one",
     nowMs: now
   });
   const record = makeRecord(facts, proof, new Date(now).toISOString());
-  const results = await Promise.all(Array.from({ length: 12 }, () => repo.consumeAcknowledgement(record)));
+  const results = await Promise.all(Array.from({ length: 12 }, () => repo.beginAcknowledgement(record)));
   assert.equal(results.filter(result => result.ok === true).length, 1);
   assert.equal(results.filter(result => result.ok === false && result.code === "overrun_ack_replayed").length, 11);
   assert.equal(countRows(db), 1);
@@ -280,6 +290,7 @@ test("M441-R01 signed acknowledgement-only route persists with zero execution; a
   assert.deepEqual(
     {
       storeCalls: h.counters.storeCalls,
+      confirmCalls: h.counters.confirmCalls,
       providerResolutions: h.counters.providerResolutions,
       auditCalls: h.counters.auditCalls,
       lockAcquisitions: h.counters.lockAcquisitions,
@@ -287,9 +298,10 @@ test("M441-R01 signed acknowledgement-only route persists with zero execution; a
       runOnceCalls: h.counters.runOnceCalls,
       claimCalls: h.counters.claimCalls
     },
-    { storeCalls: 1, providerResolutions: 0, auditCalls: 1, lockAcquisitions: 0, ledgerBegins: 0, runOnceCalls: 0, claimCalls: 0 }
+    { storeCalls: 1, confirmCalls: 1, providerResolutions: 0, auditCalls: 2, lockAcquisitions: 0, ledgerBegins: 0, runOnceCalls: 0, claimCalls: 0 }
   );
   assert.equal(countRows(db), 1);
+  assert.equal(countRows(db, "habitat_ax_scheduler_overrun_ack_confirmations"), 1);
   assert.equal(countRows(db, SCHEDULER_ACK_CLAIM_TABLE), 0);
   const [row] = rowCount(db);
   assert.equal(row.nonce, body.attestation.nonce);
@@ -306,14 +318,16 @@ test("M441-R01 signed acknowledgement-only route persists with zero execution; a
     ownerDeviceId: TEST_OWNER_ID
   })));
   for (const key of ["mac", "token", "body"]) assert.equal(key in row, false);
-  assert.equal(h.auditEvents.length, 1);
-  assert.equal(h.auditEvents[0].event, "scheduler.duration_exceeded_acknowledged");
-  assert.equal(h.auditEvents[0].actor, "owner:" + TEST_OWNER_ID, "body trigger cannot become the audit actor");
-  assert.equal(h.auditEvents[0].outcome, "acknowledged");
-  assert.match(h.auditEvents[0].detail, /ackKey=[a-f0-9]{64}/);
-  assert.match(h.auditEvents[0].detail, /keyId=owner-1/);
-  assert.match(h.auditEvents[0].detail, /ownerDeviceId=owner-phone/);
-  assert.equal(h.auditEvents[0].detail.includes(body.attestation.mac), false, "audit detail never contains the MAC");
+  assert.equal(h.auditEvents.length, 2);
+  assert.equal(h.auditEvents[0].event, "scheduler.duration_exceeded_acknowledgement_attempted");
+  assert.equal(h.auditEvents[0].outcome, "attempted");
+  assert.equal(h.auditEvents[1].event, "scheduler.duration_exceeded_acknowledged");
+  assert.equal(h.auditEvents[1].actor, "owner:" + TEST_OWNER_ID, "body trigger cannot become the audit actor");
+  assert.equal(h.auditEvents[1].outcome, "acknowledged");
+  assert.match(h.auditEvents[1].detail, /ackKey=[a-f0-9]{64}/);
+  assert.match(h.auditEvents[1].detail, /keyId=owner-1/);
+  assert.match(h.auditEvents[1].detail, /ownerDeviceId=owner-phone/);
+  assert.equal(h.auditEvents[1].detail.includes(body.attestation.mac), false, "audit detail never contains the MAC");
   const responseText = JSON.stringify(res.body);
   assert.equal(responseText.includes(body.attestation.mac), false, "response never echoes the MAC");
   assert.equal(responseText.includes(body.attestation.statement), false, "response never echoes the signed statement");
@@ -489,7 +503,8 @@ test("M441-F01 refusal and failure paths on the acknowledgement route stay fail-
     assert.equal(ack.body.acknowledged, true);
     assert.equal(ack.body.ran, false);
     assert.equal(h.counters.storeCalls, 1);
-    assert.equal(h.counters.auditCalls, 1);
+    assert.equal(h.counters.confirmCalls, 1);
+    assert.equal(h.counters.auditCalls, 2);
     assert.equal(h.counters.providerResolutions, 0);
     assert.equal(h.counters.runOnceCalls, 0);
     assert.equal(h.counters.lockAcquisitions, 0);
@@ -555,7 +570,7 @@ test("M441-F01 refusal and failure paths on the acknowledgement route stay fail-
     assert.equal(fresh.statusCode, 200, JSON.stringify(fresh.body));
     assert.equal(fresh.body.acknowledged, true);
     assert.equal(h.counters.runOnceCalls, 0);
-    assert.equal(h.counters.auditCalls, 2);
+    assert.equal(h.counters.auditCalls, 3, "failed attempt audit plus fresh attempt and confirmation audits");
     assert.equal(countRows(db), 1);
   });
 

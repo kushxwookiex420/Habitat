@@ -125,8 +125,14 @@ export function applyClaimsMigration(db) {
   return db;
 }
 
+export function applyConfirmationsMigration(db) {
+  const sql = readFileSync(path.join(ROOT, "migrations", "0038_ax_scheduler_overrun_ack_confirmations.sql"), "utf8");
+  db.exec(sql);
+  return db;
+}
+
 export function createSqliteAckClaimsDatabase() {
-  return applyClaimsMigration(createSqliteAckDatabase());
+  return applyConfirmationsMigration(applyClaimsMigration(createSqliteAckDatabase()));
 }
 
 export function sqliteQuery(db) {
@@ -136,11 +142,15 @@ export function sqliteQuery(db) {
 export function createSqliteAckStore(db, counters = null) {
   const repository = createSchedulerOverrunAckRepository({ query: sqliteQuery(db) });
   return {
-    async consumeAcknowledgement(record) {
+    async beginAcknowledgement(record) {
       if (counters) counters.storeCalls += 1;
-      const result = await repository.consumeAcknowledgement(record);
+      const result = await repository.beginAcknowledgement(record);
       if (counters && result.code === "overrun_ack_replayed") counters.storeReplay += 1;
       return result;
+    },
+    async confirmAcknowledgement(confirmation) {
+      if (counters) counters.confirmCalls += 1;
+      return repository.confirmAcknowledgement(confirmation);
     },
     async claimAcknowledgement(request) {
       if (counters) counters.claimCalls += 1;
@@ -219,6 +229,7 @@ async function invoke(app, req) {
 
 function memoryAckStore(counters) {
   const consumed = new Map();
+  const confirmed = new Map();
   const claimed = new Map();
   const sameFacts = (record, request) =>
     record.previousRunId === request.previousRunId &&
@@ -232,15 +243,19 @@ function memoryAckStore(counters) {
     const allowed = [...(request.allowedOwnerDeviceIds || [])];
     const eligible = matching.filter(record =>
       record.expiresAt > nowIso &&
+      confirmed.has(record.nonce) &&
       allowed.includes(record.ownerDeviceId) &&
       !claimed.has(record.nonce));
     if (eligible.length > 0) return { ok: false, code: "overrun_ack_owner_required" };
+    if (matching.some(record => record.expiresAt > nowIso && !confirmed.has(record.nonce))) {
+      return { ok: false, code: "overrun_ack_confirmation_required" };
+    }
     if (matching.some(record => record.expiresAt <= nowIso)) return { ok: false, code: "overrun_ack_expired" };
     if ([...consumed.values()].some(record => !matching.includes(record))) return { ok: false, code: "overrun_ack_binding_mismatch" };
     return { ok: false, code: "overrun_ack_required" };
   }
   return {
-    async consumeAcknowledgement(record) {
+    async beginAcknowledgement(record) {
       counters.storeCalls += 1;
       if (record.nonce === "force-unavailable") return { ok: false, code: "overrun_ack_replay_unavailable" };
       if (consumed.has(record.nonce)) {
@@ -248,7 +263,18 @@ function memoryAckStore(counters) {
         return { ok: false, code: "overrun_ack_replayed" };
       }
       consumed.set(record.nonce, structuredClone(record));
-      return { ok: true };
+      return { ok: true, nonce: record.nonce, ackKey: record.ackKey, state: "pending" };
+    },
+    async confirmAcknowledgement(confirmation) {
+      counters.confirmCalls += 1;
+      const record = consumed.get(confirmation?.nonce);
+      if (!record || record.ackKey !== confirmation.ackKey || record.statementHash !== confirmation.statementHash) {
+        return { ok: false, code: "overrun_ack_confirmation_unavailable" };
+      }
+      if (confirmed.has(record.nonce)) return { ok: false, code: "overrun_ack_replayed" };
+      if (record.expiresAt <= confirmation.confirmedAt) return { ok: false, code: "overrun_ack_expired" };
+      confirmed.set(record.nonce, confirmation.confirmedAt);
+      return { ok: true, nonce: record.nonce, ackKey: record.ackKey, statementHash: record.statementHash, confirmedAt: confirmation.confirmedAt, state: "confirmed" };
     },
     async claimAcknowledgement(request) {
       counters.claimCalls += 1;
@@ -260,7 +286,7 @@ function memoryAckStore(counters) {
       const allowed = [...(request.allowedOwnerDeviceIds || [])];
       const nowIso = new Date(request.nowMs).toISOString();
       const eligible = matching
-        .filter(record => record.expiresAt > nowIso && allowed.includes(record.ownerDeviceId) && !claimed.has(record.nonce))
+        .filter(record => record.expiresAt > nowIso && confirmed.has(record.nonce) && allowed.includes(record.ownerDeviceId) && !claimed.has(record.nonce))
         .sort((a, b) => String(b.consumedAt).localeCompare(String(a.consumedAt)) || String(a.nonce).localeCompare(String(b.nonce)));
       if ([...claimed.values()].some(claim => sameFacts(claim, request))) return { ok: false, code: "overrun_ack_replayed" };
       if (eligible.length === 0) return claimFailure(request);
@@ -293,7 +319,7 @@ function memoryAckStore(counters) {
 /**
  * Full route -> compat -> bounded scheduler fixture. The route facts provider returns a frozen
  * snapshot by default so replay and concurrency tests are deterministic; pass frozenFacts:false to
- * use live bounded status. Pass a SQLite database with 0036+0037 applied for the real repository.
+ * use live bounded status. Pass a SQLite database with 0036+0037+0038 applied for the real repository.
  */
 export async function makeAckHarness({
   overrun = true,
@@ -320,6 +346,7 @@ export async function makeAckHarness({
     deviceVerifications: 0,
     storeCalls: 0,
     storeReplay: 0,
+    confirmCalls: 0,
     claimCalls: 0,
     claimReplay: 0
   };
@@ -379,11 +406,11 @@ export async function makeAckHarness({
   if (audit.mode !== "missing") {
     controls.audit = async entry => {
       counters.auditCalls += 1;
+      if (audit.mode === "throw" || (audit.mode === "second-throw" && counters.auditCalls === 2)) throw new Error("synthetic audit outage");
+      if (audit.mode === "reject" || (audit.mode === "second-reject" && counters.auditCalls === 2)) return Promise.reject(new Error("synthetic audit rejection"));
+      if (audit.mode === "false" || (audit.mode === "second-false" && counters.auditCalls === 2)) return { ok: false, code: "audit_failed" };
+      if (audit.mode === "nonboolean" || (audit.mode === "second-nonboolean" && counters.auditCalls === 2)) return true;
       auditEvents.push(structuredClone(entry));
-      if (audit.mode === "throw") throw new Error("synthetic audit outage");
-      if (audit.mode === "reject") return Promise.reject(new Error("synthetic audit rejection"));
-      if (audit.mode === "false") return { ok: false, code: "audit_failed" };
-      if (audit.mode === "nonboolean") return true;
       return { ok: true };
     };
   }
@@ -408,19 +435,30 @@ export async function makeAckHarness({
     ackStore = null;
   } else if (storeMode === "throw") {
     ackStore = {
-      async consumeAcknowledgement() { counters.storeCalls += 1; throw new Error("synthetic store outage"); },
+      async beginAcknowledgement() { counters.storeCalls += 1; throw new Error("synthetic store outage"); },
+      async confirmAcknowledgement() { counters.confirmCalls += 1; throw new Error("synthetic store outage"); },
       async claimAcknowledgement() { counters.claimCalls += 1; throw new Error("synthetic store outage"); }
     };
   } else if (storeMode === "malformed") {
     ackStore = {
-      async consumeAcknowledgement() { counters.storeCalls += 1; return { ok: false, code: "unexpected" }; },
+      async beginAcknowledgement() { counters.storeCalls += 1; return { ok: false, code: "unexpected" }; },
+      async confirmAcknowledgement() { counters.confirmCalls += 1; return { ok: false, code: "unexpected" }; },
       async claimAcknowledgement() { counters.claimCalls += 1; return { ok: false, code: "unexpected" }; }
     };
   } else if (storeMode === "unavailable") {
     ackStore = {
-      async consumeAcknowledgement() { counters.storeCalls += 1; return { ok: false, code: "overrun_ack_replay_unavailable" }; },
+      async beginAcknowledgement() { counters.storeCalls += 1; return { ok: false, code: "overrun_ack_replay_unavailable" }; },
+      async confirmAcknowledgement() { counters.confirmCalls += 1; return { ok: false, code: "overrun_ack_confirmation_unavailable" }; },
       async claimAcknowledgement() { counters.claimCalls += 1; return { ok: false, code: "overrun_ack_claim_unavailable" }; }
     };
+  } else if (storeMode === "begin-throw" || storeMode === "begin-fail" ||
+             storeMode === "confirm-throw" || storeMode === "confirm-fail" || storeMode === "confirm-malformed") {
+    ackStore = db ? createSqliteAckStore(db, counters) : memoryAckStore(counters);
+    if (storeMode === "begin-throw") ackStore.beginAcknowledgement = async () => { counters.storeCalls += 1; throw new Error("synthetic begin outage"); };
+    if (storeMode === "begin-fail") ackStore.beginAcknowledgement = async () => { counters.storeCalls += 1; return { ok: false, code: "overrun_ack_replay_unavailable" }; };
+    if (storeMode === "confirm-throw") ackStore.confirmAcknowledgement = async () => { counters.confirmCalls += 1; throw new Error("synthetic confirm outage"); };
+    if (storeMode === "confirm-fail") ackStore.confirmAcknowledgement = async () => { counters.confirmCalls += 1; return { ok: false, code: "overrun_ack_confirmation_unavailable" }; };
+    if (storeMode === "confirm-malformed") ackStore.confirmAcknowledgement = async () => { counters.confirmCalls += 1; return { ok: true, state: "pending" }; };
   } else if (db) {
     ackStore = createSqliteAckStore(db, counters);
   } else {
@@ -473,6 +511,7 @@ export async function makeAckHarness({
     setAuditMode(mode) { audit.mode = mode; },
     setControlState(state) { controlStateRef.state = state; },
     setFactsProvider(provider) { factsSource = provider; },
+    db: db || null,
     setNow(fn) { nowRef.fn = fn; },
     sign(ownerDeviceId = TEST_OWNER_ID) { return signOverrun(initialFacts, { verifier, ownerDeviceId }); },
     signFor(facts, ownerDeviceId = TEST_OWNER_ID) { return signOverrun(facts, { verifier, ownerDeviceId }); },

@@ -55,7 +55,9 @@ export const EXPECTED_TABLES = Object.freeze([
   // 0036 single-use scheduler overrun acknowledgement nonces
   "habitat_ax_scheduler_overrun_ack_nonces",
   // 0037 single-claim tracking for scheduler overrun acknowledgements
-  "habitat_ax_scheduler_overrun_ack_claims"
+  "habitat_ax_scheduler_overrun_ack_claims",
+  // 0038 durable confirmation gate for scheduler overrun acknowledgements
+  "habitat_ax_scheduler_overrun_ack_confirmations"
 ]);
 export const EXPECTED_INDEXES = Object.freeze([
   "habitat_ax_workers_specialty", "habitat_ax_worker_assignments_active_task",
@@ -89,7 +91,8 @@ export const EXPECTED_INDEXES = Object.freeze([
   "habitat_ax_scheduler_overrun_ack_expires",
   "habitat_ax_scheduler_overrun_ack_claims_token",
   "habitat_ax_scheduler_overrun_ack_claims_previous_run",
-  "habitat_ax_scheduler_overrun_ack_claims_claimed_at"
+  "habitat_ax_scheduler_overrun_ack_claims_claimed_at",
+  "habitat_ax_scheduler_overrun_ack_confirmations_confirmed_at"
 ]);
 
 // The runner's postcondition requires the complete pre-existing AX schema plus the P1
@@ -105,7 +108,8 @@ export const REQUIRED_PREMIGRATION_TABLES = Object.freeze(
     "habitat_ax_tick_runs",
     "habitat_ax_tick_run_capabilities",
     "habitat_ax_scheduler_overrun_ack_nonces",
-    "habitat_ax_scheduler_overrun_ack_claims"
+    "habitat_ax_scheduler_overrun_ack_claims",
+    "habitat_ax_scheduler_overrun_ack_confirmations"
   ].includes(name))
 );
 export const REQUIRED_PREMIGRATION_INDEXES = Object.freeze(
@@ -200,6 +204,10 @@ export const MIGRATION_CREATES = Object.freeze({
       "habitat_ax_scheduler_overrun_ack_claims_previous_run",
       "habitat_ax_scheduler_overrun_ack_claims_claimed_at"
     ])
+  }),
+  "0038_ax_scheduler_overrun_ack_confirmations.sql": Object.freeze({
+    tables: Object.freeze(["habitat_ax_scheduler_overrun_ack_confirmations"]),
+    indexes: Object.freeze(["habitat_ax_scheduler_overrun_ack_confirmations_confirmed_at"])
   })
 });
 // Additive migrations outside the 0022–0028 chain declare their direct prerequisites here. 0035
@@ -213,16 +221,22 @@ export const MIGRATION_REQUIRES = Object.freeze({
   "0037_ax_scheduler_overrun_ack_claims.sql": Object.freeze({
     tables: Object.freeze(["habitat_ax_scheduler_overrun_ack_nonces"]),
     indexes: Object.freeze([])
+  }),
+  "0038_ax_scheduler_overrun_ack_confirmations.sql": Object.freeze({
+    tables: Object.freeze(["habitat_ax_scheduler_overrun_ack_nonces", "habitat_ax_scheduler_overrun_ack_claims"]),
+    indexes: Object.freeze([])
   })
 });
 
 // Exact-scope approvals are fixed to the files each owner gate was written for. Adding a new
-// migration never broadens an older approval; 0037 has its own gate and exact scope.
+// migration never broadens an older approval; 0037 and 0038 each have their own gate and exact
+// scope.
 export const EXACT_SCOPES = Object.freeze({
   "0034": Object.freeze(["0034_ax_acceptance_claims.sql", "0035_ax_tick_run_capabilities.sql", "0036_ax_scheduler_overrun_ack_nonces.sql"]),
   "0035": Object.freeze(["0035_ax_tick_run_capabilities.sql", "0036_ax_scheduler_overrun_ack_nonces.sql"]),
   "0036": Object.freeze(["0036_ax_scheduler_overrun_ack_nonces.sql"]),
-  "0037": Object.freeze(["0037_ax_scheduler_overrun_ack_claims.sql"])
+  "0037": Object.freeze(["0037_ax_scheduler_overrun_ack_claims.sql"]),
+  "0038": Object.freeze(["0038_ax_scheduler_overrun_ack_confirmations.sql"])
 });
 
 // 0022's own prerequisites (the 0021 cockpit objects) are part of the global pre-migration list,
@@ -329,7 +343,7 @@ export async function runStagingMigration({ env = process.env, fetchImpl = fetch
   const expected = trimmed(env.STAGING_MIGRATE_EXPECT)
     ? trimmed(env.STAGING_MIGRATE_EXPECT).split(",").map((name) => name.trim()).filter(Boolean)
     : null;
-  // 0034, 0035, 0036 and 0037 are exact-scope approvals: the operator must state every file the
+  // 0034, 0035, 0036, 0037 and 0038 are exact-scope approvals: the operator must state every file the
   // approval covers. Refuse an unstated scope rather than applying every later file that happens to
   // exist. An exact scope is capped at the newest file its own gate was written for.
   const exact = EXACT_SCOPES[from] || null;

@@ -90,7 +90,10 @@ test("M441-W04 acknowledgement-only and tick routes keep verification, persisten
     "acknowledgementStatement({",
     "ownerVerifier.verify(",
     "controls.audit({",
-    "schedulerAckStore.consumeAcknowledgement(record)"
+    "outcome: \"attempted\"",
+    "schedulerAckStore.beginAcknowledgement(record)",
+    "outcome: \"acknowledged\"",
+    "schedulerAckStore.confirmAcknowledgement({"
   ];
   let previous = -1;
   for (const token of order) {
@@ -99,7 +102,9 @@ test("M441-W04 acknowledgement-only and tick routes keep verification, persisten
     previous = index;
   }
   assert.match(ackRoute, /consumeReplay: false/);
+  assert.match(ackRoute, /outcome: "attempted"/);
   assert.match(ackRoute, /outcome: "acknowledged"/);
+  assert.equal(ackRoute.includes("consumeAcknowledgement"), false, "the route no longer has a single-phase success-before-persist path");
   assert.equal(ackRoute.includes("resolveService(schedulerProvider)"), false, "acknowledgement route never resolves the scheduler");
   assert.equal(ackRoute.includes("scheduler.tick("), false, "acknowledgement route never runs a tick");
   assert.equal(ackRoute.includes("executionRefusal(controls)"), false, "acknowledgement is independent of execution authorization");
@@ -114,9 +119,11 @@ test("M441-W04 acknowledgement-only and tick routes keep verification, persisten
     previous = index;
   }
   assert.equal(tickRoute.includes("consumeAcknowledgement"), false, "tick route never acknowledges");
+  assert.equal(tickRoute.includes("beginAcknowledgement"), false, "tick route never begins an acknowledgement");
+  assert.equal(tickRoute.includes("confirmAcknowledgement"), false, "tick route never confirms an acknowledgement");
   assert.equal(tickRoute.includes("acknowledgeOverrun === true"), true, "tick route refuses an embedded acknowledgement flag");
   const failureMap = routeSource.slice(indexOrFail(routeSource, "function overrunAckHttpStatus", "http map"), indexOrFail(routeSource, "function overrunVerifierFailureCode", "verifier map"));
-  for (const code of ["overrun_ack_required", "overrun_ack_malformed", "overrun_ack_invalid_nonce", "overrun_ack_expired", "overrun_ack_replayed", "overrun_ack_audit_failed", "overrun_ack_replay_unavailable", "overrun_ack_route_required", "overrun_ack_claim_unavailable", "tick_overlap", "overlap"]) {
+  for (const code of ["overrun_ack_required", "overrun_ack_malformed", "overrun_ack_invalid_nonce", "overrun_ack_expired", "overrun_ack_replayed", "overrun_ack_audit_failed", "overrun_ack_replay_unavailable", "overrun_ack_route_required", "overrun_ack_claim_unavailable", "overrun_ack_confirmation_required", "overrun_ack_confirmation_unavailable", "tick_overlap", "overlap"]) {
     assert.ok(failureMap.includes(code), "HTTP status map includes " + code);
   }
 });

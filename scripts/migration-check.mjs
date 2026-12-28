@@ -92,7 +92,8 @@ export async function runMigrationChecks() {
       "habitat_ax_artifact_manifests",
       "habitat_ax_artifact_verifications",
       "habitat_ax_scheduler_overrun_ack_nonces",
-      "habitat_ax_scheduler_overrun_ack_claims"
+      "habitat_ax_scheduler_overrun_ack_claims",
+      "habitat_ax_scheduler_overrun_ack_confirmations"
     ]) {
       check("fresh table " + name, freshTables.includes(name));
     }
@@ -146,7 +147,8 @@ export async function runMigrationChecks() {
       "habitat_ax_scheduler_overrun_ack_expires",
       "habitat_ax_scheduler_overrun_ack_claims_token",
       "habitat_ax_scheduler_overrun_ack_claims_previous_run",
-      "habitat_ax_scheduler_overrun_ack_claims_claimed_at"
+      "habitat_ax_scheduler_overrun_ack_claims_claimed_at",
+      "habitat_ax_scheduler_overrun_ack_confirmations_confirmed_at"
     ]) {
       check("fresh index " + name, freshIndexes.includes(name));
     }

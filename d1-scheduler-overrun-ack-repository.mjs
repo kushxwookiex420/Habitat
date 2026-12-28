@@ -7,24 +7,33 @@ import {
 } from "./ax-scheduler-overrun-ack.mjs";
 
 /**
- * Durable acknowledgement registry (migration 0036) and single-claim tracker (migration 0037).
+ * Durable acknowledgement registry (0036), confirmation gate (0038) and single-claim tracker
+ * (0037). State transitions are explicit and fail closed:
  *
- * `consumeAcknowledgement` persists an owner acknowledgement once in the nonce table. The nonce
- * primary key is the replay boundary. `claimAcknowledgement` atomically claims one eligible
- * acknowledgement for the exact fresh overrun facts, with the claim `nonce` primary key making
- * later claims impossible. There is deliberately no release/delete method: once a proof is
- * consumed or claimed, every later failure requires a fresh signed proof, not a reopened nonce.
- * Query errors and malformed D1 envelopes fail closed as unavailable, never as replay or success.
+ *   beginAcknowledgement    durably records the single-use nonce row as pending; it is NOT claimable
+ *   confirmAcknowledgement  binds the confirmation row to the exact pending nonce, ack_key and
+ *                           statement_hash; only then is the acknowledgement executable
+ *   claimAcknowledgement    atomically claims one confirmed acknowledgement for exact fresh facts
+ *
+ * The nonce primary key is the replay boundary. There is deliberately no release/delete method:
+ * once a proof is begun or claimed, every later failure requires a fresh signed proof, not a
+ * reopened nonce. Query errors and malformed D1 envelopes fail closed as unavailable, never as
+ * replay or success.
  */
 
 export const SCHEDULER_ACK_TABLE = "habitat_ax_scheduler_overrun_ack_nonces";
 export const SCHEDULER_ACK_MIGRATION = "0036_ax_scheduler_overrun_ack_nonces";
 export const SCHEDULER_ACK_CLAIM_TABLE = "habitat_ax_scheduler_overrun_ack_claims";
 export const SCHEDULER_ACK_CLAIM_MIGRATION = "0037_ax_scheduler_overrun_ack_claims";
+export const SCHEDULER_ACK_CONFIRMATION_TABLE = "habitat_ax_scheduler_overrun_ack_confirmations";
+export const SCHEDULER_ACK_CONFIRMATION_MIGRATION = "0038_ax_scheduler_overrun_ack_confirmations";
 export const SCHEDULER_ACK_CLAIM_INDEXES = Object.freeze([
   "habitat_ax_scheduler_overrun_ack_claims_token",
   "habitat_ax_scheduler_overrun_ack_claims_previous_run",
   "habitat_ax_scheduler_overrun_ack_claims_claimed_at"
+]);
+export const SCHEDULER_ACK_CONFIRMATION_INDEXES = Object.freeze([
+  "habitat_ax_scheduler_overrun_ack_confirmations_confirmed_at"
 ]);
 
 const ACK_COLUMNS =
@@ -49,6 +58,8 @@ const CLAIM_SQL =
   "n.previous_started_at, n.previous_finished_at, n.max_tick_duration_ms, n.statement_hash, " +
   "n.issued_at, n.expires_at, n.consumed_at, ?, ?, ?, ? " +
   "FROM " + SCHEDULER_ACK_TABLE + " n " +
+  "JOIN " + SCHEDULER_ACK_CONFIRMATION_TABLE + " f ON f.nonce = n.nonce " +
+  "AND f.ack_key = n.ack_key AND f.statement_hash = n.statement_hash " +
   "WHERE n.nonce = (SELECT n2.nonce FROM " + SCHEDULER_ACK_TABLE + " n2 " +
   "WHERE n2.previous_run_id = ? AND n2.previous_started_at = ? AND n2.previous_finished_at = ? " +
   "AND n2.max_tick_duration_ms = ? AND n2.operation = ? AND n2.expires_at > ? " +
@@ -69,8 +80,16 @@ const EXPIRED_FOR_FACTS_SQL =
   "AND n.max_tick_duration_ms = ? AND n.expires_at <= ? LIMIT 1";
 const ELIGIBLE_FOR_FACTS_SQL =
   "SELECT n.nonce FROM " + SCHEDULER_ACK_TABLE + " n " +
+  "JOIN " + SCHEDULER_ACK_CONFIRMATION_TABLE + " f ON f.nonce = n.nonce " +
+  "AND f.ack_key = n.ack_key AND f.statement_hash = n.statement_hash " +
   "WHERE n.previous_run_id = ? AND n.previous_started_at = ? AND n.previous_finished_at = ? " +
   "AND n.max_tick_duration_ms = ? AND n.expires_at > ? LIMIT 1";
+const PENDING_FOR_FACTS_SQL =
+  "SELECT n.nonce FROM " + SCHEDULER_ACK_TABLE + " n " +
+  "WHERE n.previous_run_id = ? AND n.previous_started_at = ? AND n.previous_finished_at = ? " +
+  "AND n.max_tick_duration_ms = ? AND n.expires_at > ? " +
+  "AND NOT EXISTS (SELECT 1 FROM " + SCHEDULER_ACK_CONFIRMATION_TABLE + " f " +
+  "WHERE f.nonce = n.nonce AND f.ack_key = n.ack_key AND f.statement_hash = n.statement_hash) LIMIT 1";
 const STALE_FACTS_SQL =
   "SELECT n.nonce FROM " + SCHEDULER_ACK_TABLE + " n " +
   "WHERE NOT (n.previous_run_id = ? AND n.previous_started_at = ? AND n.previous_finished_at = ? " +
@@ -83,6 +102,21 @@ function unavailable() {
 function claimUnavailable() {
   return { ok: false, code: "overrun_ack_claim_unavailable" };
 }
+
+function confirmationUnavailable() {
+  return { ok: false, code: "overrun_ack_confirmation_unavailable" };
+}
+
+const CONFIRM_SQL =
+  "INSERT INTO " + SCHEDULER_ACK_CONFIRMATION_TABLE + " (nonce, ack_key, statement_hash, confirmed_at) " +
+  "SELECT n.nonce, n.ack_key, n.statement_hash, ? FROM " + SCHEDULER_ACK_TABLE + " n " +
+  "WHERE n.nonce = ? AND n.ack_key = ? AND n.statement_hash = ? AND n.expires_at > ? " +
+  "AND NOT EXISTS (SELECT 1 FROM " + SCHEDULER_ACK_CONFIRMATION_TABLE + " c WHERE c.nonce = n.nonce) " +
+  "ON CONFLICT(nonce) DO NOTHING RETURNING nonce, ack_key, statement_hash, confirmed_at";
+const CONFIRM_STATE_SQL =
+  "SELECT n.nonce, n.ack_key, n.statement_hash, n.expires_at, c.nonce AS confirmed_nonce " +
+  "FROM " + SCHEDULER_ACK_TABLE + " n LEFT JOIN " + SCHEDULER_ACK_CONFIRMATION_TABLE + " c ON c.nonce = n.nonce " +
+  "WHERE n.nonce = ? LIMIT 1";
 
 function text(value, max = 200) {
   return typeof value === "string" && value.trim().length > 0 && value.length <= max ? value : null;
@@ -167,7 +201,7 @@ function claimedRowToAcknowledgement(row) {
 }
 
 export function createSchedulerOverrunAckRepository({ query = null, now = () => new Date().toISOString() } = {}) {
-  async function consumeAcknowledgement(record = {}) {
+  async function beginAcknowledgement(record = {}) {
     if (typeof query !== "function") return unavailable();
     if (!validRecord(record)) return unavailable();
     let rows;
@@ -195,7 +229,51 @@ export function createSchedulerOverrunAckRepository({ query = null, now = () => 
     if (rows.length !== 1) return unavailable();
     const row = rows[0];
     if (!row || typeof row !== "object" || Array.isArray(row) || row.nonce !== record.nonce) return unavailable();
-    return { ok: true, nonce: record.nonce, ackKey: record.ackKey };
+    return { ok: true, nonce: record.nonce, ackKey: record.ackKey, state: "pending" };
+  }
+
+  /**
+   * Mark one durably begun acknowledgement executable. The insert is bound to the exact pending
+   * nonce, ack_key and statement_hash and refuses an expired or already confirmed nonce.
+   */
+  async function confirmAcknowledgement(confirmation = {}) {
+    if (typeof query !== "function") return confirmationUnavailable();
+    const nonce = String(confirmation?.nonce || "");
+    const ackKey = String(confirmation?.ackKey || "");
+    const statementHash = String(confirmation?.statementHash || "");
+    const confirmedAt = text(confirmation?.confirmedAt, 80);
+    if (!ACK_NONCE_RE.test(nonce) || !ACK_HEX64_RE.test(ackKey) || !ACK_HEX64_RE.test(statementHash) || !confirmedAt || time(confirmedAt) === null) {
+      return confirmationUnavailable();
+    }
+    let rows;
+    try {
+      rows = await query(CONFIRM_SQL, [confirmedAt, nonce, ackKey, statementHash, confirmedAt]);
+    } catch {
+      return confirmationUnavailable();
+    }
+    if (!Array.isArray(rows)) return confirmationUnavailable();
+    if (rows.length === 1) {
+      const row = rows[0];
+      if (!row || typeof row !== "object" || Array.isArray(row) || row.nonce !== nonce ||
+          row.ack_key !== ackKey || row.statement_hash !== statementHash || time(row.confirmed_at) === null) {
+        return confirmationUnavailable();
+      }
+      return { ok: true, nonce, ackKey, statementHash, confirmedAt: row.confirmed_at, state: "confirmed" };
+    }
+    if (rows.length > 1) return confirmationUnavailable();
+    // No confirmation row was inserted: diagnose read-only and fail closed. Nothing is reopened.
+    try {
+      const stateRows = await query(CONFIRM_STATE_SQL, [nonce]);
+      if (!Array.isArray(stateRows) || stateRows.length !== 1) return confirmationUnavailable();
+      const state = stateRows[0];
+      if (!state || state.ack_key !== ackKey || state.statement_hash !== statementHash) return confirmationUnavailable();
+      if (state.confirmed_nonce) return { ok: false, code: "overrun_ack_replayed" };
+      const expires = time(state.expires_at);
+      if (expires !== null && expires <= time(confirmedAt)) return { ok: false, code: "overrun_ack_expired" };
+      return confirmationUnavailable();
+    } catch {
+      return confirmationUnavailable();
+    }
   }
 
   /**
@@ -278,6 +356,12 @@ export function createSchedulerOverrunAckRepository({ query = null, now = () => 
       if (!Array.isArray(eligibleRows)) return claimUnavailable();
       if (eligibleRows.length > 0) return { ok: false, code: "overrun_ack_owner_required" };
 
+      const pendingRows = await query(PENDING_FOR_FACTS_SQL, [
+        facts.previousRunId, facts.previousStartedAt, facts.previousFinishedAt, facts.maxTickDurationMs, nowIso
+      ]);
+      if (!Array.isArray(pendingRows)) return claimUnavailable();
+      if (pendingRows.length > 0) return { ok: false, code: "overrun_ack_confirmation_required" };
+
       if (expiredRows.length > 0) return { ok: false, code: "overrun_ack_expired" };
 
       const staleRows = await query(STALE_FACTS_SQL, [
@@ -323,5 +407,24 @@ export function createSchedulerOverrunAckRepository({ query = null, now = () => 
     }
   }
 
-  return Object.freeze({ consumeAcknowledgement, claimAcknowledgement, verifySchema, verifyClaimSchema });
+  async function verifyConfirmationSchema() {
+    if (typeof query !== "function") return { ok: false, code: "overrun_ack_confirmation_unavailable" };
+    try {
+      const rows = await query("SELECT type, name FROM sqlite_master WHERE name IN (?, ?)", [
+        SCHEDULER_ACK_CONFIRMATION_TABLE,
+        ...SCHEDULER_ACK_CONFIRMATION_INDEXES
+      ]);
+      if (!Array.isArray(rows)) return { ok: false, code: "overrun_ack_confirmation_unavailable" };
+      const names = new Set(rows.map(row => row?.name));
+      const table = names.has(SCHEDULER_ACK_CONFIRMATION_TABLE);
+      const indexes = SCHEDULER_ACK_CONFIRMATION_INDEXES.every(name => names.has(name));
+      return table && indexes
+        ? { ok: true, table: SCHEDULER_ACK_CONFIRMATION_TABLE, indexes: [...SCHEDULER_ACK_CONFIRMATION_INDEXES] }
+        : { ok: false, code: "overrun_ack_confirmation_unavailable" };
+    } catch {
+      return { ok: false, code: "overrun_ack_confirmation_unavailable" };
+    }
+  }
+
+  return Object.freeze({ beginAcknowledgement, confirmAcknowledgement, claimAcknowledgement, verifySchema, verifyClaimSchema, verifyConfirmationSchema });
 }

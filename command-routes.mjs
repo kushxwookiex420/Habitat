@@ -52,6 +52,7 @@ function overrunAckHttpStatus(code) {
     case "overrun_ack_replayed":
     case "overrun_ack_binding_mismatch":
     case "overrun_ack_not_applicable":
+    case "overrun_ack_confirmation_required":
     case "tick_overlap":
     case "overlap":
       return 409;
@@ -59,6 +60,7 @@ function overrunAckHttpStatus(code) {
       return 500;
     case "overrun_ack_replay_unavailable":
     case "overrun_ack_claim_unavailable":
+    case "overrun_ack_confirmation_unavailable":
       return 503;
     default:
       return 500;
@@ -91,6 +93,10 @@ function overrunAckErrorMessage(code) {
       return "No acknowledgement from a configured owner device is eligible for this overrun.";
     case "overrun_ack_required":
       return "An owner acknowledgement is required before the scheduler can run after an overrun.";
+    case "overrun_ack_confirmation_required":
+      return "The acknowledgement is durably pending but not confirmed; it cannot be claimed or executed.";
+    case "overrun_ack_confirmation_unavailable":
+      return "The acknowledgement confirmation could not be recorded; it is not executable.";
     case "overrun_ack_claim_unavailable":
       return "The acknowledgement claim registry is unavailable; no claim was made.";
     case "overrun_ack_audit_failed":
@@ -2157,67 +2163,126 @@ export function registerUniversalCommandRoutes(app, {
       consumedAt: new Date(nowMs).toISOString()
     };
 
-    // Audit the acknowledgement fail-closed BEFORE persisting it. A missing, throwing, rejecting or
-    // non-affirmative audit leaves the nonce unconsumed and no acknowledgement claimable.
-    let auditResult;
+    // State transition 1: audit the verified acknowledgement ATTEMPT fail-closed, before any
+    // persistence. This is not a success record. If audit is missing, throws, rejects or is not
+    // affirmative, nothing is persisted and no acknowledgement can become claimable.
+    let attemptAudit;
     try {
       if (!controls || typeof controls.audit !== "function") throw new Error("acknowledgement audit function is not configured");
-      auditResult = await controls.audit({
-        event: "scheduler.duration_exceeded_acknowledged",
+      attemptAudit = await controls.audit({
+        event: "scheduler.duration_exceeded_acknowledgement_attempted",
         actor: auditActor,
         subject: "scheduler",
-        detail: "previous run " + facts.previousRunId + " " + facts.durationMs + "ms exceeded " + facts.maxTickDurationMs + "ms; verified owner acknowledgement; no scheduler execution; ackKey=" + proof.ackKey + "; keyId=" + proof.keyId + "; ownerDeviceId=" + ownerDeviceId,
-        outcome: "acknowledged"
+        detail: "previous run " + facts.previousRunId + " " + facts.durationMs + "ms exceeded " + facts.maxTickDurationMs + "ms; verified owner acknowledgement attempt; pending persistence; not executable; no scheduler execution; ackKey=" + proof.ackKey + "; keyId=" + proof.keyId + "; ownerDeviceId=" + ownerDeviceId,
+        outcome: "attempted"
       });
     } catch (error) {
       log?.warn?.("SCHEDULER_OVERRUN_ACK_AUDIT_FAILED " + String(error?.message || error).slice(0, 160));
       return res.status(500).json({
-        ok: false, acknowledged: false, ran: false, code: "overrun_ack_audit_failed",
+        ok: false, acknowledged: false, confirmed: false, ran: false, code: "overrun_ack_audit_failed",
         error: "The acknowledgement audit could not be recorded; no acknowledgement was persisted."
       });
     }
-    if (!auditResult || auditResult.ok !== true) {
-      log?.warn?.("SCHEDULER_OVERRUN_ACK_AUDIT_FAILED " + String(auditResult?.code || "not_affirmative").slice(0, 80));
+    if (!attemptAudit || attemptAudit.ok !== true) {
+      log?.warn?.("SCHEDULER_OVERRUN_ACK_AUDIT_FAILED " + String(attemptAudit?.code || "not_affirmative").slice(0, 80));
       return res.status(500).json({
-        ok: false, acknowledged: false, ran: false, code: "overrun_ack_audit_failed",
+        ok: false, acknowledged: false, confirmed: false, ran: false, code: "overrun_ack_audit_failed",
         error: "The acknowledgement audit could not be recorded; no acknowledgement was persisted."
       });
     }
 
-    // Durable single-use persistence (migration 0036). This is the replay boundary; a spent nonce
-    // stays spent. No scheduler execution, lock or ledger begins here.
-    if (!schedulerAckStore || typeof schedulerAckStore.consumeAcknowledgement !== "function") {
+    // State transition 2: durable single-use persistence (migration 0036). The row is PENDING and
+    // non-executable: the claim SQL requires a matching 0038 confirmation row. No scheduler
+    // execution, lock or ledger begins here. A replay or database failure returns now, with no
+    // success audit record.
+    if (!schedulerAckStore ||
+        typeof schedulerAckStore.beginAcknowledgement !== "function" ||
+        typeof schedulerAckStore.confirmAcknowledgement !== "function") {
       return res.status(503).json({
-        ok: false, acknowledged: false, ran: false, code: "overrun_ack_replay_unavailable",
+        ok: false, acknowledged: false, confirmed: false, ran: false, code: "overrun_ack_replay_unavailable",
         error: "The acknowledgement store is unavailable; no acknowledgement was persisted."
       });
     }
-    let consumed;
+    let begun;
     try {
-      consumed = await schedulerAckStore.consumeAcknowledgement(record);
+      begun = await schedulerAckStore.beginAcknowledgement(record);
     } catch {
-      consumed = null;
+      begun = null;
     }
-    if (!consumed || consumed.ok !== true) {
-      const replayed = consumed?.ok === false && consumed?.code === "overrun_ack_replayed";
+    if (!begun || begun.ok !== true || begun.state !== "pending" || begun.nonce !== record.nonce || begun.ackKey !== record.ackKey) {
+      const replayed = begun?.ok === false && begun?.code === "overrun_ack_replayed";
       return res.status(replayed ? 409 : 503).json({
-        ok: false, acknowledged: false, ran: false,
+        ok: false, acknowledged: false, confirmed: false, ran: false,
         code: replayed ? "overrun_ack_replayed" : "overrun_ack_replay_unavailable",
         error: replayed
           ? "The acknowledgement nonce was already used."
           : "The acknowledgement store is unavailable; no acknowledgement was persisted."
       });
     }
+
+    // State transition 3: audit the acknowledged outcome only AFTER durable persistence succeeded.
+    // Fail-closed: if this audit fails, the pending acknowledgement stays non-executable until a
+    // fresh proof completes the whole sequence.
+    let confirmedAudit;
+    try {
+      if (!controls || typeof controls.audit !== "function") throw new Error("acknowledgement audit function is not configured");
+      confirmedAudit = await controls.audit({
+        event: "scheduler.duration_exceeded_acknowledged",
+        actor: auditActor,
+        subject: "scheduler",
+        detail: "previous run " + facts.previousRunId + " " + facts.durationMs + "ms exceeded " + facts.maxTickDurationMs + "ms; owner acknowledgement durably persisted; confirmation activation pending; no scheduler execution; ackKey=" + proof.ackKey + "; keyId=" + proof.keyId + "; ownerDeviceId=" + ownerDeviceId,
+        outcome: "acknowledged"
+      });
+    } catch (error) {
+      log?.warn?.("SCHEDULER_OVERRUN_ACK_AUDIT_FAILED " + String(error?.message || error).slice(0, 160));
+      return res.status(500).json({
+        ok: false, acknowledged: false, confirmed: false, ran: false, code: "overrun_ack_audit_failed",
+        error: "The confirmation audit could not be recorded; the acknowledgement is not confirmed and cannot execute."
+      });
+    }
+    if (!confirmedAudit || confirmedAudit.ok !== true) {
+      log?.warn?.("SCHEDULER_OVERRUN_ACK_AUDIT_FAILED " + String(confirmedAudit?.code || "not_affirmative").slice(0, 80));
+      return res.status(500).json({
+        ok: false, acknowledged: false, confirmed: false, ran: false, code: "overrun_ack_audit_failed",
+        error: "The confirmation audit could not be recorded; the acknowledgement is not confirmed and cannot execute."
+      });
+    }
+
+    // State transition 4: durable confirmation (migration 0038). Only this row makes the exact
+    // pending acknowledgement executable. If it fails, the pending row stays non-claimable.
+    let confirmed;
+    try {
+      confirmed = await schedulerAckStore.confirmAcknowledgement({
+        nonce: record.nonce,
+        ackKey: record.ackKey,
+        statementHash: record.statementHash,
+        confirmedAt: new Date(now()).toISOString()
+      });
+    } catch {
+      confirmed = null;
+    }
+    if (!confirmed || confirmed.ok !== true || confirmed.state !== "confirmed" ||
+        confirmed.nonce !== record.nonce || confirmed.ackKey !== record.ackKey ||
+        confirmed.statementHash !== record.statementHash || typeof confirmed.confirmedAt !== "string") {
+      const raw = confirmed?.ok === false && typeof confirmed.code === "string" ? confirmed.code : "";
+      const code = ["overrun_ack_replayed", "overrun_ack_expired"].includes(raw) ? raw : "overrun_ack_confirmation_unavailable";
+      return res.status(overrunAckHttpStatus(code)).json({
+        ok: false, acknowledged: false, confirmed: false, ran: false, code,
+        error: overrunAckErrorMessage(code)
+      });
+    }
     return res.status(200).json({
       ok: true,
       acknowledged: true,
+      confirmed: true,
       ran: false,
       code: "overrun_ack_acknowledged",
       previousRunId: facts.previousRunId,
       ackKey: proof.ackKey,
       keyId: proof.keyId,
       expiresAt,
-      acknowledgedAt: record.consumedAt
+      acknowledgedAt: record.consumedAt,
+      confirmedAt: confirmed.confirmedAt
     });
   }));
 
@@ -2290,7 +2355,8 @@ export function registerUniversalCommandRoutes(app, {
           const raw = claimed?.ok === false && typeof claimed.code === "string" ? claimed.code : "";
           const allowed = [
             "overrun_ack_replayed", "overrun_ack_expired", "overrun_ack_binding_mismatch",
-            "overrun_ack_owner_required", "overrun_ack_required", "overrun_ack_claim_unavailable"
+            "overrun_ack_owner_required", "overrun_ack_required",
+            "overrun_ack_confirmation_required", "overrun_ack_claim_unavailable"
           ];
           const code = allowed.includes(raw) ? raw : "overrun_ack_claim_unavailable";
           return res.status(overrunAckHttpStatus(code)).json({

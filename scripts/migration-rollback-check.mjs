@@ -477,6 +477,18 @@ export function schedulerAckClaimRollbackStatements() {
   ];
 }
 
+/** 0038 scheduler overrun acknowledgement confirmation gate: additive, removed before 0037/0036. */
+export const SCHEDULER_ACK_CONFIRMATION_TABLES = Object.freeze(["habitat_ax_scheduler_overrun_ack_confirmations"]);
+export const SCHEDULER_ACK_CONFIRMATION_INDEXES = Object.freeze([
+  "habitat_ax_scheduler_overrun_ack_confirmations_confirmed_at"
+]);
+export function schedulerAckConfirmationRollbackStatements() {
+  return [
+    ...SCHEDULER_ACK_CONFIRMATION_INDEXES.map(name => "DROP INDEX IF EXISTS " + name),
+    ...SCHEDULER_ACK_CONFIRMATION_TABLES.map(name => "DROP TABLE IF EXISTS " + name)
+  ];
+}
+
 /** 0034 cross-client commit claim: additive, dropped in the 0030+ group. */
 export function acceptanceClaimRollbackStatements() {
   return [
@@ -546,6 +558,9 @@ export async function runRollbackChecks() {
     check("0037 creates the acknowledgement claims table and its indexes",
       SCHEDULER_ACK_CLAIM_TABLES.every(name => tables(db).includes(name)) &&
       SCHEDULER_ACK_CLAIM_INDEXES.every(name => objects(db).includes("index:" + name)));
+    check("0038 creates the acknowledgement confirmation table and its index",
+      SCHEDULER_ACK_CONFIRMATION_TABLES.every(name => tables(db).includes(name)) &&
+      SCHEDULER_ACK_CONFIRMATION_INDEXES.every(name => objects(db).includes("index:" + name)));
     check("0030 creates the mission graph tables and index", MISSION_GRAPH_TABLES.every(name => tables(db).includes(name)) && MISSION_GRAPH_INDEXES.every(name => objects(db).includes("index:" + name)));
     check("0024 creates every ChatGPT submission table", CHATGPT_TABLES.every(name => tables(db).includes(name)) && CHATGPT_INDEXES.every(name => objects(db).includes("index:" + name)));
     // 0018 stands alone: a database that stops there still has a working lease layer.
@@ -599,8 +614,16 @@ export async function runRollbackChecks() {
     check("0010 rollback removes every workforce table and index",
       WORKFORCE_TABLES.every(name => !tables(db).includes(name)) &&
       WORKFORCE_INDEXES.every(name => objects(db).every(item => item !== "index:" + name)));
-    // 0037 claims reference 0036 nonces logically, so claims roll back first; both are additive and
-    // independent of tick-run retention, so rolling them back leaves the run ledger intact.
+    // 0038 confirmations reference 0036 nonce rows logically, and 0037 claims are gated by 0038
+    // confirmations, so confirmation rolls back first, then claims, then nonces; all are additive
+    // and independent of tick-run retention, so rolling them back leaves the run ledger intact.
+    for (const statement of schedulerAckConfirmationRollbackStatements()) db.exec(statement);
+    check("0038 rollback removes the acknowledgement confirmation table and its index",
+      SCHEDULER_ACK_CONFIRMATION_TABLES.every(name => !tables(db).includes(name)) &&
+      SCHEDULER_ACK_CONFIRMATION_INDEXES.every(name => objects(db).every(item => item !== "index:" + name)));
+    check("0038 rollback leaves the acknowledgement claims and nonce tables intact",
+      SCHEDULER_ACK_CLAIM_TABLES.every(name => tables(db).includes(name)) &&
+      SCHEDULER_ACK_TABLES.every(name => tables(db).includes(name)));
     for (const statement of schedulerAckClaimRollbackStatements()) db.exec(statement);
     check("0037 rollback removes the acknowledgement claims table and its indexes",
       SCHEDULER_ACK_CLAIM_TABLES.every(name => !tables(db).includes(name)) &&
@@ -716,6 +739,9 @@ export async function runRollbackChecks() {
     check("acknowledgement claims table can be recreated after rollback",
       SCHEDULER_ACK_CLAIM_TABLES.every(name => tables(db).includes(name)) &&
       SCHEDULER_ACK_CLAIM_INDEXES.every(name => objects(db).includes("index:" + name)));
+    check("acknowledgement confirmation table can be recreated after rollback",
+      SCHEDULER_ACK_CONFIRMATION_TABLES.every(name => tables(db).includes(name)) &&
+      SCHEDULER_ACK_CONFIRMATION_INDEXES.every(name => objects(db).includes("index:" + name)));
     check("heartbeat tables can be recreated after rollback", HEARTBEAT_TABLES.every(name => tables(db).includes(name)));
     check("rate-limit table can be recreated after rollback", RATE_LIMIT_TABLES.every(name => tables(db).includes(name)));
     check("MCP events tables can be recreated after rollback", MCP_TABLES.every(name => tables(db).includes(name)));

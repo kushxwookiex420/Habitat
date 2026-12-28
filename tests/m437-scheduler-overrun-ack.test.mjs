@@ -142,13 +142,17 @@ test("M437-09 valid owner proof acknowledges only; a later tick executes exactly
   assert.equal(res.statusCode, 200, JSON.stringify(res.body));
   assert.equal(res.body.ok, true);
   assert.equal(res.body.acknowledged, true);
+  assert.equal(res.body.confirmed, true);
   assert.equal(res.body.ran, false);
   noExecution(h.counters, "valid owner proof acknowledges with no execution");
-  assert.equal(h.counters.auditCalls, 1);
+  assert.equal(h.counters.auditCalls, 2, "attempt audit then confirmed-success audit");
   assert.equal(h.counters.storeCalls, 1);
+  assert.equal(h.counters.confirmCalls, 1);
   assert.equal(h.counters.deviceVerifications, 1);
-  assert.equal(h.auditEvents[0].event, "scheduler.duration_exceeded_acknowledged");
-  assert.equal(h.auditEvents[0].outcome, "acknowledged");
+  assert.equal(h.auditEvents[0].event, "scheduler.duration_exceeded_acknowledgement_attempted");
+  assert.equal(h.auditEvents[0].outcome, "attempted");
+  assert.equal(h.auditEvents[1].event, "scheduler.duration_exceeded_acknowledged");
+  assert.equal(h.auditEvents[1].outcome, "acknowledged");
 
   const tick = await h.request({ headers: schedulerHeaders, body: { trigger: "cron" } });
   assert.equal(tick.statusCode, 200, JSON.stringify(tick.body));
@@ -159,7 +163,7 @@ test("M437-09 valid owner proof acknowledges only; a later tick executes exactly
   assert.equal(h.counters.lockAcquisitions, 1);
   assert.equal(h.counters.ledgerBegins, 1);
   assert.equal(h.counters.runOnceCalls, 1);
-  assert.equal(h.counters.auditCalls, 2);
+  assert.equal(h.counters.auditCalls, 3, "two acknowledgement audits plus tick execution audit");
 });
 
 test("M437-10 audit returns ok:false so no acknowledgement is persisted and no execution occurs", async () => {

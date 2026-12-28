@@ -94,11 +94,15 @@ test("SEP-01 acknowledgement-only route persists and audits with zero scheduler 
   assert.equal(res.body.code, "overrun_ack_acknowledged");
   assertAckOnlyNoExecution(h.counters, "acknowledgement-only request never resolves or starts the scheduler");
   assert.equal(h.counters.storeCalls, 1);
-  assert.equal(h.counters.auditCalls, 1);
+  assert.equal(h.counters.confirmCalls, 1);
+  assert.equal(h.counters.auditCalls, 2);
   assert.equal(h.counters.deviceVerifications, 1);
   assert.equal(rowCount(db, SCHEDULER_ACK_TABLE), 1, "acknowledgement is persisted durably");
+  assert.equal(rowCount(db, "habitat_ax_scheduler_overrun_ack_confirmations"), 1, "confirmation is persisted durably");
   assert.equal(rowCount(db, SCHEDULER_ACK_CLAIM_TABLE), 0, "acknowledgement does not claim itself");
-  const [audit] = h.auditEvents;
+  const [attemptAudit, audit] = h.auditEvents;
+  assert.equal(attemptAudit.event, "scheduler.duration_exceeded_acknowledgement_attempted");
+  assert.equal(attemptAudit.outcome, "attempted");
   assert.equal(audit.event, "scheduler.duration_exceeded_acknowledged");
   assert.equal(audit.outcome, "acknowledged");
   assert.equal(audit.actor, "owner:" + TEST_OWNER_ID);
@@ -132,7 +136,7 @@ test("SEP-02 a later authorized tick atomically claims the acknowledgement exact
   assert.equal(h.counters.lockAcquisitions, 1);
   assert.equal(h.counters.ledgerBegins, 1);
   assert.equal(h.counters.runOnceCalls, 1);
-  assert.equal(h.counters.auditCalls, 2, "acknowledgement audit plus tick execution audit");
+  assert.equal(h.counters.auditCalls, 3, "attempt audit, confirmed audit and tick execution audit");
   assert.equal(claimRows(db).length, 1, "one durable claim row exists");
   const [claim] = claimRows(db);
   assert.equal(claim.nonce, body.attestation.nonce);
@@ -442,7 +446,9 @@ test("SEP-12 database failure on acknowledgement or claim fails closed without e
   assert.deepEqual(failedClaim, { ok: false, code: "overrun_ack_claim_unavailable" });
   const noQuery = createSchedulerOverrunAckRepository();
   assert.equal((await noQuery.claimAcknowledgement({})).code, "overrun_ack_claim_unavailable");
-  assert.equal((await noQuery.consumeAcknowledgement({})).code, "overrun_ack_replay_unavailable");
+  assert.equal((await noQuery.beginAcknowledgement({})).code, "overrun_ack_replay_unavailable");
+  assert.equal((await noQuery.confirmAcknowledgement({})).code, "overrun_ack_confirmation_unavailable");
+  assert.deepEqual(await repo.verifyConfirmationSchema(), { ok: false, code: "overrun_ack_confirmation_unavailable" });
   assert.equal(rowCount(db, SCHEDULER_ACK_TABLE), 0);
 });
 
@@ -512,7 +518,9 @@ test("MIG-0037-01 migration is additive, idempotent and enforced by SQLite", asy
     assert.match(statement, /^CREATE (?:UNIQUE )?(?:TABLE|INDEX) IF NOT EXISTS /);
     assert.doesNotMatch(statement, /\b(?:ALTER|DROP|INSERT|UPDATE|DELETE|REPLACE|ATTACH|VACUUM)\b/i);
   }
-  const db = createSqliteAckClaimsDatabase();
+  const db = new DatabaseSync(":memory:");
+  db.exec(readFileSync(path.join(ROOT, "migrations", "0036_ax_scheduler_overrun_ack_nonces.sql"), "utf8"));
+  db.exec(sql);
   const columns = db.prepare("PRAGMA table_info(" + ACK_CLAIM_TABLE + ")").all();
   assert.deepEqual(columns.map(column => column.name), [...ACK_CLAIM_COLUMNS]);
   assert.equal(columns.length, 17);
