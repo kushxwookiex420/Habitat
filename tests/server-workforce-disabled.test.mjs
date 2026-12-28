@@ -82,3 +82,13 @@ test("the real server starts with the workforce disabled and existing routes sti
   child.kill("SIGTERM");
   await new Promise(resolve => child.once("exit", resolve));
 });
+
+
+test("MCP delivery has one independent dispatcher and is not polled by heartbeat", async () => {
+  const source = await (await import("node:fs/promises")).readFile(path.join(ROOT, "server.mjs"), "utf8");
+  const heartbeatStart = source.indexOf('postSealStarts.push(() => {', source.indexOf('heartbeatMonitor = createHeartbeatMonitor'));
+  const mcpSectionStart = source.indexOf('if (mcpEvents) {', heartbeatStart);
+  const heartbeatSection = source.slice(heartbeatStart, mcpSectionStart);
+  assert.doesNotMatch(heartbeatSection, /mcpEvents\\.dispatch\\(/, "heartbeat must not duplicate the MCP delivery poll");
+  assert.match(source, /if \(mcpEvents\) \{[\\s\\S]*?mcpDispatchTimer = setInterval\\(async \\(\\) => \\{[\\s\\S]*?mcpEvents\\.dispatch\\(\\)/, "the independent MCP dispatcher must remain available");
+});
