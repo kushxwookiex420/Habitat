@@ -20,7 +20,11 @@ export const MISSED_TICK_WINDOW = 144;
 const FAILURE_CODES = new Set([
   "disabled", "stopped", "paused", "overlap", "tick_run_conflict", "lock_unavailable",
   "duration_exceeded", "failure_threshold", "tick_ledger_unavailable", "scheduler_not_configured",
-  "scheduler_unavailable", "scheduler_protocol_error"
+  "scheduler_unavailable", "scheduler_protocol_error",
+  "overrun_ack_required", "overrun_ack_malformed", "overrun_ack_invalid_time", "overrun_ack_expired",
+  "overrun_ack_invalid_nonce", "overrun_ack_invalid", "overrun_ack_invalid_key", "overrun_ack_replayed",
+  "overrun_ack_replay_unavailable", "overrun_ack_binding_mismatch", "overrun_ack_not_applicable",
+  "overrun_ack_owner_required", "overrun_ack_audit_failed"
 ]);
 
 function isObject(value) {
@@ -87,12 +91,15 @@ export function createSchedulerCompat({ bounded, legacy = null, autoEnable = fal
    * One tick. The bounded scheduler is authoritative; the legacy tick runs inside it as runOnce, so
    * there is still exactly one maintenance implementation.
    */
-  async function tick({ trigger = "manual", acknowledgeOverrun = false } = {}) {
-    let outcome = await drive({ trigger, acknowledgeOverrun });
+  async function tick({ trigger = "manual", acknowledgeOverrun = false, acknowledgedBy = null, overrunAcknowledgement = null } = {}) {
+    // Forward only the bounded scheduler's explicit acknowledgement contract. The proof object is
+    // opaque here: compat never logs, parses or augments it, and never creates an unsigned fallback.
+    const forwarded = { trigger, acknowledgeOverrun, acknowledgedBy, overrunAcknowledgement };
+    let outcome = await drive(forwarded);
     let configuredOnDemand = false;
     if (outcome?.ok === false && outcome.code === "disabled" && await enableScheduling()) {
       configuredOnDemand = true;
-      outcome = await drive({ trigger, acknowledgeOverrun });
+      outcome = await drive(forwarded);
     }
 
     // The bounded scheduler owns the tick only where its durable ledger exists. Without migration

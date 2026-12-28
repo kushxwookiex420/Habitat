@@ -449,7 +449,9 @@ test("non-strict repositories keep their existing empty-array behaviour", async 
 
 test("every production scheduler ledger query is constructed in strict mode", () => {
   const bridge = readFileSync(new URL("../device-command-bridge.mjs", import.meta.url), "utf8");
-  assert.match(bridge, /createQueryTickRuns\(\{[\s\S]{0,300}?query: createStrictD1RowQuery\(/, "bridge tick ledger is strict");
+  assert.match(bridge, /const strictTickQuery = hasD1 \? createStrictD1RowQuery\(/, "bridge builds one strict query");
+  assert.match(bridge, /createQueryTickRuns\(\{ query: strictTickQuery \}\)/, "bridge tick ledger is strict");
+  assert.match(bridge, /createSchedulerOverrunAckRepository\(\{ query: strictTickQuery \}\)/, "bridge acknowledgement registry is strict");
   for (const file of ["../scripts/nexus-tick.mjs", "../scripts/nexus-recovery.mjs"]) {
     const source = readFileSync(new URL(file, import.meta.url), "utf8");
     assert.match(source, /const tickRowQuery = (?:query \|\| )?createStrictD1RowQuery\(/, file + " builds a strict ledger query");

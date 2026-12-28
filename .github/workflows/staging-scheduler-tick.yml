@@ -10,6 +10,10 @@ name: Staging scheduler tick (manual, one shot)
 # Credentials:
 #   HABITAT_AX_COMMAND_TOKEN is required for authenticated /system/status preflight and mission submission.
 #   AX_SCHEDULER_TOKEN may be used for the scheduler tick itself; otherwise the Ax command token is used.
+#   A signed overrun acknowledgement (acknowledge_overrun=true) additionally requires:
+#     HABITAT_OWNER_DEVICE_ID (repository variable), HABITAT_OWNER_DEVICE_TOKEN (secret),
+#     HABITAT_OWNER_ATTESTATION_KEY or HABITAT_OWNER_ATTESTATION_KEYS (secret), and a scheduler
+#     or bridge token. The Ax command token cannot approve an owner acknowledgement.
 #
 # Modes, taken from .github/staging-tick.request (or the dispatch input):
 #   status  read-only. GET /ax/command/scheduler/status. Writes nothing.
@@ -41,7 +45,7 @@ on:
         default: ""
         type: string
       acknowledge_overrun:
-        description: "Optional. Set true only after inspecting a tick that overran its bound. The scheduler refuses all later ticks until an owner acknowledges the overrun; this records the acknowledgement and lets one tick run."
+        description: "Optional. Set true only after inspecting a tick that overran its bound. With true, the workflow reads bounded scheduler status, signs the acknowledgement locally with the owner key, and posts the signed proof with paired owner device headers. A scheduler or bridge token is required; the command token cannot approve."
         required: false
         default: false
         type: boolean
@@ -70,6 +74,12 @@ jobs:
           EXPECTED_STAGING_COMMIT: ${{ vars.HABITAT_EXPECTED_STAGING_COMMIT }}
           AX_SCHEDULER_TOKEN: ${{ secrets.AX_SCHEDULER_TOKEN }}
           HABITAT_AX_COMMAND_TOKEN: ${{ secrets.HABITAT_AX_COMMAND_TOKEN }}
+          ACK_OVERRUN: ${{ inputs.acknowledge_overrun || false }}
+          HABITAT_AX_BRIDGE_TOKEN: ${{ secrets.HABITAT_AX_BRIDGE_TOKEN }}
+          HABITAT_OWNER_DEVICE_ID: ${{ vars.HABITAT_OWNER_DEVICE_ID }}
+          HABITAT_OWNER_DEVICE_TOKEN: ${{ secrets.HABITAT_OWNER_DEVICE_TOKEN }}
+          HABITAT_OWNER_ATTESTATION_KEY: ${{ secrets.HABITAT_OWNER_ATTESTATION_KEY }}
+          HABITAT_OWNER_ATTESTATION_KEYS: ${{ secrets.HABITAT_OWNER_ATTESTATION_KEYS }}
         run: |
           set -euo pipefail
           # The dispatch input is authoritative. A committed request file must never be able to
@@ -108,6 +118,20 @@ jobs:
           if [ -z "${EXPECTED_STAGING_COMMIT:-}" ]; then
             echo "::error::HABITAT_EXPECTED_STAGING_COMMIT is required; refusing live execution"
             exit 1
+          fi
+          if [ "${ACK_OVERRUN:-false}" = "true" ] && [ "${mode}" = "tick" ]; then
+            if [ -z "${HABITAT_OWNER_DEVICE_ID:-}" ] || [ -z "${HABITAT_OWNER_DEVICE_TOKEN:-}" ]; then
+              echo "::error::HABITAT_OWNER_DEVICE_ID and HABITAT_OWNER_DEVICE_TOKEN are required for a signed overrun acknowledgement; nothing was sent"
+              exit 1
+            fi
+            if [ -z "${HABITAT_OWNER_ATTESTATION_KEY:-}" ] && [ -z "${HABITAT_OWNER_ATTESTATION_KEYS:-}" ]; then
+              echo "::error::an owner attestation key is required for a signed overrun acknowledgement; nothing was sent"
+              exit 1
+            fi
+            if [ -z "${AX_SCHEDULER_TOKEN:-}" ] && [ -z "${HABITAT_AX_BRIDGE_TOKEN:-}" ]; then
+              echo "::error::the Ax command token cannot approve an overrun acknowledgement; use a scheduler or bridge token; nothing was sent"
+              exit 1
+            fi
           fi
           echo "gate passed"
 
@@ -241,6 +265,12 @@ jobs:
           HABITAT_BASE_URL: ${{ vars.HABITAT_BASE_URL }}
           AX_SCHEDULER_TOKEN: ${{ secrets.AX_SCHEDULER_TOKEN }}
           HABITAT_AX_COMMAND_TOKEN: ${{ secrets.HABITAT_AX_COMMAND_TOKEN }}
+          HABITAT_AX_BRIDGE_TOKEN: ${{ secrets.HABITAT_AX_BRIDGE_TOKEN }}
+          HABITAT_OWNER_DEVICE_ID: ${{ vars.HABITAT_OWNER_DEVICE_ID }}
+          HABITAT_OWNER_DEVICE_TOKEN: ${{ secrets.HABITAT_OWNER_DEVICE_TOKEN }}
+          HABITAT_OWNER_ATTESTATION_KEY: ${{ secrets.HABITAT_OWNER_ATTESTATION_KEY }}
+          HABITAT_OWNER_ATTESTATION_KEYS: ${{ secrets.HABITAT_OWNER_ATTESTATION_KEYS }}
+          HABITAT_OWNER_ATTESTATION_REVOKED: ${{ vars.HABITAT_OWNER_ATTESTATION_REVOKED }}
           ACK_OVERRUN: ${{ inputs.acknowledge_overrun || false }}
         run: |
           set -uo pipefail
@@ -252,12 +282,52 @@ jobs:
           else
             auth=(-H "Authorization: Bearer ${HABITAT_AX_COMMAND_TOKEN}")
           fi
-          body="$(jq -nc --arg trigger github-actions-manual --argjson ack "${ACK_OVERRUN}" '{trigger:$trigger, acknowledgeOverrun:$ack}')"
+          owner_headers=()
+          if [ "${ACK_OVERRUN}" = "true" ]; then
+            if [ -z "${HABITAT_OWNER_DEVICE_ID:-}" ] || [ -z "${HABITAT_OWNER_DEVICE_TOKEN:-}" ]; then
+              echo "::error::HABITAT_OWNER_DEVICE_ID and HABITAT_OWNER_DEVICE_TOKEN are required for a signed overrun acknowledgement; nothing was sent"
+              exit 1
+            fi
+            if [ -z "${HABITAT_OWNER_ATTESTATION_KEY:-}" ] && [ -z "${HABITAT_OWNER_ATTESTATION_KEYS:-}" ]; then
+              echo "::error::an owner attestation key is required for a signed overrun acknowledgement; nothing was sent"
+              exit 1
+            fi
+            if [ -z "${AX_SCHEDULER_TOKEN:-}" ] && [ -z "${HABITAT_AX_BRIDGE_TOKEN:-}" ]; then
+              echo "::error::the Ax command token cannot approve an overrun acknowledgement; use a scheduler or bridge token; nothing was sent"
+              exit 1
+            fi
+            if [ -z "${AX_SCHEDULER_TOKEN:-}" ]; then
+              auth=(-H "Authorization: Bearer ${HABITAT_AX_BRIDGE_TOKEN}")
+            fi
+            status_file="$(mktemp)"
+            status_code="$(curl -sS --max-time 120 -o "${status_file}" -w '%{http_code}' "${base}/ax/command/scheduler/status" "${auth[@]}")"
+            status_curl=$?
+            if [ "${status_curl}" -ne 0 ] || [ "${status_code}" != "200" ]; then
+              rm -f "${status_file}"
+              echo "::error::could not read scheduler status (HTTP ${status_code:-0}, curl ${status_curl}); no acknowledgement was signed or sent"
+              exit 1
+            fi
+            if ! ack_body="$(node scripts/owner-ack-sign.mjs --status "${status_file}" --device-id "${HABITAT_OWNER_DEVICE_ID}")"; then
+              rm -f "${status_file}"
+              echo "::error::owner acknowledgement signing refused; no acknowledgement was sent"
+              exit 1
+            fi
+            rm -f "${status_file}"
+            if ! printf '%s' "${ack_body}" | jq -e '.acknowledgeOverrun == true and (.attestation.mac | type == "string")' > /dev/null 2>&1; then
+              echo "::error::signed acknowledgement body is malformed; no acknowledgement was sent"
+              exit 1
+            fi
+            body="${ack_body}"
+            owner_headers=(-H "x-owner-device-id: ${HABITAT_OWNER_DEVICE_ID}" -H "x-owner-device-token: ${HABITAT_OWNER_DEVICE_TOKEN}")
+          else
+            body="$(jq -nc --arg trigger github-actions-manual --argjson ack "${ACK_OVERRUN}" '{trigger:$trigger, acknowledgeOverrun:$ack}')"
+          fi
           # The Gate 2R bound may be 180s, so the client waits longer than the bound. The response is
           # always written to a file and the step never exits before that: the evidence step below
           # runs even when the tick failed, timed out or returned an unusable body.
           code="$(curl -sS --max-time 240 -o "${dir}/tick-response.json" -w '%{http_code}' -X POST "${base}/ax/command/scheduler/tick" \
             "${auth[@]}" \
+            "${owner_headers[@]}" \
             -H "Content-Type: application/json" \
             --data "${body}" 2> "${dir}/tick-error.txt")"
           status=$?

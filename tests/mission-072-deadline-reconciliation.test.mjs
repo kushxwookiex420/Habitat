@@ -5,6 +5,7 @@ import { createBoundedScheduler } from "../ax-bounded-scheduler.mjs";
 import { createMemoryTickRuns } from "../ax-tick-run-repository.mjs";
 import { createSchedulerService } from "../ax-scheduler.mjs";
 import { createMemorySchedulerRepository } from "../ax-scheduler-repository.mjs";
+import { buildProofForRun } from "./helpers/m441-ack-fixture.mjs";
 
 /**
  * Mission 072 — the Gate 2 overrun, reproduced and held shut.
@@ -143,8 +144,20 @@ test("work that never stops is not awaited forever, and the lock is kept", async
   assert.equal(latest.lastRun.outcome, "interrupted");
   assert.match(latest.lastRun.detail, /unsettled/);
 
-  // The lock was retained, so even an owner-acknowledged tick cannot start on top of live work.
-  const second = await scheduler.tick({ acknowledgeOverrun: true });
+  // The lock was retained, so even an owner-acknowledged tick with a valid bound proof cannot start
+  // on top of live work. The proof is built from the scheduler's own latest overrun row.
+  const proof = buildProofForRun({
+    runId: latest.lastRun.runId,
+    startedAt: latest.lastRun.startedAt,
+    finishedAt: latest.lastRun.finishedAt,
+    maxTickDurationMs: latest.maxTickDurationMs,
+    ownerDeviceId: "test-owner"
+  });
+  const second = await scheduler.tick({
+    acknowledgeOverrun: true,
+    acknowledgedBy: "owner:test-owner",
+    overrunAcknowledgement: proof
+  });
   assert.equal(second.ran, false);
   assert.equal(second.code, "overlap");
 });
@@ -199,7 +212,20 @@ test("a later tick after a settled overrun is refused until the owner acknowledg
   assert.equal(second.code, "duration_exceeded");
   assert.equal(runs, 1, "the later tick is refused before any work starts");
 
-  const ack = await scheduler.tick({ acknowledgeOverrun: true, trigger: "owner-ack" });
+  const latest = await scheduler.status();
+  const proof = buildProofForRun({
+    runId: latest.lastRun.runId,
+    startedAt: latest.lastRun.startedAt,
+    finishedAt: latest.lastRun.finishedAt,
+    maxTickDurationMs: latest.maxTickDurationMs,
+    ownerDeviceId: "test-owner"
+  });
+  const ack = await scheduler.tick({
+    acknowledgeOverrun: true,
+    trigger: "owner-ack",
+    acknowledgedBy: "owner:test-owner",
+    overrunAcknowledgement: proof
+  });
   assert.equal(ack.ran, true, "only the explicit owner acknowledgement lets it run");
   assert.equal(runs, 2);
 });

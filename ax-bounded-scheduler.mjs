@@ -26,6 +26,7 @@
  */
 
 import { randomUUID } from "node:crypto";
+import { validateAcknowledgementProof } from "./ax-scheduler-overrun-ack.mjs";
 
 export const SCHEDULER_DEFAULTS = Object.freeze({
   enabled: false,
@@ -556,6 +557,30 @@ export function createBoundedScheduler({
     };
   }
 
+  /**
+   * Mirror scheduler policy into the control row that cockpit readers use. The scheduler's own
+   * policy store and tick ledger remain the execution authority. In strict mode a refused mirror
+   * fails the caller; stop paths are best-effort because the safety write already happened.
+   */
+  async function mirrorPolicy(patch, { by = "owner", event = "scheduler.control_synced", strict = false } = {}) {
+    if (!controls || typeof controls.setScheduler !== "function") return { ok: true, skipped: true };
+    try {
+      const mirrored = await controls.setScheduler(patch, { by, event });
+      if (!mirrored || mirrored.ok === false) {
+        const code = mirrored?.code || "scheduler_control_sync_failed";
+        if (strict) return { ok: false, code };
+        log.warn?.("SCHEDULER_CONTROL_SYNC_REFUSED " + clean(code, 60));
+        return { ok: false, code };
+      }
+      return { ok: true };
+    } catch (error) {
+      const code = "scheduler_control_sync_failed";
+      if (strict) return { ok: false, code, error: clean(error?.message, 160) };
+      log.warn?.("SCHEDULER_CONTROL_SYNC_FAILED " + clean(error?.message, 160));
+      return { ok: false, code };
+    }
+  }
+
   /** Split a patch: scheduling policy stays here, execution limits go to the control plane. */
   async function configure(patch = {}, { by = "owner" } = {}) {
     const input = patch && typeof patch === "object" ? patch : {};
@@ -604,6 +629,8 @@ export function createBoundedScheduler({
     }
     if (Object.keys(policyPatch).length) {
       await schedulerStore.saveSettings({ ...policyPatch, nowIso: now() });
+      const synced = await mirrorPolicy(policyPatch, { by, strict: true });
+      if (synced.ok === false) return synced;
     }
     if (Object.keys(limitPatch).length) {
       if (typeof controls.setLimits !== "function") return { ok: false, code: "limits_not_supported" };
@@ -628,7 +655,7 @@ export function createBoundedScheduler({
    * Every refusal is explicit and machine-readable. Nothing runs because a timer fired: this method
    * is called by an authorized trigger, and the system must be running, enabled and unlocked.
    */
-  async function tick({ trigger = "manual", runId = null, acknowledgeOverrun = false } = {}) {
+  async function tick({ trigger = "manual", runId = null, acknowledgeOverrun = false, acknowledgedBy = null, overrunAcknowledgement = null } = {}) {
     // Monotonic, whole-tick timing. Wall-clock arithmetic is what let the previous overrun report
     // 60.658 s of ledger time for 71.572 s of real work; hrtime cannot be moved by a clock change.
     const entryMono = Number(process.hrtime.bigint());
@@ -702,33 +729,79 @@ export function createBoundedScheduler({
       log.warn?.("SCHEDULER_TICK_LEDGER_MALFORMED");
       return { ok: false, ran: false, code: "tick_ledger_unavailable", trigger };
     }
-    if (previous?.startedAt && previous?.finishedAt) {
-      const duration = Date.parse(previous.finishedAt) - Date.parse(previous.startedAt);
-      if (Number.isFinite(duration) && duration > facts.limits.maxTickDurationMs) {
-        // The overrun verdict stands until an operator allows the next run. Without this explicit,
-        // audited acknowledgement one over-budget tick wedged the scheduler for good: every later tick
-        // was refused for the same previous run, and no owner-triggered path existed to clear it.
-        if (acknowledgeOverrun !== true) {
-          if (typeof controls.audit === "function") {
-            await controls.audit({
-              event: "scheduler.duration_exceeded",
-              actor: "bounded-scheduler",
-              subject: "scheduler",
-              detail: "previous run " + duration + "ms exceeded " + facts.limits.maxTickDurationMs + "ms",
-              outcome: "refused"
-            });
-          }
-          return { ok: false, ran: false, code: "duration_exceeded", trigger, previousRunId: previous.runId };
-        }
+    const previousStartedMs = previous?.startedAt ? Date.parse(previous.startedAt) : NaN;
+    const previousFinishedMs = previous?.finishedAt ? Date.parse(previous.finishedAt) : NaN;
+    const previousDuration = Number.isFinite(previousStartedMs) && Number.isFinite(previousFinishedMs)
+      ? previousFinishedMs - previousStartedMs
+      : NaN;
+    const overrun = Number.isFinite(previousDuration) && previousDuration > facts.limits.maxTickDurationMs;
+    // An acknowledgement flag is never a normal tick. Without a current overrun there is nothing to
+    // acknowledge; with a current overrun the proof, actor and audit are all required before any run.
+    if (acknowledgeOverrun === true && !overrun) {
+      return {
+        ok: false,
+        ran: false,
+        code: overrunAcknowledgement ? "overrun_ack_not_applicable" : "overrun_ack_owner_required",
+        trigger,
+        previousRunId: previous?.runId || null
+      };
+    }
+    if (overrun) {
+      // The overrun verdict stands until an operator allows the next run. Without this explicit,
+      // audited acknowledgement one over-budget tick wedged the scheduler for good: every later tick
+      // was refused for the same previous run, and no owner-triggered path existed to clear it.
+      if (acknowledgeOverrun !== true) {
         if (typeof controls.audit === "function") {
           await controls.audit({
-            event: "scheduler.duration_exceeded_acknowledged",
-            actor: clean(trigger, 80) || "owner",
+            event: "scheduler.duration_exceeded",
+            actor: "bounded-scheduler",
             subject: "scheduler",
-            detail: "previous run " + duration + "ms exceeded " + facts.limits.maxTickDurationMs + "ms; the caller acknowledged it",
-            outcome: "allowed"
+            detail: "previous run " + previousDuration + "ms exceeded " + facts.limits.maxTickDurationMs + "ms",
+            outcome: "refused"
           });
         }
+        return { ok: false, ran: false, code: "duration_exceeded", trigger, previousRunId: previous.runId };
+      }
+      // The route must supply a verified paired-owner identity. Never derive the audit actor
+      // from the caller-controlled trigger or request body.
+      const acknowledgementActor = clean(acknowledgedBy, 80);
+      if (!acknowledgementActor || !acknowledgementActor.startsWith("owner:") || acknowledgementActor.length <= "owner:".length) {
+        log.warn?.("SCHEDULER_OVERRUN_ACK_OWNER_REQUIRED");
+        return { ok: false, ran: false, code: "overrun_ack_owner_required", trigger, previousRunId: previous.runId };
+      }
+      // Rebuild the expected statement from the scheduler's own fresh run row and limits. The route
+      // already consumed the durable nonce; any mismatch here leaves it spent and refuses execution.
+      const proof = validateAcknowledgementProof(overrunAcknowledgement, {
+        acknowledgedBy: acknowledgementActor,
+        previousRunId: previous.runId,
+        previousStartedAt: previous.startedAt,
+        previousFinishedAt: previous.finishedAt,
+        maxTickDurationMs: facts.limits.maxTickDurationMs,
+        nowMs: nowMs()
+      });
+      if (!proof.ok) {
+        log.warn?.("SCHEDULER_OVERRUN_ACK_PROOF_REFUSED " + clean(proof.code, 80));
+        return { ok: false, ran: false, code: proof.code || "overrun_ack_invalid", trigger, previousRunId: previous.runId };
+      }
+      // Fail closed: an absent, throwing, rejecting or non-affirmative audit must refuse before
+      // any lock, ledger begin, or bounded work. A successful result must explicitly say ok:true.
+      let acknowledgementAudit;
+      try {
+        if (typeof controls.audit !== "function") throw new Error("acknowledgement audit function is not configured");
+        acknowledgementAudit = await controls.audit({
+          event: "scheduler.duration_exceeded_acknowledged",
+          actor: acknowledgementActor,
+          subject: "scheduler",
+          detail: "previous run " + previous.runId + " " + previousDuration + "ms exceeded " + facts.limits.maxTickDurationMs + "ms; the verified owner acknowledged it; ackKey=" + proof.ackKey + "; keyId=" + proof.keyId + "; ownerDeviceId=" + proof.ownerDeviceId,
+          outcome: "allowed"
+        });
+      } catch (error) {
+        log.warn?.("SCHEDULER_OVERRUN_ACK_AUDIT_FAILED " + clean(error?.message, 160));
+        return { ok: false, ran: false, code: "overrun_ack_audit_failed", trigger, previousRunId: previous.runId };
+      }
+      if (!acknowledgementAudit || acknowledgementAudit.ok !== true) {
+        log.warn?.("SCHEDULER_OVERRUN_ACK_AUDIT_FAILED " + clean(acknowledgementAudit?.code, 80));
+        return { ok: false, ran: false, code: "overrun_ack_audit_failed", trigger, previousRunId: previous.runId };
       }
     }
 
@@ -1099,6 +1172,7 @@ export function createBoundedScheduler({
           emergency = await controls.emergencyStop({ by: "bounded-scheduler", reason });
         }
         await schedulerStore.saveSettings({ enabled: false, consecutiveFailures: failures, nowIso: now() });
+        await mirrorPolicy({ enabled: false, consecutiveFailures: failures }, { by: "bounded-scheduler" });
       }
     }
     await schedulerStore.saveSettings({ consecutiveFailures: failures, nowIso: now() });
@@ -1130,6 +1204,7 @@ export function createBoundedScheduler({
     if (typeof controls.emergencyStop !== "function") return { ok: false, code: "emergency_stop_not_supported" };
     const stopped = await controls.emergencyStop({ by, reason });
     await schedulerStore.saveSettings({ enabled: false, nowIso: now() });
+    await mirrorPolicy({ enabled: false }, { by });
     if (typeof controls.audit === "function") {
       await controls.audit({
         event: "scheduler.emergency_stop",

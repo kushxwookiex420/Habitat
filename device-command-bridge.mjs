@@ -11,6 +11,7 @@ import { createD1Query, createD1RowQuery, registerNexusRuntime } from "./nexus-r
 import { createStrictD1RowQuery } from "./d1-strict-row-query.mjs";
 import { createFailureEscalator } from "./ax-failure-escalation.mjs";
 import { createSchedulerCompat } from "./ax-scheduler-compat.mjs";
+import { createSchedulerOverrunAckRepository } from "./d1-scheduler-overrun-ack-repository.mjs";
 import { buildReadOnlyNexusAdapters, READ_ONLY_ADAPTER_NAMES, READ_ONLY_ADAPTER_PREFIXES } from "./nexus-adapter-registration.mjs";
 import { createTaskVerifier } from "./ax-task-verifier.mjs";
 import path from "node:path";
@@ -198,6 +199,9 @@ export function registerDeviceCommandBridge(app, {
   // The durable tick-run ledger (migration 0028). Read-only here: the web process inspects the last
   // recorded tick, it never writes one. Absence makes recovery report `unavailable`, not silence.
   tickRunRepository = null,
+  // Durable single-use nonce registry for scheduler overrun acknowledgements (migration 0036).
+  // Additive and read/write only through the consume path; absence makes acknowledgements 503.
+  schedulerAckRepository = null,
   // Screenshots are private owner data with a 24-hour retention; the store is additive and its
   // absence only makes the screenshot routes report 503.
   screenshotRepository = null,
@@ -239,9 +243,6 @@ export function registerDeviceCommandBridge(app, {
   }) : null);
   const notifications = notificationStore ? createNotificationService({ repository: notificationStore, project: memoryProject, log }) : null;
   const memoryContext = memoryStore ? createAxMemoryContext({ repository: memoryStore, project: memoryProject, log }) : null;
-  // Identity lives beside memory, not inside a provider. Without a store it still exists from code.
-  const identity = createAxIdentity({ repository: memoryStore, project: "ax", log });
-
   // Mission 10 additive stores: durable objective lifecycles and incident history. Both live on the
   // same D1 database as everything else and neither replaces a task table.
   const objectiveStore = objectiveRepository || (hasD1 ? createD1AxObjectiveRepository({
@@ -273,15 +274,28 @@ export function registerDeviceCommandBridge(app, {
     fetchImpl
   }) : null);
   const securityEvents = securityStore ? createSecurityEventService({ repository: securityStore, log }) : null;
-  const tickRunStore = tickRunRepository || (hasD1 ? createQueryTickRuns({
-    // Strict: the tick ledger must prove it is readable. A malformed D1 envelope may not look empty.
-    query: createStrictD1RowQuery({
-      accountId: env.CLOUDFLARE_ACCOUNT_ID,
-      databaseId: env.HABITAT_D1_DATABASE_ID,
-      apiToken: env.HABITAT_D1_API_TOKEN,
-      fetchImpl
-    })
-  }) : null);
+  // Strict: the tick ledger and the acknowledgement replay registry must prove they are readable.
+  // A malformed D1 envelope may never look empty. Both share one strict query over the same database.
+  const strictTickQuery = hasD1 ? createStrictD1RowQuery({
+    accountId: env.CLOUDFLARE_ACCOUNT_ID,
+    databaseId: env.HABITAT_D1_DATABASE_ID,
+    apiToken: env.HABITAT_D1_API_TOKEN,
+    fetchImpl
+  }) : null;
+  const tickRunStore = tickRunRepository || (hasD1 ? createQueryTickRuns({ query: strictTickQuery }) : null);
+  // The repository has no release path; a spent nonce stays spent. Absence makes acknowledgements 503.
+  const schedulerAckStore = schedulerAckRepository || (hasD1 ? createSchedulerOverrunAckRepository({ query: strictTickQuery }) : null);
+  // Identity lives beside memory, not inside a provider. Without a store it still exists from code.
+  // The facts provider is lazy because the bounded scheduler is built later in this function; it
+  // calls only the bounded scheduler's read-only status, never the legacy compatibility status.
+  const identity = createAxIdentity({
+    repository: memoryStore,
+    project: "ax",
+    log,
+    ownerVerifier,
+    schedulerAckStore,
+    schedulerAckFactsProvider: () => (boundedScheduler ? boundedScheduler.status() : null)
+  });
   // Durable execution control plane (Missions 052-055). Additive idempotent DDL on the same D1
   // database: the tables are created, not migrated. Without D1 the control plane is absent and every
   // control surface answers 503 rather than pretending to gate execution.
@@ -1294,6 +1308,11 @@ export function registerDeviceCommandBridge(app, {
       // existing callers and integration tests depend on. Enabling scheduling never enables the
       // executor, the Nexus worker or recovery - those remain independent controls.
       schedulerProvider: () => schedulerCompat || resolveScheduler(),
+      // The acknowledgement path is owner-signed and replay-protected; it is mounted only when the
+      // bounded scheduler can supply fresh run facts. The plain legacy scheduler never sees a proof.
+      ownerVerifier,
+      schedulerAckStore,
+      schedulerAckFactsProvider: boundedScheduler ? () => boundedScheduler.status() : null,
       supervisorProvider: () => resolveSupervisor(),
       projectProvider: () => projects,
       deviceStateProvider: () => deviceSnapshot(),
