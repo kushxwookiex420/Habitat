@@ -2,7 +2,8 @@ name: Staging D1 migration 0036 only (owner dispatch)
 
 # Default-branch dispatch entry point. This workflow file must be merged to the default branch
 # for GitHub workflow_dispatch to expose it. The workflow definition runs from main, but checks out
-# staging/integration explicitly for all migration code. It can never select another branch or DB.
+# the exact reviewed staging/integration commit for all migration code. The pinned SHA is advanced
+# only by a reviewed workflow update; dispatch cannot silently pick up later staging changes.
 # Owner-only manual dispatch, exact phrase, production-ID comparison, fixed 0036 scope, and
 # read-only SELECT pre/post checks are preserved. No push, schedule or request-file trigger exists.
 on:
@@ -28,7 +29,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: staging/integration
+          ref: 9622fa40e2b04d685926d70bd48194814fbd60f4
 
       - uses: actions/setup-node@v4
         with:
