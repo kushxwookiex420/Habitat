@@ -6,8 +6,10 @@ import { DatabaseSync } from "node:sqlite";
 import {
   ACK_OPERATION,
   ACK_TTL_MS,
+  acknowledgementAuditDedupeKey,
   acknowledgementStatement,
-  buildAcknowledgementProof
+  buildAcknowledgementProof,
+  controlEventIdFor
 } from "../ax-scheduler-overrun-ack.mjs";
 import {
   SCHEDULER_ACK_CLAIM_TABLE,
@@ -218,7 +220,7 @@ test("M466-04 replay after confirmation is refused with no second success audit 
   assert.equal(rowCount(db, SCHEDULER_ACK_CLAIM_TABLE), 1);
 });
 
-test("M466-05 success audit failure after pending persistence leaves the acknowledgement non-executable and replay-spent", async () => {
+test("M466-05 success audit failure after prepared persistence leaves the acknowledgement non-executable until an idempotent retry succeeds", async () => {
   for (const auditMode of ["second-false", "second-reject", "second-throw", "second-nonboolean"]) {
     const db = createSqliteAckClaimsDatabase();
     const h = await makeAckHarness({ db, auditMode });
@@ -230,11 +232,13 @@ test("M466-05 success audit failure after pending persistence leaves the acknowl
     assert.equal(res.body.confirmed, false, auditMode);
     assert.equal(res.body.ran, false, auditMode);
     assert.equal(h.counters.storeCalls, 1, auditMode);
+    assert.equal(h.counters.prepareCalls, 1, auditMode);
     assert.equal(h.counters.confirmCalls, 0, auditMode + " never confirms without a success audit");
     assert.equal(h.counters.auditCalls, 2, auditMode);
     assert.deepEqual(outcomes(h), ["attempted"], auditMode + " records no success audit");
     assert.equal(rowCount(db, SCHEDULER_ACK_TABLE), 1, auditMode + " pending nonce stays spent");
-    assert.equal(rowCount(db, CONFIRMATION_TABLE), 0, auditMode + " no confirmation row");
+    assert.equal(rowCount(db, CONFIRMATION_TABLE), 1, auditMode + " only a non-executable prepared row exists");
+    assert.equal(db.prepare("SELECT state FROM " + CONFIRMATION_TABLE).get().state, "prepared");
     assert.equal(rowCount(db, SCHEDULER_ACK_CLAIM_TABLE), 0, auditMode);
     assertNoExecution(h.counters, auditMode + " ack route executes nothing");
 
@@ -244,16 +248,21 @@ test("M466-05 success audit failure after pending persistence leaves the acknowl
     assert.equal(tick.body.ran, false, auditMode);
     assertNoExecution(h.counters, auditMode + " tick cannot execute a pending acknowledgement");
 
-    const replay = await h.ackRequest({ headers: ownerSchedulerHeaders, body });
-    assert.equal(replay.statusCode, 409, auditMode);
-    assert.equal(replay.body.code, "overrun_ack_replayed", auditMode);
-    assert.equal(rowCount(db, CONFIRMATION_TABLE), 0, auditMode + " replay cannot confirm the pending nonce");
-    assert.equal(rowCount(db, SCHEDULER_ACK_CLAIM_TABLE), 0, auditMode);
-    assert.equal(h.auditEvents.filter(entry => entry.outcome === "acknowledged").length, 0, auditMode);
+    // The same signed proof resumes the exact prepared state; the audit is idempotent by dedupe key.
+    const retry = await h.ackRequest({ headers: ownerSchedulerHeaders, body });
+    assert.equal(retry.statusCode, 200, auditMode + " " + JSON.stringify(retry.body));
+    assert.equal(retry.body.confirmed, true, auditMode);
+    assert.equal(rowCount(db, CONFIRMATION_TABLE), 1, auditMode);
+    assert.equal(db.prepare("SELECT state FROM " + CONFIRMATION_TABLE).get().state, "confirmed", auditMode);
+    assert.equal(h.auditEvents.filter(entry => entry.outcome === "acknowledged").length, 1, auditMode);
+    const finalTick = await h.request({ headers: schedulerHeaders, body: {} });
+    assert.equal(finalTick.statusCode, 200, auditMode + " " + JSON.stringify(finalTick.body));
+    assert.equal(h.counters.runOnceCalls, 1, auditMode);
+    assert.equal(rowCount(db, SCHEDULER_ACK_CLAIM_TABLE), 1, auditMode);
   }
 });
 
-test("M466-06 confirmation persistence failure leaves the acknowledgement pending, non-executable and replay-spent", async () => {
+test("M466-06 confirmation finalization failure leaves the acknowledgement prepared, non-executable and recoverable", async () => {
   for (const storeMode of ["confirm-fail", "confirm-throw", "confirm-malformed"]) {
     const db = createSqliteAckClaimsDatabase();
     const h = await makeAckHarness({ db, storeMode });
@@ -265,11 +274,13 @@ test("M466-06 confirmation persistence failure leaves the acknowledgement pendin
     assert.equal(res.body.confirmed, false, storeMode);
     assert.equal(res.body.ran, false, storeMode);
     assert.equal(h.counters.storeCalls, 1, storeMode);
+    assert.equal(h.counters.prepareCalls, 1, storeMode);
     assert.equal(h.counters.confirmCalls, 1, storeMode);
     assert.equal(h.counters.auditCalls, 2, storeMode);
     assert.deepEqual(outcomes(h), ["attempted", "acknowledged"], storeMode);
     assert.equal(rowCount(db, SCHEDULER_ACK_TABLE), 1, storeMode);
-    assert.equal(rowCount(db, CONFIRMATION_TABLE), 0, storeMode);
+    assert.equal(rowCount(db, CONFIRMATION_TABLE), 1, storeMode);
+    assert.equal(db.prepare("SELECT state FROM " + CONFIRMATION_TABLE).get().state, "prepared", storeMode);
     assert.equal(rowCount(db, SCHEDULER_ACK_CLAIM_TABLE), 0, storeMode);
     assertNoExecution(h.counters, storeMode + " ack route executes nothing");
 
@@ -280,9 +291,10 @@ test("M466-06 confirmation persistence failure leaves the acknowledgement pendin
     assertNoExecution(h.counters, storeMode + " tick cannot execute an unconfirmed acknowledgement");
 
     const replay = await h.ackRequest({ headers: ownerSchedulerHeaders, body });
-    assert.equal(replay.statusCode, 409, storeMode);
-    assert.equal(replay.body.code, "overrun_ack_replayed", storeMode);
-    assert.equal(rowCount(db, CONFIRMATION_TABLE), 0, storeMode);
+    assert.equal(replay.statusCode, 503, storeMode);
+    assert.equal(replay.body.code, "overrun_ack_confirmation_unavailable", storeMode);
+    assert.equal(rowCount(db, CONFIRMATION_TABLE), 1, storeMode);
+    assert.equal(db.prepare("SELECT state FROM " + CONFIRMATION_TABLE).get().state, "prepared", storeMode);
     assert.equal(rowCount(db, SCHEDULER_ACK_CLAIM_TABLE), 0, storeMode);
     assert.equal(h.auditEvents.filter(entry => entry.outcome === "acknowledged").length, 1, storeMode + " only the one post-persistence audit");
     assert.equal(h.counters.runOnceCalls, 0, storeMode);
@@ -310,9 +322,10 @@ test("M466-07 expiry between pending persistence and durable confirmation refuse
   assert.equal(res.body.confirmed, false);
   assert.equal(res.body.ran, false);
   assert.equal(h.counters.storeCalls, 1);
-  assert.equal(h.counters.confirmCalls, 1);
-  assert.equal(h.counters.auditCalls, 2);
-  assert.deepEqual(outcomes(h), ["attempted", "acknowledged"]);
+  assert.equal(h.counters.prepareCalls, 1);
+  assert.equal(h.counters.confirmCalls, 0, "no finalization after expiry at preparation");
+  assert.equal(h.counters.auditCalls, 1, "no success audit when preparation is expired");
+  assert.deepEqual(outcomes(h), ["attempted"]);
   assert.equal(rowCount(db, SCHEDULER_ACK_TABLE), 1);
   assert.equal(rowCount(db, CONFIRMATION_TABLE), 0);
   assert.equal(rowCount(db, SCHEDULER_ACK_CLAIM_TABLE), 0);
@@ -357,24 +370,54 @@ test("M466-08 confirmation is bound to the exact pending nonce, ack key and stat
     ...overrides
   });
   assert.deepEqual(await repo.beginAcknowledgement(record), { ok: true, nonce: proof.nonce, ackKey: proof.ackKey, state: "pending" });
+  const dedupeKey = acknowledgementAuditDedupeKey(proof.ackKey);
+  const audit = {
+    eventId: controlEventIdFor(dedupeKey),
+    dedupeKey,
+    event: "scheduler.duration_exceeded_acknowledged",
+    actor: "owner:" + TEST_OWNER_ID,
+    subject: "scheduler",
+    detail: "m466 binding test durable confirmation audit",
+    outcome: "acknowledged"
+  };
+  const preparedAt = new Date(now).toISOString();
   const confirmation = {
+    nonce: proof.nonce,
+    ackKey: proof.ackKey,
+    statementHash: proof.statementHash,
+    preparedAt,
+    audit
+  };
+  const finalConfirmation = {
     nonce: proof.nonce,
     ackKey: proof.ackKey,
     statementHash: proof.statementHash,
     confirmedAt: new Date(now + 500).toISOString()
   };
   assert.deepEqual(await repo.claimAcknowledgement(claimRequest()), { ok: false, code: "overrun_ack_confirmation_required" });
-  assert.deepEqual(await repo.confirmAcknowledgement({ ...confirmation, ackKey: "0".repeat(64) }), { ok: false, code: "overrun_ack_confirmation_unavailable" });
-  assert.deepEqual(await repo.confirmAcknowledgement({ ...confirmation, statementHash: "0".repeat(64) }), { ok: false, code: "overrun_ack_confirmation_unavailable" });
-  assert.deepEqual(await repo.confirmAcknowledgement({ ...confirmation, nonce: "abcdef0123456789" }), { ok: false, code: "overrun_ack_confirmation_unavailable" });
-  assert.equal(rowCount(db, CONFIRMATION_TABLE), 0);
+  assert.deepEqual(await repo.prepareAcknowledgementConfirmation({ ...confirmation, ackKey: "0".repeat(64) }), { ok: false, code: "overrun_ack_confirmation_unavailable" });
+  assert.deepEqual(await repo.prepareAcknowledgementConfirmation({ ...confirmation, statementHash: "0".repeat(64) }), { ok: false, code: "overrun_ack_confirmation_unavailable" });
+  assert.deepEqual(await repo.prepareAcknowledgementConfirmation({ ...confirmation, nonce: "abcdef0123456789" }), { ok: false, code: "overrun_ack_confirmation_unavailable" });
+  const prepared = await repo.prepareAcknowledgementConfirmation(confirmation);
+  assert.equal(prepared.ok, true, JSON.stringify(prepared));
+  assert.equal(prepared.state, "prepared");
+  assert.equal(rowCount(db, CONFIRMATION_TABLE), 1);
   assert.deepEqual(await repo.claimAcknowledgement(claimRequest()), { ok: false, code: "overrun_ack_confirmation_required" });
+  // Prepared state cannot finalize without its exact durable audit row.
+  assert.deepEqual(await repo.confirmAcknowledgement(finalConfirmation), { ok: false, code: "overrun_ack_confirmation_unavailable" });
+  db.prepare(
+    "INSERT INTO habitat_ax_control_events (event_id, event, actor, subject, detail, outcome, dedupe_key, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)"
+  ).run(audit.eventId, audit.event, audit.actor, audit.subject, audit.detail, audit.outcome, audit.dedupeKey, preparedAt);
+  assert.deepEqual(await repo.confirmAcknowledgement({ ...finalConfirmation, ackKey: "0".repeat(64) }), { ok: false, code: "overrun_ack_confirmation_unavailable" });
+  assert.deepEqual(await repo.confirmAcknowledgement({ ...finalConfirmation, statementHash: "0".repeat(64) }), { ok: false, code: "overrun_ack_confirmation_unavailable" });
+  assert.deepEqual(await repo.confirmAcknowledgement({ ...finalConfirmation, nonce: "abcdef0123456789" }), { ok: false, code: "overrun_ack_confirmation_unavailable" });
+  assert.equal(db.prepare("SELECT state FROM " + CONFIRMATION_TABLE).get().state, "prepared");
 
-  assert.deepEqual(await repo.confirmAcknowledgement(confirmation), {
+  assert.deepEqual(await repo.confirmAcknowledgement(finalConfirmation), {
     ok: true, nonce: proof.nonce, ackKey: proof.ackKey, statementHash: proof.statementHash,
-    confirmedAt: confirmation.confirmedAt, state: "confirmed"
+    confirmedAt: finalConfirmation.confirmedAt, state: "confirmed"
   });
-  assert.deepEqual(await repo.confirmAcknowledgement(confirmation), { ok: false, code: "overrun_ack_replayed" });
+  assert.deepEqual(await repo.confirmAcknowledgement(finalConfirmation), { ok: false, code: "overrun_ack_replayed" });
   const claimed = await repo.claimAcknowledgement(claimRequest());
   assert.equal(claimed.ok, true, JSON.stringify(claimed));
   assert.equal(claimed.acknowledgement.nonce, proof.nonce);
@@ -388,7 +431,8 @@ test("M466-08 confirmation is bound to the exact pending nonce, ack key and stat
   const partialDb = applyClaimsMigration(createSqliteAckDatabase());
   const partial = createSchedulerOverrunAckRepository({ query: sqliteQuery(partialDb) });
   assert.deepEqual(await partial.beginAcknowledgement(record), { ok: true, nonce: proof.nonce, ackKey: proof.ackKey, state: "pending" });
-  assert.deepEqual(await partial.confirmAcknowledgement(confirmation), { ok: false, code: "overrun_ack_confirmation_unavailable" });
+  assert.deepEqual(await partial.prepareAcknowledgementConfirmation(confirmation), { ok: false, code: "overrun_ack_confirmation_unavailable" });
+  assert.deepEqual(await partial.confirmAcknowledgement(finalConfirmation), { ok: false, code: "overrun_ack_confirmation_unavailable" });
   assert.deepEqual(await partial.claimAcknowledgement(claimRequest()), { ok: false, code: "overrun_ack_claim_unavailable" });
   assert.equal(await partial.verifyConfirmationSchema().then(result => result.code), "overrun_ack_confirmation_unavailable");
 });
@@ -408,7 +452,8 @@ test("M466-09 concurrent identical acknowledgement requests produce exactly one 
   assert.equal(h.auditEvents.filter(entry => entry.outcome === "attempted").length, 2);
   assert.equal(rowCount(db, SCHEDULER_ACK_TABLE), 1);
   assert.equal(rowCount(db, CONFIRMATION_TABLE), 1);
-  assert.equal(h.counters.confirmCalls, 1);
+  assert.ok(h.counters.confirmCalls >= 1 && h.counters.confirmCalls <= 2, "at most one confirming update per request");
+  assert.equal(db.prepare("SELECT state FROM " + CONFIRMATION_TABLE).get().state, "confirmed");
   assertNoExecution(h.counters, "concurrent acknowledgement never executes");
 
   const ticks = await Promise.all(Array.from({ length: 10 }, () => h.request({ headers: schedulerHeaders, body: {} })));
@@ -463,9 +508,18 @@ test("MIG-0038-01 migration is additive, idempotent and enforced by SQLite", () 
   assert.ok(objects.some(item => item.type === "index" && item.name === ACK_CONFIRMATION_INDEXES[0]));
   db.exec(sql);
   assert.equal(rowCount(db, CONFIRMATION_TABLE), 0, "re-applying CREATE IF NOT EXISTS is harmless");
-  const insert = db.prepare("INSERT INTO " + ACK_CONFIRMATION_TABLE + " (nonce, ack_key, statement_hash, confirmed_at) VALUES (?, ?, ?, ?)");
-  insert.run("abcdef0123456789", "a".repeat(64), "b".repeat(64), "2026-12-27T12:00:00.000Z");
-  assert.throws(() => insert.run("abcdef0123456789", "c".repeat(64), "d".repeat(64), "2026-12-27T12:00:00.000Z"), /UNIQUE|PRIMARY KEY/i);
+  const insert = db.prepare(
+    "INSERT INTO " + ACK_CONFIRMATION_TABLE + " (" + ACK_CONFIRMATION_COLUMNS.join(", ") + ") " +
+    "VALUES (" + ACK_CONFIRMATION_COLUMNS.map(() => "?").join(", ") + ")"
+  );
+  const row = [
+    "abcdef0123456789", "a".repeat(64), "b".repeat(64), "prepared",
+    "ctl_0123456789abcdef01234567", "scheduler.duration_exceeded_acknowledged:" + "a".repeat(64),
+    "scheduler.duration_exceeded_acknowledged", "owner:test", "scheduler", "detail", "acknowledged",
+    "2026-12-27T12:00:00.000Z", null, null
+  ];
+  insert.run(...row);
+  assert.throws(() => insert.run("abcdef0123456789", "c".repeat(64), "d".repeat(64), ...row.slice(3)), /UNIQUE|PRIMARY KEY/i);
   assert.equal(rowCount(db, CONFIRMATION_TABLE), 1);
   assert.equal(rowCount(db, SCHEDULER_ACK_TABLE), 0, "0038 does not create nonce rows");
   assert.equal(rowCount(db, SCHEDULER_ACK_CLAIM_TABLE), 0);

@@ -13,9 +13,11 @@ import {
   ACK_MAX_FUTURE_SKEW_MS,
   ACK_NONCE_RE,
   ACK_TTL_MS,
+  acknowledgementAuditDedupeKey,
   acknowledgementFields,
   acknowledgementStatement,
   buildAcknowledgementProof,
+  controlEventIdFor,
   factsFromStatus,
   validateAttestationShape
 } from "./ax-scheduler-overrun-ack.mjs";
@@ -2192,11 +2194,13 @@ export function registerUniversalCommandRoutes(app, {
     }
 
     // State transition 2: durable single-use persistence (migration 0036). The row is PENDING and
-    // non-executable: the claim SQL requires a matching 0038 confirmation row. No scheduler
-    // execution, lock or ledger begins here. A replay or database failure returns now, with no
-    // success audit record.
+    // non-executable: the claim SQL requires a matching confirmed 0038 row. No scheduler execution,
+    // lock or ledger begins here. A plain replay or database failure returns now, with no success
+    // audit record; a replay of an exact prepared confirmation resumes that one prepared state.
     if (!schedulerAckStore ||
         typeof schedulerAckStore.beginAcknowledgement !== "function" ||
+        typeof schedulerAckStore.prepareAcknowledgementConfirmation !== "function" ||
+        typeof schedulerAckStore.getAcknowledgementConfirmation !== "function" ||
         typeof schedulerAckStore.confirmAcknowledgement !== "function") {
       return res.status(503).json({
         ok: false, acknowledged: false, confirmed: false, ran: false, code: "overrun_ack_replay_unavailable",
@@ -2209,29 +2213,116 @@ export function registerUniversalCommandRoutes(app, {
     } catch {
       begun = null;
     }
-    if (!begun || begun.ok !== true || begun.state !== "pending" || begun.nonce !== record.nonce || begun.ackKey !== record.ackKey) {
-      const replayed = begun?.ok === false && begun?.code === "overrun_ack_replayed";
-      return res.status(replayed ? 409 : 503).json({
-        ok: false, acknowledged: false, confirmed: false, ran: false,
-        code: replayed ? "overrun_ack_replayed" : "overrun_ack_replay_unavailable",
-        error: replayed
-          ? "The acknowledgement nonce was already used."
-          : "The acknowledgement store is unavailable; no acknowledgement was persisted."
+    const replayed = begun?.ok === false && begun?.code === "overrun_ack_replayed";
+    if (!begun || (begun.ok !== true && !replayed) ||
+        (begun.ok === true && (begun.state !== "pending" || begun.nonce !== record.nonce || begun.ackKey !== record.ackKey))) {
+      return res.status(503).json({
+        ok: false, acknowledged: false, confirmed: false, ran: false, code: "overrun_ack_replay_unavailable",
+        error: "The acknowledgement store is unavailable; no acknowledgement was persisted."
       });
     }
 
-    // State transition 3: audit the acknowledged outcome only AFTER durable persistence succeeded.
-    // Fail-closed: if this audit fails, the pending acknowledgement stays non-executable until a
-    // fresh proof completes the whole sequence.
+    function cleanAuditField(value, max) {
+      return String(value ?? "").replace(/\s+/g, " ").trim().slice(0, max);
+    }
+
+    let preparedConfirmation = null;
+    let confirmationAudit = null;
+    if (replayed) {
+      // Replay of a spent nonce is refused unless this exact proof left an incomplete 'prepared'
+      // confirmation. Resuming that same prepared state is an idempotent retry, not a new use.
+      let existing;
+      try {
+        existing = await schedulerAckStore.getAcknowledgementConfirmation({
+          nonce: record.nonce,
+          ackKey: record.ackKey,
+          statementHash: record.statementHash
+        });
+      } catch {
+        existing = null;
+      }
+      if (!existing || existing.ok !== true || existing.state !== "prepared" ||
+          existing.nonce !== record.nonce || existing.ackKey !== record.ackKey ||
+          existing.statementHash !== record.statementHash ||
+          !existing.audit || existing.audit.event !== "scheduler.duration_exceeded_acknowledged" ||
+          existing.audit.outcome !== "acknowledged") {
+        return res.status(409).json({
+          ok: false, acknowledged: false, confirmed: false, ran: false, code: "overrun_ack_replayed",
+          error: "The acknowledgement nonce was already used."
+        });
+      }
+      preparedConfirmation = existing;
+      confirmationAudit = {
+        eventId: existing.audit.eventId,
+        dedupeKey: existing.audit.dedupeKey,
+        event: existing.audit.event,
+        actor: existing.audit.actor,
+        subject: existing.audit.subject,
+        detail: existing.audit.detail,
+        outcome: existing.audit.outcome
+      };
+    } else {
+      // State transition 3: durable 'prepared' confirmation (migration 0038), still NOT executable.
+      // It stores the exact success-audit payload that must become durable before finalization.
+      const auditDetail = cleanAuditField(
+        "owner acknowledgement confirmation prepared; no scheduler execution; ackKey=" + proof.ackKey +
+        "; keyId=" + proof.keyId + "; ownerDeviceId=" + ownerDeviceId +
+        "; previous run " + facts.previousRunId + " " + facts.durationMs + "ms exceeded " + facts.maxTickDurationMs +
+        "ms; confirmation audit recorded; finalization pending; not executable until confirmed",
+        500
+      );
+      const dedupeKey = cleanAuditField(acknowledgementAuditDedupeKey(proof.ackKey), 160);
+      const newAudit = {
+        eventId: controlEventIdFor(dedupeKey),
+        dedupeKey,
+        event: "scheduler.duration_exceeded_acknowledged",
+        actor: cleanAuditField(auditActor, 80),
+        subject: "scheduler",
+        detail: auditDetail,
+        outcome: "acknowledged"
+      };
+      let prepared;
+      try {
+        prepared = await schedulerAckStore.prepareAcknowledgementConfirmation({
+          nonce: record.nonce,
+          ackKey: record.ackKey,
+          statementHash: record.statementHash,
+          preparedAt: new Date(now()).toISOString(),
+          audit: newAudit
+        });
+      } catch {
+        prepared = null;
+      }
+      if (!prepared || prepared.ok !== true || prepared.state !== "prepared" ||
+          prepared.nonce !== record.nonce || prepared.ackKey !== record.ackKey ||
+          prepared.statementHash !== record.statementHash) {
+        const raw = prepared?.ok === false && typeof prepared.code === "string" ? prepared.code : "";
+        const code = ["overrun_ack_replayed", "overrun_ack_expired", "overrun_ack_confirmation_unavailable"].includes(raw)
+          ? raw
+          : "overrun_ack_confirmation_unavailable";
+        return res.status(overrunAckHttpStatus(code)).json({
+          ok: false, acknowledged: false, confirmed: false, ran: false, code,
+          error: overrunAckErrorMessage(code)
+        });
+      }
+      preparedConfirmation = prepared;
+      confirmationAudit = newAudit;
+    }
+
+    // State transition 4: record the success confirmation audit with a dedupe key bound to this
+    // exact ack key. If this fails, the prepared row stays non-executable. A retry of the same
+    // signed proof resumes here; the audit insert is idempotent by dedupe key.
     let confirmedAudit;
     try {
       if (!controls || typeof controls.audit !== "function") throw new Error("acknowledgement audit function is not configured");
       confirmedAudit = await controls.audit({
-        event: "scheduler.duration_exceeded_acknowledged",
-        actor: auditActor,
-        subject: "scheduler",
-        detail: "previous run " + facts.previousRunId + " " + facts.durationMs + "ms exceeded " + facts.maxTickDurationMs + "ms; owner acknowledgement durably persisted; confirmation activation pending; no scheduler execution; ackKey=" + proof.ackKey + "; keyId=" + proof.keyId + "; ownerDeviceId=" + ownerDeviceId,
-        outcome: "acknowledged"
+        eventId: confirmationAudit.eventId,
+        dedupeKey: confirmationAudit.dedupeKey,
+        event: confirmationAudit.event,
+        actor: confirmationAudit.actor,
+        subject: confirmationAudit.subject,
+        detail: confirmationAudit.detail,
+        outcome: confirmationAudit.outcome
       });
     } catch (error) {
       log?.warn?.("SCHEDULER_OVERRUN_ACK_AUDIT_FAILED " + String(error?.message || error).slice(0, 160));
@@ -2248,8 +2339,10 @@ export function registerUniversalCommandRoutes(app, {
       });
     }
 
-    // State transition 4: durable confirmation (migration 0038). Only this row makes the exact
-    // pending acknowledgement executable. If it fails, the pending row stays non-claimable.
+    // State transition 5: durable finalization (migration 0038). This single atomic UPDATE moves
+    // 'prepared' to 'confirmed' only if the exact success audit row is already durable and the nonce
+    // is unexpired. Only a confirmed row is executable by the tick claim. Failure leaves the
+    // prepared row non-claimable.
     let confirmed;
     try {
       confirmed = await schedulerAckStore.confirmAcknowledgement({

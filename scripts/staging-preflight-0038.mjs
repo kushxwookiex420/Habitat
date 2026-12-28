@@ -11,7 +11,7 @@
  *   --mode pre   verify the live staging baseline (93 Habitat tables / 115 named indexes), required
  *                0028/0034/0035/0036/0037 objects, the 0038 index absent, and the 0038
  *                confirmation table absent.
- *   --mode post  verify 0038 is present (confirmation table, 4 columns on 0038, one index) and the
+ *   --mode post  verify 0038 is present (confirmation table, 14 columns on 0038, one index) and the
  *                new baseline (94 Habitat tables / 116 named indexes), with the earlier required
  *                objects still present.
  */
@@ -29,7 +29,10 @@ export const ACK_CONFIRMATION_INDEXES = Object.freeze([
   "habitat_ax_scheduler_overrun_ack_confirmations_confirmed_at"
 ]);
 export const ACK_CONFIRMATION_COLUMNS = Object.freeze([
-  "nonce", "ack_key", "statement_hash", "confirmed_at"
+  "nonce", "ack_key", "statement_hash", "state",
+  "audit_event_id", "audit_dedupe_key", "audit_event", "audit_actor",
+  "audit_subject", "audit_detail", "audit_outcome",
+  "prepared_at", "audited_at", "confirmed_at"
 ]);
 export const PRIOR_REQUIRED_TABLES = Object.freeze([
   "habitat_ax_tick_runs",                       // 0028

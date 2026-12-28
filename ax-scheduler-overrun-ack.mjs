@@ -50,6 +50,16 @@ export function sha256Hex(value) {
   return createHash("sha256").update(String(value), "utf8").digest("hex");
 }
 
+/** Dedupe key binding one acknowledgement confirmation audit to its exact ack key. */
+export function acknowledgementAuditDedupeKey(ackKey) {
+  return "scheduler.duration_exceeded_acknowledged:" + String(ackKey);
+}
+
+/** Mirrors the control-plane event id derivation, so the confirmation can bind its exact audit row. */
+export function controlEventIdFor(dedupeKey) {
+  return "ctl_" + sha256Hex(String(dedupeKey)).slice(0, 24);
+}
+
 export function ackKeyFor(keyId, nonce) {
   return sha256Hex(String(keyId) + ":" + String(nonce));
 }

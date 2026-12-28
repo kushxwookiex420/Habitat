@@ -15,10 +15,12 @@ import {
   acknowledgementFields,
   acknowledgementStatement,
   buildAcknowledgementProof,
+  controlEventIdFor,
   factsFromStatus,
   sha256Hex
 } from "../../ax-scheduler-overrun-ack.mjs";
 import { createSchedulerOverrunAckRepository } from "../../d1-scheduler-overrun-ack-repository.mjs";
+import { CONTROL_EVENT_TABLE_SQL } from "../../ax-control-repository.mjs";
 
 export const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../..");
 export const TEST_OWNER_ATTESTATION_KEY = "m441-test-only-owner-attestation-key-0123456789";
@@ -132,7 +134,9 @@ export function applyConfirmationsMigration(db) {
 }
 
 export function createSqliteAckClaimsDatabase() {
-  return applyConfirmationsMigration(applyClaimsMigration(createSqliteAckDatabase()));
+  const db = applyConfirmationsMigration(applyClaimsMigration(createSqliteAckDatabase()));
+  db.exec(CONTROL_EVENT_TABLE_SQL);
+  return db;
 }
 
 export function sqliteQuery(db) {
@@ -147,6 +151,14 @@ export function createSqliteAckStore(db, counters = null) {
       const result = await repository.beginAcknowledgement(record);
       if (counters && result.code === "overrun_ack_replayed") counters.storeReplay += 1;
       return result;
+    },
+    async prepareAcknowledgementConfirmation(confirmation) {
+      if (counters) counters.prepareCalls += 1;
+      return repository.prepareAcknowledgementConfirmation(confirmation);
+    },
+    async getAcknowledgementConfirmation(confirmation) {
+      if (counters) counters.getCalls += 1;
+      return repository.getAcknowledgementConfirmation(confirmation);
     },
     async confirmAcknowledgement(confirmation) {
       if (counters) counters.confirmCalls += 1;
@@ -229,13 +241,14 @@ async function invoke(app, req) {
 
 function memoryAckStore(counters) {
   const consumed = new Map();
-  const confirmed = new Map();
+  const confirmations = new Map();
   const claimed = new Map();
   const sameFacts = (record, request) =>
     record.previousRunId === request.previousRunId &&
     record.previousStartedAt === request.previousStartedAt &&
     record.previousFinishedAt === request.previousFinishedAt &&
     record.maxTickDurationMs === request.maxTickDurationMs;
+  const isConfirmed = nonce => confirmations.get(nonce)?.state === "confirmed";
   function claimFailure(request) {
     const matching = [...consumed.values()].filter(record => sameFacts(record, request));
     if ([...claimed.values()].some(claim => sameFacts(claim, request))) return { ok: false, code: "overrun_ack_replayed" };
@@ -243,11 +256,11 @@ function memoryAckStore(counters) {
     const allowed = [...(request.allowedOwnerDeviceIds || [])];
     const eligible = matching.filter(record =>
       record.expiresAt > nowIso &&
-      confirmed.has(record.nonce) &&
+      isConfirmed(record.nonce) &&
       allowed.includes(record.ownerDeviceId) &&
       !claimed.has(record.nonce));
     if (eligible.length > 0) return { ok: false, code: "overrun_ack_owner_required" };
-    if (matching.some(record => record.expiresAt > nowIso && !confirmed.has(record.nonce))) {
+    if (matching.some(record => record.expiresAt > nowIso && !isConfirmed(record.nonce))) {
       return { ok: false, code: "overrun_ack_confirmation_required" };
     }
     if (matching.some(record => record.expiresAt <= nowIso)) return { ok: false, code: "overrun_ack_expired" };
@@ -265,15 +278,43 @@ function memoryAckStore(counters) {
       consumed.set(record.nonce, structuredClone(record));
       return { ok: true, nonce: record.nonce, ackKey: record.ackKey, state: "pending" };
     },
-    async confirmAcknowledgement(confirmation) {
-      counters.confirmCalls += 1;
+    async prepareAcknowledgementConfirmation(confirmation) {
+      counters.prepareCalls = (counters.prepareCalls || 0) + 1;
       const record = consumed.get(confirmation?.nonce);
       if (!record || record.ackKey !== confirmation.ackKey || record.statementHash !== confirmation.statementHash) {
         return { ok: false, code: "overrun_ack_confirmation_unavailable" };
       }
-      if (confirmed.has(record.nonce)) return { ok: false, code: "overrun_ack_replayed" };
+      if (confirmations.has(record.nonce)) return { ok: false, code: "overrun_ack_replayed" };
+      if (record.expiresAt <= confirmation.preparedAt) return { ok: false, code: "overrun_ack_expired" };
+      const audit = structuredClone(confirmation.audit);
+      confirmations.set(record.nonce, {
+        nonce: record.nonce, ackKey: record.ackKey, statementHash: record.statementHash,
+        state: "prepared", audit, preparedAt: confirmation.preparedAt,
+        auditedAt: null, confirmedAt: null
+      });
+      return { ok: true, nonce: record.nonce, ackKey: record.ackKey, statementHash: record.statementHash, state: "prepared", preparedAt: confirmation.preparedAt, audit };
+    },
+    async getAcknowledgementConfirmation(confirmation) {
+      counters.getCalls = (counters.getCalls || 0) + 1;
+      const record = confirmations.get(confirmation?.nonce);
+      if (!record) return { ok: false, code: "overrun_ack_confirmation_absent" };
+      if (record.ackKey !== confirmation.ackKey || record.statementHash !== confirmation.statementHash) {
+        return { ok: false, code: "overrun_ack_confirmation_unavailable" };
+      }
+      return { ok: true, ...structuredClone(record) };
+    },
+    async confirmAcknowledgement(confirmation) {
+      counters.confirmCalls += 1;
+      const record = consumed.get(confirmation?.nonce);
+      const stored = confirmations.get(confirmation?.nonce);
+      if (!record || !stored || record.ackKey !== confirmation.ackKey || record.statementHash !== confirmation.statementHash) {
+        return { ok: false, code: "overrun_ack_confirmation_unavailable" };
+      }
+      if (stored.state === "confirmed") return { ok: false, code: "overrun_ack_replayed" };
       if (record.expiresAt <= confirmation.confirmedAt) return { ok: false, code: "overrun_ack_expired" };
-      confirmed.set(record.nonce, confirmation.confirmedAt);
+      stored.state = "confirmed";
+      stored.auditedAt = confirmation.confirmedAt;
+      stored.confirmedAt = confirmation.confirmedAt;
       return { ok: true, nonce: record.nonce, ackKey: record.ackKey, statementHash: record.statementHash, confirmedAt: confirmation.confirmedAt, state: "confirmed" };
     },
     async claimAcknowledgement(request) {
@@ -286,7 +327,7 @@ function memoryAckStore(counters) {
       const allowed = [...(request.allowedOwnerDeviceIds || [])];
       const nowIso = new Date(request.nowMs).toISOString();
       const eligible = matching
-        .filter(record => record.expiresAt > nowIso && confirmed.has(record.nonce) && allowed.includes(record.ownerDeviceId) && !claimed.has(record.nonce))
+        .filter(record => record.expiresAt > nowIso && isConfirmed(record.nonce) && allowed.includes(record.ownerDeviceId) && !claimed.has(record.nonce))
         .sort((a, b) => String(b.consumedAt).localeCompare(String(a.consumedAt)) || String(a.nonce).localeCompare(String(b.nonce)));
       if ([...claimed.values()].some(claim => sameFacts(claim, request))) return { ok: false, code: "overrun_ack_replayed" };
       if (eligible.length === 0) return claimFailure(request);
@@ -327,6 +368,7 @@ export async function makeAckHarness({
   controlState = "running",
   db = null,
   storeMode = "ok",
+  wrapAckStore = null,
   missingScheduler = false,
   frozenFacts = true,
   fixedStatus = null,
@@ -346,11 +388,15 @@ export async function makeAckHarness({
     deviceVerifications: 0,
     storeCalls: 0,
     storeReplay: 0,
+    prepareCalls: 0,
+    getCalls: 0,
     confirmCalls: 0,
     claimCalls: 0,
     claimReplay: 0
   };
   const auditEvents = [];
+  const auditDedupeSeen = new Set();
+  if (db) db.exec(CONTROL_EVENT_TABLE_SQL);
   const baseTickRuns = createMemoryTickRuns();
   if (overrun) {
     const times = overrunTimes || { startedAt: new Date(Date.now() - 120_000).toISOString(), finishedAt: new Date(Date.now() - 30_000).toISOString() };
@@ -404,14 +450,34 @@ export async function makeAckHarness({
   };
   const audit = { mode: auditMode };
   if (audit.mode !== "missing") {
+    const cleanAudit = (value, max) => String(value ?? "").replace(/\s+/g, " ").trim().slice(0, max);
     controls.audit = async entry => {
       counters.auditCalls += 1;
       if (audit.mode === "throw" || (audit.mode === "second-throw" && counters.auditCalls === 2)) throw new Error("synthetic audit outage");
       if (audit.mode === "reject" || (audit.mode === "second-reject" && counters.auditCalls === 2)) return Promise.reject(new Error("synthetic audit rejection"));
       if (audit.mode === "false" || (audit.mode === "second-false" && counters.auditCalls === 2)) return { ok: false, code: "audit_failed" };
       if (audit.mode === "nonboolean" || (audit.mode === "second-nonboolean" && counters.auditCalls === 2)) return true;
-      auditEvents.push(structuredClone(entry));
-      return { ok: true };
+      const cleaned = {
+        event: cleanAudit(entry?.event, 80),
+        actor: cleanAudit(entry?.actor, 80) || "system",
+        subject: entry?.subject === null || entry?.subject === undefined ? null : cleanAudit(entry.subject, 160),
+        detail: entry?.detail === null || entry?.detail === undefined ? null : cleanAudit(entry.detail, 500),
+        outcome: entry?.outcome === null || entry?.outcome === undefined ? null : cleanAudit(entry.outcome, 60)
+      };
+      const fallbackKey = [cleaned.event, cleaned.actor, cleaned.subject || "", cleaned.outcome || "", new Date().toISOString(), counters.auditCalls].join(":");
+      const dedupeKey = cleanAudit(entry?.dedupeKey || fallbackKey, 160);
+      const eventId = cleanAudit(entry?.eventId, 40) || controlEventIdFor(dedupeKey);
+      if (auditDedupeSeen.has(dedupeKey)) return { ok: true, inserted: false, duplicate: true };
+      if (db) {
+        const inserted = db.prepare(
+          "INSERT INTO habitat_ax_control_events (event_id, event, actor, subject, detail, outcome, dedupe_key, created_at) " +
+          "VALUES (?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(dedupe_key) DO NOTHING RETURNING event_id"
+        ).all(eventId, cleaned.event, cleaned.actor, cleaned.subject, cleaned.detail, cleaned.outcome, dedupeKey, new Date().toISOString());
+        if (!inserted.length) return { ok: true, inserted: false, duplicate: true };
+      }
+      auditDedupeSeen.add(dedupeKey);
+      auditEvents.push(structuredClone({ ...entry, ...cleaned, eventId, dedupeKey }));
+      return { ok: true, inserted: true, duplicate: false };
     };
   }
   const scheduler = createBoundedScheduler({
@@ -436,18 +502,24 @@ export async function makeAckHarness({
   } else if (storeMode === "throw") {
     ackStore = {
       async beginAcknowledgement() { counters.storeCalls += 1; throw new Error("synthetic store outage"); },
+      async prepareAcknowledgementConfirmation() { counters.prepareCalls += 1; throw new Error("synthetic store outage"); },
+      async getAcknowledgementConfirmation() { counters.getCalls += 1; throw new Error("synthetic store outage"); },
       async confirmAcknowledgement() { counters.confirmCalls += 1; throw new Error("synthetic store outage"); },
       async claimAcknowledgement() { counters.claimCalls += 1; throw new Error("synthetic store outage"); }
     };
   } else if (storeMode === "malformed") {
     ackStore = {
       async beginAcknowledgement() { counters.storeCalls += 1; return { ok: false, code: "unexpected" }; },
+      async prepareAcknowledgementConfirmation() { counters.prepareCalls += 1; return { ok: false, code: "unexpected" }; },
+      async getAcknowledgementConfirmation() { counters.getCalls += 1; return { ok: false, code: "unexpected" }; },
       async confirmAcknowledgement() { counters.confirmCalls += 1; return { ok: false, code: "unexpected" }; },
       async claimAcknowledgement() { counters.claimCalls += 1; return { ok: false, code: "unexpected" }; }
     };
   } else if (storeMode === "unavailable") {
     ackStore = {
       async beginAcknowledgement() { counters.storeCalls += 1; return { ok: false, code: "overrun_ack_replay_unavailable" }; },
+      async prepareAcknowledgementConfirmation() { counters.prepareCalls += 1; return { ok: false, code: "overrun_ack_confirmation_unavailable" }; },
+      async getAcknowledgementConfirmation() { counters.getCalls += 1; return { ok: false, code: "overrun_ack_confirmation_unavailable" }; },
       async confirmAcknowledgement() { counters.confirmCalls += 1; return { ok: false, code: "overrun_ack_confirmation_unavailable" }; },
       async claimAcknowledgement() { counters.claimCalls += 1; return { ok: false, code: "overrun_ack_claim_unavailable" }; }
     };
@@ -464,6 +536,7 @@ export async function makeAckHarness({
   } else {
     ackStore = memoryAckStore(counters);
   }
+  if (typeof wrapAckStore === "function" && ackStore) wrapAckStore(ackStore, counters);
   let factsSource = factsProvider;
   if (!factsSource) {
     if (fixedStatus) factsSource = () => fixedStatus;

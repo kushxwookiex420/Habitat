@@ -4,8 +4,10 @@ import {
   ACK_OPERATION,
   ACK_TTL_MS,
   ackKeyFor,
+  acknowledgementAuditDedupeKey,
   acknowledgementFields,
   acknowledgementStatement,
+  controlEventIdFor,
   factsFromStatus,
   sha256Hex,
   validateAcknowledgementProof
@@ -186,6 +188,29 @@ test("M441-H03 nonce repository is single-use, fail-closed and has no release pa
   assert.deepEqual(await repo.beginAcknowledgement(record), { ok: false, code: "overrun_ack_replayed" });
   assert.equal(countRows(db), 1);
   assert.equal(countRows(db, "habitat_ax_scheduler_overrun_ack_confirmations"), 0, "pending acknowledgement is not confirmed yet");
+  const dedupeKey = acknowledgementAuditDedupeKey(proof.ackKey);
+  const audit = {
+    eventId: controlEventIdFor(dedupeKey),
+    dedupeKey,
+    event: "scheduler.duration_exceeded_acknowledged",
+    actor: "owner:" + TEST_OWNER_ID,
+    subject: "scheduler",
+    detail: "durable owner acknowledgement confirmation audit",
+    outcome: "acknowledged"
+  };
+  const preparedAt = new Date(now).toISOString();
+  const prepared = await repo.prepareAcknowledgementConfirmation({
+    nonce: proof.nonce, ackKey: proof.ackKey, statementHash: proof.statementHash,
+    preparedAt, audit
+  });
+  assert.equal(prepared.ok, true, JSON.stringify(prepared));
+  assert.equal(prepared.state, "prepared");
+  assert.equal(countRows(db, "habitat_ax_scheduler_overrun_ack_confirmations"), 1);
+  // Prepared is not executable until the exact audit row is durable and finalization succeeds.
+  assert.equal((await repo.confirmAcknowledgement({ nonce: proof.nonce, ackKey: proof.ackKey, statementHash: proof.statementHash, confirmedAt: preparedAt })).code, "overrun_ack_confirmation_unavailable");
+  db.prepare(
+    "INSERT INTO habitat_ax_control_events (event_id, event, actor, subject, detail, outcome, dedupe_key, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)"
+  ).run(audit.eventId, audit.event, audit.actor, audit.subject, audit.detail, audit.outcome, audit.dedupeKey, preparedAt);
   assert.deepEqual(await repo.confirmAcknowledgement({ nonce: proof.nonce, ackKey: proof.ackKey, statementHash: proof.statementHash, confirmedAt: new Date(now).toISOString() }), {
     ok: true, nonce: proof.nonce, ackKey: proof.ackKey, statementHash: proof.statementHash,
     confirmedAt: new Date(now).toISOString(), state: "confirmed"
