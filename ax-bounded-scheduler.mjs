@@ -26,7 +26,7 @@
  */
 
 import { randomUUID } from "node:crypto";
-import { validateAcknowledgementProof } from "./ax-scheduler-overrun-ack.mjs";
+import { validateClaimedAcknowledgement } from "./ax-scheduler-overrun-ack.mjs";
 
 export const SCHEDULER_DEFAULTS = Object.freeze({
   enabled: false,
@@ -655,7 +655,12 @@ export function createBoundedScheduler({
    * Every refusal is explicit and machine-readable. Nothing runs because a timer fired: this method
    * is called by an authorized trigger, and the system must be running, enabled and unlocked.
    */
-  async function tick({ trigger = "manual", runId = null, acknowledgeOverrun = false, acknowledgedBy = null, overrunAcknowledgement = null } = {}) {
+  async function tick({ trigger = "manual", runId = null, claimedAcknowledgement = null, acknowledgeOverrun = false } = {}) {
+    // Acknowledgement belongs to the separate owner-only route. A direct flag can never authorize a
+    // tick, and only a durably claimed acknowledgement may pass to the validation below.
+    if (acknowledgeOverrun === true) {
+      return { ok: false, ran: false, code: "overrun_ack_route_required", trigger };
+    }
     // Monotonic, whole-tick timing. Wall-clock arithmetic is what let the previous overrun report
     // 60.658 s of ledger time for 71.572 s of real work; hrtime cannot be moved by a clock change.
     const entryMono = Number(process.hrtime.bigint());
@@ -735,22 +740,23 @@ export function createBoundedScheduler({
       ? previousFinishedMs - previousStartedMs
       : NaN;
     const overrun = Number.isFinite(previousDuration) && previousDuration > facts.limits.maxTickDurationMs;
-    // An acknowledgement flag is never a normal tick. Without a current overrun there is nothing to
-    // acknowledge; with a current overrun the proof, actor and audit are all required before any run.
-    if (acknowledgeOverrun === true && !overrun) {
+    // An acknowledgement is never a normal tick: it must already be durably claimed for these exact
+    // facts. Without a current overrun there is nothing to acknowledge, and a claim for stale facts
+    // is refused rather than silently authorizing a different run.
+    if (!overrun && claimedAcknowledgement !== null && claimedAcknowledgement !== undefined) {
       return {
         ok: false,
         ran: false,
-        code: overrunAcknowledgement ? "overrun_ack_not_applicable" : "overrun_ack_owner_required",
+        code: "overrun_ack_not_applicable",
         trigger,
         previousRunId: previous?.runId || null
       };
     }
     if (overrun) {
-      // The overrun verdict stands until an operator allows the next run. Without this explicit,
-      // audited acknowledgement one over-budget tick wedged the scheduler for good: every later tick
-      // was refused for the same previous run, and no owner-triggered path existed to clear it.
-      if (acknowledgeOverrun !== true) {
+      // The overrun verdict stands until an owner has acknowledged it AND a tick has claimed that
+      // acknowledgement. Without this the scheduler stays blocked; the acknowledgement route never
+      // runs this code path.
+      if (claimedAcknowledgement === null || claimedAcknowledgement === undefined) {
         if (typeof controls.audit === "function") {
           await controls.audit({
             event: "scheduler.duration_exceeded",
@@ -762,17 +768,9 @@ export function createBoundedScheduler({
         }
         return { ok: false, ran: false, code: "duration_exceeded", trigger, previousRunId: previous.runId };
       }
-      // The route must supply a verified paired-owner identity. Never derive the audit actor
-      // from the caller-controlled trigger or request body.
-      const acknowledgementActor = clean(acknowledgedBy, 80);
-      if (!acknowledgementActor || !acknowledgementActor.startsWith("owner:") || acknowledgementActor.length <= "owner:".length) {
-        log.warn?.("SCHEDULER_OVERRUN_ACK_OWNER_REQUIRED");
-        return { ok: false, ran: false, code: "overrun_ack_owner_required", trigger, previousRunId: previous.runId };
-      }
-      // Rebuild the expected statement from the scheduler's own fresh run row and limits. The route
-      // already consumed the durable nonce; any mismatch here leaves it spent and refuses execution.
-      const proof = validateAcknowledgementProof(overrunAcknowledgement, {
-        acknowledgedBy: acknowledgementActor,
+      // Rebuild the expected statement from the scheduler's own fresh run row and limits. The claim
+      // is already durable and spent; any mismatch here leaves it spent and refuses execution.
+      const proof = validateClaimedAcknowledgement(claimedAcknowledgement, {
         previousRunId: previous.runId,
         previousStartedAt: previous.startedAt,
         previousFinishedAt: previous.finishedAt,
@@ -781,8 +779,9 @@ export function createBoundedScheduler({
       });
       if (!proof.ok) {
         log.warn?.("SCHEDULER_OVERRUN_ACK_PROOF_REFUSED " + clean(proof.code, 80));
-        return { ok: false, ran: false, code: proof.code || "overrun_ack_invalid", trigger, previousRunId: previous.runId };
+        return { ok: false, ran: false, code: proof.code || "overrun_ack_claim_invalid", trigger, previousRunId: previous.runId };
       }
+      const acknowledgementActor = "owner:" + proof.ownerDeviceId;
       // Fail closed: an absent, throwing, rejecting or non-affirmative audit must refuse before
       // any lock, ledger begin, or bounded work. A successful result must explicitly say ok:true.
       let acknowledgementAudit;
@@ -792,7 +791,7 @@ export function createBoundedScheduler({
           event: "scheduler.duration_exceeded_acknowledged",
           actor: acknowledgementActor,
           subject: "scheduler",
-          detail: "previous run " + previous.runId + " " + previousDuration + "ms exceeded " + facts.limits.maxTickDurationMs + "ms; the verified owner acknowledged it; ackKey=" + proof.ackKey + "; keyId=" + proof.keyId + "; ownerDeviceId=" + proof.ownerDeviceId,
+          detail: "previous run " + previous.runId + " " + previousDuration + "ms exceeded " + facts.limits.maxTickDurationMs + "ms; the verified owner acknowledged it and a tick claimed it; ackKey=" + proof.ackKey + "; keyId=" + proof.keyId + "; ownerDeviceId=" + proof.ownerDeviceId + "; claimToken=" + proof.claimToken,
           outcome: "allowed"
         });
       } catch (error) {

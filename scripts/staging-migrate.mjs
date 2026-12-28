@@ -53,7 +53,9 @@ export const EXPECTED_TABLES = Object.freeze([
   "habitat_ax_artifact_objects", "habitat_ax_artifact_chunks", "habitat_ax_artifact_manifests",
   "habitat_ax_artifact_verifications",
   // 0036 single-use scheduler overrun acknowledgement nonces
-  "habitat_ax_scheduler_overrun_ack_nonces"
+  "habitat_ax_scheduler_overrun_ack_nonces",
+  // 0037 single-claim tracking for scheduler overrun acknowledgements
+  "habitat_ax_scheduler_overrun_ack_claims"
 ]);
 export const EXPECTED_INDEXES = Object.freeze([
   "habitat_ax_workers_specialty", "habitat_ax_worker_assignments_active_task",
@@ -84,7 +86,10 @@ export const EXPECTED_INDEXES = Object.freeze([
   "habitat_ax_artifact_verifications_state",
   "habitat_ax_scheduler_overrun_ack_ack_key",
   "habitat_ax_scheduler_overrun_ack_previous_run",
-  "habitat_ax_scheduler_overrun_ack_expires"
+  "habitat_ax_scheduler_overrun_ack_expires",
+  "habitat_ax_scheduler_overrun_ack_claims_token",
+  "habitat_ax_scheduler_overrun_ack_claims_previous_run",
+  "habitat_ax_scheduler_overrun_ack_claims_claimed_at"
 ]);
 
 // The runner's postcondition requires the complete pre-existing AX schema plus the P1
@@ -99,7 +104,8 @@ export const REQUIRED_PREMIGRATION_TABLES = Object.freeze(
     "habitat_ax_task_deliveries",
     "habitat_ax_tick_runs",
     "habitat_ax_tick_run_capabilities",
-    "habitat_ax_scheduler_overrun_ack_nonces"
+    "habitat_ax_scheduler_overrun_ack_nonces",
+    "habitat_ax_scheduler_overrun_ack_claims"
   ].includes(name))
 );
 export const REQUIRED_PREMIGRATION_INDEXES = Object.freeze(
@@ -186,6 +192,14 @@ export const MIGRATION_CREATES = Object.freeze({
       "habitat_ax_scheduler_overrun_ack_previous_run",
       "habitat_ax_scheduler_overrun_ack_expires"
     ])
+  }),
+  "0037_ax_scheduler_overrun_ack_claims.sql": Object.freeze({
+    tables: Object.freeze(["habitat_ax_scheduler_overrun_ack_claims"]),
+    indexes: Object.freeze([
+      "habitat_ax_scheduler_overrun_ack_claims_token",
+      "habitat_ax_scheduler_overrun_ack_claims_previous_run",
+      "habitat_ax_scheduler_overrun_ack_claims_claimed_at"
+    ])
   })
 });
 // Additive migrations outside the 0022–0028 chain declare their direct prerequisites here. 0035
@@ -195,7 +209,20 @@ export const MIGRATION_REQUIRES = Object.freeze({
   "0035_ax_tick_run_capabilities.sql": Object.freeze({
     tables: Object.freeze(["habitat_ax_tick_runs"]),
     indexes: Object.freeze([])
+  }),
+  "0037_ax_scheduler_overrun_ack_claims.sql": Object.freeze({
+    tables: Object.freeze(["habitat_ax_scheduler_overrun_ack_nonces"]),
+    indexes: Object.freeze([])
   })
+});
+
+// Exact-scope approvals are fixed to the files each owner gate was written for. Adding a new
+// migration never broadens an older approval; 0037 has its own gate and exact scope.
+export const EXACT_SCOPES = Object.freeze({
+  "0034": Object.freeze(["0034_ax_acceptance_claims.sql", "0035_ax_tick_run_capabilities.sql", "0036_ax_scheduler_overrun_ack_nonces.sql"]),
+  "0035": Object.freeze(["0035_ax_tick_run_capabilities.sql", "0036_ax_scheduler_overrun_ack_nonces.sql"]),
+  "0036": Object.freeze(["0036_ax_scheduler_overrun_ack_nonces.sql"]),
+  "0037": Object.freeze(["0037_ax_scheduler_overrun_ack_claims.sql"])
 });
 
 // 0022's own prerequisites (the 0021 cockpit objects) are part of the global pre-migration list,
@@ -302,14 +329,12 @@ export async function runStagingMigration({ env = process.env, fetchImpl = fetch
   const expected = trimmed(env.STAGING_MIGRATE_EXPECT)
     ? trimmed(env.STAGING_MIGRATE_EXPECT).split(",").map((name) => name.trim()).filter(Boolean)
     : null;
-  // 0034, 0035 and 0036 are exact-scope approvals: the operator must state every file the approval
-  // covers. Refuse an unstated scope rather than applying every later file that happens to exist.
-  if ((from === "0034" || from === "0035" || from === "0036") && !expected) {
-    const required = from === "0034"
-      ? "0034_ax_acceptance_claims.sql,0035_ax_tick_run_capabilities.sql"
-      : from === "0035"
-        ? "0035_ax_tick_run_capabilities.sql"
-        : "0036_ax_scheduler_overrun_ack_nonces.sql";
+  // 0034, 0035, 0036 and 0037 are exact-scope approvals: the operator must state every file the
+  // approval covers. Refuse an unstated scope rather than applying every later file that happens to
+  // exist. An exact scope is capped at the newest file its own gate was written for.
+  const exact = EXACT_SCOPES[from] || null;
+  if (exact && !expected) {
+    const required = exact.join(",");
     return {
       ok: false,
       code: "scope_violation",
@@ -319,7 +344,11 @@ export async function runStagingMigration({ env = process.env, fetchImpl = fetch
       scope: { from, expected: null, selected: [] }
     };
   }
-  const scoped = migrationFiles(rootDir).filter((name) => Number(name.slice(0, 4)) >= Number(from));
+  const exactCeiling = exact ? Number(exact[exact.length - 1].slice(0, 4)) : null;
+  const scoped = migrationFiles(rootDir).filter((name) => {
+    const version = Number(name.slice(0, 4));
+    return version >= Number(from) && (exactCeiling === null || version <= exactCeiling);
+  });
   const scope = { from, expected: expected || null, selected: scoped };
   if (expected && (scoped.length !== expected.length || scoped.some((name, index) => name !== expected[index]))) {
     return {
@@ -402,7 +431,7 @@ export async function runStagingMigration({ env = process.env, fetchImpl = fetch
     retention: "Cloudflare D1 Time Travel retention applies; execute restore within the account's retention window."
   };
 
-  const report = await runD1StagingVerification({ env, mode: "migrate", fromMigration: from, fetchImpl, rootDir, log });
+  const report = await runD1StagingVerification({ env, mode: "migrate", fromMigration: from, migrationList: scoped, fetchImpl, rootDir, log });
   if (!report.ok) {
     return {
       ...withoutDatabaseId(report),

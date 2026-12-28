@@ -120,7 +120,8 @@ A route with `mountedBy` is authenticated by a prefix mount (`protectApiRoutes` 
 | POST | `/ax/command/runs` | Ax service token; owner-only actions verify the owner device in the handler | authenticated + owner check in handler | — |
 | GET | `/ax/command/runs/:id` | Ax service token; owner-only actions verify the owner device in the handler | authenticated + owner check in handler | — |
 | GET | `/ax/command/scheduler/status` | Ax service token; owner-only actions verify the owner device in the handler | authenticated + owner check in handler | — |
-| POST | `/ax/command/scheduler/tick` | Ax service token; owner-only actions verify the owner device in the handler | authenticated + owner check in handler | — |
+| POST | `/ax/command/scheduler/tick` | Scheduler, bridge or Ax service token; refuses embedded overrun acknowledgement | authenticated; separately claims one durable acknowledgement before execution | — |
+| POST | `/ax/command/scheduler/overrun/acknowledge` | Owner-only paired device; scheduler/bridge token; signature and nonce verification | authenticated + owner device, verifier and fail-closed audit; never resolves scheduler or executes | — |
 | GET | `/ax/command/security/events` | Ax service token; owner-only actions verify the owner device in the handler | authenticated + owner check in handler | — |
 | GET | `/ax/command/security/integrity` | Ax service token; owner-only actions verify the owner device in the handler | authenticated + owner check in handler | — |
 | GET | `/ax/command/supervisor` | Ax service token; owner-only actions verify the owner device in the handler | authenticated + owner check in handler | — |

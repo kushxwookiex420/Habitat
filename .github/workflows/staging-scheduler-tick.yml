@@ -45,7 +45,7 @@ on:
         default: ""
         type: string
       acknowledge_overrun:
-        description: "Optional. Set true only after inspecting a tick that overran its bound. With true, the workflow reads bounded scheduler status, signs the acknowledgement locally with the owner key, and posts the signed proof with paired owner device headers. A scheduler or bridge token is required; the command token cannot approve."
+        description: "Optional. Set true only after inspecting a tick that overran its bound. With true, the workflow reads bounded scheduler status, signs the acknowledgement locally with the owner key, and posts it only to the acknowledgement-only route with paired owner device headers. A separate tick then claims the durable acknowledgement once. A scheduler or bridge token is required; the command token cannot approve."
         required: false
         default: false
         type: boolean
@@ -317,11 +317,23 @@ jobs:
               echo "::error::signed acknowledgement body is malformed; no acknowledgement was sent"
               exit 1
             fi
-            body="${ack_body}"
             owner_headers=(-H "x-owner-device-id: ${HABITAT_OWNER_DEVICE_ID}" -H "x-owner-device-token: ${HABITAT_OWNER_DEVICE_TOKEN}")
-          else
-            body="$(jq -nc --arg trigger github-actions-manual --argjson ack "${ACK_OVERRUN}" '{trigger:$trigger, acknowledgeOverrun:$ack}')"
+            # The acknowledgement-only route persists and audits the owner proof. It never resolves
+            # the scheduler, takes the lock, starts a tick ledger or executes tasks.
+            ack_code="$(curl -sS --max-time 120 -o "${dir}/ack-response.json" -w '%{http_code}' -X POST "${base}/ax/command/scheduler/overrun/acknowledge" \
+              "${auth[@]}" \
+              "${owner_headers[@]}" \
+              -H "Content-Type: application/json" \
+              --data "${ack_body}" 2> "${dir}/ack-error.txt")"
+            ack_status=$?
+            if [ "${ack_status}" -ne 0 ] || [ "${ack_code:-0}" != "200" ] || ! jq -e '.ok == true and .acknowledged == true and .ran == false' "${dir}/ack-response.json" > /dev/null 2>&1; then
+              echo "::error::owner acknowledgement-only request failed (HTTP ${ack_code:-0}, curl ${ack_status}); no tick was sent"
+              cat "${dir}/ack-response.json" 2>/dev/null || true
+              exit 1
+            fi
+            echo "Owner acknowledgement persisted with zero scheduler execution; sending the separate tick"
           fi
+          body="$(jq -nc --arg trigger github-actions-manual '{trigger:$trigger}')"
           # The Gate 2R bound may be 180s, so the client waits longer than the bound. The response is
           # always written to a file and the step never exits before that: the evidence step below
           # runs even when the tick failed, timed out or returned an unusable body.
@@ -488,5 +500,7 @@ jobs:
             .scratch/mission-056/first-mission.json
             .scratch/mission-067/checkpoint.json
             .scratch/mission-067/resumed.json
+            .scratch/mission-072r/ack-response.json
+            .scratch/mission-072r/ack-error.txt
             .scratch/mission-072r/
           if-no-files-found: warn

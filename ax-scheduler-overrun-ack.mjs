@@ -167,6 +167,63 @@ export function validateAcknowledgementProof(proof, {
 }
 
 /**
+ * Revalidate a durably claimed acknowledgement against the scheduler's fresh run facts. The claim
+ * metadata itself is required: an unclaimed proof can never authorize execution.
+ */
+export function validateClaimedAcknowledgement(claimed, {
+  previousRunId = null,
+  previousStartedAt = null,
+  previousFinishedAt = null,
+  maxTickDurationMs = null,
+  nowMs = Date.now()
+} = {}) {
+  if (!isPlainObject(claimed)) return fail("overrun_ack_claim_required");
+  if (claimed.operation !== ACK_OPERATION) return fail("overrun_ack_claim_invalid");
+  if (typeof claimed.ownerDeviceId !== "string" || !nonEmptyString(claimed.ownerDeviceId, ACK_DEVICE_MAX)) {
+    return fail("overrun_ack_claim_invalid");
+  }
+  if (typeof claimed.claimToken !== "string" || !nonEmptyString(claimed.claimToken, 120)) {
+    return fail("overrun_ack_claim_invalid");
+  }
+  if (typeof claimed.claimRunId !== "string" || !nonEmptyString(claimed.claimRunId, 120)) {
+    return fail("overrun_ack_claim_invalid");
+  }
+  if (typeof claimed.claimedBy !== "string" || !nonEmptyString(claimed.claimedBy, 120)) {
+    return fail("overrun_ack_claim_invalid");
+  }
+  if (finiteTime(claimed.claimedAt) === null) return fail("overrun_ack_claim_invalid_time");
+  // The persisted facts must equal the current overrun facts exactly. The statement rebuild below
+  // enforces the same binding from the scheduler's own fresh ledger row; this check refuses a
+  // claimed record whose stored facts are absent or different.
+  if (claimed.previousRunId !== previousRunId ||
+      claimed.previousStartedAt !== previousStartedAt ||
+      claimed.previousFinishedAt !== previousFinishedAt ||
+      Number(claimed.maxTickDurationMs) !== Number(maxTickDurationMs)) {
+    return fail("overrun_ack_binding_mismatch");
+  }
+  const verified = validateAcknowledgementProof(claimed, {
+    acknowledgedBy: "owner:" + claimed.ownerDeviceId,
+    previousRunId,
+    previousStartedAt,
+    previousFinishedAt,
+    maxTickDurationMs,
+    nowMs
+  });
+  if (!verified.ok) return verified;
+  return {
+    ok: true,
+    keyId: verified.keyId,
+    ownerDeviceId: verified.ownerDeviceId,
+    ackKey: verified.ackKey,
+    nonce: String(claimed.nonce),
+    claimToken: claimed.claimToken,
+    claimRunId: claimed.claimRunId,
+    claimedBy: claimed.claimedBy,
+    claimedAt: claimed.claimedAt
+  };
+}
+
+/**
  * Narrow a scheduler status payload into facts for statement building. No provider is resolved.
  * An empty/running ledger is not over budget; a malformed present row is unavailable, not empty.
  */

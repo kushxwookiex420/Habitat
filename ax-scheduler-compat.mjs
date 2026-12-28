@@ -24,7 +24,9 @@ const FAILURE_CODES = new Set([
   "overrun_ack_required", "overrun_ack_malformed", "overrun_ack_invalid_time", "overrun_ack_expired",
   "overrun_ack_invalid_nonce", "overrun_ack_invalid", "overrun_ack_invalid_key", "overrun_ack_replayed",
   "overrun_ack_replay_unavailable", "overrun_ack_binding_mismatch", "overrun_ack_not_applicable",
-  "overrun_ack_owner_required", "overrun_ack_audit_failed"
+  "overrun_ack_owner_required", "overrun_ack_audit_failed", "overrun_ack_route_required",
+  "overrun_ack_claim_required", "overrun_ack_claim_invalid", "overrun_ack_claim_invalid_time",
+  "overrun_ack_claim_unavailable"
 ]);
 
 function isObject(value) {
@@ -91,10 +93,10 @@ export function createSchedulerCompat({ bounded, legacy = null, autoEnable = fal
    * One tick. The bounded scheduler is authoritative; the legacy tick runs inside it as runOnce, so
    * there is still exactly one maintenance implementation.
    */
-  async function tick({ trigger = "manual", acknowledgeOverrun = false, acknowledgedBy = null, overrunAcknowledgement = null } = {}) {
-    // Forward only the bounded scheduler's explicit acknowledgement contract. The proof object is
-    // opaque here: compat never logs, parses or augments it, and never creates an unsigned fallback.
-    const forwarded = { trigger, acknowledgeOverrun, acknowledgedBy, overrunAcknowledgement };
+  async function tick({ trigger = "manual", runId = null, claimedAcknowledgement = null } = {}) {
+    // Forward only the bounded scheduler's durably claimed acknowledgement contract. The claimed
+    // object is opaque here: compat never logs, parses or augments it, and never creates a proof.
+    const forwarded = { trigger, runId, claimedAcknowledgement };
     let outcome = await drive(forwarded);
     let configuredOnDemand = false;
     if (outcome?.ok === false && outcome.code === "disabled" && await enableScheduling()) {

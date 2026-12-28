@@ -237,9 +237,7 @@ test("an owner acknowledgement lets the next tick run after an overrun, and it i
   });
   const allowed = await scheduler.tick({
     trigger: "owner-ack",
-    acknowledgeOverrun: true,
-    acknowledgedBy: "owner:test-owner",
-    overrunAcknowledgement: proof
+    claimedAcknowledgement: proof
   });
   assert.equal(called, 1, "the owner-acknowledged tick runs once");
   assert.equal(allowed.ok, true, JSON.stringify(allowed));

@@ -18,7 +18,9 @@ import {
   createSqliteAckDatabase,
   makeAckHarness,
   makeTestOwnerVerifier,
-  ownerSchedulerHeaders
+  ownerSchedulerHeaders,
+  schedulerHeaders,
+  createSqliteAckClaimsDatabase
 } from "./helpers/m441-ack-fixture.mjs";
 
 const FIXED_NOW = Date.parse("2026-12-27T12:00:00.000Z");
@@ -273,10 +275,16 @@ test("M441-CLI-07 CLI body round-trips through the real route, compat, bounded s
     ownerVerifier: verifier,
     routeNow: () => liveNow
   });
-  const res = await h.request({ headers: ownerSchedulerHeaders, body: result.body });
-  assert.equal(res.statusCode, 200, JSON.stringify(res.body));
-  assert.equal(res.body.ran, true);
-  assert.equal(h.counters.runOnceCalls, 1);
+  const ack = await h.ackRequest({ headers: ownerSchedulerHeaders, body: result.body });
+  assert.equal(ack.statusCode, 200, JSON.stringify(ack.body));
+  assert.equal(ack.body.acknowledged, true);
+  assert.equal(ack.body.ran, false);
+  assert.equal(h.counters.runOnceCalls, 0, "acknowledgement alone executes nothing");
   assert.equal(h.counters.storeCalls, 1);
   assert.equal(db.prepare("SELECT COUNT(*) AS n FROM habitat_ax_scheduler_overrun_ack_nonces").get().n, 1);
+  // The CLI body is accepted by the acknowledgement route; the later tick uses the new claim store,
+  // so this 0036-only database refuses the claim closed instead of executing.
+  const tick = await h.request({ headers: schedulerHeaders, body: {} });
+  assert.equal(tick.statusCode, 503, JSON.stringify(tick.body));
+  assert.equal(h.counters.runOnceCalls, 0);
 });

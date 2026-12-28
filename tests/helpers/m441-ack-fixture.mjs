@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { randomBytes } from "node:crypto";
+import { randomBytes, randomUUID } from "node:crypto";
 import { readFileSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -10,11 +10,13 @@ import { createMemoryTickRuns } from "../../ax-tick-run-repository.mjs";
 import { createSchedulerCompat } from "../../ax-scheduler-compat.mjs";
 import { ownerVerifierFromEnv } from "../../ax-owner-attestation.mjs";
 import {
+  ACK_OPERATION,
   ACK_TTL_MS,
   acknowledgementFields,
   acknowledgementStatement,
   buildAcknowledgementProof,
-  factsFromStatus
+  factsFromStatus,
+  sha256Hex
 } from "../../ax-scheduler-overrun-ack.mjs";
 import { createSchedulerOverrunAckRepository } from "../../d1-scheduler-overrun-ack-repository.mjs";
 
@@ -27,6 +29,7 @@ export const OTHER_OWNER_TOKEN = "m441-other-device-token";
 export const BRIDGE_TOKEN = "m441-bridge-secret";
 export const COMMAND_TOKEN = "m441-command-secret";
 export const SCHEDULER_TOKEN = "m441-scheduler-secret";
+export const ACK_ROUTE = "POST /ax/command/scheduler/overrun/acknowledge";
 export const TICK_ROUTE = "POST /ax/command/scheduler/tick";
 export const quietLog = { log() {}, warn() {}, error() {} };
 
@@ -76,6 +79,7 @@ export function buildProofForRun({
   keyId = "owner-1"
 }) {
   const issuedAt = new Date(nowMs).toISOString();
+  const nonce = randomBytes(12).toString("hex");
   const statement = acknowledgementStatement({
     previousRunId: runId,
     previousStartedAt: startedAt,
@@ -83,14 +87,29 @@ export function buildProofForRun({
     maxTickDurationMs,
     ownerDeviceId
   });
-  return buildAcknowledgementProof({
+  const proof = buildAcknowledgementProof({
     keyId,
-    nonce: randomBytes(12).toString("hex"),
+    nonce,
     ownerDeviceId,
     issuedAt,
     expiresAt: new Date(nowMs + ACK_TTL_MS).toISOString(),
     statement
   });
+  // Direct bounded-scheduler tests supply an already-claimed acknowledgement shape. The route
+  // builds this shape from the durable 0037 claim, never from caller input.
+  return {
+    ...proof,
+    operation: ACK_OPERATION,
+    previousRunId: runId,
+    previousStartedAt: startedAt,
+    previousFinishedAt: finishedAt,
+    maxTickDurationMs,
+    acknowledgedAt: issuedAt,
+    claimToken: "test-claim-" + randomUUID(),
+    claimRunId: "test-claim-run-" + randomUUID(),
+    claimedBy: "scheduler:tick",
+    claimedAt: issuedAt
+  };
 }
 
 export function createSqliteAckDatabase() {
@@ -98,6 +117,16 @@ export function createSqliteAckDatabase() {
   const sql = readFileSync(path.join(ROOT, "migrations", "0036_ax_scheduler_overrun_ack_nonces.sql"), "utf8");
   db.exec(sql);
   return db;
+}
+
+export function applyClaimsMigration(db) {
+  const sql = readFileSync(path.join(ROOT, "migrations", "0037_ax_scheduler_overrun_ack_claims.sql"), "utf8");
+  db.exec(sql);
+  return db;
+}
+
+export function createSqliteAckClaimsDatabase() {
+  return applyClaimsMigration(createSqliteAckDatabase());
 }
 
 export function sqliteQuery(db) {
@@ -111,6 +140,12 @@ export function createSqliteAckStore(db, counters = null) {
       if (counters) counters.storeCalls += 1;
       const result = await repository.consumeAcknowledgement(record);
       if (counters && result.code === "overrun_ack_replayed") counters.storeReplay += 1;
+      return result;
+    },
+    async claimAcknowledgement(request) {
+      if (counters) counters.claimCalls += 1;
+      const result = await repository.claimAcknowledgement(request);
+      if (counters && result.code === "overrun_ack_replayed") counters.claimReplay += 1;
       return result;
     }
   };
@@ -158,11 +193,11 @@ function registry() {
   };
 }
 
-function tickRequest({ headers = {}, body = {} } = {}) {
+function requestFor(routePath, { headers = {}, body = {} } = {}) {
   return {
     method: "POST",
-    path: "/ax/command/scheduler/tick",
-    originalUrl: "/ax/command/scheduler/tick",
+    path: routePath,
+    originalUrl: routePath,
     headers,
     body,
     params: {}
@@ -170,8 +205,9 @@ function tickRequest({ headers = {}, body = {} } = {}) {
 }
 
 async function invoke(app, req) {
-  const handlers = app.routes.get(TICK_ROUTE);
-  assert.ok(handlers, "scheduler tick route is registered");
+  const key = String(req.method || "POST") + " " + String(req.path || "");
+  const handlers = app.routes.get(key);
+  assert.ok(handlers, "route is registered: " + key);
   const res = responseRecorder();
   for (const handler of handlers) {
     let advanced = false;
@@ -181,10 +217,83 @@ async function invoke(app, req) {
   return res;
 }
 
+function memoryAckStore(counters) {
+  const consumed = new Map();
+  const claimed = new Map();
+  const sameFacts = (record, request) =>
+    record.previousRunId === request.previousRunId &&
+    record.previousStartedAt === request.previousStartedAt &&
+    record.previousFinishedAt === request.previousFinishedAt &&
+    record.maxTickDurationMs === request.maxTickDurationMs;
+  function claimFailure(request) {
+    const matching = [...consumed.values()].filter(record => sameFacts(record, request));
+    if ([...claimed.values()].some(claim => sameFacts(claim, request))) return { ok: false, code: "overrun_ack_replayed" };
+    const nowIso = new Date(request.nowMs).toISOString();
+    const allowed = [...(request.allowedOwnerDeviceIds || [])];
+    const eligible = matching.filter(record =>
+      record.expiresAt > nowIso &&
+      allowed.includes(record.ownerDeviceId) &&
+      !claimed.has(record.nonce));
+    if (eligible.length > 0) return { ok: false, code: "overrun_ack_owner_required" };
+    if (matching.some(record => record.expiresAt <= nowIso)) return { ok: false, code: "overrun_ack_expired" };
+    if ([...consumed.values()].some(record => !matching.includes(record))) return { ok: false, code: "overrun_ack_binding_mismatch" };
+    return { ok: false, code: "overrun_ack_required" };
+  }
+  return {
+    async consumeAcknowledgement(record) {
+      counters.storeCalls += 1;
+      if (record.nonce === "force-unavailable") return { ok: false, code: "overrun_ack_replay_unavailable" };
+      if (consumed.has(record.nonce)) {
+        counters.storeReplay += 1;
+        return { ok: false, code: "overrun_ack_replayed" };
+      }
+      consumed.set(record.nonce, structuredClone(record));
+      return { ok: true };
+    },
+    async claimAcknowledgement(request) {
+      counters.claimCalls += 1;
+      const matching = [...consumed.values()].filter(record =>
+        record.previousRunId === request.previousRunId &&
+        record.previousStartedAt === request.previousStartedAt &&
+        record.previousFinishedAt === request.previousFinishedAt &&
+        record.maxTickDurationMs === request.maxTickDurationMs);
+      const allowed = [...(request.allowedOwnerDeviceIds || [])];
+      const nowIso = new Date(request.nowMs).toISOString();
+      const eligible = matching
+        .filter(record => record.expiresAt > nowIso && allowed.includes(record.ownerDeviceId) && !claimed.has(record.nonce))
+        .sort((a, b) => String(b.consumedAt).localeCompare(String(a.consumedAt)) || String(a.nonce).localeCompare(String(b.nonce)));
+      if ([...claimed.values()].some(claim => sameFacts(claim, request))) return { ok: false, code: "overrun_ack_replayed" };
+      if (eligible.length === 0) return claimFailure(request);
+      const record = eligible[0];
+      claimed.set(record.nonce, structuredClone(record));
+      const statement = acknowledgementStatement({
+        previousRunId: record.previousRunId,
+        previousStartedAt: record.previousStartedAt,
+        previousFinishedAt: record.previousFinishedAt,
+        maxTickDurationMs: record.maxTickDurationMs,
+        ownerDeviceId: record.ownerDeviceId
+      });
+      return {
+        ok: true,
+        acknowledgement: {
+          ...structuredClone(record),
+          statement,
+          statementHash: sha256Hex(statement),
+          acknowledgedAt: record.consumedAt,
+          claimToken: request.claimToken,
+          claimRunId: request.claimRunId,
+          claimedBy: request.claimedBy,
+          claimedAt: request.claimedAt
+        }
+      };
+    }
+  };
+}
+
 /**
  * Full route -> compat -> bounded scheduler fixture. The route facts provider returns a frozen
  * snapshot by default so replay and concurrency tests are deterministic; pass frozenFacts:false to
- * use live bounded status. The default scheduler store is local SQLite with migration 0036 applied.
+ * use live bounded status. Pass a SQLite database with 0036+0037 applied for the real repository.
  */
 export async function makeAckHarness({
   overrun = true,
@@ -210,7 +319,9 @@ export async function makeAckHarness({
     runOnceCalls: 0,
     deviceVerifications: 0,
     storeCalls: 0,
-    storeReplay: 0
+    storeReplay: 0,
+    claimCalls: 0,
+    claimReplay: 0
   };
   const auditEvents = [];
   const baseTickRuns = createMemoryTickRuns();
@@ -296,27 +407,24 @@ export async function makeAckHarness({
   if (storeMode === "missing") {
     ackStore = null;
   } else if (storeMode === "throw") {
-    ackStore = { async consumeAcknowledgement() { counters.storeCalls += 1; throw new Error("synthetic store outage"); } };
+    ackStore = {
+      async consumeAcknowledgement() { counters.storeCalls += 1; throw new Error("synthetic store outage"); },
+      async claimAcknowledgement() { counters.claimCalls += 1; throw new Error("synthetic store outage"); }
+    };
   } else if (storeMode === "malformed") {
-    ackStore = { async consumeAcknowledgement() { counters.storeCalls += 1; return { ok: false, code: "unexpected" }; } };
+    ackStore = {
+      async consumeAcknowledgement() { counters.storeCalls += 1; return { ok: false, code: "unexpected" }; },
+      async claimAcknowledgement() { counters.claimCalls += 1; return { ok: false, code: "unexpected" }; }
+    };
   } else if (storeMode === "unavailable") {
-    ackStore = { async consumeAcknowledgement() { counters.storeCalls += 1; return { ok: false, code: "overrun_ack_replay_unavailable" }; } };
+    ackStore = {
+      async consumeAcknowledgement() { counters.storeCalls += 1; return { ok: false, code: "overrun_ack_replay_unavailable" }; },
+      async claimAcknowledgement() { counters.claimCalls += 1; return { ok: false, code: "overrun_ack_claim_unavailable" }; }
+    };
   } else if (db) {
     ackStore = createSqliteAckStore(db, counters);
   } else {
-    const consumed = new Set();
-    ackStore = {
-      async consumeAcknowledgement(record) {
-        counters.storeCalls += 1;
-        if (record.nonce === "force-unavailable") return { ok: false, code: "overrun_ack_replay_unavailable" };
-        if (consumed.has(record.nonce)) {
-          counters.storeReplay += 1;
-          return { ok: false, code: "overrun_ack_replayed" };
-        }
-        consumed.add(record.nonce);
-        return { ok: true };
-      }
-    };
+    ackStore = memoryAckStore(counters);
   }
   let factsSource = factsProvider;
   if (!factsSource) {
@@ -324,6 +432,7 @@ export async function makeAckHarness({
     else if (frozenFacts) factsSource = () => statusBefore;
     else factsSource = () => scheduler.status();
   }
+  const nowRef = { fn: routeNow || (() => Date.now()) };
   const app = makeApp();
   registerUniversalCommandRoutes(app, {
     env: {
@@ -346,7 +455,7 @@ export async function makeAckHarness({
     ownerVerifier: verifier,
     schedulerAckStore: ackStore,
     schedulerAckFactsProvider: (...args) => factsSource(...args),
-    now: routeNow || (() => Date.now()),
+    now: (...args) => nowRef.fn(...args),
     log: quietLog
   });
   const initialFacts = factsFromStatus(statusBefore);
@@ -364,8 +473,10 @@ export async function makeAckHarness({
     setAuditMode(mode) { audit.mode = mode; },
     setControlState(state) { controlStateRef.state = state; },
     setFactsProvider(provider) { factsSource = provider; },
+    setNow(fn) { nowRef.fn = fn; },
     sign(ownerDeviceId = TEST_OWNER_ID) { return signOverrun(initialFacts, { verifier, ownerDeviceId }); },
     signFor(facts, ownerDeviceId = TEST_OWNER_ID) { return signOverrun(facts, { verifier, ownerDeviceId }); },
-    request(options) { return invoke(app, tickRequest(options)); }
+    ackRequest(options) { return invoke(app, requestFor("/ax/command/scheduler/overrun/acknowledge", options)); },
+    request(options) { return invoke(app, requestFor("/ax/command/scheduler/tick", options)); }
   };
 }
