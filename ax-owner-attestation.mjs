@@ -54,7 +54,8 @@ export function createOwnerAttestation({
   secret = process.env?.[OWNER_ATTESTATION_KEY_ENV] || "",
   keyId = "owner-1",
   // Rotation: several keys may verify while exactly one signs. A retired key stays valid for
-  // verification so previously signed data does not become unverifiable during a rotation.
+  // verification so previously signed data does not become unverifiable during a rotation. Only an
+  // explicitly active key can sign; retired, revoked, unknown and malformed entries cannot sign.
   keys = null,
   revokedKeyIds = [],
   now = () => Date.now(),
@@ -69,7 +70,8 @@ export function createOwnerAttestation({
     const id = String(entry?.keyId || "").trim();
     const value = String(entry?.secret || "");
     if (!id || value.trim().length < 32) continue;
-    keyring.set(id, { keyId: id, secret: value, status: entry?.status === "active" ? "active" : "retired" });
+    const declaredStatus = entry?.status === "active" ? "active" : entry?.status === "revoked" ? "revoked" : "retired";
+    keyring.set(id, { keyId: id, secret: value, status: declaredStatus });
   }
   const revoked = new Set((Array.isArray(revokedKeyIds) ? revokedKeyIds : []).map(item => String(item)));
   for (const id of revoked) {
@@ -171,7 +173,9 @@ export const OWNER_ATTESTATION_REVOKED_ENV = "HABITAT_OWNER_ATTESTATION_REVOKED"
 /**
  * Build a verifier from the environment. A single key is the simple form; a JSON keyring enables
  * rotation without invalidating data signed by a retired key, and a comma-separated list revokes key
- * ids. A malformed keyring yields no verifier rather than silently falling back to the single key.
+ * ids. Keyring entries are strictly validated: status must be exactly active, retired or revoked;
+ * malformed entries, duplicate ids, unknown statuses and any keyring without exactly one explicit
+ * active key yield no verifier. A key revoked by the environment cannot sign.
  */
 export function ownerVerifierFromEnv({ env = process.env, now, ttlMs } = {}) {
   const secret = String(env?.[OWNER_ATTESTATION_KEY_ENV] || "").trim();
@@ -185,16 +189,28 @@ export function ownerVerifierFromEnv({ env = process.env, now, ttlMs } = {}) {
   if (rawKeys) {
     try {
       const parsed = JSON.parse(rawKeys);
-      if (!Array.isArray(parsed)) return null;
-      keys = parsed
-        .filter(entry => entry && String(entry.keyId || "").trim() && String(entry.secret || "").trim().length >= 32)
-        .map(entry => ({ keyId: String(entry.keyId).trim(), secret: String(entry.secret), status: entry.status === "retired" ? "retired" : "active" }));
-      if (keys.length === 0 || keys.filter(entry => entry.status === "active").length !== 1) return null;
+      if (!Array.isArray(parsed) || parsed.length === 0) return null;
+      const allowedStatuses = new Set(["active", "retired", "revoked"]);
+      const seenKeyIds = new Set();
+      const normalized = [];
+      for (const entry of parsed) {
+        if (!entry || typeof entry !== "object" || Array.isArray(entry)) return null;
+        if (typeof entry.keyId !== "string" || typeof entry.secret !== "string" || typeof entry.status !== "string") return null;
+        const id = entry.keyId.trim();
+        if (!id || entry.secret.trim().length < 32) return null;
+        if (!allowedStatuses.has(entry.status)) return null;
+        if (seenKeyIds.has(id)) return null;
+        seenKeyIds.add(id);
+        normalized.push({ keyId: id, secret: entry.secret, status: entry.status });
+      }
+      if (normalized.filter(entry => entry.status === "active").length !== 1) return null;
+      keys = normalized;
     } catch {
       return null;
     }
   }
 
   if (!keys && secret.length < 32) return null;
-  return createOwnerAttestation({ secret, keys, revokedKeyIds, now, ttlMs });
+  const verifier = createOwnerAttestation({ secret, keys, revokedKeyIds, now, ttlMs });
+  return verifier.configured === true ? verifier : null;
 }

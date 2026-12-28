@@ -163,6 +163,9 @@ export function createWorkforceRuntime({
   missions = null,
   // Owner-device verifier used by the mission engine at the durable revocation boundary.
   verifyOwnerDevice = null,
+  // Owner attestation verifier for signed mission decisions. Forwarded, never replaced. Absent means
+  // consequential decisions fail closed with owner_attestation_not_configured.
+  ownerVerifier = null,
   // Mission 079: the one control plane from the server root. It travels with the runtime into the
   // mission service and the engine; this layer never builds a second one.
   controls = null,
@@ -379,6 +382,7 @@ export function createWorkforceRuntime({
               leases: workforceV1,
               controls,
               verifyOwnerDevice,
+              ownerVerifier,
               query: resolveQuery(),
               env,
               ...(rootDir ? { rootDir } : {}),

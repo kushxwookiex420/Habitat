@@ -2,6 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { createBoundedScheduler, SCHEDULER_DEFAULTS } from "../ax-bounded-scheduler.mjs";
 import { createMemoryTickRuns } from "../ax-tick-run-repository.mjs";
+import { buildProofForRun } from "./helpers/m441-ack-fixture.mjs";
 
 /**
  * The bounded scheduler is policy around the one-shot tick. These tests use the real in-memory
@@ -10,10 +11,11 @@ import { createMemoryTickRuns } from "../ax-tick-run-repository.mjs";
  */
 
 function fakeControls({ state = "running", limits = {}, stoppedAt = null } = {}) {
-  const calls = { setLimits: [], audit: [], emergencyStop: [] };
+  const calls = { setLimits: [], setScheduler: [], audit: [], emergencyStop: [] };
   const current = {
     state,
     stoppedAt,
+    scheduler: {},
     limits: {
       maxConcurrentTasks: 1,
       maxTaskDurationMs: 120_000,
@@ -31,7 +33,12 @@ function fakeControls({ state = "running", limits = {}, stoppedAt = null } = {})
     calls,
     current,
     async snapshot() {
-      return { ok: true, state: current.state, stoppedAt: current.stoppedAt, limits: { ...current.limits } };
+      return { ok: true, state: current.state, stoppedAt: current.stoppedAt, limits: { ...current.limits }, scheduler: { ...current.scheduler } };
+    },
+    async setScheduler(patch) {
+      calls.setScheduler.push(patch);
+      Object.assign(current.scheduler, patch);
+      return { ok: true, scheduler: { ...current.scheduler } };
     },
     async setLimits(patch) {
       calls.setLimits.push(patch);
@@ -156,6 +163,8 @@ test("consecutive failures reach the threshold and stop the system through the c
   assert.equal(second.consecutiveFailures, 2);
   assert.equal(controls.calls.emergencyStop.length, 1, "the control plane stopped the system");
   assert.equal(controls.current.state, "stopped");
+  assert.deepEqual(controls.calls.setScheduler.at(-1), { enabled: false, consecutiveFailures: 2 });
+  assert.equal((await controls.snapshot()).scheduler.enabled, false);
 
   const status = await scheduler.status();
   assert.equal(status.enabled, false, "the scheduler disabled itself");
@@ -218,7 +227,20 @@ test("an owner acknowledgement lets the next tick run after an overrun, and it i
   assert.equal(refused.code, "duration_exceeded");
   assert.equal(called, 0, "without an acknowledgement nothing runs");
 
-  const allowed = await scheduler.tick({ trigger: "owner-ack", acknowledgeOverrun: true });
+  const latest = await scheduler.status();
+  const proof = buildProofForRun({
+    runId: latest.lastRun.runId,
+    startedAt: latest.lastRun.startedAt,
+    finishedAt: latest.lastRun.finishedAt,
+    maxTickDurationMs: latest.maxTickDurationMs,
+    ownerDeviceId: "test-owner"
+  });
+  const allowed = await scheduler.tick({
+    trigger: "owner-ack",
+    acknowledgeOverrun: true,
+    acknowledgedBy: "owner:test-owner",
+    overrunAcknowledgement: proof
+  });
   assert.equal(called, 1, "the owner-acknowledged tick runs once");
   assert.equal(allowed.ok, true, JSON.stringify(allowed));
   assert.equal(allowed.ran, true);
@@ -310,6 +332,17 @@ test("configuration is bounded and execution limits are delegated to the control
   assert.equal(status.failureThreshold, 3);
 });
 
+test("scheduler policy is mirrored into the control row for cockpit readers", async () => {
+  const controls = fakeControls();
+  const { scheduler } = build({ controls });
+  const configured = await scheduler.configure({ enabled: true, intervalMs: 120_000 });
+  assert.equal(configured.ok, true);
+  assert.deepEqual(controls.calls.setScheduler, [{ enabled: true, intervalMs: 120_000 }]);
+  const snapshot = await controls.snapshot();
+  assert.equal(snapshot.scheduler.enabled, true);
+  assert.equal(snapshot.scheduler.intervalMs, 120_000);
+});
+
 test("emergency stop delegates to the control plane, disables the policy and audits", async () => {
   const controls = fakeControls();
   const { scheduler } = build({ controls });
@@ -318,6 +351,8 @@ test("emergency stop delegates to the control plane, disables the policy and aud
   assert.equal(stopped.ok, true);
   assert.equal(controls.calls.emergencyStop.length, 1);
   assert.equal(controls.calls.audit.some(entry => entry.event === "scheduler.emergency_stop"), true);
+  assert.deepEqual(controls.calls.setScheduler.at(-1), { enabled: false });
+  assert.equal((await controls.snapshot()).scheduler.enabled, false);
   const status = await scheduler.status();
   assert.equal(status.enabled, false);
   const refused = await scheduler.tick();

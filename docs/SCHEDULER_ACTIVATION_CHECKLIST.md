@@ -52,7 +52,7 @@ Read-only inspection first:
 ```bash
 curl -sS "$STAGING_BASE_URL/health" | jq '{commit, nexus}'
 curl -sS "$STAGING_BASE_URL/system/status" | jq '.components | {environment, scheduler, recovery}'
-curl -sS "$STAGING_BASE_URL/ax/command/control" -H "authorization: Bearer $AX_TOKEN" | jq
+curl -sS "$STAGING_BASE_URL/ax/command/cockpit" -H "authorization: Bearer $AX_TOKEN" | jq
 ```
 
 One bounded tick, in an isolated CI job with the staging D1 credential and
@@ -70,8 +70,11 @@ node scripts/nexus-tick.mjs
 Enable the policy (owner-authenticated, audited):
 
 ```bash
-curl -sS -X POST "$STAGING_BASE_URL/ax/command/scheduler/configure" \
-  -H "authorization: Bearer $AX_TOKEN" -H 'content-type: application/json' \
+curl -sS -X POST "$STAGING_BASE_URL/ax/command/control/scheduler" \
+  -H "authorization: Bearer $AX_TOKEN" \
+  -H "x-owner-device-id: $OWNER_DEVICE_ID" \
+  -H "x-owner-device-token: $OWNER_DEVICE_TOKEN" \
+  -H 'content-type: application/json' \
   -d '{"enabled":true,"intervalMs":300000,"maxTasksPerTick":1,"maxTickDurationMs":60000,"failureThreshold":3}'
 ```
 
@@ -80,12 +83,13 @@ Pause, resume and stop:
 ```bash
 curl -sS -X POST "$STAGING_BASE_URL/ax/command/control/pause"  -H "authorization: Bearer $AX_TOKEN" -H 'content-type: application/json' -d '{"reason":"maintenance"}'
 curl -sS -X POST "$STAGING_BASE_URL/ax/command/control/resume" -H "authorization: Bearer $AX_TOKEN" -H 'content-type: application/json' -d '{}'
-curl -sS -X POST "$STAGING_BASE_URL/ax/command/control/stop"   -H "authorization: Bearer $AX_TOKEN" -H 'content-type: application/json' -d '{"reason":"owner emergency stop"}'
+curl -sS -X POST "$STAGING_BASE_URL/ax/command/control/stop"   -H "authorization: Bearer $AX_TOKEN" -H "x-owner-device-id: $OWNER_DEVICE_ID" -H "x-owner-device-token: $OWNER_DEVICE_TOKEN" -H 'content-type: application/json' -d '{"reason":"owner emergency stop"}'
 ```
 
-The route names above are the contract in `docs/OPERATIONS_ARCHITECTURE.md`; whether they answer yet
-depends on the integration PR, and the checklist must be re-checked against the merged routes before
-activation.
+The route names above are the mounted routes in `ax-control-routes.mjs` and `command-routes.mjs`.
+The scheduler, stop, reset, limits and cancel routes require both the Ax credential and the paired
+owner device headers; pause and resume require only the Ax credential. Re-check the routes against
+the deployed commit before activation.
 
 ## 5. Verification after a manual tick
 
@@ -105,7 +109,7 @@ activation.
 | Wrong behaviour, no harm yet | `POST /ax/command/control/pause` | New claims stop; running work finishes |
 | Anything looks unsafe | `POST /ax/command/control/stop` | Claims and recovery requeue stop; leases expire and work stays recoverable |
 | Recurring trigger misbehaving | Delete/disable the trigger (Render cron job or GitHub schedule) | No further ticks are started |
-| Scheduler policy wrong | `POST /ax/command/scheduler/configure {"enabled":false}` | Policy off; no run starts |
+| Scheduler policy wrong | `POST /ax/command/control/scheduler {"enabled":false}` with owner device headers | Policy off; no run starts |
 | Release candidate is bad | Redeploy the previous known-good staging commit (owner action) | Service returns to the prior build |
 | Need to un-execute entirely | Keep `NEXUS_RUNTIME_ENABLED=false` and leave the trigger off | Staging returns to manual, on-demand operation |
 

@@ -85,6 +85,9 @@ export async function createMissionService({
   // Durable revocation proof. Forwarded to the engine so a grant can only be withdrawn by a verified
   // owner device, whichever caller reaches the service object.
   verifyOwnerDevice = null,
+  // Owner attestation verifier for consequential approvals. Forwarded to the engine; when absent
+  // those approvals fail closed with owner_attestation_not_configured.
+  ownerVerifier = null,
   ownerDeviceIds = null
 } = {}) {
   if (!workforce || typeof workforce.assign !== "function") throw new Error("createMissionService needs the durable workforce.");
@@ -234,6 +237,7 @@ export async function createMissionService({
     leases,
     controls,
     verifyOwnerDevice,
+    ownerVerifier,
     ownerDeviceIds: ownerDeviceIds ?? [env.HABITAT_OWNER_DEVICE_ID, env.HABITAT_OWNER_DEVICE_IDS],
     now,
     log

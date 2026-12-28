@@ -51,7 +51,9 @@ export const EXPECTED_TABLES = Object.freeze([
   "habitat_ax_provider_executions",
   // 0032 durable artifacts and verification records
   "habitat_ax_artifact_objects", "habitat_ax_artifact_chunks", "habitat_ax_artifact_manifests",
-  "habitat_ax_artifact_verifications"
+  "habitat_ax_artifact_verifications",
+  // 0036 single-use scheduler overrun acknowledgement nonces
+  "habitat_ax_scheduler_overrun_ack_nonces"
 ]);
 export const EXPECTED_INDEXES = Object.freeze([
   "habitat_ax_workers_specialty", "habitat_ax_worker_assignments_active_task",
@@ -79,25 +81,29 @@ export const EXPECTED_INDEXES = Object.freeze([
   "habitat_ax_tick_runs_lane_started", "habitat_ax_tick_runs_lane_outcome_started",
   "habitat_ax_provider_executions_provider_state", "habitat_ax_provider_executions_task",
   "habitat_ax_artifact_objects_created", "habitat_ax_artifact_manifests_created",
-  "habitat_ax_artifact_verifications_state"
+  "habitat_ax_artifact_verifications_state",
+  "habitat_ax_scheduler_overrun_ack_ack_key",
+  "habitat_ax_scheduler_overrun_ack_previous_run",
+  "habitat_ax_scheduler_overrun_ack_expires"
 ]);
 
 // The runner's postcondition requires the complete pre-existing AX schema plus the P1
 // finance tables. Verify every one before any write, excluding only the objects the chain's own
-// migrations create (0024/0025/0028/0034/0035) — a table this run is about to create cannot also
-// be a prerequisite of the run. In particular the 0035 evidence table and index are not required
-// before 0035 is applied.
+// migrations create (0024/0025/0028/0034/0035/0036) — a table this run is about to create cannot
+// also be a prerequisite of the run. In particular the 0035 evidence and 0036 nonce tables and
+// their indexes are not required before those migrations are applied.
 export const REQUIRED_PREMIGRATION_TABLES = Object.freeze(
   EXPECTED_TABLES.filter((name) => ![
     "habitat_ax_chatgpt_submissions",
     "habitat_ax_acceptance_claims",
     "habitat_ax_task_deliveries",
     "habitat_ax_tick_runs",
-    "habitat_ax_tick_run_capabilities"
+    "habitat_ax_tick_run_capabilities",
+    "habitat_ax_scheduler_overrun_ack_nonces"
   ].includes(name))
 );
 export const REQUIRED_PREMIGRATION_INDEXES = Object.freeze(
-  EXPECTED_INDEXES.filter((name) => name !== "habitat_ax_chatgpt_submissions_mission" && name !== "habitat_ax_acceptance_claims_mission" && name !== "habitat_ax_tick_run_capabilities_updated" && !name.startsWith("habitat_ax_task_deliveries_") && !name.startsWith("habitat_ax_tick_runs_"))
+  EXPECTED_INDEXES.filter((name) => name !== "habitat_ax_chatgpt_submissions_mission" && name !== "habitat_ax_acceptance_claims_mission" && name !== "habitat_ax_tick_run_capabilities_updated" && !name.startsWith("habitat_ax_task_deliveries_") && !name.startsWith("habitat_ax_tick_runs_") && !name.startsWith("habitat_ax_scheduler_overrun_ack_"))
 );
 
 // Migrations 0022, 0023 and 0024 form a dependency chain. A run scoped to 0024 skips the
@@ -172,6 +178,14 @@ export const MIGRATION_CREATES = Object.freeze({
   "0033_ax_scheduler_fencing.sql": Object.freeze({
     tables: Object.freeze(["habitat_ax_scheduler_locks"]),
     indexes: Object.freeze([])
+  }),
+  "0036_ax_scheduler_overrun_ack_nonces.sql": Object.freeze({
+    tables: Object.freeze(["habitat_ax_scheduler_overrun_ack_nonces"]),
+    indexes: Object.freeze([
+      "habitat_ax_scheduler_overrun_ack_ack_key",
+      "habitat_ax_scheduler_overrun_ack_previous_run",
+      "habitat_ax_scheduler_overrun_ack_expires"
+    ])
   })
 });
 // Additive migrations outside the 0022–0028 chain declare their direct prerequisites here. 0035
@@ -288,12 +302,14 @@ export async function runStagingMigration({ env = process.env, fetchImpl = fetch
   const expected = trimmed(env.STAGING_MIGRATE_EXPECT)
     ? trimmed(env.STAGING_MIGRATE_EXPECT).split(",").map((name) => name.trim()).filter(Boolean)
     : null;
-  // 0034 and 0035 are exact-scope approvals: the operator must state every file the approval
+  // 0034, 0035 and 0036 are exact-scope approvals: the operator must state every file the approval
   // covers. Refuse an unstated scope rather than applying every later file that happens to exist.
-  if ((from === "0034" || from === "0035") && !expected) {
+  if ((from === "0034" || from === "0035" || from === "0036") && !expected) {
     const required = from === "0034"
       ? "0034_ax_acceptance_claims.sql,0035_ax_tick_run_capabilities.sql"
-      : "0035_ax_tick_run_capabilities.sql";
+      : from === "0035"
+        ? "0035_ax_tick_run_capabilities.sql"
+        : "0036_ax_scheduler_overrun_ack_nonces.sql";
     return {
       ok: false,
       code: "scope_violation",

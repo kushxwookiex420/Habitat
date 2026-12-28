@@ -9,6 +9,16 @@ import { buildMissionHistory, missionSummary } from "./mission-history.mjs";
 import { memoryInsights } from "./ax-memory-insights.mjs";
 import { auditPairingLifecycle, capabilityManifest, deriveDeviceState, pairingGuidance } from "./ax-device-capabilities.mjs";
 import { AUTH_LEVELS, authLevelOf, authNameOf, markAuth } from "./ax-route-policy.mjs";
+import {
+  ACK_MAX_FUTURE_SKEW_MS,
+  ACK_NONCE_RE,
+  ACK_TTL_MS,
+  acknowledgementFields,
+  acknowledgementStatement,
+  buildAcknowledgementProof,
+  factsFromStatus,
+  validateAttestationShape
+} from "./ax-scheduler-overrun-ack.mjs";
 
 /**
  * The universal command API.
@@ -21,6 +31,49 @@ import { AUTH_LEVELS, authLevelOf, authNameOf, markAuth } from "./ax-route-polic
  * Storage is the dedicated habitat_command_tasks table, so a command objective can never appear in
  * the existing worker-task list with an unknown status.
  */
+// Explicit status map for the overrun acknowledgement path. Do not fold these into the generic
+// command status map: a scheduler refusal must keep its own HTTP meaning.
+function overrunAckHttpStatus(code) {
+  switch (String(code || "")) {
+    case "overrun_ack_required":
+    case "overrun_ack_malformed":
+    case "overrun_ack_invalid_nonce":
+      return 400;
+    case "overrun_ack_invalid_time":
+    case "overrun_ack_expired":
+    case "overrun_ack_invalid":
+    case "overrun_ack_invalid_key":
+    case "overrun_ack_owner_required":
+      return 403;
+    case "overrun_ack_replayed":
+    case "overrun_ack_binding_mismatch":
+    case "overrun_ack_not_applicable":
+    case "tick_overlap":
+    case "overlap":
+      return 409;
+    case "overrun_ack_audit_failed":
+      return 500;
+    case "overrun_ack_replay_unavailable":
+      return 503;
+    default:
+      return 500;
+  }
+}
+
+function overrunVerifierFailureCode(verifierCode) {
+  const value = String(verifierCode || "");
+  if (value === "owner_attestation_required") return "overrun_ack_required";
+  if (value === "owner_attestation_invalid_nonce") return "overrun_ack_invalid_nonce";
+  if (value === "owner_attestation_invalid_time") return "overrun_ack_invalid_time";
+  if (value === "owner_attestation_expired") return "overrun_ack_expired";
+  if (value === "owner_attestation_replayed") return "overrun_ack_replayed";
+  if (["owner_attestation_unknown_key", "owner_attestation_key_revoked",
+       "owner_attestation_version_unsupported", "owner_attestation_not_configured"].includes(value)) {
+    return "overrun_ack_invalid_key";
+  }
+  return "overrun_ack_invalid";
+}
+
 const STATUS_BY_CODE = Object.freeze({
   not_found: 404,
   invalid_transition: 409,
@@ -161,6 +214,12 @@ export function registerUniversalCommandRoutes(app, {
   // Mission 11 operational surfaces. Same rule: absent means 503, never an invented status.
   securityProvider = null,
   schedulerProvider = null,
+  // Overrun acknowledgement dependencies. All are optional; absent means the signed acknowledgement
+  // route fails closed before any write or scheduler work. `now` is injected for deterministic tests.
+  ownerVerifier = null,
+  schedulerAckStore = null,
+  schedulerAckFactsProvider = null,
+  now = () => Date.now(),
   projectProvider = null,
   // Mission 14: the durable Ax <-> NEXUS message channel. Absent, its routes answer 503 rather than
   // pretending a channel exists.
@@ -1879,12 +1938,16 @@ export function registerUniversalCommandRoutes(app, {
 
   // ------------------------------------------------------- security audit and scheduler contract
   const requireScheduler = markAuth(function requireScheduler(req, res, next) {
-    const manual = Boolean(anyAxToken) && axRole(req) !== null;
+    const role = axRole(req);
+    const manual = Boolean(anyAxToken) && role !== null;
     const external = Boolean(schedulerToken) && safeEqual(String(req.headers?.["x-scheduler-token"] || ""), schedulerToken);
     if (!manual && !external) {
       recordSecurity({ category: "auth.failure", severity: "medium", outcome: "denied", actor: "scheduler", summary: "Scheduler tick rejected: no valid scheduler or Ax credential" });
       return res.status(401).json({ ok: false, code: "scheduler_auth_required", error: "A scheduler token or Ax credential is required for a tick." });
     }
+    // Preserve the verified Ax role for authorizeOwnerAction(), which must reject the command
+    // token even when a valid scheduler header is also present.
+    if (manual) req.axRole = role;
     next();
   }, AUTH_LEVELS.AUTHENTICATED, "requireScheduler");
 
@@ -1931,8 +1994,150 @@ export function registerUniversalCommandRoutes(app, {
   }));
 
   route.post("/ax/command/scheduler/tick", requireScheduler, serviceGuard(async (req, res) => {
+    const acknowledgeOverrun = req.body?.acknowledgeOverrun === true;
+    // An overrun acknowledgement is an owner decision, not a scheduler-token capability. Verify
+    // the paired owner device before any control-plane read, provider resolution or side effect.
+    // Only the verified device id becomes the audit actor; trigger and body are never identities.
+    let acknowledgedBy = null;
+    let acknowledgement = null;
+    if (acknowledgeOverrun) {
+      const ownerDeviceId = await authorizeOwnerAction(req, res, "Scheduler overrun acknowledgement");
+      if (!ownerDeviceId) return undefined;
+      acknowledgedBy = "owner:" + ownerDeviceId;
+
+      // Fail closed without a verifier. No callback, signature, facts read or store write happens.
+      if (!ownerVerifier || typeof ownerVerifier.verify !== "function") {
+        return res.status(503).json({
+          ok: false, ran: false, code: "overrun_ack_owner_required",
+          error: "Scheduler overrun acknowledgement is unavailable: owner verification is not configured."
+        });
+      }
+      const attestation = req.body?.attestation;
+      if (attestation === undefined || attestation === null) {
+        return res.status(400).json({
+          ok: false, ran: false, code: "overrun_ack_required",
+          error: "Scheduler overrun acknowledgement requires a signed owner attestation."
+        });
+      }
+      const shape = validateAttestationShape(attestation);
+      if (!shape.ok) {
+        return res.status(400).json({
+          ok: false, ran: false, code: "overrun_ack_malformed",
+          error: "The owner attestation envelope is malformed."
+        });
+      }
+      const nowMs = now();
+      const issuedMs = Date.parse(attestation.issuedAt);
+      if (!Number.isFinite(issuedMs) || issuedMs > nowMs + ACK_MAX_FUTURE_SKEW_MS) {
+        return res.status(403).json({
+          ok: false, ran: false, code: "overrun_ack_invalid_time",
+          error: "The owner attestation time is not valid."
+        });
+      }
+      const effectiveTtlMs = Math.min(ACK_TTL_MS, Number(ownerVerifier.ttlMs) > 0 ? Number(ownerVerifier.ttlMs) : ACK_TTL_MS);
+      if (nowMs - issuedMs > effectiveTtlMs) {
+        return res.status(403).json({
+          ok: false, ran: false, code: "overrun_ack_expired",
+          error: "The owner attestation has expired."
+        });
+      }
+      if (!ACK_NONCE_RE.test(attestation.nonce)) {
+        return res.status(400).json({
+          ok: false, ran: false, code: "overrun_ack_invalid_nonce",
+          error: "The owner attestation nonce is not valid."
+        });
+      }
+
+      // Facts come from the bounded scheduler's read-only status, never from the legacy status path.
+      if (typeof schedulerAckFactsProvider !== "function") {
+        return res.status(503).json({
+          ok: false, ran: false, code: "overrun_ack_replay_unavailable",
+          error: "Scheduler overrun facts are unavailable; no acknowledgement was consumed."
+        });
+      }
+      let facts;
+      try {
+        facts = factsFromStatus(await schedulerAckFactsProvider());
+      } catch {
+        facts = { ok: false, code: "scheduler_status_unavailable" };
+      }
+      if (!facts.ok) {
+        return res.status(503).json({
+          ok: false, ran: false, code: "overrun_ack_replay_unavailable",
+          error: "Scheduler overrun facts are unavailable; no acknowledgement was consumed."
+        });
+      }
+      if (facts.overrun !== true) {
+        return res.status(409).json({
+          ok: false, ran: false, code: "overrun_ack_not_applicable",
+          error: "The latest scheduler run is not over budget; no acknowledgement was consumed."
+        });
+      }
+      let statement;
+      try {
+        statement = acknowledgementStatement({
+          previousRunId: facts.previousRunId,
+          previousStartedAt: facts.previousStartedAt,
+          previousFinishedAt: facts.previousFinishedAt,
+          maxTickDurationMs: facts.maxTickDurationMs,
+          ownerDeviceId
+        });
+      } catch {
+        return res.status(503).json({
+          ok: false, ran: false, code: "overrun_ack_replay_unavailable",
+          error: "Scheduler overrun facts are incomplete; no acknowledgement was consumed."
+        });
+      }
+      let verified;
+      try {
+        verified = ownerVerifier.verify(
+          acknowledgementFields({ previousRunId: facts.previousRunId, statement }),
+          attestation,
+          { ttl: effectiveTtlMs, consumeReplay: false }
+        );
+      } catch {
+        return res.status(503).json({
+          ok: false, ran: false, code: "overrun_ack_replay_unavailable",
+          error: "Owner attestation verification is unavailable; no acknowledgement was consumed."
+        });
+      }
+      if (!verified || verified.ok !== true) {
+        const mapped = overrunVerifierFailureCode(verified?.code);
+        return res.status(overrunAckHttpStatus(mapped)).json({
+          ok: false, ran: false, code: mapped,
+          error: "The owner attestation was refused; no acknowledgement was consumed."
+        });
+      }
+      const keyId = String(verified.keyId || attestation.keyId || "");
+      const expiresAt = new Date(issuedMs + effectiveTtlMs).toISOString();
+      const proof = buildAcknowledgementProof({
+        keyId,
+        nonce: attestation.nonce,
+        ownerDeviceId,
+        issuedAt: attestation.issuedAt,
+        expiresAt,
+        statement
+      });
+      acknowledgement = { proof, record: {
+        nonce: attestation.nonce,
+        ackKey: proof.ackKey,
+        keyId: proof.keyId,
+        ownerDeviceId,
+        operation: "scheduler.overrun.acknowledge",
+        previousRunId: facts.previousRunId,
+        previousStartedAt: facts.previousStartedAt,
+        previousFinishedAt: facts.previousFinishedAt,
+        maxTickDurationMs: facts.maxTickDurationMs,
+        statementHash: proof.statementHash,
+        issuedAt: attestation.issuedAt,
+        expiresAt,
+        consumedAt: new Date(nowMs).toISOString()
+      } };
+    }
     // Authentication identifies the caller; it does not authorize execution. Refuse before
     // resolving the provider because provider construction may initialize resources or have effects.
+    // For an acknowledgement this runs after signature and facts checks, so a paused control plane
+    // does not burn the nonce.
     const refusal = await executionRefusal(controls);
     if (refusal) {
       return res.status(409).json({
@@ -1943,15 +2148,50 @@ export function registerUniversalCommandRoutes(app, {
         error: refusal.error || "Execution is not authorized."
       });
     }
+    if (acknowledgeOverrun) {
+      // Durable single-use consumption. This is the replay boundary; never release it on a later
+      // refusal. A spent nonce remains spent even if facts change before the scheduler runs.
+      if (!schedulerAckStore || typeof schedulerAckStore.consumeAcknowledgement !== "function") {
+        return res.status(503).json({
+          ok: false, ran: false, code: "overrun_ack_replay_unavailable",
+          error: "The acknowledgement replay registry is unavailable; no acknowledgement was consumed."
+        });
+      }
+      let consumed;
+      try {
+        consumed = await schedulerAckStore.consumeAcknowledgement(acknowledgement.record);
+      } catch {
+        consumed = null;
+      }
+      if (!consumed || consumed.ok !== true) {
+        const replayed = consumed?.ok === false && consumed?.code === "overrun_ack_replayed";
+        return res.status(replayed ? 409 : 503).json({
+          ok: false,
+          ran: false,
+          code: replayed ? "overrun_ack_replayed" : "overrun_ack_replay_unavailable",
+          error: replayed
+            ? "The acknowledgement nonce was already used."
+            : "The acknowledgement replay registry is unavailable; no acknowledgement was consumed."
+        });
+      }
+    }
     const scheduler = resolveService(schedulerProvider);
     if (!scheduler) return capabilityUnavailable(res, "scheduler_not_configured", "The scheduler contract is not mounted on this service.");
     const outcome = await scheduler.tick({
       trigger: req.body?.trigger || (req.headers?.["x-scheduler-token"] ? "external" : "manual"),
-      // An overrun blocks every later tick until an authenticated caller acknowledges it. The
-      // acknowledgement is audited by the bounded scheduler itself; this route only forwards it.
-      acknowledgeOverrun: req.body?.acknowledgeOverrun === true
+      // An overrun blocks every later tick until an authorised owner device acknowledges it. The
+      // acknowledgement is audited fail-closed by the bounded scheduler itself. The proof is the
+      // route-built metadata only: never the attestation MAC, request body or caller-supplied proof.
+      acknowledgeOverrun,
+      acknowledgedBy,
+      ...(acknowledgeOverrun ? { overrunAcknowledgement: acknowledgement.proof } : {})
     });
-    res.status(outcome.ok === true ? 200 : outcome.code === "tick_overlap" ? 409 : 500).json(outcome);
+    const status = outcome?.ok === true
+      ? 200
+      : acknowledgeOverrun
+        ? overrunAckHttpStatus(outcome?.code)
+        : outcome?.code === "tick_overlap" ? 409 : 500;
+    res.status(status).json(outcome);
   }));
 
   // ------------------------------------------------------------ autonomous supervisor (mission 040)

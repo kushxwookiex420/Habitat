@@ -7,7 +7,7 @@ RUN apt-get update \
 WORKDIR /app
 COPY package*.json ./
 COPY . .
-RUN npm install --omit=dev
+RUN npm ci --omit=dev
 RUN npm run check
 
 ENV NODE_ENV=production

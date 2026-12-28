@@ -119,7 +119,7 @@ export async function runD1StagingVerification({
     };
   }
 
-  log("target database " + databaseId.slice(0, 8) + "… (non-production; isolation guard passed)");
+  log("target database validated (non-production; isolation guard passed)");
 
   const before = await inspect();
   if (!before.ok) return { ...before, mode };

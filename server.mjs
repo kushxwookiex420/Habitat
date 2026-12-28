@@ -140,18 +140,19 @@ const executionControls = executionControlD1
 // NEXUS_RUNTIME_ENABLED. Attaching the callbacks changes no route and no behavior while it is off.
 // Late-bound because the device bridge is registered below; the arrow is only called at request time.
 const verifyOwnerDevice = (deviceId, token) => deviceCommandBridge.verifyDevice({ deviceId, token });
+const ownerVerifier = ownerVerifierFromEnv({ env: process.env });
 const workforceRuntime = createWorkforceRuntime({
   env: process.env,
   controls: executionControls,
   verifyOwnerDevice,
+  ownerVerifier,
   // Started only after the retry wrapper is sealed.
   startHeartbeatOnInitialize: false,
   ...(d1StartupRowQuery ? { query: d1StartupRowQuery } : {})
 });
 // Missions are attached with their own flag, also off by default. No mission store is created while
 // HABITAT_MISSIONS_ENABLED is unset.
-const missionRuntime = createMissionRuntime({ env: process.env, controls: executionControls, verifyOwnerDevice, service: () => workforceRuntime.missionService() });
-const ownerVerifier = ownerVerifierFromEnv({ env: process.env });
+const missionRuntime = createMissionRuntime({ env: process.env, controls: executionControls, verifyOwnerDevice, ownerVerifier, service: () => workforceRuntime.missionService() });
 // Integration gateway storage. Built only when the gateway flag is on and the D1 binding is complete;
 // a missing 0012 schema leaves the repository null, so routes answer 503 instead of half-working.
 let gatewayRepository = null;
