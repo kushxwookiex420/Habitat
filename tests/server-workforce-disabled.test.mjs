@@ -89,6 +89,6 @@ test("MCP delivery has one independent dispatcher and is not polled by heartbeat
   const heartbeatStart = source.indexOf('postSealStarts.push(() => {', source.indexOf('heartbeatMonitor = createHeartbeatMonitor'));
   const mcpSectionStart = source.indexOf('if (mcpEvents) {', heartbeatStart);
   const heartbeatSection = source.slice(heartbeatStart, mcpSectionStart);
-  assert.doesNotMatch(heartbeatSection, /mcpEvents\\.dispatch\\(/, "heartbeat must not duplicate the MCP delivery poll");
-  assert.match(source, /if \(mcpEvents\) \{[\\s\\S]*?mcpDispatchTimer = setInterval\\(async \\(\\) => \\{[\\s\\S]*?mcpEvents\\.dispatch\\(\\)/, "the independent MCP dispatcher must remain available");
+  assert.doesNotMatch(heartbeatSection, /mcpEvents\.dispatch\(/, "heartbeat must not duplicate the MCP delivery poll");
+  assert.match(source, /if \(mcpEvents\) \{[\s\S]*?mcpDispatchTimer = setInterval\(async \(\) => \{[\s\S]*?mcpEvents\.dispatch\(\)/, "the independent MCP dispatcher must remain available");
 });
