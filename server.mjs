@@ -217,9 +217,6 @@ if (heartbeatEnabled()) {
             try {
               const beat = await heartbeatMonitor.beat();
               if (mcpEvents && beat?.events?.length) await mcpEvents.ingestHeartbeatEvents(beat.events);
-              // Dispatch on every beat, not only when this beat emitted something: a queued delivery from
-              // before a restart must still be attempted.
-              if (mcpEvents) await mcpEvents.dispatch();
               await heartbeatMonitor.deliver();
             } catch (error) {
               console.warn("AX_HEARTBEAT_BEAT_FAILED", String(error?.message || error).slice(0, 160));
