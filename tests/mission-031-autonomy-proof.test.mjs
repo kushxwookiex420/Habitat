@@ -758,6 +758,39 @@ test("acceptance queue isolation ignores parked blocked rows but still rejects c
   assert.deepEqual(activeTasks([parked, running]).map((task) => task.delivery_id), [running.delivery_id]);
 });
 
+test("acceptance verify writes a structured FAIL lifecycle when configuration is invalid", async () => {
+  const reportDir = path.join(process.cwd(), ".scratch/mission-031");
+  const lifecyclePath = path.join(reportDir, "lifecycle.json");
+  try {
+    await mkdir(reportDir, { recursive: true });
+    await rm(lifecyclePath, { force: true });
+    const invalidEnv = {
+      STAGING_BASE_URL: STAGING_BASE,
+      HABITAT_STAGING_MISSIONS_TOKEN: "bad-token",
+      HABITAT_STAGING_TASKS_TOKEN: "worker-task-token-separate",
+      HABITAT_EXPECTED_STAGING_COMMIT: SHA,
+      HABITAT_STAGING_D1_DATABASE_ID: STAGING_D1_DATABASE_ID,
+      HABITAT_D1_DATABASE_ID: PRODUCTION_D1_DATABASE_ID,
+      HABITAT_ACCEPTANCE_IDEMPOTENCY_KEY: acceptanceKeyFor(SHA),
+      WORKER_ID: "worker-mission-031-test"
+    };
+    const result = await verify(invalidEnv, {
+      fetchImpl: async () => { throw new Error("invalid configuration must fail before any network read"); }
+    });
+    assert.equal(result.ok, false);
+    assert.equal(result.code, "mission_token_invalid_format");
+    const lifecycle = JSON.parse(await readFile(lifecyclePath, "utf8"));
+    assert.equal(lifecycle.outcome.state, "FAIL");
+    assert.equal(lifecycle.outcome.code, "mission_token_invalid_format");
+    assert.equal(lifecycle.detail?.stage, "verify_config_invalid");
+    assert.equal(lifecycle.submission, null);
+    assert.equal(lifecycle.production.touched, false);
+    assert.equal(lifecycle.production.requestsToProductionHosts, 0);
+  } finally {
+    await rm(lifecyclePath, { force: true });
+  }
+});
+
 test("acceptance verify writes a structured FAIL lifecycle when verification fails", async () => {
   const reportDir = path.join(process.cwd(), ".scratch/mission-031");
   const workerPath = ".scratch/mission-031/worker-result-fail-test.json";

@@ -501,7 +501,9 @@ export async function verify(env = process.env, {
   fetchImpl = globalThis.fetch, workerResultPath = WORKER_RESULT_PATH, verificationStore = null
 } = {}) {
   const config = validateConfig(env);
-  if (!config.ok) return config;
+  if (!config.ok) {
+    return writeFailureLifecycle(config, null, config.code || "verify_config_invalid", { stage: "verify_config_invalid" });
+  }
   let submission;
   try { submission = await readJson(SUBMISSION_PATH); } catch { return writeFailureLifecycle(config, null, "submission_required"); }
   if (submission.commit !== config.commit) return writeFailureLifecycle(config, submission, "submission_commit_mismatch");
