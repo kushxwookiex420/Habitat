@@ -23,5 +23,5 @@ jobs:
         run: npm install
       - name: Check bridge syntax
         run: node --check device-command-bridge.mjs
-      - name: Run device command and screenshot safety tests
-        run: node --test tests/device-actions.test.mjs
+      - name: Run device command, screenshot and D1 claim safety tests
+        run: node --test tests/device-actions.test.mjs tests/d1-device-command-repository.test.mjs
