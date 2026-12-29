@@ -4,6 +4,8 @@ on:
   pull_request:
     paths:
       - "device-command-bridge.mjs"
+      - "app/src/main/java/com/habitat/AndroidDeviceBridge.kt"
+      - "tests/device-command-bridge.test.mjs"
       - "home-bridge-console.mjs"
       - "tests/home-bridge-console.test.mjs"
       - "d1-device-command-repository.mjs"
@@ -31,4 +33,4 @@ jobs:
           node --check device-command-bridge.mjs
           node --check home-bridge-console.mjs
       - name: Run phone status-only safety tests
-        run: node --test tests/device-actions.test.mjs tests/d1-device-command-repository.test.mjs tests/home-bridge-console.test.mjs
+        run: node --test tests/device-actions.test.mjs tests/d1-device-command-repository.test.mjs tests/device-command-bridge.test.mjs tests/home-bridge-console.test.mjs
