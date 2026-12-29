@@ -104,3 +104,18 @@ test("D1 device repository stores only hashes, supports one-time bootstrap pairi
   assert.ok(fake.calls.every(call => !JSON.stringify(call).includes(token)));
   assert.ok(fake.calls.every(call => !JSON.stringify(call).includes("test-only-d1-token")));
 });
+
+test("D1 claim query only selects device.status rows during owner-phone lockdown", async () => {
+  const fake = fakeD1();
+  const repo = createD1DeviceCommandRepository({
+    accountId: "account",
+    databaseId: "database",
+    apiToken: "test-only-d1-token",
+    fetchImpl: fake.fetchImpl
+  });
+  await repo.initialize();
+  await repo.claimNext("s26-ultra");
+  const claim = fake.calls.find(call => call.sql.startsWith("UPDATE habitat_device_commands SET status = 'claimed'"));
+  assert.ok(claim, "claim query was issued");
+  assert.match(claim.sql, /json_extract\(record_json, '\$\.type'\) = 'device\.status'/);
+});
