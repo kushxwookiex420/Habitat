@@ -517,16 +517,25 @@ test("the console page exposes a read-only durable command receipt panel", async
   assert.match(html, /deviceCommands\.items/);
   assert.match(html, /Read-only receipts from the durable paired-device queue/);
   assert.match(html, /id="cmd-list"/, "the legacy relay results list is preserved");
+  assert.match(html, /PHONE STATUS CHECK/);
+  assert.doesNotMatch(html, /<select id="cmd-action"/);
+  assert.doesNotMatch(html, /<option value="(?:status|page|app|torch|clear|remote|url)">/);
+  assert.doesNotMatch(html, /id="cmd-arg"/);
+  assert.match(html, /Phone control actions are disabled by the owner-phone safety lock/);
 });
 
-test("phone actions are allowlisted and forwarded", async () => {
+test("legacy HOME RELAY phone controls are blocked while status uses the durable queue", async () => {
   const { app, calls } = setup();
   const bad = await invoke(app, "POST /bridge/console/send", { ...operator, body: { action: "shell", arg: "id" } });
-  assert.equal(bad.statusCode, 400);
-  const good = await invoke(app, "POST /bridge/console/send", { ...operator, body: { action: "torch", arg: "on" } });
-  assert.equal(good.statusCode, 200);
-  const send = calls.find((c) => c.path === "/send");
-  assert.match(send.auth, /^Bearer hb_ax_/);
+  assert.equal(bad.statusCode, 403);
+  assert.equal(bad.body.code, "device_status_only");
+  for (const action of ["page", "app", "torch", "clear", "remote", "url"]) {
+    const blocked = await invoke(app, "POST /bridge/console/send", { ...operator, body: { action, arg: "on" } });
+    assert.equal(blocked.statusCode, 403, action);
+    assert.equal(blocked.body.code, "device_status_only", action);
+    assert.match(blocked.body.error, /status/);
+  }
+  assert.equal(calls.some((call) => call.path === "/send"), false, "no legacy phone-control request may reach HOME RELAY");
 });
 
 test("the console page contains no credentials", async () => {
