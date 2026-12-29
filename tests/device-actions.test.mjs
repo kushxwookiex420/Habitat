@@ -65,7 +65,7 @@ function fakeStore() {
     async enqueue(command) { commands.set(command.id, structuredClone(command)); return command; },
     async claimNext(deviceId) {
       for (const command of commands.values()) {
-        if (command.deviceId === deviceId && command.status === "queued") {
+        if (command.deviceId === deviceId && command.status === "queued" && command.type === "device.status") {
           command.status = "claimed";
           command.claimedAt = new Date().toISOString();
           return structuredClone(command);
@@ -172,6 +172,28 @@ test("status-only lockdown refuses screen, screenshot and every phone-control co
     assert.equal(refused.body.code, "device_status_only", type);
   }
   assert.equal((await store.listCommands()).length, 0, "blocked commands never enter the phone queue");
+});
+
+test("legacy queued screen and interaction commands are never delivered to the phone", async () => {
+  const { app, store } = await setup();
+  for (const type of ["device.screen", "device.screenshot", "device.tap", "device.swipe", "device.type", "device.key"]) {
+    await store.enqueue({
+      id: "legacy_" + type,
+      deviceId: DEVICE,
+      type,
+      payload: {},
+      status: "queued",
+      createdAt: new Date().toISOString(),
+      expiresAt: new Date(Date.now() + 60_000).toISOString()
+    });
+  }
+  const claimed = await invoke(app, "GET /device/commands/next", {
+    headers: deviceHeaders,
+    query: { deviceId: DEVICE }
+  });
+  assert.equal(claimed.statusCode, 200);
+  assert.equal(claimed.body.command, null, "pre-existing unsafe commands must not be claimed");
+  assert.equal((await store.listCommands()).every(command => command.status === "queued"), true);
 });
 
 test("an unpaired or unknown command is refused before anything is stored", async () => {
