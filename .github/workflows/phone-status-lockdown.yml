@@ -4,7 +4,10 @@ on:
   pull_request:
     paths:
       - "device-command-bridge.mjs"
+      - "d1-device-command-repository.mjs"
       - "tests/device-actions.test.mjs"
+      - "tests/d1-device-command-repository.test.mjs"
+      - "tests/android-server-contract.test.mjs"
       - ".github/workflows/phone-status-lockdown.yml"
   workflow_dispatch:
 
