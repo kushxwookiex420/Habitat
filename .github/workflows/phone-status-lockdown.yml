@@ -4,6 +4,8 @@ on:
   pull_request:
     paths:
       - "device-command-bridge.mjs"
+      - "home-bridge-console.mjs"
+      - "tests/home-bridge-console.test.mjs"
       - "d1-device-command-repository.mjs"
       - "tests/device-actions.test.mjs"
       - "tests/d1-device-command-repository.test.mjs"
@@ -25,6 +27,8 @@ jobs:
       - name: Install project dependencies
         run: npm install --ignore-scripts --no-audit --no-fund
       - name: Check bridge syntax
-        run: node --check device-command-bridge.mjs
-      - name: Run device command, screenshot and D1 claim safety tests
-        run: node --test tests/device-actions.test.mjs tests/d1-device-command-repository.test.mjs
+        run: |
+          node --check device-command-bridge.mjs
+          node --check home-bridge-console.mjs
+      - name: Run phone status-only safety tests
+        run: node --test tests/device-actions.test.mjs tests/d1-device-command-repository.test.mjs tests/home-bridge-console.test.mjs
