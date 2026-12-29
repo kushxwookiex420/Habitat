@@ -428,7 +428,11 @@ export function registerHomeBridgeConsole(app, { env = process.env, fetchImpl = 
     const action = String(req.body?.action || "").trim();
     const arg = String(req.body?.arg || "").trim();
     if (!ALLOWED_PHONE_ACTIONS.has(action)) {
-      return res.status(400).json({ ok: false, error: `action must be one of ${[...ALLOWED_PHONE_ACTIONS].join(", ")}` });
+      return res.status(403).json({
+        ok: false,
+        code: "device_status_only",
+        error: "Owner-phone safety lockdown permits status checks only."
+      });
     }
 
     // "status" is the first command supported by the durable paired-device agent. Route it
