@@ -454,7 +454,10 @@ export async function runAgentTaskWorker({
 
   let verdict;
   try {
-    verdict = await gateway.verify(executionId);
+    // A restarted worker adopts an execution from D1, which does not store the full task body.
+    // The directive it just re-read from the durable task row supplies the objective; the verifier
+    // still re-derives the manifest and bytes independently and must match this objective.
+    verdict = await gateway.verify(executionId, { task: { objective: directive.request.prompt } });
   } catch (error) {
     verdict = { ok: false, code: clean(error?.code || error?.message, 80) || "verification_unavailable" };
   }

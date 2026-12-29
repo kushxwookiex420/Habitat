@@ -442,8 +442,9 @@ test("the CLI refuses before claiming when the activation gate or provider is mi
     ...base, HABITAT_PROVIDER_EXECUTION_ENABLED: "true",
     HABITAT_OPENHANDS_BASE_URL: "https://agents.staging.example.test", HABITAT_OPENHANDS_API_KEY: "key"
   });
-  assert.equal(ready.ok, false, JSON.stringify(ready));
-  assert.equal(ready.code, "agent_artifact_verifier_unconfigured");
+  assert.equal(ready.ok, true, JSON.stringify({ ok: ready.ok, code: ready.code, missing: ready.missing }));
+  assert.equal(ready.verifier.ready, true);
+  assert.equal(ready.verifier.durable, true);
 });
 
 test("the file artifact verifier fails closed without a durable manifest adapter", async () => {

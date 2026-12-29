@@ -30,7 +30,8 @@ import path from "node:path";
 import { pathToFileURL } from "node:url";
 import { createAgentProviderGateway } from "../ax-agent-provider.mjs";
 import { createOpenHandsProvider } from "../ax-provider-openhands.mjs";
-import { createFileArtifactVerifier, runAgentTaskWorker } from "../ax-agent-task-worker.mjs";
+import { runAgentTaskWorker } from "../ax-agent-task-worker.mjs";
+import { createD1AgentArtifactVerifier } from "../ax-agent-artifact-verifier.mjs";
 import { createProviderExecutionStore } from "../d1-provider-execution-repository.mjs";
 import { createD1RowQuery } from "../nexus-runtime.mjs";
 
@@ -128,14 +129,34 @@ export function resolveAgentWorkerConfig(env = {}) {
     // The adapter evaluates the URL and key itself; its refusal is authoritative.
     return { ok: false, code: "agent_provider_unconfigured", missing: [...(provider.missing || [])], refusal: provider.refusal || null };
   }
-  // Provider filenames are untrusted claims. Until a durable D1 artifact-manifest verifier is
-  // wired here, the worker must refuse before it can claim or dispatch any task.
-  const verifier = createFileArtifactVerifier({ verifierId: "verifier:file-artifacts" });
-  if (verifier.ready !== true) {
+  // Provider filenames are untrusted claims. Verification re-reads a deterministic provider-result
+  // record from the durable D1 artifact store and binds the verdict to the task and execution id.
+  const query = createD1RowQuery({ accountId, databaseId, apiToken: d1Token });
+  const durableArtifacts = createD1AgentArtifactVerifier({ query });
+  const verifier = durableArtifacts.verifier;
+  if (verifier.ready !== true || verifier.durable !== true) {
     return { ok: false, code: "agent_artifact_verifier_unconfigured" };
   }
-  const query = createD1RowQuery({ accountId, databaseId, apiToken: d1Token });
   const executionStore = createProviderExecutionStore({ query });
+  // Schema is checked before the worker can claim anything. Construction above is offline, so
+  // this preflight is the first D1 access and a missing migration refuses without a dispatch.
+  const preflight = async () => {
+    try {
+      const [artifactSchema, executionSchema] = await Promise.all([
+        durableArtifacts.artifactBackend.verifySchema(),
+        executionStore.verifySchema()
+      ]);
+      if (artifactSchema.ok !== true) {
+        return { ok: false, code: "agent_artifact_schema_missing", missing: artifactSchema.missing || [] };
+      }
+      if (executionSchema.ok !== true) {
+        return { ok: false, code: "agent_execution_schema_missing", missing: executionSchema.missing || [] };
+      }
+      return { ok: true };
+    } catch (error) {
+      return { ok: false, code: "agent_worker_preflight_unavailable", detail: String(error?.message || error).slice(0, 160) };
+    }
+  };
   const gateway = createAgentProviderGateway({
     providers: [provider],
     verifier,
@@ -153,6 +174,8 @@ export function resolveAgentWorkerConfig(env = {}) {
     workerId,
     providerId: "openhands",
     gateway,
+    verifier,
+    preflight,
     artifactsDir,
     maxExecutionMs: Number(env.HABITAT_AGENT_MAX_EXECUTION_MS) || 10 * 60_000
   };
@@ -162,6 +185,11 @@ export async function main(env = process.env) {
   const config = resolveAgentWorkerConfig(env);
   if (!config.ok) {
     console.log(JSON.stringify({ ok: false, status: "refused", code: config.code, missing: config.missing || [] }));
+    return 2;
+  }
+  const preflight = await config.preflight();
+  if (!preflight.ok) {
+    console.log(JSON.stringify({ ok: false, status: "refused", code: preflight.code, missing: preflight.missing || [] }));
     return 2;
   }
   // A graceful stop leaves the execution row and its lease intact, so the next run adopts it instead

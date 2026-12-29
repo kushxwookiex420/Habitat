@@ -769,7 +769,7 @@ export function createAgentProviderGateway({
     return { ok: true, replay: false, executionId, state: "cancelled" };
   }
 
-  async function verify(executionId) {
+  async function verify(executionId, { task: verificationTask = null } = {}) {
     if (killed) return refusal("killed", { reason: killed.reason });
     const found = await loadExecution(executionId);
     if (!found.ok) return found;
@@ -780,9 +780,14 @@ export function createAgentProviderGateway({
     if (!execution.result) return refusal("result_unavailable", { executionId });
     let verdict;
     try {
+      const supplied = verificationTask && typeof verificationTask === "object" && !Array.isArray(verificationTask)
+        ? verificationTask
+        : {};
       verdict = await verifier.verify({
         executionId: execution.executionId,
-        task: { ...(execution.task || {}), id: execution.task?.id || execution.taskId },
+        // Identity comes from the execution row, never from the caller. A caller may supply the
+        // objective (for example after a restart, when the task body is not in the execution row).
+        task: { ...(execution.task || {}), ...supplied, id: execution.taskId, providerId: execution.providerId },
         adapterName: execution.providerId,
         result: execution.result
       });

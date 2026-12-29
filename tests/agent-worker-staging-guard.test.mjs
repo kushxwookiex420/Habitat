@@ -29,10 +29,13 @@ function config(overrides = {}) {
   return resolveAgentWorkerConfig({ ...VALID, ...overrides });
 }
 
-test("a complete staging identity still refuses without a durable artifact verifier", () => {
+test("a complete staging identity wires the durable artifact verifier and provider execution store", () => {
   const result = config({ HABITAT_BASE_URL: "https://" + STAGING_HOST + "/" });
-  assert.equal(result.ok, false);
-  assert.equal(result.code, "agent_artifact_verifier_unconfigured");
+  assert.equal(result.ok, true, JSON.stringify({ ok: result.ok, code: result.code, missing: result.missing }));
+  assert.equal(result.providerId, "openhands");
+  assert.equal(result.verifier.ready, true);
+  assert.equal(result.verifier.durable, true);
+  assert.equal(typeof result.preflight, "function");
 });
 
 test("the production host is refused", () => {
