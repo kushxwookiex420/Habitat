@@ -634,17 +634,11 @@ footer{color:#527080;font-size:10px;letter-spacing:.1em;text-align:center;paddin
       <h2>PHONE · RELAY <span id="phone-status">—</span></h2>
       <div class="row"><span class="k">device</span><span class="v" id="phone-name">—</span></div>
       <div class="row"><span class="k">last check-in</span><span class="v" id="phone-seen">—</span></div>
-      <h2 style="margin-top:14px">PAIR PHONE <span id="pair-link">—</span></h2>
+      <h2 style="margin-top:14px">PHONE REGISTRATION STATUS <span id="pair-link">—</span></h2>
       <div class="row"><span class="k">registered phone</span><span class="v" id="pair-device-id">—</span></div>
-      <div class="row"><span class="k">paired at</span><span class="v" id="pair-paired-at">—</span></div>
-      <div class="row"><span class="k">confirmed</span><span class="v" id="pair-confirmed">never</span></div>
-      <input id="pair-device" placeholder="optional: phone device ID to bind the code to" aria-label="Phone device ID">
-      <div class="grid2"><button id="pair-create">GENERATE PAIRING CODE</button><button class="ghost" id="pair-clear">CLEAR CODE</button></div>
-      <div class="err" id="pair-err"></div>
-      <div id="pair-code" class="hidden">
-        <div class="item cyan"><div class="meta" id="pair-meta"></div><div class="body" id="pair-value" style="font-size:16px;letter-spacing:.14em;user-select:all"></div></div>
-        <p class="note">Open the Bridge app → LINK → paste this as the one-time AX pairing code. Single use, shown only once, expires after 10 minutes.</p>
-      </div>
+      <div class="row"><span class="k">registered at</span><span class="v" id="pair-paired-at">—</span></div>
+      <div class="row"><span class="k">last confirmed</span><span class="v" id="pair-confirmed">never</span></div>
+      <p class="note">Phone enrollment and pairing-code generation are disabled by the owner-phone safety lock.</p>
       <h2 style="margin-top:14px">PHONE STATUS CHECK</h2>
       <p class="note">Status checks only. Phone control actions are disabled by the owner-phone safety lock.</p>
       <div class="grid2"><button id="send-cmd">REQUEST STATUS</button><button class="ghost" id="phone-refresh">REFRESH</button></div>
@@ -721,7 +715,6 @@ footer{color:#527080;font-size:10px;letter-spacing:.1em;text-align:center;paddin
     text("pair-paired-at",current&&current.pairedAt?when(current.pairedAt):"—");
     text("pair-confirmed",current&&current.lastSeenAt?when(current.lastSeenAt):"never");
     if(devices.ok===false&&!$("pair-err").textContent)text("pair-err",devices.error||"pairing store unavailable");
-    $("pair-device").placeholder=current?("optional: bind the code to "+current.deviceId):"optional: phone device ID to bind the code to";
     text("cloud-status",relayOk?"nominal":"degraded");
     text("cloud-relay",relay.url||"—");
     text("cloud-relay-cred","ax "+(relayCred.ax?"present":"missing")+" · buff "+(relayCred.buff?"present":"missing"));
@@ -805,24 +798,7 @@ footer{color:#527080;font-size:10px;letter-spacing:.1em;text-align:center;paddin
   $("refresh").addEventListener("click",load);
   $("buff-refresh").addEventListener("click",load);
   $("phone-refresh").addEventListener("click",load);
-  function clearPairingCode(){
-    $("pair-code").classList.add("hidden");
-    text("pair-value","");
-    text("pair-meta","");
-  }
-  $("pair-clear").addEventListener("click",clearPairingCode);
-  $("pair-create").addEventListener("click",async function(){
-    text("pair-err","");clearPairingCode();
-    var button=$("pair-create");button.disabled=true;button.textContent="GENERATING…";
-    try{
-      var r=await api("/bridge/console/pairing",{method:"POST",headers:{"content-type":"application/json"},body:JSON.stringify({deviceId:$("pair-device").value.trim()})});
-      text("pair-value",r.pairing.code);
-      text("pair-meta","single-use · expires "+when(new Date(r.pairing.expiresAt).toISOString())+(r.pairing.deviceId?" · bound to "+r.pairing.deviceId:" · binds to the first phone that uses it"));
-      $("pair-code").classList.remove("hidden");
-    }catch(e){text("pair-err",e.message)}
-    finally{button.disabled=false;button.textContent="GENERATE PAIRING CODE"}
-  });
-  $("logout").addEventListener("click",async function(ev){ev.preventDefault();clearPairingCode();try{await api("/bridge/console/logout",{method:"POST"})}catch(e){};location.reload()});
+  $("logout").addEventListener("click",async function(ev){ev.preventDefault();try{await api("/bridge/console/logout",{method:"POST"})}catch(e){};location.reload()});
 
   $("submit-task").addEventListener("click",async function(){
     text("task-err","");
