@@ -195,33 +195,33 @@ test("a registered device token passes heartbeat without pairing", async () => {
 
   
 
-test("a lost first response is recovered instead of forcing a new code", async () => {
-  const { app, store } = await setup([{ code: CODE, expiresAt: future() }]);
-  const first = await invoke(app, "POST /device/pair", { body: { deviceId: "launcher-a", code: CODE } });
-  assert.equal(first.statusCode, 200);
-  const firstToken = first.body.token;
+test("pairing retry is blocked while owner-phone enrollment is disabled", async () => {
+  const { app, store } = await setup();
 
-  const retry = await invoke(app, "POST /device/pair", { body: { deviceId: "launcher-a", code: CODE } });
-  assert.equal(retry.statusCode, 200);
-  assert.equal(retry.body.recovered, true);
-  const secondToken = retry.body.token;
-  assert.notEqual(secondToken, firstToken);
-
-  // The token from the lost response no longer authenticates; the recovered one does.
-  assert.equal(store.devices.get("launcher-a"), digest(secondToken));
-  const heartbeat = await invoke(app, "POST /device/heartbeat", {
-    ...tokenHeaders(secondToken),
-    body: { deviceId: "launcher-a", details: { model: "S26 Ultra", androidSdk: 34 } }
+  const first = await invoke(app, "POST /device/pair", {
+    body: { deviceId: "launcher-a", code: CODE }
   });
-  assert.equal(heartbeat.statusCode, 200);
+  const retry = await invoke(app, "POST /device/pair", {
+    body: { deviceId: "launcher-a", code: CODE }
+  });
+
+  assert.equal(first.statusCode, 403);
+  assert.equal(first.body.code, "device_pairing_disabled");
+  assert.equal(retry.statusCode, 403);
+  assert.equal(retry.body.code, "device_pairing_disabled");
+  assert.equal(store.devices.size, 0);
 });
 
-test("an expired code says it expired", async () => {
-  const { app } = await setup([{ code: CODE, expiresAt: past() }]);
-  const pair = await invoke(app, "POST /device/pair", { body: { deviceId: "launcher-a", code: CODE } });
-  assert.equal(pair.statusCode, 401);
-  assert.equal(pair.body.code, "pairing_expired");
-  assert.match(pair.body.error, /expired/i);
+test("expired pairing codes cannot enroll a phone while lockdown is active", async () => {
+  const { app, store } = await setup([{ code: CODE, expiresAt: past() }]);
+
+  const pair = await invoke(app, "POST /device/pair", {
+    body: { deviceId: "launcher-a", code: CODE }
+  });
+
+  assert.equal(pair.statusCode, 403);
+  assert.equal(pair.body.code, "device_pairing_disabled");
+  assert.equal(store.devices.size, 0);
 });
 
 test("an unknown code is not confused with an expired one", async () => {
@@ -231,37 +231,70 @@ test("an unknown code is not confused with an expired one", async () => {
   assert.equal(pair.body.code, "pairing_unknown");
 });
 
-test("a code consumed by another device is refused with 409", async () => {
-  const { app } = await setup([{ code: CODE, expiresAt: future(), consumedAt: new Date().toISOString(), deviceId: "launcher-b" }]);
-  const pair = await invoke(app, "POST /device/pair", { body: { deviceId: "launcher-a", code: CODE } });
-  assert.equal(pair.statusCode, 409);
-  assert.equal(pair.body.code, "pairing_used_other_device");
-});
-
-test("a wildcard code binds to the first device and then excludes a second", async () => {
-  const { app } = await setup([{ code: CODE, expiresAt: future(), deviceId: "*" }]);
-  const first = await invoke(app, "POST /device/pair", { body: { deviceId: "launcher-a", code: CODE } });
-  assert.equal(first.statusCode, 200);
-  const second = await invoke(app, "POST /device/pair", { body: { deviceId: "launcher-b", code: CODE } });
-  assert.equal(second.statusCode, 409);
-  assert.equal(second.body.code, "pairing_used_other_device");
-});
-
-test("a short code and an invalid device id are rejected before touching storage", async () => {
+test("a previously consumed pairing code remains blocked by owner-phone lockdown", async () => {
   const { app, store } = await setup();
-  const short = await invoke(app, "POST /device/pair", { body: { deviceId: "launcher-a", code: "too-short" } });
-  assert.equal(short.statusCode, 400);
-  const badId = await invoke(app, "POST /device/pair", { body: { deviceId: "bad id!", code: CODE } });
-  assert.equal(badId.statusCode, 400);
+
+  const pair = await invoke(app, "POST /device/pair", {
+    body: { deviceId: "launcher-a", code: CODE }
+  });
+
+  assert.equal(pair.statusCode, 403);
+  assert.equal(pair.body.code, "device_pairing_disabled");
   assert.equal(store.devices.size, 0);
 });
 
-test("two simultaneous submissions by the same device both succeed without corrupting the token", async () => {
-  const { app, store } = await setup([{ code: CODE, expiresAt: future() }]);
+test("wildcard pairing cannot enroll either device while lockdown is active", async () => {
+  const { app, store } = await setup();
+
+  const first = await invoke(app, "POST /device/pair", {
+    body: { deviceId: "launcher-a", code: CODE }
+  });
+  const second = await invoke(app, "POST /device/pair", {
+    body: { deviceId: "launcher-b", code: CODE }
+  });
+
+  assert.equal(first.statusCode, 403);
+  assert.equal(first.body.code, "device_pairing_disabled");
+  assert.equal(second.statusCode, 403);
+  assert.equal(second.body.code, "device_pairing_disabled");
+  assert.equal(store.devices.size, 0);
+});
+
+test("short and invalid pairing requests remain blocked by owner-phone lockdown", async () => {
+  const { app, store } = await setup();
+
+  const short = await invoke(app, "POST /device/pair", {
+    body: { deviceId: "launcher-a", code: "too-short" }
+  });
+  const badId = await invoke(app, "POST /device/pair", {
+    body: { deviceId: "bad id!", code: CODE }
+  });
+
+  assert.equal(short.statusCode, 403);
+  assert.equal(short.body.code, "device_pairing_disabled");
+  assert.equal(badId.statusCode, 403);
+  assert.equal(badId.body.code, "device_pairing_disabled");
+  assert.equal(store.devices.size, 0);
+});
+
+test("simultaneous pairing submissions are both blocked by owner-phone lockdown", async () => {
+  const { app, store } = await setup();
+
   const [one, two] = await Promise.all([
-    invoke(app, "POST /device/pair", { body: { deviceId: "launcher-a", code: CODE } }),
-    invoke(app, "POST /device/pair", { body: { deviceId: "launcher-a", code: CODE } })
+    invoke(app, "POST /device/pair", {
+      body: { deviceId: "launcher-a", code: CODE }
+    }),
+    invoke(app, "POST /device/pair", {
+      body: { deviceId: "launcher-a", code: CODE }
+    })
   ]);
+
+  assert.equal(one.statusCode, 403);
+  assert.equal(one.body.code, "device_pairing_disabled");
+  assert.equal(two.statusCode, 403);
+  assert.equal(two.body.code, "device_pairing_disabled");
+  assert.equal(store.devices.size, 0);
+});
   assert.equal(one.statusCode, 200);
   assert.equal(two.statusCode, 200);
   // The last issued token is the valid one; exactly one token is stored for the device.
