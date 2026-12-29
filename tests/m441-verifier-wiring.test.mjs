@@ -73,12 +73,14 @@ test("M441-W03 bridge shares one strict query, wires acknowledgement dependencie
   assert.match(bridge, /ownerVerifier = null,/);
 });
 
-test("M441-W04 command route orders owner auth, verifier, facts, signature, controls, nonce, provider and tick", () => {
+test("M441-W04 acknowledgement-only and tick routes keep verification, persistence and execution separate", () => {
   const routeSource = source("command-routes.mjs");
-  const start = indexOrFail(routeSource, 'route.post("/ax/command/scheduler/tick"', "tick route");
-  const end = routeSource.indexOf('route.post("/ax/command/supervisor/cycle"', start);
-  assert.ok(end > start);
-  const route = routeSource.slice(start, end);
+  const ackStart = indexOrFail(routeSource, 'route.post("/ax/command/scheduler/overrun/acknowledge"', "ack route");
+  const tickStart = indexOrFail(routeSource, 'route.post("/ax/command/scheduler/tick"', "tick route", ackStart);
+  const tickEnd = routeSource.indexOf('route.post("/ax/command/supervisor/cycle"', tickStart);
+  assert.ok(tickStart > ackStart && tickEnd > tickStart);
+  const ackRoute = routeSource.slice(ackStart, tickStart);
+  const tickRoute = routeSource.slice(tickStart, tickEnd);
   const order = [
     "authorizeOwnerAction(req, res, \"Scheduler overrun acknowledgement\")",
     "if (!ownerVerifier || typeof ownerVerifier.verify !== \"function\")",
@@ -87,36 +89,56 @@ test("M441-W04 command route orders owner auth, verifier, facts, signature, cont
     "await schedulerAckFactsProvider()",
     "acknowledgementStatement({",
     "ownerVerifier.verify(",
-    "executionRefusal(controls)",
-    "schedulerAckStore.consumeAcknowledgement(acknowledgement.record)",
-    "resolveService(schedulerProvider)",
-    "await scheduler.tick({"
+    "controls.audit({",
+    "outcome: \"attempted\"",
+    "schedulerAckStore.beginAcknowledgement(record)",
+    "event: ACK_CONFIRMATION_AUDIT_EVENT",
+    "outcome: ACK_CONFIRMATION_AUDIT_OUTCOME",
+    "schedulerAckStore.confirmAcknowledgement({"
   ];
   let previous = -1;
   for (const token of order) {
-    const index = indexOrFail(route, token, "ordered route step");
+    const index = indexOrFail(ackRoute, token, "ordered acknowledgement route step");
     assert.ok(index > previous, token + " runs after the previous step");
     previous = index;
   }
-  assert.match(route, /facts = factsFromStatus\(/);
-  assert.match(route, /consumeReplay: false/);
-  assert.match(route, /acknowledgedBy = "owner:" \+ ownerDeviceId/);
-  assert.match(route, /overrunAcknowledgement: acknowledgement\.proof/);
-  assert.equal(route.includes("req.body?.overrunAcknowledgement"), false, "caller-supplied proof is never forwarded");
-  assert.equal(route.includes("req.body?.acknowledgedBy"), false, "caller-supplied actor is never forwarded");
+  assert.match(ackRoute, /consumeReplay: false/);
+  assert.match(ackRoute, /outcome: "attempted"/);
+  assert.match(ackRoute, /event: ACK_CONFIRMATION_AUDIT_EVENT/);
+  assert.match(ackRoute, /outcome: ACK_CONFIRMATION_AUDIT_OUTCOME/);
+  assert.equal(ackRoute.includes("scheduler.duration_exceeded_acknowledged"), false, "the pre-finalization audit never claims a completed acknowledgement");
+  assert.equal(ackRoute.includes("consumeAcknowledgement"), false, "the route no longer has a single-phase success-before-persist path");
+  assert.equal(ackRoute.includes("resolveService(schedulerProvider)"), false, "acknowledgement route never resolves the scheduler");
+  assert.equal(ackRoute.includes("scheduler.tick("), false, "acknowledgement route never runs a tick");
+  assert.equal(ackRoute.includes("executionRefusal(controls)"), false, "acknowledgement is independent of execution authorization");
+  assert.equal(ackRoute.includes("req.body?.overrunAcknowledgement"), false, "caller-supplied proof is never accepted");
+  assert.equal(ackRoute.includes("req.body?.acknowledgedBy"), false, "caller-supplied actor is never accepted");
+
+  const tickOrder = ["overrun_ack_route_required", "schedulerAckStore.claimAcknowledgement({", "resolveService(schedulerProvider)", "await scheduler.tick({", "...(claimedAcknowledgement ? { claimedAcknowledgement } : {})"];
+  previous = -1;
+  for (const token of tickOrder) {
+    const index = indexOrFail(tickRoute, token, "ordered tick route step");
+    assert.ok(index > previous, token + " runs after the previous step");
+    previous = index;
+  }
+  assert.equal(tickRoute.includes("consumeAcknowledgement"), false, "tick route never acknowledges");
+  assert.equal(tickRoute.includes("beginAcknowledgement"), false, "tick route never begins an acknowledgement");
+  assert.equal(tickRoute.includes("confirmAcknowledgement"), false, "tick route never confirms an acknowledgement");
+  assert.equal(tickRoute.includes("acknowledgeOverrun === true"), true, "tick route refuses an embedded acknowledgement flag");
   const failureMap = routeSource.slice(indexOrFail(routeSource, "function overrunAckHttpStatus", "http map"), indexOrFail(routeSource, "function overrunVerifierFailureCode", "verifier map"));
-  for (const code of ["overrun_ack_required", "overrun_ack_malformed", "overrun_ack_invalid_nonce", "overrun_ack_expired", "overrun_ack_replayed", "overrun_ack_audit_failed", "overrun_ack_replay_unavailable", "tick_overlap", "overlap"]) {
+  for (const code of ["overrun_ack_required", "overrun_ack_malformed", "overrun_ack_invalid_nonce", "overrun_ack_expired", "overrun_ack_replayed", "overrun_ack_audit_failed", "overrun_ack_replay_unavailable", "overrun_ack_route_required", "overrun_ack_claim_unavailable", "overrun_ack_confirmation_required", "overrun_ack_confirmation_unavailable", "tick_overlap", "overlap"]) {
     assert.ok(failureMap.includes(code), "HTTP status map includes " + code);
   }
 });
 
-test("M441-W05 bounded scheduler requires metadata proof and audits without storing the MAC", () => {
+test("M441-W05 bounded scheduler requires a durable claim and audits without storing the MAC", () => {
   const bounded = source("ax-bounded-scheduler.mjs");
-  assert.match(bounded, /import \{ validateAcknowledgementProof \} from "\.\/ax-scheduler-overrun-ack\.mjs";/);
+  assert.match(bounded, /import \{ validateClaimedAcknowledgement \} from "\.\/ax-scheduler-overrun-ack\.mjs";/);
   const tickStart = indexOrFail(bounded, "async function tick({", "bounded tick");
   const tickBlock = bounded.slice(tickStart, indexOrFail(bounded, "const graceMs", "bounded tick ack section", tickStart));
-  assert.match(tickBlock, /validateAcknowledgementProof\(overrunAcknowledgement, \{/);
-  assert.match(tickBlock, /acknowledgedBy: acknowledgementActor/);
+  assert.match(tickBlock, /acknowledgeOverrun === true/);
+  assert.match(tickBlock, /overrun_ack_route_required/);
+  assert.match(tickBlock, /validateClaimedAcknowledgement\(claimedAcknowledgement, \{/);
   assert.match(tickBlock, /previousRunId: previous\.runId/);
   assert.match(tickBlock, /previousStartedAt: previous\.startedAt/);
   assert.match(tickBlock, /previousFinishedAt: previous\.finishedAt/);
@@ -126,17 +148,19 @@ test("M441-W05 bounded scheduler requires metadata proof and audits without stor
   assert.match(tickBlock, /ackKey=" \+ proof\.ackKey/);
   assert.match(tickBlock, /keyId=" \+ proof\.keyId/);
   assert.match(tickBlock, /ownerDeviceId=" \+ proof\.ownerDeviceId/);
+  assert.match(tickBlock, /claimToken=" \+ proof\.claimToken/);
   assert.equal(/\.mac\b/.test(tickBlock), false, "bounded scheduler never reads or audits the attestation MAC");
 });
 
-test("M441-W06 scheduler compat forwards the exact acknowledgement fields and never synthesizes them", () => {
+test("M441-W06 scheduler compat forwards only the durably claimed acknowledgement and never synthesizes it", () => {
   const compat = source("ax-scheduler-compat.mjs");
   const tickStart = indexOrFail(compat, "async function tick({", "compat tick");
   const tickBlock = compat.slice(tickStart, indexOrFail(compat, "async function status", "compat status", tickStart));
-  assert.match(tickBlock, /trigger = "manual", acknowledgeOverrun = false, acknowledgedBy = null, overrunAcknowledgement = null/);
-  assert.match(tickBlock, /const forwarded = \{ trigger, acknowledgeOverrun, acknowledgedBy, overrunAcknowledgement \};/);
+  assert.match(tickBlock, /trigger = "manual", runId = null, claimedAcknowledgement = null/);
+  assert.match(tickBlock, /const forwarded = \{ trigger, runId, claimedAcknowledgement \};/);
   assert.match(tickBlock, /await drive\(forwarded\)/);
-  assert.equal((tickBlock.match(/overrunAcknowledgement/g) || []).length >= 2, true);
-  assert.doesNotMatch(tickBlock, /overrunAcknowledgement\s*[:=]\s*\{/, "compat never builds a proof object");
-  assert.doesNotMatch(tickBlock, /console\.(?:log|info|warn|error)\([^)]*overrunAcknowledgement/, "compat never logs the proof");
+  assert.equal((tickBlock.match(/claimedAcknowledgement/g) || []).length >= 2, true);
+  assert.doesNotMatch(tickBlock, /claimedAcknowledgement\s*[:=]\s*\{/, "compat never builds a proof object");
+  assert.doesNotMatch(tickBlock, /console\.(?:log|info|warn|error)\([^)]*claimedAcknowledgement/, "compat never logs the proof");
+  assert.equal(tickBlock.includes("acknowledgeOverrun"), false, "compat no longer forwards an unclaimed acknowledgement flag");
 });

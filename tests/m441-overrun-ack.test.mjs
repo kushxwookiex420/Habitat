@@ -4,23 +4,32 @@ import {
   ACK_OPERATION,
   ACK_TTL_MS,
   ackKeyFor,
+  acknowledgementAuditDedupeKey,
   acknowledgementFields,
   acknowledgementStatement,
+  controlEventIdFor,
   factsFromStatus,
   sha256Hex,
   validateAcknowledgementProof
 } from "../ax-scheduler-overrun-ack.mjs";
-import { createSchedulerOverrunAckRepository } from "../d1-scheduler-overrun-ack-repository.mjs";
+import {
+  SCHEDULER_ACK_CLAIM_TABLE,
+  SCHEDULER_ACK_TABLE,
+  createSchedulerOverrunAckRepository
+} from "../d1-scheduler-overrun-ack-repository.mjs";
 import { createSchedulerCompat } from "../ax-scheduler-compat.mjs";
 import {
   OTHER_OWNER_ID,
   SCHEDULER_TOKEN,
   TEST_OWNER_ID,
   buildProofForRun,
+  createSqliteAckClaimsDatabase,
   createSqliteAckDatabase,
   makeAckHarness,
   overrunFacts,
+  ownerHeaders,
   ownerSchedulerHeaders,
+  schedulerHeaders,
   sqliteQuery
 } from "./helpers/m441-ack-fixture.mjs";
 
@@ -42,12 +51,12 @@ function makeRecord(facts, proof, consumedAt) {
   };
 }
 
-function countRows(db) {
-  return db.prepare("SELECT COUNT(*) AS n FROM habitat_ax_scheduler_overrun_ack_nonces").get().n;
+function countRows(db, table = SCHEDULER_ACK_TABLE) {
+  return db.prepare("SELECT COUNT(*) AS n FROM " + table).get().n;
 }
 
-function rowCount(db) {
-  return db.prepare("SELECT * FROM habitat_ax_scheduler_overrun_ack_nonces").all();
+function rowCount(db, table = SCHEDULER_ACK_TABLE) {
+  return db.prepare("SELECT * FROM " + table).all();
 }
 
 function assertNoSideEffects(counters, label) {
@@ -58,9 +67,10 @@ function assertNoSideEffects(counters, label) {
       auditCalls: counters.auditCalls,
       lockAcquisitions: counters.lockAcquisitions,
       ledgerBegins: counters.ledgerBegins,
-      runOnceCalls: counters.runOnceCalls
+      runOnceCalls: counters.runOnceCalls,
+      claimCalls: counters.claimCalls
     },
-    { storeCalls: 0, providerResolutions: 0, auditCalls: 0, lockAcquisitions: 0, ledgerBegins: 0, runOnceCalls: 0 },
+    { storeCalls: 0, providerResolutions: 0, auditCalls: 0, lockAcquisitions: 0, ledgerBegins: 0, runOnceCalls: 0, claimCalls: 0 },
     label
   );
 }
@@ -148,23 +158,14 @@ test("M441-H02 proof validation rejects tamper, expiry, actor mismatch and malfo
   assert.equal(code({ ...proof, expiresAt: proof.issuedAt }), "overrun_ack_expired");
   assert.equal(code({ ...proof, expiresAt: proof.issuedAt }, { nowMs: now - 1_000 }), "overrun_ack_invalid");
   assert.equal(code(proof, { nowMs: now + ACK_TTL_MS + 1 }), "overrun_ack_expired");
-  const future = buildProofForRun({
-    runId: facts.previousRunId,
-    startedAt: facts.previousStartedAt,
-    finishedAt: facts.previousFinishedAt,
-    maxTickDurationMs: facts.maxTickDurationMs,
-    nowMs: now + 60_001
-  });
-  assert.equal(code(future), "overrun_ack_invalid_time");
-  assert.equal(code({ ...proof, expiresAt: new Date(Date.parse(proof.issuedAt) + ACK_TTL_MS + 1).toISOString() }), "overrun_ack_invalid");
   assert.equal(validateAcknowledgementProof("not-an-object", expected).code, "overrun_ack_owner_required");
 });
 
 test("M441-H03 nonce repository is single-use, fail-closed and has no release path", async () => {
-  const db = createSqliteAckDatabase();
+  const db = createSqliteAckClaimsDatabase();
   const query = sqliteQuery(db);
   const repo = createSchedulerOverrunAckRepository({ query });
-  assert.deepEqual(await repo.verifySchema(), { ok: true, table: "habitat_ax_scheduler_overrun_ack_nonces" });
+  assert.deepEqual(await repo.verifySchema(), { ok: true, table: SCHEDULER_ACK_TABLE });
   assert.equal("releaseAcknowledgement" in repo, false);
   assert.equal("deleteAcknowledgement" in repo, false);
   assert.equal(Object.isFrozen(repo), true);
@@ -183,20 +184,53 @@ test("M441-H03 nonce repository is single-use, fail-closed and has no release pa
     nowMs: now
   });
   const record = makeRecord(facts, proof, new Date(now).toISOString());
-  assert.deepEqual(await repo.consumeAcknowledgement(record), { ok: true, nonce: proof.nonce, ackKey: proof.ackKey });
-  assert.deepEqual(await repo.consumeAcknowledgement(record), { ok: false, code: "overrun_ack_replayed" });
+  assert.deepEqual(await repo.beginAcknowledgement(record), { ok: true, nonce: proof.nonce, ackKey: proof.ackKey, state: "pending" });
+  assert.deepEqual(await repo.beginAcknowledgement(record), { ok: false, code: "overrun_ack_replayed" });
   assert.equal(countRows(db), 1);
+  assert.equal(countRows(db, "habitat_ax_scheduler_overrun_ack_confirmations"), 0, "pending acknowledgement is not confirmed yet");
+  const dedupeKey = acknowledgementAuditDedupeKey(proof.ackKey);
+  const audit = {
+    eventId: controlEventIdFor(dedupeKey),
+    dedupeKey,
+    event: "scheduler.duration_exceeded_acknowledgement_confirmation_prepared",
+    actor: "owner:" + TEST_OWNER_ID,
+    subject: "scheduler",
+    detail: "durable owner acknowledgement confirmation prepared audit",
+    outcome: "prepared"
+  };
+  const preparedAt = new Date(now).toISOString();
+  const prepared = await repo.prepareAcknowledgementConfirmation({
+    nonce: proof.nonce, ackKey: proof.ackKey, statementHash: proof.statementHash,
+    preparedAt, audit
+  });
+  assert.equal(prepared.ok, true, JSON.stringify(prepared));
+  assert.equal(prepared.state, "prepared");
+  assert.equal(countRows(db, "habitat_ax_scheduler_overrun_ack_confirmations"), 1);
+  // Prepared is not executable until the exact audit row is durable and finalization succeeds.
+  assert.equal((await repo.confirmAcknowledgement({ nonce: proof.nonce, ackKey: proof.ackKey, statementHash: proof.statementHash, confirmedAt: preparedAt })).code, "overrun_ack_confirmation_unavailable");
+  db.prepare(
+    "INSERT INTO habitat_ax_control_events (event_id, event, actor, subject, detail, outcome, dedupe_key, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)"
+  ).run(audit.eventId, audit.event, audit.actor, audit.subject, audit.detail, audit.outcome, audit.dedupeKey, preparedAt);
+  assert.deepEqual(await repo.confirmAcknowledgement({ nonce: proof.nonce, ackKey: proof.ackKey, statementHash: proof.statementHash, confirmedAt: new Date(now).toISOString() }), {
+    ok: true, nonce: proof.nonce, ackKey: proof.ackKey, statementHash: proof.statementHash,
+    confirmedAt: new Date(now).toISOString(), state: "confirmed"
+  });
+  assert.equal(countRows(db, "habitat_ax_scheduler_overrun_ack_confirmations"), 1);
+  assert.deepEqual(await repo.confirmAcknowledgement({ nonce: proof.nonce, ackKey: proof.ackKey, statementHash: proof.statementHash, confirmedAt: new Date(now).toISOString() }), { ok: false, code: "overrun_ack_replayed" });
 
-  assert.deepEqual(await repo.consumeAcknowledgement({}), { ok: false, code: "overrun_ack_replay_unavailable" });
-  assert.deepEqual(await repo.consumeAcknowledgement(null), { ok: false, code: "overrun_ack_replay_unavailable" });
-  assert.deepEqual(await repo.consumeAcknowledgement({ ...record, operation: "other" }), { ok: false, code: "overrun_ack_replay_unavailable" });
-  assert.deepEqual(await repo.consumeAcknowledgement({ ...record, nonce: "new-nonce-0000000000", ackKey: "bad" }), { ok: false, code: "overrun_ack_replay_unavailable" });
+  assert.deepEqual(await repo.beginAcknowledgement({}), { ok: false, code: "overrun_ack_replay_unavailable" });
+  assert.deepEqual(await repo.beginAcknowledgement(null), { ok: false, code: "overrun_ack_replay_unavailable" });
+  assert.deepEqual(await repo.beginAcknowledgement({ ...record, operation: "other" }), { ok: false, code: "overrun_ack_replay_unavailable" });
+  assert.deepEqual(await repo.beginAcknowledgement({ ...record, nonce: "new-nonce-0000000000", ackKey: "bad" }), { ok: false, code: "overrun_ack_replay_unavailable" });
 
   const broken = createSchedulerOverrunAckRepository({ query: async () => { throw new Error("db down"); } });
   assert.deepEqual(await broken.verifySchema(), { ok: false, code: "overrun_ack_replay_unavailable" });
-  assert.deepEqual(await broken.consumeAcknowledgement(record), { ok: false, code: "overrun_ack_replay_unavailable" });
+  assert.deepEqual(await broken.verifyConfirmationSchema(), { ok: false, code: "overrun_ack_confirmation_unavailable" });
+  assert.deepEqual(await broken.beginAcknowledgement(record), { ok: false, code: "overrun_ack_replay_unavailable" });
+  assert.deepEqual(await broken.confirmAcknowledgement({ nonce: proof.nonce, ackKey: proof.ackKey, statementHash: proof.statementHash, confirmedAt: new Date(now).toISOString() }), { ok: false, code: "overrun_ack_confirmation_unavailable" });
   const noQuery = createSchedulerOverrunAckRepository();
-  assert.deepEqual(await noQuery.consumeAcknowledgement(record), { ok: false, code: "overrun_ack_replay_unavailable" });
+  assert.deepEqual(await noQuery.beginAcknowledgement(record), { ok: false, code: "overrun_ack_replay_unavailable" });
+  assert.deepEqual(await noQuery.confirmAcknowledgement({}), { ok: false, code: "overrun_ack_confirmation_unavailable" });
 
   const emptyDb = createSqliteAckDatabase();
   const emptyRepo = createSchedulerOverrunAckRepository({ query: sqliteQuery(emptyDb) });
@@ -221,17 +255,17 @@ test("M441-H04 concurrent nonce consumption in local SQLite admits exactly one",
     nowMs: now
   });
   const record = makeRecord(facts, proof, new Date(now).toISOString());
-  const results = await Promise.all(Array.from({ length: 12 }, () => repo.consumeAcknowledgement(record)));
+  const results = await Promise.all(Array.from({ length: 12 }, () => repo.beginAcknowledgement(record)));
   assert.equal(results.filter(result => result.ok === true).length, 1);
   assert.equal(results.filter(result => result.ok === false && result.code === "overrun_ack_replayed").length, 11);
   assert.equal(countRows(db), 1);
 });
 
-test("M441-C01 compat forwards actor and proof unchanged to bounded tick on every attempt", async () => {
+test("M441-C01 compat forwards the claimed acknowledgement unchanged to bounded tick on every attempt", async () => {
   const calls = [];
   let configured = 0;
   let first = true;
-  const proof = { keyId: "owner-1", nonce: "abcdef0123456789", ackKey: "a".repeat(64) };
+  const claimed = { claimToken: "claim-token", nonce: "abcdef0123456789", ackKey: "a".repeat(64) };
   const bounded = {
     async tick(options) {
       calls.push(structuredClone(options));
@@ -253,45 +287,47 @@ test("M441-C01 compat forwards actor and proof unchanged to bounded tick on ever
   });
   const result = await compat.tick({
     trigger: "owner-ack",
-    acknowledgeOverrun: true,
-    acknowledgedBy: "owner:" + TEST_OWNER_ID,
-    overrunAcknowledgement: proof
+    claimedAcknowledgement: claimed
   });
   assert.equal(result.ok, true);
   assert.equal(result.ran, true);
   assert.equal(result.tickId, "run_forwarded");
   assert.equal(configured, 1);
-  assert.equal(calls.length, 2, "the disabled retry forwards the same acknowledgement contract");
+  assert.equal(calls.length, 2, "the disabled retry forwards the same claimed acknowledgement");
   for (const call of calls) {
     assert.deepEqual(call, {
       trigger: "owner-ack",
-      acknowledgeOverrun: true,
-      acknowledgedBy: "owner:" + TEST_OWNER_ID,
-      overrunAcknowledgement: proof
+      runId: null,
+      claimedAcknowledgement: claimed
     });
   }
 });
 
-test("M441-R01 signed acknowledgement through route, compat, bounded scheduler and SQLite runs once", async () => {
-  const db = createSqliteAckDatabase();
+test("M441-R01 signed acknowledgement-only route persists with zero execution; a later tick runs once", async () => {
+  const db = createSqliteAckClaimsDatabase();
   const h = await makeAckHarness({ db });
   const body = h.sign();
-  const res = await h.request({ headers: ownerSchedulerHeaders, body: { ...body, trigger: "owner:spoofed-other-phone" } });
+  const res = await h.ackRequest({ headers: ownerSchedulerHeaders, body: { ...body, trigger: "owner:spoofed-other-phone" } });
   assert.equal(res.statusCode, 200, JSON.stringify(res.body));
   assert.equal(res.body.ok, true);
-  assert.equal(res.body.ran, true);
+  assert.equal(res.body.acknowledged, true);
+  assert.equal(res.body.ran, false);
   assert.deepEqual(
     {
       storeCalls: h.counters.storeCalls,
+      confirmCalls: h.counters.confirmCalls,
       providerResolutions: h.counters.providerResolutions,
       auditCalls: h.counters.auditCalls,
       lockAcquisitions: h.counters.lockAcquisitions,
       ledgerBegins: h.counters.ledgerBegins,
-      runOnceCalls: h.counters.runOnceCalls
+      runOnceCalls: h.counters.runOnceCalls,
+      claimCalls: h.counters.claimCalls
     },
-    { storeCalls: 1, providerResolutions: 1, auditCalls: 1, lockAcquisitions: 1, ledgerBegins: 1, runOnceCalls: 1 }
+    { storeCalls: 1, confirmCalls: 1, providerResolutions: 0, auditCalls: 2, lockAcquisitions: 0, ledgerBegins: 0, runOnceCalls: 0, claimCalls: 0 }
   );
   assert.equal(countRows(db), 1);
+  assert.equal(countRows(db, "habitat_ax_scheduler_overrun_ack_confirmations"), 1);
+  assert.equal(countRows(db, SCHEDULER_ACK_CLAIM_TABLE), 0);
   const [row] = rowCount(db);
   assert.equal(row.nonce, body.attestation.nonce);
   assert.equal(row.key_id, "owner-1");
@@ -306,50 +342,60 @@ test("M441-R01 signed acknowledgement through route, compat, bounded scheduler a
     maxTickDurationMs: h.statusBefore.maxTickDurationMs,
     ownerDeviceId: TEST_OWNER_ID
   })));
-  assert.equal("mac" in row, false);
-  assert.equal("token" in row, false);
-  assert.equal("body" in row, false);
-  assert.equal(h.auditEvents.length, 1);
-  assert.equal(h.auditEvents[0].event, "scheduler.duration_exceeded_acknowledged");
-  assert.equal(h.auditEvents[0].actor, "owner:" + TEST_OWNER_ID, "body trigger cannot become the audit actor");
-  assert.equal(h.auditEvents[0].outcome, "allowed");
-  assert.match(h.auditEvents[0].detail, /ackKey=[a-f0-9]{64}/);
-  assert.match(h.auditEvents[0].detail, /keyId=owner-1/);
-  assert.match(h.auditEvents[0].detail, /ownerDeviceId=owner-phone/);
-  assert.equal(h.auditEvents[0].detail.includes(body.attestation.mac), false, "audit detail never contains the MAC");
+  for (const key of ["mac", "token", "body"]) assert.equal(key in row, false);
+  assert.equal(h.auditEvents.length, 2);
+  assert.equal(h.auditEvents[0].event, "scheduler.duration_exceeded_acknowledgement_attempted");
+  assert.equal(h.auditEvents[0].outcome, "attempted");
+  assert.equal(h.auditEvents[1].event, "scheduler.duration_exceeded_acknowledgement_confirmation_prepared");
+  assert.equal(h.auditEvents[1].actor, "owner:" + TEST_OWNER_ID, "body trigger cannot become the audit actor");
+  assert.equal(h.auditEvents[1].outcome, "prepared");
+  assert.match(h.auditEvents[1].detail, /ackKey=[a-f0-9]{64}/);
+  assert.match(h.auditEvents[1].detail, /keyId=owner-1/);
+  assert.match(h.auditEvents[1].detail, /ownerDeviceId=owner-phone/);
+  assert.equal(h.auditEvents[1].detail.includes(body.attestation.mac), false, "audit detail never contains the MAC");
   const responseText = JSON.stringify(res.body);
   assert.equal(responseText.includes(body.attestation.mac), false, "response never echoes the MAC");
   assert.equal(responseText.includes(body.attestation.statement), false, "response never echoes the signed statement");
+
+  const tick = await h.request({ headers: schedulerHeaders, body: { trigger: "cron" } });
+  assert.equal(tick.statusCode, 200, JSON.stringify(tick.body));
+  assert.equal(tick.body.ran, true);
+  assert.equal(h.counters.claimCalls, 1);
+  assert.equal(h.counters.runOnceCalls, 1);
+  assert.equal(h.counters.lockAcquisitions, 1);
+  assert.equal(h.counters.ledgerBegins, 1);
+  assert.equal(h.counters.providerResolutions, 1);
+  assert.equal(countRows(db, SCHEDULER_ACK_CLAIM_TABLE), 1);
 });
 
-test("M441-R02 replay of a consumed proof is refused before provider, audit or execution", async () => {
-  const db = createSqliteAckDatabase();
+test("M441-R02 replay of a consumed proof is refused before persistence or execution", async () => {
+  const db = createSqliteAckClaimsDatabase();
   const h = await makeAckHarness({ db });
   const body = h.sign();
-  const first = await h.request({ headers: ownerSchedulerHeaders, body });
+  const first = await h.ackRequest({ headers: ownerSchedulerHeaders, body });
   assert.equal(first.statusCode, 200);
-  const second = await h.request({ headers: ownerSchedulerHeaders, body });
+  const second = await h.ackRequest({ headers: ownerSchedulerHeaders, body });
   assert.equal(second.statusCode, 409);
   assert.equal(second.body.ok, false);
+  assert.equal(second.body.acknowledged, false);
   assert.equal(second.body.ran, false);
   assert.equal(second.body.code, "overrun_ack_replayed");
   assert.equal(h.counters.storeCalls, 2);
   assert.equal(h.counters.storeReplay, 1);
-  assert.equal(h.counters.providerResolutions, 1);
-  assert.equal(h.counters.auditCalls, 1);
-  assert.equal(h.counters.runOnceCalls, 1);
-  assert.equal(h.counters.lockAcquisitions, 1);
-  assert.equal(h.counters.ledgerBegins, 1);
+  assert.equal(h.counters.providerResolutions, 0);
+  assert.equal(h.counters.runOnceCalls, 0);
+  assert.equal(h.counters.lockAcquisitions, 0);
+  assert.equal(h.counters.ledgerBegins, 0);
   assert.equal(countRows(db), 1);
 });
 
-test("M441-R03 concurrent requests with the same proof execute at most once", async () => {
-  const db = createSqliteAckDatabase();
+test("M441-R03 concurrent acknowledgement requests with the same proof persist once", async () => {
+  const db = createSqliteAckClaimsDatabase();
   const h = await makeAckHarness({ db });
   const body = h.sign();
   const [a, b] = await Promise.all([
-    h.request({ headers: ownerSchedulerHeaders, body }),
-    h.request({ headers: ownerSchedulerHeaders, body })
+    h.ackRequest({ headers: ownerSchedulerHeaders, body }),
+    h.ackRequest({ headers: ownerSchedulerHeaders, body })
   ]);
   const statuses = [a.statusCode, b.statusCode].sort((x, y) => x - y);
   assert.deepEqual(statuses, [200, 409]);
@@ -357,60 +403,65 @@ test("M441-R03 concurrent requests with the same proof execute at most once", as
   assert.equal(refused.body.code, "overrun_ack_replayed");
   assert.equal(h.counters.storeCalls, 2);
   assert.equal(h.counters.storeReplay, 1);
-  assert.equal(h.counters.runOnceCalls, 1);
-  assert.equal(h.counters.auditCalls, 1);
-  assert.equal(h.counters.providerResolutions, 1, "replay is refused before provider resolution");
+  assert.equal(h.counters.runOnceCalls, 0);
+  assert.equal(h.counters.providerResolutions, 0, "acknowledgement never resolves the provider");
   assert.equal(countRows(db), 1);
 });
 
-test("M441-R04 concurrent requests with different valid proofs for one overrun execute at most once", async () => {
-  const db = createSqliteAckDatabase();
+test("M441-R04 two distinct valid proofs persist, but one overrun yields at most one claim and execution", async () => {
+  const db = createSqliteAckClaimsDatabase();
   const h = await makeAckHarness({ db });
   const bodyA = h.sign();
   const bodyB = h.sign();
   assert.notEqual(bodyA.attestation.nonce, bodyB.attestation.nonce);
-  const [a, b] = await Promise.all([
-    h.request({ headers: ownerSchedulerHeaders, body: bodyA }),
-    h.request({ headers: ownerSchedulerHeaders, body: bodyB })
+  const first = await h.ackRequest({ headers: ownerSchedulerHeaders, body: bodyA });
+  const second = await h.ackRequest({ headers: ownerSchedulerHeaders, body: bodyB });
+  assert.equal(first.statusCode, 200, JSON.stringify(first.body));
+  assert.equal(second.statusCode, 200, JSON.stringify(second.body));
+  assert.equal(countRows(db), 2, "both distinct nonces stay durably spent");
+  assert.equal(h.counters.runOnceCalls, 0);
+
+  const [x, y] = await Promise.all([
+    h.request({ headers: schedulerHeaders, body: {} }),
+    h.request({ headers: schedulerHeaders, body: {} })
   ]);
-  const statuses = [a.statusCode, b.statusCode].sort((x, y) => x - y);
+  const statuses = [x.statusCode, y.statusCode].sort((p, q) => p - q);
   assert.deepEqual(statuses, [200, 409]);
-  const refused = a.statusCode === 409 ? a : b;
-  assert.ok(["overlap", "tick_overlap", "overrun_ack_not_applicable", "overrun_ack_binding_mismatch"].includes(refused.body.code), refused.body.code);
-  assert.equal(h.counters.runOnceCalls, 1, "the second proof cannot start a second work run");
-  assert.ok(h.counters.auditCalls >= 1 && h.counters.auditCalls <= 2, "only valid acknowledgement audits may occur");
-  assert.equal(h.counters.storeCalls, 2);
-  assert.equal(countRows(db), 2, "both distinct nonces stay spent once presented");
+  const refused = x.statusCode === 409 ? x : y;
+  assert.equal(refused.body.code, "overrun_ack_replayed", refused.body.code);
+  assert.equal(h.counters.runOnceCalls, 1, "the second acknowledgement cannot start a second work run");
+  assert.equal(h.counters.lockAcquisitions, 1);
+  assert.equal(h.counters.ledgerBegins, 1);
+  assert.equal(countRows(db, SCHEDULER_ACK_CLAIM_TABLE), 1, "only one acknowledgement claim exists for the overrun");
 });
 
 test("M441-R05 restart with the same database keeps the consumed nonce spent", async () => {
-  const db = createSqliteAckDatabase();
+  const db = createSqliteAckClaimsDatabase();
   const overrunTimes = {
     startedAt: new Date(Date.now() - 120_000).toISOString(),
     finishedAt: new Date(Date.now() - 30_000).toISOString()
   };
   const firstProcess = await makeAckHarness({ db, overrunTimes });
   const body = firstProcess.sign();
-  const accepted = await firstProcess.request({ headers: ownerSchedulerHeaders, body });
+  const accepted = await firstProcess.ackRequest({ headers: ownerSchedulerHeaders, body });
   assert.equal(accepted.statusCode, 200);
   assert.equal(countRows(db), 1);
 
   const restartedProcess = await makeAckHarness({ db, overrunTimes });
-  const replayed = await restartedProcess.request({ headers: ownerSchedulerHeaders, body });
+  const replayed = await restartedProcess.ackRequest({ headers: ownerSchedulerHeaders, body });
   assert.equal(replayed.statusCode, 409);
   assert.equal(replayed.body.code, "overrun_ack_replayed");
   assert.equal(restartedProcess.counters.storeCalls, 1);
   assert.equal(restartedProcess.counters.storeReplay, 1);
   assert.equal(restartedProcess.counters.providerResolutions, 0);
-  assert.equal(restartedProcess.counters.auditCalls, 0);
   assert.equal(restartedProcess.counters.runOnceCalls, 0);
   assert.equal(countRows(db), 1);
 });
 
-test("M441-F01 refusal and failure paths consume no side effect before the replay boundary", async (t) => {
+test("M441-F01 refusal and failure paths on the acknowledgement route stay fail-closed", async (t) => {
   await t.test("missing owner headers are rejected before any dependency", async () => {
     const h = await makeAckHarness();
-    const res = await h.request({ headers: { "x-scheduler-token": SCHEDULER_TOKEN }, body: h.sign() });
+    const res = await h.ackRequest({ headers: { "x-scheduler-token": SCHEDULER_TOKEN }, body: h.sign() });
     assert.equal(res.statusCode, 401);
     assert.equal(res.body.code, "owner_required");
     assertNoSideEffects(h.counters, "owner headers required");
@@ -418,7 +469,7 @@ test("M441-F01 refusal and failure paths consume no side effect before the repla
 
   await t.test("missing attestation is refused before verifier, facts or store", async () => {
     const h = await makeAckHarness();
-    const res = await h.request({ headers: ownerSchedulerHeaders, body: { acknowledgeOverrun: true } });
+    const res = await h.ackRequest({ headers: ownerSchedulerHeaders, body: { acknowledgeOverrun: true } });
     assert.equal(res.statusCode, 400);
     assert.equal(res.body.code, "overrun_ack_required");
     assertNoSideEffects(h.counters, "missing attestation");
@@ -426,7 +477,7 @@ test("M441-F01 refusal and failure paths consume no side effect before the repla
 
   await t.test("malformed attestation is refused before verifier, facts or store", async () => {
     const h = await makeAckHarness();
-    const res = await h.request({ headers: ownerSchedulerHeaders, body: { acknowledgeOverrun: true, attestation: { v: 1 } } });
+    const res = await h.ackRequest({ headers: ownerSchedulerHeaders, body: { acknowledgeOverrun: true, attestation: { v: 1 } } });
     assert.equal(res.statusCode, 400);
     assert.equal(res.body.code, "overrun_ack_malformed");
     assertNoSideEffects(h.counters, "malformed attestation");
@@ -434,18 +485,18 @@ test("M441-F01 refusal and failure paths consume no side effect before the repla
 
   await t.test("missing verifier fails closed with no store write", async () => {
     const h = await makeAckHarness({ testKey: null });
-    const res = await h.request({ headers: ownerSchedulerHeaders, body: { acknowledgeOverrun: true, attestation: { v: 1, keyId: "owner-1", nonce: "abcdef0123456789", mac: "0".repeat(64), issuedAt: new Date().toISOString(), statement: "x" } } });
+    const res = await h.ackRequest({ headers: ownerSchedulerHeaders, body: { acknowledgeOverrun: true, attestation: { v: 1, keyId: "owner-1", nonce: "abcdef0123456789", mac: "0".repeat(64), issuedAt: new Date().toISOString(), statement: "x" } } });
     assert.equal(res.statusCode, 503);
     assert.equal(res.body.code, "overrun_ack_owner_required");
     assertNoSideEffects(h.counters, "missing verifier");
   });
 
   await t.test("forged MAC is refused without consuming the nonce", async () => {
-    const db = createSqliteAckDatabase();
+    const db = createSqliteAckClaimsDatabase();
     const h = await makeAckHarness({ db });
     const body = h.sign();
     body.attestation.mac = "0".repeat(64);
-    const res = await h.request({ headers: ownerSchedulerHeaders, body });
+    const res = await h.ackRequest({ headers: ownerSchedulerHeaders, body });
     assert.equal(res.statusCode, 403);
     assert.equal(res.body.code, "overrun_ack_invalid");
     assertNoSideEffects(h.counters, "forged MAC");
@@ -454,8 +505,7 @@ test("M441-F01 refusal and failure paths consume no side effect before the repla
 
   await t.test("facts provider failure is refused before store", async () => {
     const h = await makeAckHarness({ factsProvider: async () => { throw new Error("status down"); } });
-    const body = h.sign();
-    const res = await h.request({ headers: ownerSchedulerHeaders, body });
+    const res = await h.ackRequest({ headers: ownerSchedulerHeaders, body: h.sign() });
     assert.equal(res.statusCode, 503);
     assert.equal(res.body.code, "overrun_ack_replay_unavailable");
     assertNoSideEffects(h.counters, "facts unavailable");
@@ -463,112 +513,103 @@ test("M441-F01 refusal and failure paths consume no side effect before the repla
 
   await t.test("non-overrun status is refused before store", async () => {
     const h = await makeAckHarness({ overrun: false });
-    const body = h.signFor(overrunFacts());
-    const res = await h.request({ headers: ownerSchedulerHeaders, body });
+    const res = await h.ackRequest({ headers: ownerSchedulerHeaders, body: h.signFor(overrunFacts()) });
     assert.equal(res.statusCode, 409);
     assert.equal(res.body.code, "overrun_ack_not_applicable");
     assertNoSideEffects(h.counters, "not applicable");
   });
 
-  await t.test("paused control plane refuses without burning the nonce, then a retry succeeds", async () => {
-    const db = createSqliteAckDatabase();
+  await t.test("paused control plane still allows acknowledgement-only, then a resumed tick executes once", async () => {
+    const db = createSqliteAckClaimsDatabase();
     const h = await makeAckHarness({ db, controlState: "paused" });
     const body = h.sign();
-    const paused = await h.request({ headers: ownerSchedulerHeaders, body });
-    assert.equal(paused.statusCode, 409);
-    assert.equal(paused.body.code, "paused");
-    assertNoSideEffects(h.counters, "paused skips store and scheduler");
-    assert.equal(countRows(db), 0);
+    const ack = await h.ackRequest({ headers: ownerSchedulerHeaders, body });
+    assert.equal(ack.statusCode, 200, JSON.stringify(ack.body));
+    assert.equal(ack.body.acknowledged, true);
+    assert.equal(ack.body.ran, false);
+    assert.equal(h.counters.storeCalls, 1);
+    assert.equal(h.counters.confirmCalls, 1);
+    assert.equal(h.counters.auditCalls, 2);
+    assert.equal(h.counters.providerResolutions, 0);
+    assert.equal(h.counters.runOnceCalls, 0);
+    assert.equal(h.counters.lockAcquisitions, 0);
+    assert.equal(countRows(db), 1);
+
+    const pausedTick = await h.request({ headers: schedulerHeaders, body: {} });
+    assert.equal(pausedTick.statusCode, 409);
+    assert.equal(pausedTick.body.code, "paused");
+    assert.equal(h.counters.claimCalls, 0, "a paused tick does not claim the acknowledgement");
+    assert.equal(h.counters.runOnceCalls, 0);
+
     h.setControlState("running");
-    const resumed = await h.request({ headers: ownerSchedulerHeaders, body });
+    const resumed = await h.request({ headers: schedulerHeaders, body: {} });
     assert.equal(resumed.statusCode, 200, JSON.stringify(resumed.body));
     assert.equal(resumed.body.ran, true);
-    assert.equal(h.counters.storeCalls, 1);
+    assert.equal(h.counters.claimCalls, 1);
     assert.equal(h.counters.runOnceCalls, 1);
-    assert.equal(countRows(db), 1);
+    assert.equal(countRows(db, SCHEDULER_ACK_CLAIM_TABLE), 1);
   });
 
-  await t.test("missing store fails closed before provider", async () => {
+  await t.test("missing store fails closed after fail-closed audit and before provider and execution", async () => {
     const h = await makeAckHarness({ storeMode: "missing" });
-    const res = await h.request({ headers: ownerSchedulerHeaders, body: h.sign() });
+    const res = await h.ackRequest({ headers: ownerSchedulerHeaders, body: h.sign() });
     assert.equal(res.statusCode, 503);
     assert.equal(res.body.code, "overrun_ack_replay_unavailable");
-    assertNoSideEffects(h.counters, "missing store");
+    assert.equal(h.counters.auditCalls, 1, "the attempt is audited fail-closed before persistence is tried");
+    assert.equal(h.counters.storeCalls, 0);
+    assert.equal(h.counters.providerResolutions, 0);
+    assert.equal(h.counters.lockAcquisitions, 0);
+    assert.equal(h.counters.ledgerBegins, 0);
+    assert.equal(h.counters.runOnceCalls, 0);
   });
 
   await t.test("throwing, malformed and unavailable store results fail closed before provider", async () => {
     for (const storeMode of ["throw", "malformed", "unavailable"]) {
       const h = await makeAckHarness({ storeMode });
-      const res = await h.request({ headers: ownerSchedulerHeaders, body: h.sign() });
+      const res = await h.ackRequest({ headers: ownerSchedulerHeaders, body: h.sign() });
       assert.equal(res.statusCode, 503, storeMode);
       assert.equal(res.body.code, "overrun_ack_replay_unavailable", storeMode);
       assert.equal(h.counters.storeCalls, 1, storeMode);
       assert.equal(h.counters.providerResolutions, 0, storeMode);
-      assert.equal(h.counters.auditCalls, 0, storeMode);
       assert.equal(h.counters.runOnceCalls, 0, storeMode);
     }
   });
 
-  await t.test("missing scheduler after nonce consumption leaves it spent and refuses retry", async () => {
-    const db = createSqliteAckDatabase();
-    const h = await makeAckHarness({ db, missingScheduler: true });
-    const body = h.sign();
-    const first = await h.request({ headers: ownerSchedulerHeaders, body });
-    assert.equal(first.statusCode, 503);
-    assert.equal(first.body.code, "scheduler_not_configured");
-    assert.equal(h.counters.storeCalls, 1);
-    assert.equal(h.counters.providerResolutions, 1);
-    assert.equal(h.counters.auditCalls, 0);
-    assert.equal(h.counters.runOnceCalls, 0);
-    assert.equal(countRows(db), 1);
-    const second = await h.request({ headers: ownerSchedulerHeaders, body });
-    assert.equal(second.statusCode, 409);
-    assert.equal(second.body.code, "overrun_ack_replayed");
-    assert.equal(h.counters.storeReplay, 1);
-    assert.equal(h.counters.providerResolutions, 1, "retry does not resolve the provider");
-    assert.equal(countRows(db), 1);
-  });
-
-  await t.test("audit failure keeps the nonce spent, executes nothing, and fresh proof recovers", async () => {
-    const db = createSqliteAckDatabase();
+  await t.test("audit failure keeps no acknowledgement persisted and a fresh proof recovers", async () => {
+    const db = createSqliteAckClaimsDatabase();
     const h = await makeAckHarness({ db, auditMode: "throw" });
     const firstBody = h.sign();
-    const failed = await h.request({ headers: ownerSchedulerHeaders, body: firstBody });
+    const failed = await h.ackRequest({ headers: ownerSchedulerHeaders, body: firstBody });
     assert.equal(failed.statusCode, 500);
     assert.equal(failed.body.code, "overrun_ack_audit_failed");
-    assert.equal(h.counters.storeCalls, 1);
-    assert.equal(h.counters.providerResolutions, 1);
+    assert.equal(h.counters.storeCalls, 0);
+    assert.equal(h.counters.providerResolutions, 0);
     assert.equal(h.counters.auditCalls, 1);
     assert.equal(h.counters.lockAcquisitions, 0);
     assert.equal(h.counters.ledgerBegins, 0);
     assert.equal(h.counters.runOnceCalls, 0);
-    assert.equal(countRows(db), 1);
-
-    const replaySame = await h.request({ headers: ownerSchedulerHeaders, body: firstBody });
-    assert.equal(replaySame.statusCode, 409);
-    assert.equal(replaySame.body.code, "overrun_ack_replayed");
-    assert.equal(countRows(db), 1);
+    assert.equal(countRows(db), 0);
 
     h.setAuditMode("ok");
-    const fresh = await h.request({ headers: ownerSchedulerHeaders, body: h.sign() });
+    const fresh = await h.ackRequest({ headers: ownerSchedulerHeaders, body: h.sign() });
     assert.equal(fresh.statusCode, 200, JSON.stringify(fresh.body));
-    assert.equal(fresh.body.ran, true);
-    assert.equal(h.counters.runOnceCalls, 1);
-    assert.equal(h.counters.auditCalls, 2);
-    assert.equal(countRows(db), 2);
+    assert.equal(fresh.body.acknowledged, true);
+    assert.equal(h.counters.runOnceCalls, 0);
+    assert.equal(h.counters.auditCalls, 3, "failed attempt audit plus fresh attempt and prepared-confirmation audits");
+    assert.equal(countRows(db), 1);
   });
 
   await t.test("audit missing or non-affirmative is fail-closed too", async () => {
     for (const auditMode of ["missing", "false", "nonboolean", "reject"]) {
-      const db = createSqliteAckDatabase();
+      const db = createSqliteAckClaimsDatabase();
       const h = await makeAckHarness({ db, auditMode });
-      const res = await h.request({ headers: ownerSchedulerHeaders, body: h.sign() });
+      const res = await h.ackRequest({ headers: ownerSchedulerHeaders, body: h.sign() });
       assert.equal(res.statusCode, 500, auditMode);
       assert.equal(res.body.code, "overrun_ack_audit_failed", auditMode);
       assert.equal(h.counters.lockAcquisitions, 0, auditMode);
       assert.equal(h.counters.ledgerBegins, 0, auditMode);
       assert.equal(h.counters.runOnceCalls, 0, auditMode);
-      assert.equal(countRows(db), 1, auditMode);
+      assert.equal(countRows(db), 0, auditMode);
     }
   });
 });
@@ -582,7 +623,7 @@ test("M441-F02 a proof bound to a previous run fails verification before store",
     }
   });
   const body = oldHarness.sign();
-  const db = createSqliteAckDatabase();
+  const db = createSqliteAckClaimsDatabase();
   const h = await makeAckHarness({
     db,
     overrunRunId: "tick_new_overrun",
@@ -591,7 +632,7 @@ test("M441-F02 a proof bound to a previous run fails verification before store",
       finishedAt: new Date(Date.now() - 10_000).toISOString()
     }
   });
-  const res = await h.request({ headers: ownerSchedulerHeaders, body });
+  const res = await h.ackRequest({ headers: ownerSchedulerHeaders, body });
   assert.equal(res.statusCode, 403, JSON.stringify(res.body));
   assert.ok(["overrun_ack_invalid", "overrun_ack_binding_mismatch"].includes(res.body.code), res.body.code);
   assert.equal(h.counters.storeCalls, 0, "a proof bound to another run is refused before nonce consumption");

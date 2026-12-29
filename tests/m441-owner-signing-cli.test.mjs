@@ -18,7 +18,9 @@ import {
   createSqliteAckDatabase,
   makeAckHarness,
   makeTestOwnerVerifier,
-  ownerSchedulerHeaders
+  ownerSchedulerHeaders,
+  schedulerHeaders,
+  createSqliteAckClaimsDatabase
 } from "./helpers/m441-ack-fixture.mjs";
 
 const FIXED_NOW = Date.parse("2026-12-27T12:00:00.000Z");
@@ -266,17 +268,40 @@ test("M441-CLI-07 CLI body round-trips through the real route, compat, bounded s
   });
   assert.equal(result.ok, true, stderr);
   const verifier = makeTestOwnerVerifier({ now: () => liveNow });
-  const db = createSqliteAckDatabase();
+  const db = createSqliteAckClaimsDatabase();
   const h = await makeAckHarness({
     db,
     overrunTimes: { startedAt, finishedAt },
     ownerVerifier: verifier,
     routeNow: () => liveNow
   });
-  const res = await h.request({ headers: ownerSchedulerHeaders, body: result.body });
-  assert.equal(res.statusCode, 200, JSON.stringify(res.body));
-  assert.equal(res.body.ran, true);
-  assert.equal(h.counters.runOnceCalls, 1);
+  const ack = await h.ackRequest({ headers: ownerSchedulerHeaders, body: result.body });
+  assert.equal(ack.statusCode, 200, JSON.stringify(ack.body));
+  assert.equal(ack.body.acknowledged, true);
+  assert.equal(ack.body.confirmed, true);
+  assert.equal(ack.body.ran, false);
+  assert.equal(h.counters.runOnceCalls, 0, "acknowledgement alone executes nothing");
   assert.equal(h.counters.storeCalls, 1);
   assert.equal(db.prepare("SELECT COUNT(*) AS n FROM habitat_ax_scheduler_overrun_ack_nonces").get().n, 1);
+  assert.equal(db.prepare("SELECT COUNT(*) AS n FROM habitat_ax_scheduler_overrun_ack_confirmations").get().n, 1);
+  // The CLI body round-trips through the full 0036+0037+0038 chain, and the later tick claims once.
+  const tick = await h.request({ headers: schedulerHeaders, body: {} });
+  assert.equal(tick.statusCode, 200, JSON.stringify(tick.body));
+  assert.equal(tick.body.ran, true);
+  assert.equal(h.counters.runOnceCalls, 1);
+
+  // Without the 0038 confirmation gate the same CLI body still fails closed and never executes.
+  const legacyDb = createSqliteAckDatabase();
+  const legacy = await makeAckHarness({
+    db: legacyDb,
+    overrunTimes: { startedAt, finishedAt },
+    ownerVerifier: verifier,
+    routeNow: () => liveNow
+  });
+  const legacyAck = await legacy.ackRequest({ headers: ownerSchedulerHeaders, body: result.body });
+  assert.equal(legacyAck.statusCode, 503, JSON.stringify(legacyAck.body));
+  assert.equal(legacyAck.body.code, "overrun_ack_confirmation_unavailable");
+  assert.equal(legacyAck.body.confirmed, false);
+  assert.equal(legacy.counters.runOnceCalls, 0);
+  assert.equal(legacyDb.prepare("SELECT COUNT(*) AS n FROM habitat_ax_scheduler_overrun_ack_nonces").get().n, 1);
 });

@@ -12,6 +12,12 @@ import { createHash } from "node:crypto";
 export const ACK_OPERATION = "scheduler.overrun.acknowledge";
 export const ACK_KIND = "scheduler-overrun";
 export const ACK_PROJECT = "habitat";
+export const ACK_ATTEMPT_AUDIT_EVENT = "scheduler.duration_exceeded_acknowledgement_attempted";
+// This audit row is written before finalization, so its event and outcome say only that the
+// confirmation was prepared. It must never read as a completed acknowledgement when the later
+// prepared -> confirmed update fails or expires.
+export const ACK_CONFIRMATION_AUDIT_EVENT = "scheduler.duration_exceeded_acknowledgement_confirmation_prepared";
+export const ACK_CONFIRMATION_AUDIT_OUTCOME = "prepared";
 export const ACK_TTL_MS = 300_000;
 export const ACK_MAX_FUTURE_SKEW_MS = 60_000;
 export const ACK_NONCE_RE = /^[a-f0-9]{16,64}$/i;
@@ -48,6 +54,16 @@ export function canonicalJson(value) {
 
 export function sha256Hex(value) {
   return createHash("sha256").update(String(value), "utf8").digest("hex");
+}
+
+/** Dedupe key binding one acknowledgement confirmation audit to its exact ack key. */
+export function acknowledgementAuditDedupeKey(ackKey) {
+  return ACK_CONFIRMATION_AUDIT_EVENT + ":" + String(ackKey);
+}
+
+/** Mirrors the control-plane event id derivation, so the confirmation can bind its exact audit row. */
+export function controlEventIdFor(dedupeKey) {
+  return "ctl_" + sha256Hex(String(dedupeKey)).slice(0, 24);
 }
 
 export function ackKeyFor(keyId, nonce) {
@@ -164,6 +180,63 @@ export function validateAcknowledgementProof(proof, {
   if (expiresMs <= issuedMs || expiresMs - issuedMs > ACK_TTL_MS) return fail("overrun_ack_invalid");
 
   return { ok: true, keyId: proof.keyId, ownerDeviceId: actorDeviceId, ackKey: proof.ackKey };
+}
+
+/**
+ * Revalidate a durably claimed acknowledgement against the scheduler's fresh run facts. The claim
+ * metadata itself is required: an unclaimed proof can never authorize execution.
+ */
+export function validateClaimedAcknowledgement(claimed, {
+  previousRunId = null,
+  previousStartedAt = null,
+  previousFinishedAt = null,
+  maxTickDurationMs = null,
+  nowMs = Date.now()
+} = {}) {
+  if (!isPlainObject(claimed)) return fail("overrun_ack_claim_required");
+  if (claimed.operation !== ACK_OPERATION) return fail("overrun_ack_claim_invalid");
+  if (typeof claimed.ownerDeviceId !== "string" || !nonEmptyString(claimed.ownerDeviceId, ACK_DEVICE_MAX)) {
+    return fail("overrun_ack_claim_invalid");
+  }
+  if (typeof claimed.claimToken !== "string" || !nonEmptyString(claimed.claimToken, 120)) {
+    return fail("overrun_ack_claim_invalid");
+  }
+  if (typeof claimed.claimRunId !== "string" || !nonEmptyString(claimed.claimRunId, 120)) {
+    return fail("overrun_ack_claim_invalid");
+  }
+  if (typeof claimed.claimedBy !== "string" || !nonEmptyString(claimed.claimedBy, 120)) {
+    return fail("overrun_ack_claim_invalid");
+  }
+  if (finiteTime(claimed.claimedAt) === null) return fail("overrun_ack_claim_invalid_time");
+  // The persisted facts must equal the current overrun facts exactly. The statement rebuild below
+  // enforces the same binding from the scheduler's own fresh ledger row; this check refuses a
+  // claimed record whose stored facts are absent or different.
+  if (claimed.previousRunId !== previousRunId ||
+      claimed.previousStartedAt !== previousStartedAt ||
+      claimed.previousFinishedAt !== previousFinishedAt ||
+      Number(claimed.maxTickDurationMs) !== Number(maxTickDurationMs)) {
+    return fail("overrun_ack_binding_mismatch");
+  }
+  const verified = validateAcknowledgementProof(claimed, {
+    acknowledgedBy: "owner:" + claimed.ownerDeviceId,
+    previousRunId,
+    previousStartedAt,
+    previousFinishedAt,
+    maxTickDurationMs,
+    nowMs
+  });
+  if (!verified.ok) return verified;
+  return {
+    ok: true,
+    keyId: verified.keyId,
+    ownerDeviceId: verified.ownerDeviceId,
+    ackKey: verified.ackKey,
+    nonce: String(claimed.nonce),
+    claimToken: claimed.claimToken,
+    claimRunId: claimed.claimRunId,
+    claimedBy: claimed.claimedBy,
+    claimedAt: claimed.claimedAt
+  };
 }
 
 /**

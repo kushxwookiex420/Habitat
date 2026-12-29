@@ -154,9 +154,7 @@ test("work that never stops is not awaited forever, and the lock is kept", async
     ownerDeviceId: "test-owner"
   });
   const second = await scheduler.tick({
-    acknowledgeOverrun: true,
-    acknowledgedBy: "owner:test-owner",
-    overrunAcknowledgement: proof
+    claimedAcknowledgement: proof
   });
   assert.equal(second.ran, false);
   assert.equal(second.code, "overlap");
@@ -221,10 +219,8 @@ test("a later tick after a settled overrun is refused until the owner acknowledg
     ownerDeviceId: "test-owner"
   });
   const ack = await scheduler.tick({
-    acknowledgeOverrun: true,
     trigger: "owner-ack",
-    acknowledgedBy: "owner:test-owner",
-    overrunAcknowledgement: proof
+    claimedAcknowledgement: proof
   });
   assert.equal(ack.ran, true, "only the explicit owner acknowledgement lets it run");
   assert.equal(runs, 2);

@@ -77,7 +77,7 @@ test("an unreadable ledger refuses execution and does not call the legacy tick",
   const legacy = legacySpy({ throws: true });
   const { compat, bounded } = compatFor({ ok: false, ran: false, code: "tick_ledger_unavailable" }, legacy);
 
-  const result = await compat.tick({ trigger: "manual", acknowledgeOverrun: true });
+  const result = await compat.tick({ trigger: "manual", claimedAcknowledgement: { claimToken: "t", nonce: "n" } });
   assert.equal(result.ok, false);
   assert.equal(result.ran, false);
   assert.equal(result.tickId, null);

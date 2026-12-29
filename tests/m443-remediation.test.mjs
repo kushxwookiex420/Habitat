@@ -73,13 +73,21 @@ function extractRunBlock(workflow, stepName) {
   return script.join("\n");
 }
 
-test("M443-F01 staging tick workflow sends a signed owner proof and paired owner headers for acknowledgement", () => {
+test("M443-F01 staging tick workflow sends a signed owner proof to the acknowledgement-only route, then a separate tick", () => {
   const workflow = readFileSync(path.join(ROOT, ".github", "workflows", "staging-scheduler-tick.yml"), "utf8");
   assert.match(workflow, /node scripts\/owner-ack-sign\.mjs --status "\$\{status_file\}" --device-id "\$\{HABITAT_OWNER_DEVICE_ID\}"/);
   assert.ok(workflow.includes('if [ "${ACK_OVERRUN}" = "true" ]; then'), "acknowledgement branch exists");
-  assert.ok(workflow.includes('body="${ack_body}"'), "acknowledgement body comes from the signing CLI");
   assert.ok(workflow.includes('owner_headers=(-H "x-owner-device-id: ${HABITAT_OWNER_DEVICE_ID}" -H "x-owner-device-token: ${HABITAT_OWNER_DEVICE_TOKEN}")'));
-  assert.ok(workflow.includes('"${owner_headers[@]}" \\'), "tick request includes owner device headers");
+  assert.ok(workflow.includes('"${owner_headers[@]}" \\'), "acknowledgement request includes owner device headers");
+  assert.equal((workflow.match(/-X POST "\$\{base\}\/ax\/command\/scheduler\/overrun\/acknowledge"/g) || []).length, 1, "exactly one acknowledgement-only POST");
+  assert.equal((workflow.match(/-X POST "\$\{base\}\/ax\/command\/scheduler\/tick"/g) || []).length, 1, "still exactly one tick POST");
+  assert.match(workflow, /\.ok == true and \.acknowledged == true and \.ran == false/, "the acknowledgement response must prove no execution");
+  assert.match(workflow, /no tick was sent/, "a failed acknowledgement stops before the tick");
+  assert.match(workflow, /body="\$\(jq -nc --arg trigger github-actions-manual '\{trigger:\$trigger\}'\)"/, "the tick body never carries an acknowledgement flag");
+  assert.equal(workflow.includes('acknowledgeOverrun'), true, "only the local signing helper output may contain acknowledgeOverrun");
+  const tickBodyIndex = workflow.indexOf('body="$(jq -nc --arg trigger github-actions-manual');
+  const tickPostIndex = workflow.indexOf('-X POST "${base}/ax/command/scheduler/tick"');
+  assert.ok(tickBodyIndex > 0 && tickPostIndex > tickBodyIndex, "tick body is built independently of any acknowledgement proof");
   assert.ok(workflow.includes("HABITAT_OWNER_DEVICE_ID: ${{ vars.HABITAT_OWNER_DEVICE_ID }}"));
   assert.ok(workflow.includes("HABITAT_OWNER_DEVICE_TOKEN: ${{ secrets.HABITAT_OWNER_DEVICE_TOKEN }}"));
   assert.ok(workflow.includes("HABITAT_OWNER_ATTESTATION_KEY: ${{ secrets.HABITAT_OWNER_ATTESTATION_KEY }}"));
@@ -87,9 +95,6 @@ test("M443-F01 staging tick workflow sends a signed owner proof and paired owner
   assert.ok(workflow.includes("HABITAT_AX_BRIDGE_TOKEN: ${{ secrets.HABITAT_AX_BRIDGE_TOKEN }}"));
   assert.match(workflow, /the Ax command token cannot approve an overrun acknowledgement/);
   assert.match(workflow, /\/ax\/command\/scheduler\/status/);
-  assert.equal((workflow.match(/-X POST "\$\{base\}\/ax\/command\/scheduler\/tick"/g) || []).length, 1, "still exactly one tick POST");
-  const legacyBody = /else\s+body="\$\(jq -nc --arg trigger github-actions-manual --argjson ack "\$\{ACK_OVERRUN\}" '\{trigger:\$trigger, acknowledgeOverrun:\$ack\}'\)"\s+fi/;
-  assert.match(workflow, legacyBody, "unsigned body is only the non-acknowledgement branch");
   assert.equal(workflow.includes('echo "${HABITAT_OWNER_DEVICE_TOKEN'), false, "owner device token is never echoed");
   assert.equal(workflow.includes('echo "${HABITAT_OWNER_ATTESTATION_KEY'), false, "owner signing key is never echoed");
 });
