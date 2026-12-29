@@ -47,12 +47,7 @@ import {
   isSensitiveDeviceCommand,
   isDeviceCommandApproved
 } from "./device-commands.mjs";
-import {
-  createD1DeviceScreenshotRepository,
-  SCREENSHOT_MAX_BYTES,
-  SCREENSHOT_RETENTION_MS,
-  SCREENSHOT_MIME_TYPES
-} from "./d1-device-screenshot-repository.mjs";
+import { createD1DeviceScreenshotRepository } from "./d1-device-screenshot-repository.mjs";
 const PAIRING_TTL_MS = 10 * 60 * 1000;
 // The read-only adapter path allowlist lives in nexus-adapter-registration so the mounted runtime
 // and the one-shot tick cannot drift apart. It resolves symlinks and refuses anything outside these
