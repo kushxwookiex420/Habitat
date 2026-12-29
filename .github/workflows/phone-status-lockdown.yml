@@ -1,0 +1,27 @@
+name: Owner Phone Status-Only Safety
+
+on:
+  pull_request:
+    paths:
+      - "device-command-bridge.mjs"
+      - "tests/device-actions.test.mjs"
+      - ".github/workflows/phone-status-lockdown.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  status-only-lockdown:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Install project dependencies
+        run: npm install
+      - name: Check bridge syntax
+        run: node --check device-command-bridge.mjs
+      - name: Run device command and screenshot safety tests
+        run: node --test tests/device-actions.test.mjs
