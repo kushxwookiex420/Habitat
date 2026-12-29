@@ -323,3 +323,14 @@ Build Habitat into a dependable Android-first AI control center for DropPilot AI
 - CI, build tests, release checks, and APK build for final source commit `ce0d2d4e2c110dcfaaf815ae84c23dff76a2637b` were queued/in progress at checkpoint time. Do not claim the APK is built or the live Render backend is deployed until the corresponding runs/deployment are confirmed.
 - Next verification: wait for final commit CI/release/build/APK workflows; verify Render deployment for the backend compatibility change; install the newly built APK and attempt pairing using the exact device ID shown by the Bridge app. If pairing fails, the new dialog should expose the server's actual error (e.g. wrong device ID, expired/used code, missing durable storage) rather than masking it.
 
+
+
+## Mission 020 — owner-phone pairing lockdown — 2026-12-29
+
+- Scope: PR #354, `safety/disable-phone-pairing` → `safety/android-client-status-only-guard`. This mission records the pairing-lockdown implementation and CI evidence; it does not authorize merge or deployment.
+- Code commit: `e2a5b79435ed365e3399efd556abc2543ca21119` — aligns the Nexus integration test with the disabled-pairing contract while retaining registered-device heartbeat coverage. The PR also contains the pairing-disable implementation, response assertions, device-command bridge coverage, and Control Center status-only behavior.
+- CI evidence at the recorded head: **Owner Phone Status-Only Safety #23 — PASS**; **Habitat Build Test #2139 — PASS**. These results verify the associated CI workflows only; they do not establish live runtime behavior.
+- Staging verification: **UNKNOWN / NOT RUN**. The PR has not been deployed to staging. No production deployment or production data change was performed as part of this mission.
+- PR state at checkpoint: **OPEN / UNMERGED**. Keep PR #354 unmerged and undeployed pending explicit owner approval and a separate staging verification plan.
+- Status ledger: pairing-lockdown code and CI checks — **VERIFIED (CI scope only)**; staging behavior — **UNKNOWN**; production impact — **NONE OBSERVED / NOT CHANGED**.
+- Next action: obtain owner decision on PR #354. If approved for merge, first confirm branch/head/checks are still current, then merge only with explicit approval; deploy to staging separately only with explicit approval and verify pairing remains disabled while registered-device status/heartbeat and durable status-command lifecycle remain functional. Do not enable pairing or production automation.
