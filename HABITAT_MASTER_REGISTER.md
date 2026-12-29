@@ -166,3 +166,72 @@ Build and test a thin OpenHands-to-Habitat adapter in an isolated branch/worktre
 **Not yet done:** No dependency installed, no service provisioned, no runtime flag enabled, no credentials changed, no code modified, no PR/merge/deployment, and no spend. This is a research-backed integration recommendation, not an implementation or autonomy claim.
 
 **Research references:** OpenHands docs: https://docs.openhands.dev/overview/introduction ; Agent Server security/deployment: https://github.com/OpenHands/docs/blob/main/sdk/arch/agent-server.mdx ; Temporal durable execution: https://docs.temporal.io/durable-execution ; LangGraph overview: https://docs.langchain.com/oss/python/langgraph/overview ; n8n license FAQ: https://support.n8n.io/article/can-i-use-your-license-for-my-use-case .
+
+
+## 12. Major correction after deeper source inspection — 2026-12-29
+
+**This section supersedes the earlier suggestion to begin by integrating OpenHands from scratch.** The staging branch already contains a substantial OpenHands provider integration and scheduled worker. Do not duplicate or replace it until its existing blockers are closed.
+
+### Existing end-to-end implementation discovered
+
+- `.github/workflows/habitat-agent-worker.yml` already defines a 15-minute scheduled/manual GitHub Actions worker, checks out `staging/integration`, pins the Habitat staging URL and distinct staging/production database identities, and invokes `scripts/habitat-agent-worker.mjs`.
+- The workflow explicitly states it is inert unless `HABITAT_PROVIDER_EXECUTION_ENABLED == true`; it also states GitHub only schedules/dispatches the workflow when its YAML exists on the default branch. The current workflow file is on `staging/integration`, not proven to be on `main`.
+- `scripts/habitat-agent-worker.mjs` already wires the task worker, OpenHands provider, D1 provider-execution store, staging identity checks, and owner-controlled provider activation.
+- `ax-agent-provider.mjs` already implements provider capability scopes, deterministic execution IDs/idempotency, durable dispatch intent, adoption/reconciliation after restart, bounded concurrency/timeouts, and independent verification gating.
+- `ax-provider-openhands.mjs` already implements an OpenHands HTTP provider adapter, but its own header calls it an optional disabled scaffold. It explicitly says endpoint paths are configurable and have not been verified against a live OpenHands server.
+- `ax-agent-task-worker.mjs` already implements one-task claim/execute/progress/read-back/verification lifecycle and a file artifact verifier contract.
+- Critical concrete blocker: `scripts/habitat-agent-worker.mjs` constructs `createFileArtifactVerifier({ verifierId: "verifier:file-artifacts" })` without supplying `verifyArtifact`. In `ax-agent-task-worker.mjs`, that makes `verifier.ready !== true`, so `resolveAgentWorkerConfig` refuses with `agent_artifact_verifier_unconfigured` before any task can be claimed. This is an intentional fail-closed guard, not a reason to bypass verification.
+- `agent-roles.mjs` declares AX, NEXUS, ORION, SENTINEL, and ATLAS as logical roles and explicitly marks every role `deployed: false`. A single provider-backed NEXUS coding worker is not the same thing as five independent agents.
+- `.github/workflows/staging-supervisor-observe.yml` contains a manual, observe-only staging supervisor workflow with three cycles and a restart persistence check; it asserts autonomy level 0 and refuses to apply recovery.
+- `.github/workflows/staging-one-task-acceptance.yml` already defines a tightly bounded, owner-dispatched single-task acceptance flow with exact commit pinning, staging/production DB separation, idempotency, worker run, and independent read-back.
+
+### Updated conclusion
+
+The biggest near-term leap is **finish, prove, and activate the existing provider-backed worker safely**, not add another agent framework. OpenHands SDK/Agent Server remains useful reference material, but adoption is conditional on API compatibility and isolation proof. Habitat's existing provider adapter may be targeting an older/different Agent Server API; verify actual create/status/result/cancel routes and durable execution identity against the chosen pinned OpenHands version before any live dispatch. Never infer compatibility from matching endpoint names.
+
+### Major delivery program — Habitat Autonomy Breakthrough
+
+This is one coordinated program with parallel workstreams and one integration owner. Each workstream must return code/evidence, not a standalone planning report.
+
+**Workstream A — Unblock the existing OpenHands worker (highest priority)**
+- Trace the full path from `agent.run` task directive → task claim → provider dispatch → OpenHands conversation → status/result/artifact retrieval → independent verifier → durable completion.
+- Implement a task-bound, durable artifact manifest/verifier. It must bind task ID, execution ID, provider ID, artifact names, content hashes, workspace/repository identity, and test evidence. Re-read artifact bytes from a contained directory; reject traversal, symlinks, missing/empty/oversized artifacts, unexpected file paths, and mismatched identities.
+- Verify OpenHands API compatibility against one pinned, documented self-hosted server version using a disposable test instance or mock contract. Require authentication, TLS outside loopback, workspace isolation, bounded runtime/resources, and no production credentials.
+- Preserve idempotency/restart adoption. An ambiguous dispatch must be reconciled, never blindly resubmitted.
+- Deliver: one sandboxed task produces a patch artifact; independent verifier accepts valid evidence and rejects tampered/mismatched evidence; restart test proves no duplicate execution and no false completion.
+
+**Workstream B — Turn existing staging acceptance into proof**
+- Reconcile current live Render identity, exact deployed commit, D1 migration state, backup/restore point, environment inventory, and scheduler state with read-only checks first.
+- Resolve the known scheduler/recovery P0 blockers only with explicit owner-approved staging operations and verified rollback.
+- Use the existing staging one-task acceptance and supervisor observe/restart workflows rather than inventing replacement harnesses.
+- Deliver: a staging-only worker completes one bounded, harmless task; independent read-back confirms durable result; worker/service restart does not lose or duplicate it; production is proven untouched.
+
+**Workstream C — Self-healing supervisor**
+- Reuse the existing supervisor, recovery engine, execution controls, and audit/event repositories.
+- Start at autonomy level 0 (observe and recommend); next permit only reversible, allowlisted staging repairs after independent preflight; consequential operations remain owner-gated.
+- A repair must include diagnosis, proposed diff, isolated test, independent verification, rollback artifact, and a human approval checkpoint before application.
+- Deliver: demonstrate detection of a deliberately introduced staging-only fault, propose a bounded fix, verify it in an isolated worktree, and recover only after owner approval. Do not allow the agent to edit its own guardrails, secrets, approval policy, or production target.
+
+**Workstream D — Operational scheduling and recovery**
+- Determine whether GitHub Actions is an appropriate first scheduler host. Verify default-branch workflow requirements, owner activation flags, secrets, run limits, retry policy, concurrency, and artifact retention.
+- Keep Habitat D1 as the durable source of task/execution state unless a measured test proves it inadequate. Do not add Temporal just to duplicate existing functionality.
+- Deliver: scheduled no-op/diagnostic task, durable run record, alert on failure/stale queue, restart/retry adoption, and owner-visible status.
+
+**Integration gate / done definition**
+- A real worker is configured and can execute a bounded coding task in an isolated environment.
+- A separate verifier can independently prove or reject the returned patch.
+- Task, provider execution, artifacts, and audit history survive worker restart.
+- One scheduled staging task completes without a manual prompt and without duplicate execution.
+- A controlled staging fault is diagnosed and a repair is proposed/tested; application requires owner approval.
+- The worker is disabled by default outside the approved staging test. Production remains protected.
+- Only after this proof should we expand to business operations, more agent roles, and broader self-maintenance.
+
+### Explicit constraints and non-goals
+- Do not install a second orchestration framework before testing the existing implementation.
+- Do not mark the five logical roles deployed until each has a real runtime, isolated identity, queue/lease, permission policy, health check, and failure handling.
+- No secret values in repository or logs; no provider credentials exposed to the agent's own task prompt.
+- No direct push/merge/deploy, production action, database migration, billing change, or paid hosting without the owner's explicit approval.
+- No bypassing the artifact verifier to make the worker run. The verifier is a security boundary and must be completed properly.
+- Large mission output should be a working PR with evidence, not a long sequence of micro-missions.
+
+**Next mission:** Mission 028 — Autonomy Breakthrough: finish the existing OpenHands worker's artifact verification and API contract, then stage the complete single-task restart-safe acceptance. Begin with the exact source and tests; no new architecture proposal loop.
