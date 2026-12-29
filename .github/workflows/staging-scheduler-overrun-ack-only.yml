@@ -65,7 +65,7 @@ jobs:
             .components.environment.productionDatabaseRefused == false
           ' "${dir}/system-status.json" >/dev/null || { echo "::error::Live staging identity or production guard mismatch"; exit 1; }
 
-          sql='SELECT updated_at AS scheduler_row_at, revision FROM habitat_ax_scheduler WHERE id = ''primary'' LIMIT 1'
+          sql="SELECT updated_at AS scheduler_row_at, revision FROM habitat_ax_scheduler WHERE id = 'primary' LIMIT 1"
           payload="$(jq -n --arg s "${sql}" '{sql:$s}')"
           d1="$(curl -sS --max-time 60 -X POST "https://api.cloudflare.com/client/v4/accounts/${CF_ACCOUNT}/d1/database/${db}/query" -H "Authorization: Bearer ${CF_TOKEN}" -H "Content-Type: application/json" --data "${payload}")"
           printf '%s' "${d1}" | jq -e '.success == true and .result[0].results[0].revision != null and .result[0].results[0].scheduler_row_at != null' >/dev/null || { echo "::error::Staging D1 scheduler row was not verified"; exit 1; }
