@@ -334,3 +334,13 @@ Build Habitat into a dependable Android-first AI control center for DropPilot AI
 - PR state at checkpoint: **OPEN / UNMERGED**. Keep PR #354 unmerged and undeployed pending explicit owner approval and a separate staging verification plan.
 - Status ledger: pairing-lockdown code and CI checks — **VERIFIED (CI scope only)**; staging behavior — **UNKNOWN**; production impact — **NONE OBSERVED / NOT CHANGED**.
 - Next action: obtain owner decision on PR #354. If approved for merge, first confirm branch/head/checks are still current, then merge only with explicit approval; deploy to staging separately only with explicit approval and verify pairing remains disabled while registered-device status/heartbeat and durable status-command lifecycle remain functional. Do not enable pairing or production automation.
+
+
+## Mission 020 merge preflight — 2026-12-29 — dependency hold
+
+- Owner explicitly approved merging PR #354 only. Before the merge, the exact head remained `e2a5b79435ed365e3399efd556abc2543ca21119`; both required workflows passed on that SHA and GitHub reported the PR open and mergeable.
+- The immediate merge endpoint rejected the request because GitHub does not support merging stacked PRs through that endpoint. The alternate auto-merge request failed; a readback confirmed PR #354 remained **OPEN / UNMERGED**.
+- Dependency chain confirmed from live PR metadata: #351 (`safety/phone-status-only-lockdown`) → #352 (`safety/legacy-home-relay-status-only`) → #353 (`safety/android-client-status-only-guard`) → #354 (`safety/disable-phone-pairing`). All four exact heads have passing `Owner Phone Status-Only Safety` and `Habitat Build Test` workflow runs.
+- PRs #351, #352, and #353 are still **OPEN / DRAFT / UNMERGED**. Their PR descriptions explicitly reserve merge for owner review/approval. Approval for #354 does not authorize merging its three dependencies.
+- Mission status: #354 implementation and CI — **VERIFIED (CI scope only)**; merge — **PENDING / BLOCKED BY STACKED DEPENDENCIES**; staging verification — **UNKNOWN / NOT RUN**; production — **UNCHANGED**. No PR in the dependency chain was merged, retargeted, or deployed in this pass.
+- Next decision required: owner must explicitly authorize whether to merge the dependency chain #351 → #352 → #353 → #354 in that order. If not authorized, leave all four PRs unchanged. Any staging deployment remains a separate approval.
