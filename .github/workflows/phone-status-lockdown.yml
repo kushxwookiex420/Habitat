@@ -20,7 +20,7 @@ jobs:
         with:
           node-version: 22
       - name: Install project dependencies
-        run: npm install
+        run: npm install --ignore-scripts --no-audit --no-fund
       - name: Check bridge syntax
         run: node --check device-command-bridge.mjs
       - name: Run device command, screenshot and D1 claim safety tests
