@@ -344,3 +344,14 @@ Build Habitat into a dependable Android-first AI control center for DropPilot AI
 - PRs #351, #352, and #353 are still **OPEN / DRAFT / UNMERGED**. Their PR descriptions explicitly reserve merge for owner review/approval. Approval for #354 does not authorize merging its three dependencies.
 - Mission status: #354 implementation and CI — **VERIFIED (CI scope only)**; merge — **PENDING / BLOCKED BY STACKED DEPENDENCIES**; staging verification — **UNKNOWN / NOT RUN**; production — **UNCHANGED**. No PR in the dependency chain was merged, retargeted, or deployed in this pass.
 - Next decision required: owner must explicitly authorize whether to merge the dependency chain #351 → #352 → #353 → #354 in that order. If not authorized, leave all four PRs unchanged. Any staging deployment remains a separate approval.
+
+
+## Mission 020 merge execution — 2026-12-29
+
+- Owner explicitly approved the complete dependency sequence #351 → #352 → #353 → #354, with no deployment.
+- PR #351 was marked ready for review and squash-merged after confirming its exact head `ef0d18f33221dc2c8fade5426831c08744f006f5` and both CI workflows passed. Merge commit: `a0d8c090d92d4e0737abbaeb453f6efd3b0c5eca`. GitHub confirmed `merged:true`.
+- PR #352 was marked ready for review and squash-merged after confirming its exact head `2f5ce09e11ce9d7e3736e78cf387723544fe0088` and both CI workflows passed. Merge commit: `dcb15be0e21da5211b812fb65a9cbd639b4de51d`. GitHub confirmed `merged:true`.
+- PR #353 was marked ready for review after confirming exact head `4905d92c3b7c976427e1811982153b0805d23b1c` and both CI workflows passed. The immediate merge endpoint returned HTTP 403: stacked PRs require GitHub's asynchronous merge endpoint. The connector does not expose that endpoint; the available auto-merge action failed. **PR #353 remains open / unmerged.**
+- PR #354 was not attempted after #353 was blocked. It remains open / unmerged. Do not claim the chain is complete.
+- Mission status: #351 and #352 — **MERGED**; #353 — **PENDING / BLOCKED BY ASYNCHRONOUS STACKED-MERGE ENDPOINT**; #354 — **PENDING / NOT ATTEMPTED**; staging verification — **UNKNOWN / NOT RUN**; production — **UNCHANGED**.
+- No deployment, staging action, production action, runtime change, D1 mutation, or spending was performed. Next step: use GitHub's supported asynchronous stacked-PR merge workflow for #353, then re-read its status and CI before proceeding to #354. If unavailable, leave remaining PRs unchanged and ask owner to complete merge in GitHub UI.
