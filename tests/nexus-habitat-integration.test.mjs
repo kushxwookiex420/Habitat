@@ -287,22 +287,20 @@ test("10. graceful shutdown drains an in-flight adapter and persists completion"
   assert.equal(second.ok, true, "repeated shutdown is idempotent");
 });
 
-test("12. pairing and heartbeat still work through the mounted bridge", async () => {
+test("12. pairing stays disabled while registered-device heartbeat works through the mounted bridge", async () => {
   const h = harness();
   await h.deviceRepo.initialize();
-  // The owner must be an active paired device before it can enroll a non-owner target.
+  // Seed an already-registered phone: heartbeat remains available without allowing new enrollment.
   await seedDevice(h.deviceRepo, OWNER, OWNER_TOKEN, OWNER);
+  const token = "android_registered_token_" + "r".repeat(30);
+  await seedDevice(h.deviceRepo, "android-s26", token, OWNER);
   await h.bridge.initialize();
 
   const issued = await invoke(h.app, "POST /ax/device/pairings", {
     headers: { authorization: "Bearer " + AX }, body: { deviceId: "android-s26" }
   });
-  assert.equal(issued.statusCode, 201);
-  const paired = await invoke(h.app, "POST /device/pair", {
-    headers: {}, body: { deviceId: "android-s26", code: issued.body.pairing.code }
-  });
-  assert.equal(paired.statusCode, 200);
-  const token = paired.body.token;
+  assert.equal(issued.statusCode, 403);
+  assert.equal(issued.body.code, "device_pairing_disabled");
 
   const beat = await invoke(h.app, "POST /device/heartbeat", {
     headers: { authorization: "Bearer " + token },
