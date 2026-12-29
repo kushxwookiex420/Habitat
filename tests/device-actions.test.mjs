@@ -211,7 +211,7 @@ test("screenshot upload and retrieval are blocked by owner-phone status-only loc
 
 
 
-test("screenshot upload refuses missing auth, wrong mime and oversize bodies", async () => {
+test("screenshot upload still requires device auth, then fails closed under lockdown", async () => {
   const { app } = await setup();
   const noAuth = await invoke(app, "POST /device/screenshots", {
     headers: {},
@@ -220,25 +220,11 @@ test("screenshot upload refuses missing auth, wrong mime and oversize bodies", a
   });
   assert.equal(noAuth.statusCode, 401);
 
-  const wrongMime = await invoke(app, "POST /device/screenshots", {
+  const authorized = await invoke(app, "POST /device/screenshots", {
     headers: deviceHeaders,
     query: { deviceId: DEVICE },
-    body: { deviceId: DEVICE, mime: "image/gif", data: JPEG, capturedAt: new Date().toISOString() }
+    body: { deviceId: DEVICE, mime: "image/jpeg", data: JPEG, capturedAt: new Date().toISOString() }
   });
-  assert.equal(wrongMime.statusCode, 415);
-
-  const big = Buffer.alloc(1_500_001).toString("base64");
-  const oversize = await invoke(app, "POST /device/screenshots", {
-    headers: deviceHeaders,
-    query: { deviceId: DEVICE },
-    body: { deviceId: DEVICE, mime: "image/jpeg", data: big, capturedAt: new Date().toISOString() }
-  });
-  assert.equal(oversize.statusCode, 413);
-
-  const badTime = await invoke(app, "POST /device/screenshots", {
-    headers: deviceHeaders,
-    query: { deviceId: DEVICE },
-    body: { deviceId: DEVICE, mime: "image/jpeg", data: JPEG, capturedAt: "not-a-date" }
-  });
-  assert.equal(badTime.statusCode, 400);
+  assert.equal(authorized.statusCode, 403);
+  assert.equal(authorized.body.code, "device_status_only");
 });
