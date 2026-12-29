@@ -241,6 +241,9 @@ test("CI parity workflow enforces cross-branch acceptance parity", () => {
   assert.match(text, /--other-ref/);
   assert.match(text, /refs\/heads\/mission-031\/autonomy-proof/);
   assert.match(text, /refs\/heads\/main/);
+  assert.match(text, /staging_ref=origin\/staging\/integration/);
+  assert.match(text, /if git fetch --no-tags origin[\s\S]*mission-031\/autonomy-proof[\s\S]*staging_ref=origin\/mission-031\/autonomy-proof/);
+  assert.match(text, /if \[ "\$EVENT_NAME" = "pull_request" \]; then[\s\S]*refs\+=\("\$staging_ref"\)/);
 });
 
 test("policy file is compact valid JSON with classification for every workflow", () => {

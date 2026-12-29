@@ -35,18 +35,22 @@ jobs:
           set -euo pipefail
           git fetch --no-tags origin \
             +refs/heads/main:refs/remotes/origin/main \
-            +refs/heads/staging/integration:refs/remotes/origin/staging/integration \
-            +refs/heads/mission-031/autonomy-proof:refs/remotes/origin/mission-031/autonomy-proof
+            +refs/heads/staging/integration:refs/remotes/origin/staging/integration
+          staging_ref=origin/staging/integration
+          if git fetch --no-tags origin \
+            +refs/heads/mission-031/autonomy-proof:refs/remotes/origin/mission-031/autonomy-proof 2>/dev/null; then
+            staging_ref=origin/mission-031/autonomy-proof
+          fi
           refs=()
           if [ "$EVENT_NAME" = "pull_request" ]; then
             if [ "$BASE_REF" = "main" ]; then
-              refs+=(origin/mission-031/autonomy-proof)
+              refs+=("$staging_ref")
             fi
             if [ "$BASE_REF" = "staging/integration" ] || [ "$HEAD_REF" = "mission-031/autonomy-proof" ]; then
               refs+=(origin/main)
             fi
           else
-            refs+=(origin/main origin/mission-031/autonomy-proof)
+            refs+=(origin/main "$staging_ref")
           fi
           args=()
           for ref in "${refs[@]}"; do
