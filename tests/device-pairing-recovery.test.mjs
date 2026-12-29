@@ -314,6 +314,17 @@ test("the Control Center cannot mint pairing codes while owner-phone enrollment 
     headers: { authorization: "Bearer wrong" },
     body: {}
   });
+  assert.equal(wrong.statusCode, 401);
+
+  const operator = await invoke(app, "POST /bridge/console/pairing", {
+    ...tokenHeaders(OPERATOR),
+    body: {}
+  });
+  assert.equal(operator.statusCode, 403);
+  assert.equal(operator.body.error, "device_pairing_disabled");
+
+  assert.equal(store.devices.size, 0);
+});  
   
 
 test("pairing responses remain blocked and never expose credentials", async () => {
