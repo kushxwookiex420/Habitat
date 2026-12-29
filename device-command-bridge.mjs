@@ -655,49 +655,13 @@ export function registerDeviceCommandBridge(app, {
     }
   });
 
-  // A phone uploads one bounded screenshot after executing device.screenshot. Base64 keeps this
-  // transport free of a new body parser; the decoded size, mime type and timestamp are enforced here.
-  app.post("/device/screenshots", requireStore, requireDevice, async (req, res) => {
-    // Defense in depth: no screenshot uploads while owner-phone status-only mode is active.
-    return res.status(403).json({ ok: false, code: "device_status_only", error: "Screenshot capture and upload are disabled by owner-phone safety lockdown." });
-    try {
-      if (!screenshotStore) {
-        return res.status(503).json({ ok: false, error: "Screenshot storage is unavailable." });
-      }
-      const mime = String(req.body?.mime || "").trim().toLowerCase();
-      const dataBase64 = String(req.body?.data || "").trim();
-      const capturedAt = String(req.body?.capturedAt || "").trim();
-      if (!SCREENSHOT_MIME_TYPES.includes(mime)) {
-        return res.status(415).json({ ok: false, error: "Screenshot mime must be image/jpeg or image/png." });
-      }
-      if (!dataBase64 || !/^[A-Za-z0-9+/=\r\n]+$/.test(dataBase64)) {
-        return res.status(400).json({ ok: false, error: "Screenshot data must be base64." });
-      }
-      if (Buffer.byteLength(dataBase64, "base64") > SCREENSHOT_MAX_BYTES) {
-        return res.status(413).json({ ok: false, error: "Screenshot exceeds the 1.5 MB limit; capture a downscaled JPEG." });
-      }
-      if (!Number.isFinite(Date.parse(capturedAt))) {
-        return res.status(400).json({ ok: false, error: "capturedAt must be an ISO timestamp." });
-      }
-      const id = "shot_" + randomUUID();
-      await screenshotStore.save({
-        id,
-        deviceId: req.habitatDeviceId,
-        mime,
-        dataBase64,
-        capturedAt,
-        createdAt: new Date().toISOString()
-      });
-      // Retention is best-effort: a failed prune must not lose the screenshot the owner just captured.
-      screenshotStore.prune(new Date(Date.now() - SCREENSHOT_RETENTION_MS).toISOString()).catch(() => {});
-      return res.status(201).json({
-        ok: true,
-        screenshot: { id, mime, capturedAt, retentionHours: 24 }
-      });
-    } catch (error) {
-      console.error("DEVICE_SCREENSHOT_UPLOAD_FAILED", String(error?.message || error));
-      return res.status(500).json({ ok: false, error: "Unable to store the screenshot." });
-    }
+  // Screenshot capture and upload are disabled in owner-phone status-only mode.
+  app.post("/device/screenshots", requireStore, requireDevice, async (_req, res) => {
+    return res.status(403).json({
+      ok: false,
+      code: "device_status_only",
+      error: "Screenshot capture and upload are disabled by owner-phone safety lockdown."
+    });
   });
 
   app.get("/ax/device/commands/:id", requireAx, requireStore, async (req, res) => {
@@ -739,31 +703,17 @@ export function registerDeviceCommandBridge(app, {
     console.error("HOME_BRIDGE_CONSOLE_MOUNT_FAILED", String(error?.message || error));
   }
 
-  // Screenshot reads are authenticated and never cached. The same bytes are served to the Ax API
-  // (bearer token) and to the console (operator session), so the owner can look at a capture in the
-  // Console without ever receiving the device credential.
-  async function serveScreenshot(req, res) {
-    // Defense in depth: previously stored captures are not exposed through either API surface.
-    return res.status(403).json({ ok: false, code: "device_status_only", error: "Screenshot access is disabled by owner-phone safety lockdown." });
-    try {
-      if (!screenshotStore) {
-        return res.status(503).json({ ok: false, error: "Screenshot storage is unavailable." });
-      }
-      const shot = await screenshotStore.get(String(req.params.id || ""));
-      if (!shot) return res.status(404).json({ ok: false, error: "Screenshot not found or expired." });
-      const bytes = Buffer.from(shot.dataBase64, "base64");
-      res.setHeader("Cache-Control", "no-store");
-      res.setHeader("Content-Type", shot.mime);
-      res.setHeader("Content-Length", bytes.length);
-      return res.status(200).send(bytes);
-    } catch (error) {
-      console.error("DEVICE_SCREENSHOT_READ_FAILED", String(error?.message || error));
-      return res.status(500).json({ ok: false, error: "Unable to read the screenshot." });
-    }
+  // Existing screenshots are not exposed through either API surface in status-only mode.
+  async function denyScreenshotAccess(_req, res) {
+    return res.status(403).json({
+      ok: false,
+      code: "device_status_only",
+      error: "Screenshot access is disabled by owner-phone safety lockdown."
+    });
   }
 
-  app.get("/ax/device/screenshots/:id", requireAx, serveScreenshot);
-  app.get("/bridge/console/screenshots/:id", (consoleApi?.requireOperator || requireAx), serveScreenshot);
+  app.get("/ax/device/screenshots/:id", requireAx, denyScreenshotAccess);
+  app.get("/bridge/console/screenshots/:id", (consoleApi?.requireOperator || requireAx), denyScreenshotAccess);
 
   // The Control Center mints a fresh pairing code itself, using its own operator session (or the
   // Ax bridge credential). The Ax token stays server-side: the browser never receives it.
