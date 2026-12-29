@@ -646,9 +646,6 @@ footer{color:#527080;font-size:10px;letter-spacing:.1em;text-align:center;paddin
         <p class="note">Open the Bridge app → LINK → paste this as the one-time AX pairing code. Single use, shown only once, expires after 10 minutes.</p>
       </div>
       <h2 style="margin-top:14px">PHONE STATUS CHECK</h2>
-      <select id="cmd-action" aria-label="Phone action" disabled>
-        <option value="status" selected>status only</option>
-      </select>
       <p class="note">Status checks only. Phone control actions are disabled by the owner-phone safety lock.</p>
       <div class="grid2"><button id="send-cmd">REQUEST STATUS</button><button class="ghost" id="phone-refresh">REFRESH</button></div>
       <div class="err" id="cmd-err"></div>
