@@ -1,0 +1,30 @@
+name: Owner Phone Status-Only Safety
+
+on:
+  pull_request:
+    paths:
+      - "device-command-bridge.mjs"
+      - "d1-device-command-repository.mjs"
+      - "tests/device-actions.test.mjs"
+      - "tests/d1-device-command-repository.test.mjs"
+      - "tests/android-server-contract.test.mjs"
+      - ".github/workflows/phone-status-lockdown.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  status-only-lockdown:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Install project dependencies
+        run: npm install --ignore-scripts --no-audit --no-fund
+      - name: Check bridge syntax
+        run: node --check device-command-bridge.mjs
+      - name: Run device command, screenshot and D1 claim safety tests
+        run: node --test tests/device-actions.test.mjs tests/d1-device-command-repository.test.mjs

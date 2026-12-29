@@ -154,7 +154,7 @@ export function createD1DeviceCommandRepository({ accountId, databaseId, apiToke
       const claimedAt = new Date().toISOString();
       const result = await query(
         "UPDATE habitat_device_commands SET status = 'claimed', record_json = json_set(record_json, '$.status', 'claimed', '$.claimedAt', ?) " +
-        "WHERE id = (SELECT id FROM habitat_device_commands WHERE device_id = ? AND status = 'queued' AND expires_at > ? ORDER BY created_at ASC LIMIT 1) " +
+        "WHERE id = (SELECT id FROM habitat_device_commands WHERE device_id = ? AND status = 'queued' AND expires_at > ? AND json_extract(record_json, '$.type') = 'device.status' ORDER BY created_at ASC LIMIT 1) " +
         "AND status = 'queued' RETURNING record_json",
         [claimedAt, deviceId, claimedAt]
       );

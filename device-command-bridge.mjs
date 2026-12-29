@@ -47,12 +47,7 @@ import {
   isSensitiveDeviceCommand,
   isDeviceCommandApproved
 } from "./device-commands.mjs";
-import {
-  createD1DeviceScreenshotRepository,
-  SCREENSHOT_MAX_BYTES,
-  SCREENSHOT_RETENTION_MS,
-  SCREENSHOT_MIME_TYPES
-} from "./d1-device-screenshot-repository.mjs";
+import { createD1DeviceScreenshotRepository } from "./d1-device-screenshot-repository.mjs";
 const PAIRING_TTL_MS = 10 * 60 * 1000;
 // The read-only adapter path allowlist lives in nexus-adapter-registration so the mounted runtime
 // and the one-shot tick cannot drift apart. It resolves symlinks and refuses anything outside these
@@ -564,6 +559,16 @@ export function registerDeviceCommandBridge(app, {
       if (!validation.ok) {
         return res.status(400).json({ ok: false, code: "invalid_device_command", error: "Invalid command: " + validation.error });
       }
+      // Owner-phone lockdown: the only command this bridge may queue is a basic status check.
+      // Screen text, screenshots and every accessibility action remain blocked server-side,
+      // even if a caller supplies approved:true. This is a hard default, not a configurable flag.
+      if (type !== "device.status") {
+        return res.status(403).json({
+          ok: false,
+          code: "device_status_only",
+          error: "Owner-phone safety lockdown permits device.status only; screen access and phone controls are disabled."
+        });
+      }
       // Taps, typing, gestures and key events change the phone. They are refused unless the caller
       // states that the owner approved this exact action; approval is per command, never implicit.
       if (!isDeviceCommandApproved(type, req.body?.approved)) {
@@ -645,47 +650,13 @@ export function registerDeviceCommandBridge(app, {
     }
   });
 
-  // A phone uploads one bounded screenshot after executing device.screenshot. Base64 keeps this
-  // transport free of a new body parser; the decoded size, mime type and timestamp are enforced here.
-  app.post("/device/screenshots", requireStore, requireDevice, async (req, res) => {
-    try {
-      if (!screenshotStore) {
-        return res.status(503).json({ ok: false, error: "Screenshot storage is unavailable." });
-      }
-      const mime = String(req.body?.mime || "").trim().toLowerCase();
-      const dataBase64 = String(req.body?.data || "").trim();
-      const capturedAt = String(req.body?.capturedAt || "").trim();
-      if (!SCREENSHOT_MIME_TYPES.includes(mime)) {
-        return res.status(415).json({ ok: false, error: "Screenshot mime must be image/jpeg or image/png." });
-      }
-      if (!dataBase64 || !/^[A-Za-z0-9+/=\r\n]+$/.test(dataBase64)) {
-        return res.status(400).json({ ok: false, error: "Screenshot data must be base64." });
-      }
-      if (Buffer.byteLength(dataBase64, "base64") > SCREENSHOT_MAX_BYTES) {
-        return res.status(413).json({ ok: false, error: "Screenshot exceeds the 1.5 MB limit; capture a downscaled JPEG." });
-      }
-      if (!Number.isFinite(Date.parse(capturedAt))) {
-        return res.status(400).json({ ok: false, error: "capturedAt must be an ISO timestamp." });
-      }
-      const id = "shot_" + randomUUID();
-      await screenshotStore.save({
-        id,
-        deviceId: req.habitatDeviceId,
-        mime,
-        dataBase64,
-        capturedAt,
-        createdAt: new Date().toISOString()
-      });
-      // Retention is best-effort: a failed prune must not lose the screenshot the owner just captured.
-      screenshotStore.prune(new Date(Date.now() - SCREENSHOT_RETENTION_MS).toISOString()).catch(() => {});
-      return res.status(201).json({
-        ok: true,
-        screenshot: { id, mime, capturedAt, retentionHours: 24 }
-      });
-    } catch (error) {
-      console.error("DEVICE_SCREENSHOT_UPLOAD_FAILED", String(error?.message || error));
-      return res.status(500).json({ ok: false, error: "Unable to store the screenshot." });
-    }
+  // Screenshot capture and upload are disabled in owner-phone status-only mode.
+  app.post("/device/screenshots", requireStore, requireDevice, async (_req, res) => {
+    return res.status(403).json({
+      ok: false,
+      code: "device_status_only",
+      error: "Screenshot capture and upload are disabled by owner-phone safety lockdown."
+    });
   });
 
   app.get("/ax/device/commands/:id", requireAx, requireStore, async (req, res) => {
@@ -727,29 +698,17 @@ export function registerDeviceCommandBridge(app, {
     console.error("HOME_BRIDGE_CONSOLE_MOUNT_FAILED", String(error?.message || error));
   }
 
-  // Screenshot reads are authenticated and never cached. The same bytes are served to the Ax API
-  // (bearer token) and to the console (operator session), so the owner can look at a capture in the
-  // Console without ever receiving the device credential.
-  async function serveScreenshot(req, res) {
-    try {
-      if (!screenshotStore) {
-        return res.status(503).json({ ok: false, error: "Screenshot storage is unavailable." });
-      }
-      const shot = await screenshotStore.get(String(req.params.id || ""));
-      if (!shot) return res.status(404).json({ ok: false, error: "Screenshot not found or expired." });
-      const bytes = Buffer.from(shot.dataBase64, "base64");
-      res.setHeader("Cache-Control", "no-store");
-      res.setHeader("Content-Type", shot.mime);
-      res.setHeader("Content-Length", bytes.length);
-      return res.status(200).send(bytes);
-    } catch (error) {
-      console.error("DEVICE_SCREENSHOT_READ_FAILED", String(error?.message || error));
-      return res.status(500).json({ ok: false, error: "Unable to read the screenshot." });
-    }
+  // Existing screenshots are not exposed through either API surface in status-only mode.
+  async function denyScreenshotAccess(_req, res) {
+    return res.status(403).json({
+      ok: false,
+      code: "device_status_only",
+      error: "Screenshot access is disabled by owner-phone safety lockdown."
+    });
   }
 
-  app.get("/ax/device/screenshots/:id", requireAx, serveScreenshot);
-  app.get("/bridge/console/screenshots/:id", (consoleApi?.requireOperator || requireAx), serveScreenshot);
+  app.get("/ax/device/screenshots/:id", requireAx, denyScreenshotAccess);
+  app.get("/bridge/console/screenshots/:id", (consoleApi?.requireOperator || requireAx), denyScreenshotAccess);
 
   // The Control Center mints a fresh pairing code itself, using its own operator session (or the
   // Ax bridge credential). The Ax token stays server-side: the browser never receives it.

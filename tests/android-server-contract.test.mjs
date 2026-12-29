@@ -29,11 +29,12 @@ test("the payload keys the phone reads are the keys the validator accepts", () =
   }
 });
 
-test("the screenshot endpoint and limits agree on both sides", () => {
+test("owner-phone lockdown denies screenshot upload and retrieval at the server boundary", () => {
   assert.equal(bridge.includes('app.post("/device/screenshots"'), true);
-  assert.equal(bridge.includes("SCREENSHOT_MAX_BYTES"), true);
-  assert.equal(android.includes('"/device/screenshots"'), true);
-  assert.equal(android.includes('put("mime", "image/jpeg")'), true);
+  assert.equal(bridge.includes("Screenshot capture and upload are disabled by owner-phone safety lockdown."), true);
+  assert.equal(bridge.includes("Screenshot access is disabled by owner-phone safety lockdown."), true);
+  assert.equal(bridge.includes('app.get("/ax/device/screenshots/:id"'), true);
+  assert.equal(bridge.includes('app.get("/bridge/console/screenshots/:id"'), true);
 });
 
 test("the worker fields the phone renders are the fields the catalog emits", () => {

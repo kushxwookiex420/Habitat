@@ -65,7 +65,7 @@ function fakeStore() {
     async enqueue(command) { commands.set(command.id, structuredClone(command)); return command; },
     async claimNext(deviceId) {
       for (const command of commands.values()) {
-        if (command.deviceId === deviceId && command.status === "queued") {
+        if (command.deviceId === deviceId && command.status === "queued" && command.type === "device.status") {
           command.status = "claimed";
           command.claimedAt = new Date().toISOString();
           return structuredClone(command);
@@ -156,49 +156,44 @@ test("read-only commands queue without approval and carry a normalized payload",
   assert.deepEqual(claimed.body.command.payload, {});
 });
 
-test("tap, swipe, type and key are refused without explicit owner approval", async () => {
-  const { app } = await setup();
-  for (const [type, payload] of [
+test("status-only lockdown refuses screen, screenshot and every phone-control command even with approved:true", async () => {
+  const { app, store } = await setup();
+  const blocked = [
+    ["device.screen", {}],
+    ["device.screenshot", {}],
     ["device.tap", { x: 100, y: 200 }],
     ["device.swipe", { x1: 0, y1: 0, x2: 5000, y2: 5000 }],
     ["device.type", { text: "hello" }],
     ["device.key", { name: "back" }]
-  ]) {
-    const refused = await queue(app, { deviceId: DEVICE, type, payload });
-    assert.equal(refused.statusCode, 400, type);
-    assert.equal(refused.body.code, "owner_approval_required");
+  ];
+  for (const [type, payload] of blocked) {
+    const refused = await queue(app, { deviceId: DEVICE, type, payload, approved: true });
+    assert.equal(refused.statusCode, 403, type);
+    assert.equal(refused.body.code, "device_status_only", type);
   }
-  const approved = await queue(app, {
-    deviceId: DEVICE, type: "device.tap", payload: { x: 100, y: 200 }, approved: true
-  });
-  assert.equal(approved.statusCode, 202);
-  assert.equal(approved.body.command.sensitive, true);
+  assert.equal((await store.listCommands()).length, 0, "blocked commands never enter the phone queue");
 });
 
-test("an approved tap reaches the phone with its payload and completes a receipt", async () => {
-  const audit = [];
-  const { app } = await setup({
-    audit: { async append(event) { audit.push(event); return event; } }
-  });
-  const queued = await queue(app, {
-    deviceId: DEVICE, type: "device.tap", payload: { x: 1250, y: 8750 }, approved: true
-  });
-  assert.equal(queued.statusCode, 202);
-  const id = queued.body.command.id;
-
-  const claimed = await invoke(app, "GET /device/commands/next", { headers: deviceHeaders, query: { deviceId: DEVICE } });
-  assert.deepEqual(claimed.body.command.payload, { x: 1250, y: 8750 });
-
-  const completed = await invoke(app, "POST /device/commands/:id/result", {
+test("legacy queued screen and interaction commands are never delivered to the phone", async () => {
+  const { app, store } = await setup();
+  for (const type of ["device.screen", "device.screenshot", "device.tap", "device.swipe", "device.type", "device.key"]) {
+    await store.enqueue({
+      id: "legacy_" + type,
+      deviceId: DEVICE,
+      type,
+      payload: {},
+      status: "queued",
+      createdAt: new Date().toISOString(),
+      expiresAt: new Date(Date.now() + 60_000).toISOString()
+    });
+  }
+  const claimed = await invoke(app, "GET /device/commands/next", {
     headers: deviceHeaders,
-    query: { deviceId: DEVICE },
-    params: { id },
-    body: { deviceId: DEVICE, result: { ok: true, summary: "tapped", details: {} } }
+    query: { deviceId: DEVICE }
   });
-  assert.equal(completed.statusCode, 200);
-  await new Promise((resolve) => setImmediate(resolve));
-  assert.equal(audit.some((event) => event.category === "command.sensitive"), true);
-  assert.equal(JSON.stringify(audit).includes("1250"), false, "coordinates are never audited");
+  assert.equal(claimed.statusCode, 200);
+  assert.equal(claimed.body.command, null, "pre-existing unsafe commands must not be claimed");
+  assert.equal((await store.listCommands()).every(command => command.status === "queued"), true);
 });
 
 test("an unpaired or unknown command is refused before anything is stored", async () => {
@@ -214,30 +209,31 @@ test("an unpaired or unknown command is refused before anything is stored", asyn
 
 const JPEG = Buffer.from([0xff, 0xd8, 0xff, 0xdb, 0x00, 0x43]).toString("base64");
 
-test("a screenshot is device-uploaded, bounded, and readable by the operator without caching", async () => {
+test("screenshot upload and retrieval are blocked by owner-phone status-only lockdown", async () => {
   const { app } = await setup();
   const uploaded = await invoke(app, "POST /device/screenshots", {
     headers: deviceHeaders,
     query: { deviceId: DEVICE },
     body: { deviceId: DEVICE, mime: "image/jpeg", data: JPEG, capturedAt: new Date().toISOString() }
   });
-  assert.equal(uploaded.statusCode, 201);
-  const id = uploaded.body.screenshot.id;
+  assert.equal(uploaded.statusCode, 403);
+  assert.equal(uploaded.body.code, "device_status_only");
 
   const read = await invoke(app, "GET /bridge/console/screenshots/:id", {
     headers: { authorization: "Bearer " + OPERATOR },
-    params: { id }
+    params: { id: "shot_existing" }
   });
-  assert.equal(read.statusCode, 200);
-  assert.equal(read.headers["content-type"], "image/jpeg");
-  assert.equal(read.headers["cache-control"], "no-store");
-  assert.deepEqual(Buffer.from(read.sent), Buffer.from(JPEG, "base64"));
+  assert.equal(read.statusCode, 403);
+  assert.equal(read.body.code, "device_status_only");
 
-  const axRead = await invoke(app, "GET /ax/device/screenshots/:id", { headers: axHeaders, params: { id } });
-  assert.equal(axRead.statusCode, 200);
+  const axRead = await invoke(app, "GET /ax/device/screenshots/:id", { headers: axHeaders, params: { id: "shot_existing" } });
+  assert.equal(axRead.statusCode, 403);
+  assert.equal(axRead.body.code, "device_status_only");
 });
 
-test("screenshot upload refuses missing auth, wrong mime and oversize bodies", async () => {
+
+
+test("screenshot upload still requires device auth, then fails closed under lockdown", async () => {
   const { app } = await setup();
   const noAuth = await invoke(app, "POST /device/screenshots", {
     headers: {},
@@ -246,25 +242,11 @@ test("screenshot upload refuses missing auth, wrong mime and oversize bodies", a
   });
   assert.equal(noAuth.statusCode, 401);
 
-  const wrongMime = await invoke(app, "POST /device/screenshots", {
+  const authorized = await invoke(app, "POST /device/screenshots", {
     headers: deviceHeaders,
     query: { deviceId: DEVICE },
-    body: { deviceId: DEVICE, mime: "image/gif", data: JPEG, capturedAt: new Date().toISOString() }
+    body: { deviceId: DEVICE, mime: "image/jpeg", data: JPEG, capturedAt: new Date().toISOString() }
   });
-  assert.equal(wrongMime.statusCode, 415);
-
-  const big = Buffer.alloc(1_500_001).toString("base64");
-  const oversize = await invoke(app, "POST /device/screenshots", {
-    headers: deviceHeaders,
-    query: { deviceId: DEVICE },
-    body: { deviceId: DEVICE, mime: "image/jpeg", data: big, capturedAt: new Date().toISOString() }
-  });
-  assert.equal(oversize.statusCode, 413);
-
-  const badTime = await invoke(app, "POST /device/screenshots", {
-    headers: deviceHeaders,
-    query: { deviceId: DEVICE },
-    body: { deviceId: DEVICE, mime: "image/jpeg", data: JPEG, capturedAt: "not-a-date" }
-  });
-  assert.equal(badTime.statusCode, 400);
+  assert.equal(authorized.statusCode, 403);
+  assert.equal(authorized.body.code, "device_status_only");
 });
