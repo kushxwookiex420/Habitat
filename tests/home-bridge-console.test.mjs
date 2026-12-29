@@ -518,8 +518,8 @@ test("the console page exposes a read-only durable command receipt panel", async
   assert.match(html, /Read-only receipts from the durable paired-device queue/);
   assert.match(html, /id="cmd-list"/, "the legacy relay results list is preserved");
   assert.match(html, /PHONE STATUS CHECK/);
-  assert.match(html, /<option value="status" selected>status only<\/option>/);
-  assert.doesNotMatch(html, /<option value="(?:page|app|torch|clear|remote|url)">/);
+  assert.doesNotMatch(html, /<select id="cmd-action"/);
+  assert.doesNotMatch(html, /<option value="(?:status|page|app|torch|clear|remote|url)">/);
   assert.doesNotMatch(html, /id="cmd-arg"/);
   assert.match(html, /Phone control actions are disabled by the owner-phone safety lock/);
 });
