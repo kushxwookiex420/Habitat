@@ -420,7 +420,9 @@ export function registerHomeBridgeConsole(app, { env = process.env, fetchImpl = 
     });
   });
 
-  const ALLOWED_PHONE_ACTIONS = new Set(["status", "page", "app", "torch", "clear", "remote", "url"]);
+  // Owner-phone lockdown: the legacy HOME RELAY path is not an approved phone-control channel.
+  // Only status may enter the durable, status-only device queue below.
+  const ALLOWED_PHONE_ACTIONS = new Set(["status"]);
 
   app.post("/bridge/console/send", requireOperator, async (req, res) => {
     const action = String(req.body?.action || "").trim();
@@ -487,14 +489,11 @@ export function registerHomeBridgeConsole(app, { env = process.env, fetchImpl = 
       }
     }
 
-    // Other legacy actions still use HOME RELAY and require its separate role credential.
-    const result = await client.sendPhoneAction({ action, arg });
-    return res.status(result.ok ? 200 : 502).json({
-      ok: result.ok,
-      id: result.data?.id ?? null,
-      action,
-      arg,
-      error: result.error
+    // No non-status phone action can reach HOME RELAY while owner-phone lockdown is active.
+    return res.status(403).json({
+      ok: false,
+      code: "device_status_only",
+      error: "Owner-phone safety lockdown permits status checks only; legacy HOME RELAY phone controls are disabled."
     });
   });
 
