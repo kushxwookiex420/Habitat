@@ -355,3 +355,11 @@ Build Habitat into a dependable Android-first AI control center for DropPilot AI
 - PR #354 was not attempted after #353 was blocked. It remains open / unmerged. Do not claim the chain is complete.
 - Mission status: #351 and #352 — **MERGED**; #353 — **PENDING / BLOCKED BY ASYNCHRONOUS STACKED-MERGE ENDPOINT**; #354 — **PENDING / NOT ATTEMPTED**; staging verification — **UNKNOWN / NOT RUN**; production — **UNCHANGED**.
 - No deployment, staging action, production action, runtime change, D1 mutation, or spending was performed. Next step: use GitHub's supported asynchronous stacked-PR merge workflow for #353, then re-read its status and CI before proceeding to #354. If unavailable, leave remaining PRs unchanged and ask owner to complete merge in GitHub UI.
+
+
+## Mission 020 async-merge path identified — 2026-12-29
+
+- Follow-up research identified the exact supported GitHub API: `PUT /repos/{owner}/{repo}/pulls/{pull_number}/merge-async`. GitHub states this is required for stacked PRs and merges all open downstack PRs atomically. Source: GitHub REST API docs, https://docs.github.com/en/rest/pulls/pulls.
+- The installed GitHub connector exposes only the synchronous `merge_pull_request` action and auto-merge action; it does not expose the asynchronous merge endpoint or its result-poll endpoint. The generic GitHub fetch action is read-only. No alternate write route was attempted.
+- Safe next action: merge PR #353 from the GitHub web/mobile UI (which supports stacked PR merging) after confirming the full stack status in GitHub's merge box. Because #351 and #352 are already merged, verify whether the UI presents only #353 as the remaining unmerged layer. Do not use a manual branch retarget or ref update as a substitute.
+- PR #353 remains **OPEN / READY FOR REVIEW / UNMERGED**; PR #354 remains **OPEN / READY FOR REVIEW / UNMERGED**. Staging remains **NOT RUN**; production **UNCHANGED**.
