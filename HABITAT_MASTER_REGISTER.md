@@ -129,3 +129,40 @@ Deliver:
 8. No broad retesting, installation, spend, merge, migration, deployment, or production change without explicit approval.
 
 **Success measure:** Habitat completes one useful business operation with evidence, then repeats it on a schedule without manual prompting. A dashboard or passing test alone does not satisfy this milestone.
+
+
+## 11. Reuse-first architecture findings — 2026-12-29
+
+**Source inspected:** GitHub branch `staging/integration` (repository source only; this does not prove the branch is deployed or current production state).
+
+### Existing Habitat components found
+
+- `ax-durable-workforce.mjs`: write-through persistence and hydration for agents, assignments, results, and audit history.
+- `ax-workforce-runtime.mjs`: explicit workforce startup states, D1 schema checks, and fail-closed configuration. Its default adapters are deliberately plan-only.
+- `nexus-runtime.mjs`: durable task queue worker, leases, bounded retry handling, and read-only/contained adapter policy. Side-effecting adapters are explicitly disabled.
+- `scripts/nexus-tick.mjs`: one-shot scheduler entrypoint; records tick/capability evidence and is designed for a process-per-run scheduler.
+- `agent-roles.mjs`: AX/NEXUS/ORION/SENTINEL/ATLAS are logical roles, and the source explicitly marks every role `deployed: false`.
+
+**Interpretation:** Do not replace Habitat's existing durable queue or workforce wholesale before proving a need. The immediate gap is the real, isolated execution runtime and its safe adapter wiring—not a blank-slate scheduler or another large orchestration rewrite.
+
+### Ranked reuse decision (initial; subject to isolated proof)
+
+1. **OpenHands Software Agent SDK / Agent Server — top candidate for NEXUS coding execution.** Official documentation describes Python/TypeScript/REST interfaces, agent workspaces, remote execution, and Docker-isolated workspaces. It can execute code tasks in a separate sandbox while Habitat remains the owner of task identity, approvals, and durable records. The Agent Server must be authenticated before exposure; never expose an unauthenticated command/file execution service. Start with a disposable repository/worktree and have the agent return a patch/PR artifact; no direct main/staging writes or deployment.
+2. **Existing Habitat D1 queue + one-shot tick — retain as the control plane initially.** It already models durable tasks, leases, bounded retries, and process-per-run execution. First prove actual scheduler operation and D1 recovery before introducing another workflow engine.
+3. **Temporal — defer unless a measured gap remains.** Its durable execution, event history, replay, and retry capabilities are strong, but it may duplicate guarantees Habitat already attempts to provide. Compare after measuring the current queue's real restart/retry behavior.
+4. **LangGraph — secondary candidate for complex stateful agent graphs and human approval pauses.** Do not add it if the OpenHands runtime plus Habitat's current control plane covers the first vertical slice.
+5. **n8n — candidate for later business operations/integrations, not the first self-repair engine.** Review the Sustainable Use License against the exact intended use before adoption.
+
+### First safe proof target
+
+Build and test a thin OpenHands-to-Habitat adapter in an isolated branch/worktree:
+- Habitat creates and durably records a bounded coding task.
+- A separately sandboxed OpenHands worker receives only a disposable worktree and minimum required credentials.
+- Worker inspects, proposes a patch, runs the task-specific tests, and returns logs plus a patch/PR artifact.
+- Habitat independently verifies changed files, test evidence, policy compliance, and approval state.
+- AX records the result; owner approval is required before merge/deploy.
+- Restart the worker mid-task and prove that Habitat's durable queue records/reconciles the interruption and does not silently mark it complete.
+
+**Not yet done:** No dependency installed, no service provisioned, no runtime flag enabled, no credentials changed, no code modified, no PR/merge/deployment, and no spend. This is a research-backed integration recommendation, not an implementation or autonomy claim.
+
+**Research references:** OpenHands docs: https://docs.openhands.dev/overview/introduction ; Agent Server security/deployment: https://github.com/OpenHands/docs/blob/main/sdk/arch/agent-server.mdx ; Temporal durable execution: https://docs.temporal.io/durable-execution ; LangGraph overview: https://docs.langchain.com/oss/python/langgraph/overview ; n8n license FAQ: https://support.n8n.io/article/can-i-use-your-license-for-my-use-case .
