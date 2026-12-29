@@ -321,7 +321,7 @@ test("the Control Center cannot mint pairing codes while owner-phone enrollment 
     body: {}
   });
   assert.equal(operator.statusCode, 403);
-  assert.equal(operator.body.error, "device_pairing_disabled");
+  assert.equal(operator.body.code, "device_pairing_disabled");
 
   assert.equal(store.devices.size, 0);
 });  
@@ -340,9 +340,9 @@ test("pairing responses remain blocked and never expose credentials", async () =
   });
 
   assert.equal(pair.statusCode, 403);
-  assert.equal(pair.body.error, "device_pairing_disabled");
+ assert.equal(pair.body.code, "device_pairing_disabled"); 
   assert.equal(minted.statusCode, 403);
-  assert.equal(minted.body.error, "device_pairing_disabled");
+  assert.equal(minted.body.code, "device_pairing_disabled");
 
   assert.equal(JSON.stringify(pair.body).includes(OPERATOR), false);
   assert.equal(JSON.stringify(minted.body).includes(OPERATOR), false);
