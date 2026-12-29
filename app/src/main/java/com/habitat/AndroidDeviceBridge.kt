@@ -175,6 +175,21 @@ class AndroidDeviceBridge(
             val type = command.optString("type")
             val payload = command.optJSONObject("payload") ?: JSONObject()
             if (id.isBlank()) return
+            // Defense in depth: never execute a non-status command even if an upstream
+            // queue or server-side filter is misconfigured. Report the rejection without
+            // invoking AccessibilityService, screen capture, gestures, typing, or key actions.
+            if (type != "device.status") {
+                val rejected = failure(
+                    "Owner-phone safety lockdown permits status checks only",
+                    JSONObject().put("type", type)
+                )
+                val rejectionBody = JSONObject()
+                    .put("deviceId", deviceId)
+                    .put("result", rejected)
+                request("POST", "/device/commands/$id/result", token, rejectionBody)
+                onStatus("AX phone safety lock: non-status command rejected")
+                return
+            }
             val result = when (type) {
                 "device.status" -> success("Habitat Android device is online and responding", JSONObject().apply {
                     put("deviceId", deviceId)
