@@ -11,7 +11,6 @@ const VALID = Object.freeze({
   HABITAT_BASE_URL: "https://" + STAGING_HOST,
   HABITAT_WORKER_TOKEN: "worker-token",
   WORKER_ID: "worker-test",
-  HABITAT_AGENT_ARTIFACTS_DIR: "/tmp/habitat-artifacts",
   HABITAT_PROVIDER_EXECUTION_ENABLED: "true",
   HABITAT_AGENT_PROVIDER: "openhands",
   HABITAT_OPENHANDS_BASE_URL: "https://openhands.example.test",
@@ -29,10 +28,13 @@ function config(overrides = {}) {
   return resolveAgentWorkerConfig({ ...VALID, ...overrides });
 }
 
-test("a complete staging identity still refuses without a durable artifact verifier", () => {
+test("a complete staging identity wires the durable artifact verifier and provider execution store", () => {
   const result = config({ HABITAT_BASE_URL: "https://" + STAGING_HOST + "/" });
-  assert.equal(result.ok, false);
-  assert.equal(result.code, "agent_artifact_verifier_unconfigured");
+  assert.equal(result.ok, true, JSON.stringify({ ok: result.ok, code: result.code, missing: result.missing }));
+  assert.equal(result.providerId, "openhands");
+  assert.equal(result.verifier.ready, true);
+  assert.equal(result.verifier.durable, true);
+  assert.equal(typeof result.preflight, "function");
 });
 
 test("the production host is refused", () => {

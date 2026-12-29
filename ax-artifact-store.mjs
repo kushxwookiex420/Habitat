@@ -17,7 +17,7 @@
  */
 
 import { createHash } from "node:crypto";
-import { link, mkdir, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
+import { link, lstat, mkdir, readFile, realpath, rename, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
 
 export const ARTIFACT_STORE_STATES = Object.freeze(["ready", "degraded", "unavailable"]);
@@ -48,36 +48,86 @@ export function createLocalFsBackend({ root, maxBytes = 65_536 } = {}) {
   if (typeof root !== "string" || !path.isAbsolute(root)) {
     throw new Error("artifact store requires an absolute backend root.");
   }
-  const base = path.resolve(root) + path.sep;
+  const resolvedRoot = path.resolve(root);
+  const base = resolvedRoot + path.sep;
 
   function resolveKey(key) {
-    const file = path.resolve(root, String(key || ""));
+    const file = path.resolve(resolvedRoot, String(key || ""));
     if (!file.startsWith(base)) throw new Error("artifact key escapes the backend root.");
     return file;
+  }
+
+  // Walk every existing path component below the root and refuse symlinks. This stops both
+  // pre-existing symlink escapes and a symlinked file at the final component from being followed.
+  async function assertNoSymlinkComponents(file) {
+    const relative = path.relative(resolvedRoot, file);
+    if (!relative || relative.startsWith("..") || path.isAbsolute(relative)) {
+      throw new Error("artifact key escapes the backend root.");
+    }
+    let current = resolvedRoot;
+    for (const part of relative.split(path.sep)) {
+      current = path.join(current, part);
+      try {
+        const info = await lstat(current);
+        if (info.isSymbolicLink()) throw new Error("artifact path contains a symlink.");
+      } catch (error) {
+        if (error?.code === "ENOENT") return;
+        throw error;
+      }
+    }
+  }
+
+  async function assertParentWithinRoot(file) {
+    const realRoot = await realpath(resolvedRoot);
+    const realParent = await realpath(path.dirname(file));
+    if (realParent !== realRoot && !realParent.startsWith(realRoot + path.sep)) {
+      throw new Error("artifact parent escapes the backend root.");
+    }
+  }
+
+  async function prepareWritePath(file) {
+    await mkdir(resolvedRoot, { recursive: true });
+    await assertNoSymlinkComponents(file);
+    await mkdir(path.dirname(file), { recursive: true });
+    await assertParentWithinRoot(file);
+    await assertNoSymlinkComponents(file);
+  }
+
+  async function readResolved(file) {
+    await assertNoSymlinkComponents(file);
+    const realRoot = await realpath(resolvedRoot);
+    const realFile = await realpath(file);
+    if (realFile !== realRoot && !realFile.startsWith(realRoot + path.sep)) {
+      throw new Error("artifact path escapes the backend root.");
+    }
+    return readFile(realFile);
   }
 
   async function put(key, bytes) {
     const file = resolveKey(key);
     if (bytes.length > maxBytes) return { ok: false, code: "too_large", bytes: bytes.length };
-    await mkdir(path.dirname(file), { recursive: true });
-    const tmp = file + ".tmp-" + process.pid + "-" + Date.now();
-    await writeFile(tmp, bytes);
+    await prepareWritePath(file);
+    const tmp = file + ".tmp-" + process.pid + "-" + Date.now() + "-" + Math.random().toString(16).slice(2);
+    await writeFile(tmp, bytes, { flag: "wx" });
     await rename(tmp, file);
     return { ok: true, key, bytes: bytes.length };
   }
 
   async function get(key) {
     try {
-      return { ok: true, bytes: await readFile(resolveKey(key)) };
+      return { ok: true, bytes: await readResolved(resolveKey(key)) };
     } catch (error) {
-      return { ok: false, code: error?.code === "ENOENT" ? "missing" : "unreadable", error: String(error?.code || error) };
+      return { ok: false, code: error?.code === "ENOENT" ? "missing" : "unreadable", error: String(error?.code || error?.message || error) };
     }
   }
 
   async function has(key) {
     try {
-      await stat(resolveKey(key));
-      return true;
+      const file = resolveKey(key);
+      await assertNoSymlinkComponents(file);
+      const realRoot = await realpath(resolvedRoot);
+      const realFile = await realpath(file);
+      return realFile === realRoot || realFile.startsWith(realRoot + path.sep);
     } catch {
       return false;
     }
@@ -91,9 +141,9 @@ export function createLocalFsBackend({ root, maxBytes = 65_536 } = {}) {
   async function putIfAbsent(key, bytes) {
     const file = resolveKey(key);
     if (bytes.length > maxBytes) return { ok: false, code: "too_large", bytes: bytes.length };
-    await mkdir(path.dirname(file), { recursive: true });
+    await prepareWritePath(file);
     const tmp = file + ".tmp-" + process.pid + "-" + Date.now() + "-" + Math.random().toString(16).slice(2);
-    await writeFile(tmp, bytes);
+    await writeFile(tmp, bytes, { flag: "wx" });
     try {
       await link(tmp, file);
       return { ok: true, key, bytes: bytes.length, created: true };
@@ -107,17 +157,19 @@ export function createLocalFsBackend({ root, maxBytes = 65_536 } = {}) {
 
   async function remove(key) {
     try {
-      await rm(resolveKey(key), { force: true });
+      const file = resolveKey(key);
+      await assertNoSymlinkComponents(file);
+      await rm(file, { force: true });
       return { ok: true };
     } catch (error) {
-      return { ok: false, code: "remove_failed", error: String(error?.code || error) };
+      return { ok: false, code: "remove_failed", error: String(error?.code || error?.message || error) };
     }
   }
 
   async function health() {
     try {
-      await mkdir(root, { recursive: true });
-      const probe = path.join(root, ".health-" + process.pid);
+      await mkdir(resolvedRoot, { recursive: true });
+      const probe = path.join(resolvedRoot, ".health-" + process.pid);
       await writeFile(probe, "ok");
       await rm(probe, { force: true });
       return { state: "ready", durable: false, detail: "local filesystem; not durable across instance replacement" };
@@ -207,6 +259,9 @@ export function createArtifactStore({ backend, maxBytes = 65_536, now = () => ne
       return { ok: false, code: "manifest_write_failed", detail: String(error?.message || error).slice(0, 160) };
     }
     if (!storedManifest.ok) {
+      if (storedManifest.code === "artifact_conflict" && typeof backend.cleanupUnreferencedObject === "function") {
+        await backend.cleanupUnreferencedObject(key);
+      }
       return {
         ok: false,
         code: storedManifest.code || "manifest_write_failed",
@@ -219,6 +274,11 @@ export function createArtifactStore({ backend, maxBytes = 65_536, now = () => ne
       if (!existing.bytes.equals(manifestBytes)) {
         let winner = null;
         try { winner = JSON.parse(existing.bytes.toString("utf8")); } catch { winner = null; }
+        // The losing concurrent writer may have stored content bytes before discovering the
+        // existing binding. Reclaim them only if no manifest references that content object.
+        if (typeof backend.cleanupUnreferencedObject === "function") {
+          await backend.cleanupUnreferencedObject(key);
+        }
         return {
           ok: false,
           code: "artifact_conflict",

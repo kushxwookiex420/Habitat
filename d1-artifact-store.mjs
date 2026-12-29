@@ -36,6 +36,12 @@ const TASK = /^[A-Za-z0-9_-]{1,80}$/;
 const MANIFEST_KEY = /^manifests\/([A-Za-z0-9_-]{1,80})\.json$/;
 const DEFAULT_MAX_BYTES = 262_144;
 const DEFAULT_CHUNK_BYTES = 24_000;
+const SCHEMA_COLUMNS = Object.freeze({
+  [ARTIFACT_OBJECT_TABLE]: Object.freeze(["object_key", "sha256", "bytes", "content_type", "chunk_bytes", "created_at"]),
+  [ARTIFACT_CHUNK_TABLE]: Object.freeze(["object_key", "seq", "content_b64", "bytes"]),
+  [ARTIFACT_MANIFEST_TABLE]: Object.freeze(["task_id", "sha256", "object_key", "name", "objective_sha256", "content_type", "bytes", "created_at"]),
+  [ARTIFACT_VERIFICATION_TABLE]: Object.freeze(["task_id", "artifact_id", "state", "verifier_id", "objective_sha256", "checks_json", "reason", "created_at", "updated_at"])
+});
 
 function sha256(bytes) {
   return createHash("sha256").update(bytes).digest("hex");
@@ -87,14 +93,28 @@ export function createD1ArtifactBackend({
   const chunkSize = Math.max(4_096, Math.min(64_000, Number(chunkBytes) || DEFAULT_CHUNK_BYTES));
 
   async function verifySchema() {
+    const required = [ARTIFACT_OBJECT_TABLE, ARTIFACT_CHUNK_TABLE, ARTIFACT_MANIFEST_TABLE, ARTIFACT_VERIFICATION_TABLE];
     const rows = await query(
       "SELECT name FROM sqlite_master WHERE type = 'table' AND name IN (?, ?, ?, ?)",
-      [ARTIFACT_OBJECT_TABLE, ARTIFACT_CHUNK_TABLE, ARTIFACT_MANIFEST_TABLE, ARTIFACT_VERIFICATION_TABLE]
+      required
     );
     const present = new Set((rows || []).map(row => String(row.name)));
-    const missing = [ARTIFACT_OBJECT_TABLE, ARTIFACT_CHUNK_TABLE, ARTIFACT_MANIFEST_TABLE, ARTIFACT_VERIFICATION_TABLE]
-      .filter(name => !present.has(name));
-    return { ok: missing.length === 0, migration: ARTIFACT_MIGRATION, missing };
+    const missing = required.filter(name => !present.has(name));
+    const missingColumns = [];
+    for (const table of required) {
+      if (!present.has(table)) continue;
+      const columns = await query("SELECT name FROM pragma_table_info('" + table + "')");
+      const names = new Set((columns || []).map(row => String(row.name)));
+      for (const column of SCHEMA_COLUMNS[table]) {
+        if (!names.has(column)) missingColumns.push(table + "." + column);
+      }
+    }
+    return {
+      ok: missing.length === 0 && missingColumns.length === 0,
+      migration: ARTIFACT_MIGRATION,
+      missing,
+      missingColumns
+    };
   }
 
   async function readObjectRow(key) {
@@ -153,10 +173,14 @@ export function createD1ArtifactBackend({
 
     let inserted;
     try {
+      // The object-existence guard is part of the insert statement itself, so a concurrent orphan
+      // cleanup cannot delete the object between a read and this binding.
       inserted = await query(
         "INSERT INTO " + ARTIFACT_MANIFEST_TABLE +
           " (task_id, sha256, object_key, name, objective_sha256, content_type, bytes, created_at) " +
-          "VALUES (?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(task_id) DO NOTHING RETURNING task_id",
+          "SELECT ?, ?, ?, ?, ?, ?, ?, ? " +
+          "WHERE EXISTS (SELECT 1 FROM " + ARTIFACT_OBJECT_TABLE + " WHERE object_key = ? AND sha256 = ? AND bytes = ?) " +
+          "ON CONFLICT(task_id) DO NOTHING RETURNING task_id",
         [
           taskId,
           manifest.sha256,
@@ -165,7 +189,10 @@ export function createD1ArtifactBackend({
           String(manifest.objectiveSha256 || ""),
           String(manifest.contentType || ""),
           Number(manifest.bytes),
-          now()
+          now(),
+          contentKey,
+          manifest.sha256,
+          Number(manifest.bytes)
         ]
       );
     } catch (error) {
@@ -173,7 +200,7 @@ export function createD1ArtifactBackend({
     }
 
     const row = await readManifestRow(taskId);
-    if (!row) return { ok: false, code: "storage_unavailable", detail: "manifest insert did not persist" };
+    if (!row) return { ok: false, code: "manifest_object_mismatch", detail: "object was absent when the task binding was written" };
     const same =
       row.sha256 === manifest.sha256 &&
       row.object_key === contentKey &&
@@ -346,7 +373,7 @@ export function createD1ArtifactBackend({
   async function health() {
     try {
       const schema = await verifySchema();
-      if (!schema.ok) return { state: "unavailable", durable: true, detail: "schema_missing", missing: schema.missing };
+      if (!schema.ok) return { state: "unavailable", durable: true, detail: "schema_missing", missing: schema.missing, missingColumns: schema.missingColumns || [] };
       return { state: "ready", durable: true, detail: "cloudflare-d1", maxBytes: ceiling, chunkBytes: chunkSize };
     } catch (error) {
       return { state: "unavailable", durable: true, detail: String(error?.message || error).slice(0, 160) };
@@ -404,6 +431,36 @@ export function createD1ArtifactBackend({
     };
   }
 
+  /**
+   * Remove a content object only when no manifest references it. A losing concurrent writer may
+   * have persisted its bytes before discovering the task's immutable binding already exists; this
+   * reclaims that orphan without ever touching an object another task's manifest points to.
+   */
+  async function cleanupUnreferencedObject(key) {
+    const objectKey = String(key || "");
+    if (!KEY.test(objectKey) || manifestTask(objectKey)) return { ok: false, code: "invalid_key" };
+    try {
+      // Delete the object row first, guarded by the manifest check inside the same statement. A
+      // concurrent writer that owns a live binding makes the guard false; a writer in flight without
+      // a binding either fails cleanly or inserts a fresh object row, which protects its chunks below.
+      await query(
+        "DELETE FROM " + ARTIFACT_OBJECT_TABLE + " WHERE object_key = ? AND NOT EXISTS (SELECT 1 FROM " +
+          ARTIFACT_MANIFEST_TABLE + " WHERE object_key = ?)",
+        [objectKey, objectKey]
+      );
+      // Chunks are removed only while no object row exists, so chunks for a concurrently inserted
+      // object row are never deleted and an old orphan's chunks are still reclaimed.
+      await query(
+        "DELETE FROM " + ARTIFACT_CHUNK_TABLE + " WHERE object_key = ? AND NOT EXISTS (SELECT 1 FROM " +
+          ARTIFACT_OBJECT_TABLE + " WHERE object_key = ?)",
+        [objectKey, objectKey]
+      );
+      return { ok: true };
+    } catch (error) {
+      return { ok: false, code: "cleanup_failed", detail: String(error?.code || error).slice(0, 80) };
+    }
+  }
+
   async function counts() {
     const rows = await query(
       "SELECT (SELECT COUNT(*) FROM " + ARTIFACT_OBJECT_TABLE + ") AS objects, " +
@@ -436,6 +493,7 @@ export function createD1ArtifactBackend({
     health,
     recordVerification,
     getVerification,
+    cleanupUnreferencedObject,
     counts
   });
 }

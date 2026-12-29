@@ -91,7 +91,6 @@ jobs:
           HABITAT_AGENT_PROVIDER: openhands
           HABITAT_OPENHANDS_BASE_URL: ${{ secrets.HABITAT_OPENHANDS_BASE_URL }}
           HABITAT_OPENHANDS_API_KEY: ${{ secrets.HABITAT_OPENHANDS_API_KEY }}
-          HABITAT_AGENT_ARTIFACTS_DIR: ${{ runner.temp }}/agent-artifacts
           CLOUDFLARE_ACCOUNT_ID: ${{ vars.CLOUDFLARE_ACCOUNT_ID }}
           HABITAT_STAGING_HOST: ${{ vars.HABITAT_STAGING_HOST }}
           HABITAT_PRODUCTION_HOST: ${{ vars.HABITAT_PRODUCTION_HOST }}
@@ -101,5 +100,4 @@ jobs:
           HABITAT_D1_API_TOKEN: ${{ secrets.HABITAT_D1_API_TOKEN }}
         run: |
           set -euo pipefail
-          mkdir -p "${HABITAT_AGENT_ARTIFACTS_DIR}"
           node scripts/habitat-agent-worker.mjs 2>&1 | sed -E 's/(token|secret|authorization|api[_-]?key)[^ ]*/\1=[redacted]/Ig'

@@ -2,9 +2,11 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { DatabaseSync } from "node:sqlite";
 import { readFileSync } from "node:fs";
+import { mkdir, mkdtemp, readdir, rm, symlink } from "node:fs/promises";
+import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { createArtifactStore } from "../ax-artifact-store.mjs";
+import { createArtifactStore, createLocalFsBackend } from "../ax-artifact-store.mjs";
 import { createD1ArtifactBackend } from "../d1-artifact-store.mjs";
 import { createDurableArtifactVerifier } from "../ax-durable-artifact-verifier.mjs";
 
@@ -51,6 +53,37 @@ async function seed(ctx, { content = CONTENT, name = "provider-result.json", con
   assert.equal(written.ok, true, JSON.stringify(written));
   return written;
 }
+
+test("local filesystem backend refuses a symlinked directory instead of writing outside the root", async () => {
+  const workspace = await mkdtemp(path.join(os.tmpdir(), "habitat-artifact-symlink-"));
+  const root = path.join(workspace, "artifacts");
+  const outside = path.join(workspace, "outside");
+  try {
+    await mkdir(root, { recursive: true });
+    await mkdir(outside, { recursive: true });
+    await symlink(outside, path.join(root, "sha256"), "dir");
+    const backend = createLocalFsBackend({ root, maxBytes: 4_096 });
+    const store = createArtifactStore({ backend, maxBytes: 4_096 });
+    const written = await store.put({ taskId: "task_symlink", objective: "x", name: "out.txt", content: "hello" });
+    assert.equal(written.ok, false);
+    assert.equal(written.code, "write_failed");
+    assert.deepEqual(await readdir(outside), [], "nothing may be written through the symlink");
+  } finally {
+    await rm(workspace, { recursive: true, force: true });
+  }
+});
+
+test("orphan cleanup never deletes chunks while an object row remains present", async () => {
+  const ctx = harness();
+  const written = await seed(ctx);
+  const before = ctx.db.prepare("SELECT COUNT(*) AS n FROM habitat_ax_artifact_chunks WHERE object_key = ?").get(written.manifest.key).n;
+  const cleanup = await ctx.backend.cleanupUnreferencedObject(written.manifest.key);
+  assert.equal(cleanup.ok, true);
+  const after = ctx.db.prepare("SELECT COUNT(*) AS n FROM habitat_ax_artifact_chunks WHERE object_key = ?").get(written.manifest.key).n;
+  assert.equal(after, before, "chunk deletion is guarded by the object row and manifest reference");
+  const read = await ctx.store.get({ artifactId: written.manifest.artifactId });
+  assert.equal(read.ok, true);
+});
 
 test("stores and retrieves a durable artifact with a verified digest", async () => {
   const ctx = harness();
