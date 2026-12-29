@@ -363,3 +363,14 @@ Build Habitat into a dependable Android-first AI control center for DropPilot AI
 - The installed GitHub connector exposes only the synchronous `merge_pull_request` action and auto-merge action; it does not expose the asynchronous merge endpoint or its result-poll endpoint. The generic GitHub fetch action is read-only. No alternate write route was attempted.
 - Safe next action: merge PR #353 from the GitHub web/mobile UI (which supports stacked PR merging) after confirming the full stack status in GitHub's merge box. Because #351 and #352 are already merged, verify whether the UI presents only #353 as the remaining unmerged layer. Do not use a manual branch retarget or ref update as a substitute.
 - PR #353 remains **OPEN / READY FOR REVIEW / UNMERGED**; PR #354 remains **OPEN / READY FOR REVIEW / UNMERGED**. Staging remains **NOT RUN**; production **UNCHANGED**.
+
+
+## Mission 020 stacked merge update — 2026-12-29
+
+- Owner explicitly approved merging the full dependency chain #351 → #352 → #353 → #354, with no deployment.
+- GitHub readback confirms PR #351 merged as `a0d8c090d92d4e0737abbaeb453f6efd3b0c5eca`; PR #352 merged as `dcb15be0e21da5211b812fb65a9cbd639b4de51d`; PR #353 merged as `c16cce2fa938c3c7629f9fe3e233c1a8397f4b45`.
+- PR #353 merge time reported by GitHub: 2026-12-29T11:38:36Z. Its exact head was `4905d92c3b7c976427e1811982153b0805d23b1c`.
+- PR #354 remains open / unmerged. Its base now points to `safety/legacy-home-relay-status-only` after the #353 stack merge, and GitHub reports its updated head as `fafec674da750ce6458e8c4a24ab53d62b375e6a`. This is a changed head from the prior pre-merge review and requires fresh checks.
+- On the updated #354 head, GitHub Actions runs are currently **IN PROGRESS**: Habitat Build Test run 52512553240; Owner Phone Status-Only Safety run 52512553249. Do not merge #354 until both complete successfully and PR metadata is re-read.
+- No staging deployment, production deployment, production data change, D1 mutation, or spend was performed. Staging verification remains **UNKNOWN / NOT RUN**; production **UNCHANGED**.
+- Current statuses: #351 **MERGED**; #352 **MERGED**; #353 **MERGED**; #354 **PENDING — FRESH CI RUNS IN PROGRESS**.
