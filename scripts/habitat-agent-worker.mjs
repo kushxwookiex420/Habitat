@@ -17,7 +17,6 @@
  *   HABITAT_AGENT_PROVIDER            "openhands" (self-hosted, documented REST)
  *   HABITAT_OPENHANDS_BASE_URL        self-hosted OpenHands origin
  *   HABITAT_OPENHANDS_API_KEY         OpenHands API key
- *   HABITAT_AGENT_ARTIFACTS_DIR       where provider artifacts are materialized for verification
  *   HABITAT_AGENT_MAX_EXECUTION_MS    optional, default 600000
  *   CLOUDFLARE_ACCOUNT_ID             D1 account, for the durable execution store
  *   HABITAT_STAGING_D1_DATABASE_ID    staging database id (must differ from production)
@@ -84,7 +83,6 @@ export function resolveAgentWorkerConfig(env = {}) {
   const workerId = String(env.WORKER_ID || "").trim();
   const enabled = String(env.HABITAT_PROVIDER_EXECUTION_ENABLED || "").trim().toLowerCase() === "true";
   const providerName = String(env.HABITAT_AGENT_PROVIDER || "").trim().toLowerCase();
-  const artifactsDir = String(env.HABITAT_AGENT_ARTIFACTS_DIR || "").trim();
   const accountId = String(env.CLOUDFLARE_ACCOUNT_ID || "").trim();
   const stagingHost = String(env.HABITAT_STAGING_HOST || "").trim().toLowerCase();
   const productionHost = String(env.HABITAT_PRODUCTION_HOST || "").trim().toLowerCase();
@@ -96,7 +94,6 @@ export function resolveAgentWorkerConfig(env = {}) {
   if (!baseUrl) missing.push("HABITAT_BASE_URL");
   if (!token) missing.push("HABITAT_WORKER_TOKEN");
   if (!workerId) missing.push("WORKER_ID");
-  if (!artifactsDir) missing.push("HABITAT_AGENT_ARTIFACTS_DIR");
   if (!enabled) missing.push("HABITAT_PROVIDER_EXECUTION_ENABLED=true");
   if (!providerName) missing.push("HABITAT_AGENT_PROVIDER");
   if (!accountId) missing.push("CLOUDFLARE_ACCOUNT_ID");
@@ -147,10 +144,10 @@ export function resolveAgentWorkerConfig(env = {}) {
         executionStore.verifySchema()
       ]);
       if (artifactSchema.ok !== true) {
-        return { ok: false, code: "agent_artifact_schema_missing", missing: artifactSchema.missing || [] };
+        return { ok: false, code: "agent_artifact_schema_missing", missing: artifactSchema.missing || [], missingColumns: artifactSchema.missingColumns || [] };
       }
       if (executionSchema.ok !== true) {
-        return { ok: false, code: "agent_execution_schema_missing", missing: executionSchema.missing || [] };
+        return { ok: false, code: "agent_execution_schema_missing", missing: executionSchema.missing || [], missingColumns: executionSchema.missingColumns || [] };
       }
       return { ok: true };
     } catch (error) {
@@ -176,7 +173,6 @@ export function resolveAgentWorkerConfig(env = {}) {
     gateway,
     verifier,
     preflight,
-    artifactsDir,
     maxExecutionMs: Number(env.HABITAT_AGENT_MAX_EXECUTION_MS) || 10 * 60_000
   };
 }
@@ -189,7 +185,7 @@ export async function main(env = process.env) {
   }
   const preflight = await config.preflight();
   if (!preflight.ok) {
-    console.log(JSON.stringify({ ok: false, status: "refused", code: preflight.code, missing: preflight.missing || [] }));
+    console.log(JSON.stringify({ ok: false, status: "refused", code: preflight.code, missing: preflight.missing || [], missingColumns: preflight.missingColumns || [] }));
     return 2;
   }
   // A graceful stop leaves the execution row and its lease intact, so the next run adopts it instead

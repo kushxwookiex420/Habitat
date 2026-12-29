@@ -192,10 +192,20 @@ test("catalog diff detects new, delisted, price and availability changes", () =>
 });
 
 test("sales ledger never turns missing costs or absent orders into verified revenue or profit", () => {
+  const absent = summarizeSalesLedger({ traffic: null, now: NOW });
+  assert.equal(absent.ordersSupplied, false);
+  assert.equal(absent.revenueStatus, "orders_not_supplied");
+  assert.equal(absent.orderCount, null);
+  assert.equal(absent.grossSalesCents, null, "an absent orders dataset is not zero sales");
+  assert.equal(absent.netRevenueCents, null);
+  assert.equal(absent.contributionProfitCents, null);
+  assert.equal(absent.verified, false);
+
   const empty = summarizeSalesLedger({ orders: [], traffic: null, now: NOW });
+  assert.equal(empty.ordersSupplied, true);
   assert.equal(empty.verified, false);
   assert.equal(empty.revenueStatus, "no_verified_orders");
-  assert.equal(empty.grossSalesCents, 0);
+  assert.equal(empty.grossSalesCents, 0, "an explicitly supplied empty export has zero orders");
   assert.equal(empty.contributionProfitCents, null);
   assert.equal(empty.traffic.verified, false);
 
@@ -300,7 +310,8 @@ test("workflow prepares an honest research proposal, agent workloads, verificati
   assert.equal(proposal.ownerApproval.status, "pending");
   assert.equal(proposal.listingDraft.status, "draft_only_not_published");
   assert.equal(proposal.campaignDraft.status, "draft_only_not_published");
-  assert.ok(proposal.requiredEvidence.every((item) => item.status === "missing"));
+  assert.ok(proposal.requiredEvidence.every((item) => ["missing", "pending_owner_review"].includes(item.status)));
+  assert.equal(proposal.requiredEvidence.find((item) => item.id === "independent_review").status, "pending_owner_review");
 
   assert.equal(report.tests.readyForOwnerApproval, false);
   assert.equal(report.tests.checks.find((check) => check.name === "arithmetic.bookkeeping_spread").ok, true);
@@ -355,7 +366,9 @@ test("workflow prepares an honest research proposal, agent workloads, verificati
 
   const dashboard = report.dashboard;
   assert.equal(dashboard.actualSales.verified, false);
-  assert.equal(dashboard.actualSales.status, "no_verified_orders");
+  assert.equal(dashboard.actualSales.status, "orders_not_supplied");
+  assert.equal(dashboard.actualSales.orders, null, "absent order data is not zero orders");
+  assert.equal(dashboard.actualSales.grossSalesCents, null, "absent order data is not zero gross sales");
   assert.equal(dashboard.actualSales.contributionProfitCents, null);
   assert.equal(dashboard.estimatedOpportunity.label, "UNVERIFIED_ESTIMATE_NOT_REVENUE");
   assert.equal(dashboard.estimatedOpportunity.verifiedEconomicsEligibleCount, 0);
@@ -382,6 +395,430 @@ test("workflow reports verified order economics on the owner dashboard without c
   assert.equal(report.dashboard.actualSales.contributionProfitCents, 4237);
   assert.equal(report.dashboard.actualSales.conversionPct, 1);
   assert.equal(report.dashboard.estimatedOpportunity.verifiedEconomicsEligibleCount, 0);
+});
+
+test("sales ledger deduplicates order ids and rejects non-USD orders instead of mixing currencies", () => {
+  const valid = {
+    id: "o-dup", placedAt: at(-3000), currency: "USD", status: "paid",
+    grossCents: 5000, refundCents: 0, productCostCents: 2000, shippingCents: 500, transactionFeeCents: 250,
+    evidence: ["Shopify orders export"]
+  };
+  const duplicated = summarizeSalesLedger({
+    orders: [valid, { ...valid, grossCents: 9999 }], traffic: null, now: NOW
+  });
+  assert.equal(duplicated.orderCount, 1, "a repeated order id is counted once");
+  assert.equal(duplicated.grossSalesCents, 5000);
+  assert.equal(duplicated.contributionProfitCents, null, "a rejected duplicate leaves the ledger unverified");
+  assert.equal(duplicated.verified, false);
+  assert.deepEqual(duplicated.duplicateOrderIds, ["o-dup"]);
+  assert.equal(duplicated.rejectedOrders[0].code, "order_id_duplicate");
+
+  const foreign = summarizeSalesLedger({
+    orders: [
+      valid,
+      { ...valid, id: "o-eur", currency: "EUR" }
+    ],
+    traffic: null,
+    now: NOW
+  });
+  assert.equal(foreign.orderCount, 1);
+  assert.equal(foreign.grossSalesCents, 5000);
+  assert.equal(foreign.contributionProfitCents, null, "USD totals cannot silently include EUR orders");
+  assert.equal(foreign.verified, false);
+  assert.equal(foreign.rejectedOrders[0].code, "order_currency_unsupported");
+  assert.equal(foreign.rejectedOrders[0].currency, "EUR");
+});
+
+test("verified supplier economics reaches the proposal, tests and independent arithmetic check", () => {
+  const demandRow = {
+    handle: "car-trunk-organizer", title: "Car Multi-Pocket Trunk Organizer",
+    sessions: 120, orders: 2, evidence: ["Shopify analytics export 2026-12-29"], checkedAt: at(-1000)
+  };
+  const checkoutEvidence = {
+    handle: "car-trunk-organizer", verified: true, addToCart: true, checkoutReached: true,
+    source: "read-only browser check", evidence: ["add-to-cart and checkout page reached; no purchase"], checkedAt: at(-1000)
+  };
+  const report = runIncomeWorkflow({
+    snapshot: snapshot(V1_PRODUCTS),
+    manifest: manifest({ generatedAt: at(-3600000) }),
+    enrichment: verifiedEnrichment(),
+    productPerformance: [demandRow],
+    checkoutEvidence,
+    now: NOW
+  });
+  assert.equal(report.catalogAudit.verifiedEconomics.eligibleCount, 1);
+  assert.match(report.selectionBasis, /verified contribution profit/);
+  const proposal = report.proposal;
+  assert.equal(proposal.handle, "car-trunk-organizer");
+  assert.equal(proposal.status, "READY_FOR_OWNER_REVIEW");
+  assert.equal(proposal.verifiedEconomics.verified, true);
+  assert.equal(proposal.economics.supplierQuoteCents, 2000);
+  assert.equal(proposal.economics.shippingQuoteCents, 500);
+  assert.equal(proposal.economics.platformFeeRate, 0.08);
+  assert.equal(proposal.economics.paymentFeeRate, 0.03);
+  assert.equal(proposal.economics.verifiedContributionProfitCents, 3941);
+  assert.equal(proposal.economics.verifiedContributionMarginPct, 54.46);
+  assert.equal(proposal.evidence.demand.verified, true);
+  assert.equal(proposal.evidence.checkout.verified, true);
+  assert.equal(proposal.evidence.fulfilment.verified, true);
+  assert.equal(report.tests.readyForOwnerApproval, true, JSON.stringify(report.tests));
+  assert.equal(report.tests.checks.find((check) => check.name === "economics.verified_supplier_evidence").ok, true);
+  assert.equal(report.tests.checks.find((check) => check.name === "evidence.demand_present").ok, true);
+  assert.equal(report.tests.checks.find((check) => check.name === "evidence.checkout_verified").ok, true);
+  assert.equal(report.verification.verified, true, JSON.stringify(report.verification));
+  assert.equal(report.verification.scope, "catalog_observations_and_economics");
+  assert.equal(report.verification.economicsVerified, true);
+  assert.equal(report.verification.checks.find((check) => check.name === "economics.verified_contribution_matches").ok, true);
+  assert.equal(report.verification.checks.find((check) => check.name === "economics.live_snapshot_variants_match").ok, true);
+  assert.equal(report.verification.checks.find((check) => check.name === "economics.supplier_reliability_matches").ok, true);
+  assert.equal(report.verification.checks.find((check) => check.name === "economics.supplier_stock_matches").ok, true);
+  assert.equal(report.verification.checks.find((check) => check.name === "economics.verified_margin_matches").ok, true);
+  assert.equal(report.verification.checks.find((check) => check.name === "economics.verified_fields_match").ok, true);
+
+  // Without demand and checkout evidence the verified proposal must not be marked ready.
+  const missingEvidence = runIncomeWorkflow({
+    snapshot: snapshot(V1_PRODUCTS),
+    manifest: manifest({ generatedAt: at(-3600000) }),
+    enrichment: verifiedEnrichment(),
+    now: NOW
+  });
+  assert.equal(missingEvidence.proposal.verifiedEconomics.verified, true, "supplier economics are still verified");
+  assert.equal(missingEvidence.tests.readyForOwnerApproval, false);
+  assert.equal(missingEvidence.tests.checks.find((check) => check.name === "evidence.demand_present").ok, false);
+  assert.equal(missingEvidence.tests.checks.find((check) => check.name === "evidence.checkout_verified").ok, false);
+  assert.equal(missingEvidence.verification.economicsVerified, true, "independent arithmetic check still passes");
+  const fabricatedEvidence = {
+    ...missingEvidence.proposal,
+    evidence: {
+      ...missingEvidence.proposal.evidence,
+      demand: { verified: true, sessions: 999, orders: 9, source: "product_performance_evidence", evidence: ["invented demand"], checkedAt: at(-1000), note: "invented" },
+      checkout: { verified: true, addToCart: true, checkoutReached: true, source: "invented", evidence: ["invented checkout"], checkedAt: at(-1000), note: "invented" }
+    }
+  };
+  assert.equal(testProposal(fabricatedEvidence, { productPerformance: [], checkoutEvidence: null }).readyForOwnerApproval, false, "fabricated demand/checkout cannot pass the test gate without source records");
+  const fabricatedVerify = verifyProposal(fabricatedEvidence, {
+    snapshot: snapshot(V1_PRODUCTS), manifest: manifest({ generatedAt: at(-3600000) }), enrichment: verifiedEnrichment(), productPerformance: [], checkoutEvidence: null, now: NOW
+  });
+  assert.equal(fabricatedVerify.verified, false);
+  assert.equal(fabricatedVerify.checks.find((check) => check.name === "evidence.demand_matches_source").ok, false);
+  assert.equal(fabricatedVerify.checks.find((check) => check.name === "evidence.checkout_matches_source").ok, false);
+
+  // A tampered verified profit is refused by independent verification.
+  const tampered = {
+    ...proposal,
+    economics: { ...proposal.economics, verifiedContributionProfitCents: 9999 }
+  };
+  const tamperedCheck = verifyProposal(tampered, {
+    snapshot: snapshot(V1_PRODUCTS), manifest: manifest({ generatedAt: at(-3600000) }), enrichment: verifiedEnrichment(), productPerformance: [demandRow], checkoutEvidence, now: NOW
+  });
+  assert.equal(tamperedCheck.verified, false);
+  assert.equal(tamperedCheck.economicsVerified, false);
+  assert.equal(tamperedCheck.checks.find((check) => check.name === "economics.verified_contribution_matches").ok, false);
+
+  // A single available unit is not treated as a dependable offer.
+  const singleUnitManifest = manifest({ generatedAt: at(-3600000) });
+  singleUnitManifest.products = [{
+    ...singleUnitManifest.products[0],
+    totalInventory: 1,
+    variants: [{ ...singleUnitManifest.products[0].variants[0], inventoryQuantity: 1 }]
+  }];
+  const singleUnit = runIncomeWorkflow({
+    snapshot: snapshot(V1_PRODUCTS),
+    manifest: singleUnitManifest,
+    enrichment: verifiedEnrichment({ variants: [{ shopifyVariantId: "gid://shopify/ProductVariant/1001", supplierCost: 20, supplierStockQuantity: 1 }] }),
+    productPerformance: [demandRow],
+    checkoutEvidence,
+    now: NOW
+  });
+  assert.equal(singleUnit.tests.readyForOwnerApproval, false);
+  assert.equal(singleUnit.tests.checks.find((check) => check.name === "stock.dependable_inventory").ok, false);
+  assert.equal(singleUnit.tests.checks.find((check) => check.name === "economics.dependable_supplier_stock").ok, false);
+});
+
+test("verified economics use live snapshot prices and re-check supplier reliability and stock", () => {
+  const liveHigher = snapshot([
+    { ...V1_PRODUCTS[0], variants: [{ ...V1_PRODUCTS[0].variants[0], price: "90.00" }] },
+    ...V1_PRODUCTS.slice(1)
+  ]);
+  const demandRow = {
+    handle: "car-trunk-organizer", title: "Car Multi-Pocket Trunk Organizer",
+    sessions: 120, orders: 2, evidence: ["Shopify analytics export 2026-12-29"], checkedAt: at(-1000)
+  };
+  const checkoutEvidence = {
+    handle: "car-trunk-organizer", verified: true, addToCart: true, checkoutReached: true,
+    source: "read-only browser check", evidence: ["add-to-cart and checkout page reached; no purchase"], checkedAt: at(-1000)
+  };
+  const report = runIncomeWorkflow({
+    snapshot: liveHigher,
+    manifest: manifest({ generatedAt: at(-3600000) }), // manifest still records 72.37
+    enrichment: verifiedEnrichment(),
+    productPerformance: [demandRow],
+    checkoutEvidence,
+    now: NOW
+  });
+  const proposal = report.proposal;
+  assert.equal(proposal.status, "READY_FOR_OWNER_REVIEW");
+  assert.equal(proposal.observed.sellingPriceCents, 9000);
+  // 90.00 - 20.00 - 5.00 - 0 - 9.90 fees = 55.10, recomputed from the live variant price.
+  assert.equal(proposal.economics.verifiedContributionProfitCents, 5510);
+  assert.equal(report.verification.verified, true, JSON.stringify(report.verification));
+  assert.equal(report.verification.checks.find((check) => check.name === "economics.live_snapshot_variants_match").ok, true);
+
+  const staleProfit = verifyProposal({ ...proposal, economics: { ...proposal.economics, verifiedContributionProfitCents: 3941 } }, {
+    snapshot: liveHigher, manifest: manifest({ generatedAt: at(-3600000) }), enrichment: verifiedEnrichment(), productPerformance: [demandRow], checkoutEvidence, now: NOW
+  });
+  assert.equal(staleProfit.verified, false, "the old manifest-price profit must not pass verification");
+  assert.equal(staleProfit.checks.find((check) => check.name === "economics.verified_contribution_matches").ok, false);
+
+  // Every duplicated verified field is checked, not only one copy of profit.
+  const tamperedFields = [
+    { label: "economics margin", proposal: { ...proposal, economics: { ...proposal.economics, verifiedContributionMarginPct: 99.99 } }, check: "economics.verified_margin_matches" },
+    { label: "summary profit", proposal: { ...proposal, verifiedEconomics: { ...proposal.verifiedEconomics, contributionProfitCents: 9999 } }, check: "economics.verified_contribution_matches" },
+    { label: "summary margin", proposal: { ...proposal, verifiedEconomics: { ...proposal.verifiedEconomics, contributionMarginPct: 99.99 } }, check: "economics.verified_margin_matches" },
+    { label: "verified flag", proposal: { ...proposal, economics: { ...proposal.economics, verified: false } }, check: "economics.verified_fields_match" },
+    { label: "summary min stock", proposal: { ...proposal, verifiedEconomics: { ...proposal.verifiedEconomics, minSupplierStockQuantity: 999 } }, check: "economics.verified_fields_match" },
+    { label: "inventory snapshot", proposal: { ...proposal, observed: { ...proposal.observed, inventorySnapshot: 11 } }, check: "manifest.inventory_snapshot_matches" },
+    { label: "economics selling price", proposal: { ...proposal, economics: { ...proposal.economics, sellingPriceCents: 1 } }, check: "catalog.duplicated_fields_match" },
+    { label: "spread percent", proposal: { ...proposal, observed: { ...proposal.observed, bookkeepingSpreadPct: 99.99 } }, check: "catalog.duplicated_fields_match" }
+  ];
+  for (const tampered of tamperedFields) {
+    const result = verifyProposal(tampered.proposal, {
+      snapshot: liveHigher, manifest: manifest({ generatedAt: at(-3600000) }), enrichment: verifiedEnrichment(), productPerformance: [demandRow], checkoutEvidence, now: NOW
+    });
+    assert.equal(result.verified, false, tampered.label + " tamper must fail verification");
+    assert.equal(result.economicsVerified, false, tampered.label + " must not report economicsVerified");
+    assert.equal(result.checks.find((check) => check.name === tampered.check).ok, false, tampered.label);
+  }
+
+  const weakerReliability = verifyProposal(proposal, {
+    snapshot: liveHigher,
+    manifest: manifest({ generatedAt: at(-3600000) }),
+    enrichment: verifiedEnrichment({ supplierReliabilityScore: 10 }),
+    productPerformance: [demandRow], checkoutEvidence,
+    now: NOW
+  });
+  assert.equal(weakerReliability.verified, false);
+  assert.equal(weakerReliability.checks.find((check) => check.name === "economics.supplier_reliability_matches").ok, false);
+
+  const lowerStock = verifyProposal(proposal, {
+    snapshot: liveHigher,
+    manifest: manifest({ generatedAt: at(-3600000) }),
+    enrichment: verifiedEnrichment({ variants: [{ shopifyVariantId: "gid://shopify/ProductVariant/1001", supplierCost: 20, supplierStockQuantity: 3 }] }),
+    productPerformance: [demandRow], checkoutEvidence,
+    now: NOW
+  });
+  assert.equal(lowerStock.verified, false);
+  assert.equal(lowerStock.checks.find((check) => check.name === "economics.supplier_stock_matches").ok, false);
+});
+
+test("verification enforces manifest freshness, ACTIVE status, profit/margin floors and fee-rate bounds", () => {
+  const demandRow = {
+    handle: "car-trunk-organizer", title: "Car Multi-Pocket Trunk Organizer",
+    sessions: 120, orders: 2, evidence: ["Shopify analytics export 2026-12-29"], checkedAt: at(-1000)
+  };
+  const checkoutEvidence = {
+    handle: "car-trunk-organizer", verified: true, addToCart: true, checkoutReached: true,
+    source: "read-only browser check", evidence: ["add-to-cart and checkout page reached; no purchase"], checkedAt: at(-1000)
+  };
+  const report = runIncomeWorkflow({
+    snapshot: snapshot(V1_PRODUCTS),
+    manifest: manifest({ generatedAt: at(-3600000) }),
+    enrichment: verifiedEnrichment(),
+    productPerformance: [demandRow],
+    checkoutEvidence,
+    now: NOW
+  });
+  const proposal = report.proposal;
+  assert.equal(proposal.status, "READY_FOR_OWNER_REVIEW");
+  assert.equal(report.verification.verified, true, JSON.stringify(report.verification));
+
+  // A stale manifest cannot support verified economics.
+  const stale = verifyProposal(proposal, {
+    snapshot: snapshot(V1_PRODUCTS), manifest: manifest(), enrichment: verifiedEnrichment(), productPerformance: [demandRow], checkoutEvidence, now: NOW
+  });
+  assert.equal(stale.verified, false);
+  assert.equal(stale.checks.find((check) => check.name === "manifest.freshness").ok, false);
+
+  // A non-ACTIVE product cannot support verified economics.
+  const draftManifest = manifest({ generatedAt: at(-3600000) });
+  draftManifest.products[0].status = "DRAFT";
+  const draft = verifyProposal(proposal, {
+    snapshot: snapshot(V1_PRODUCTS), manifest: draftManifest, enrichment: verifiedEnrichment(), productPerformance: [demandRow], checkoutEvidence, now: NOW
+  });
+  assert.equal(draft.verified, false);
+  assert.equal(draft.checks.find((check) => check.name === "manifest.product_active").ok, false);
+
+  // A manifest that records only one unit is not dependable, even if testProposal's tampered copy is not used.
+  const oneUnitManifest = manifest({ generatedAt: at(-3600000) });
+  oneUnitManifest.products[0].totalInventory = 1;
+  const oneUnitReport = runIncomeWorkflow({
+    snapshot: snapshot(V1_PRODUCTS), manifest: oneUnitManifest, enrichment: verifiedEnrichment(), productPerformance: [demandRow], checkoutEvidence, now: NOW
+  });
+  assert.equal(oneUnitReport.tests.readyForOwnerApproval, false);
+  assert.equal(oneUnitReport.verification.verified, false);
+  assert.equal(oneUnitReport.verification.checks.find((check) => check.name === "manifest.dependable_inventory").ok, false);
+
+  // Per-variant-only enrichment and extra unrelated enrichment variants match the existing gate's shape rules.
+  const perVariantOnlyEnrichment = verifiedEnrichment();
+  delete perVariantOnlyEnrichment.products[0].supplierStockQuantity;
+  const perVariantOnlyReport = runIncomeWorkflow({
+    snapshot: snapshot(V1_PRODUCTS), manifest: manifest({ generatedAt: at(-3600000) }), enrichment: perVariantOnlyEnrichment, productPerformance: [demandRow], checkoutEvidence, now: NOW
+  });
+  assert.equal(perVariantOnlyReport.tests.readyForOwnerApproval, true);
+  assert.equal(perVariantOnlyReport.verification.verified, true);
+  const extraVariantEnrichment = verifiedEnrichment();
+  extraVariantEnrichment.products[0].variants.push({ shopifyVariantId: "gid://shopify/ProductVariant/9999", supplierCost: 1, supplierStockQuantity: 2 });
+  const extraVariantReport = runIncomeWorkflow({
+    snapshot: snapshot(V1_PRODUCTS), manifest: manifest({ generatedAt: at(-3600000) }), enrichment: extraVariantEnrichment, productPerformance: [demandRow], checkoutEvidence, now: NOW
+  });
+  assert.equal(extraVariantReport.tests.readyForOwnerApproval, true);
+  assert.equal(extraVariantReport.verification.verified, true);
+  assert.equal(extraVariantReport.proposal.verifiedEconomics.minSupplierStockQuantity, 50);
+
+  // Duplicated safety, provenance and missing-evidence fields are bound by verification.
+  const safetyTamperingCases = [
+    { label: "listing approval required", proposal: { ...proposal, listingDraft: { ...proposal.listingDraft, approvalRequired: false } }, check: "proposal.safety_fields_match" },
+    { label: "campaign approval required", proposal: { ...proposal, campaignDraft: { ...proposal.campaignDraft, approvalRequired: false } }, check: "proposal.safety_fields_match" },
+    { label: "campaign disclosure required", proposal: { ...proposal, campaignDraft: { ...proposal.campaignDraft, disclosureRequired: false } }, check: "proposal.safety_fields_match" },
+    { label: "required evidence flag", proposal: { ...proposal, requiredEvidence: proposal.requiredEvidence.map((item, index) => index === 0 ? { ...item, required: false } : item) }, check: "evidence.required_statuses_match" },
+    { label: "bookkeeping cost verified", proposal: { ...proposal, observed: { ...proposal.observed, bookkeepingCostVerified: true } }, check: "proposal.provenance_matches" },
+    { label: "currency", proposal: { ...proposal, observed: { ...proposal.observed, currency: "EUR" } }, check: "proposal.provenance_matches" },
+    { label: "verified missing list", proposal: { ...proposal, verifiedEconomics: { ...proposal.verifiedEconomics, missing: ["tampered"] } }, check: "economics.missing_evidence_matches" },
+    { label: "product url", proposal: { ...proposal, productUrl: "https://tampered.example/product" }, check: "proposal.provenance_matches" },
+    { label: "title", proposal: { ...proposal, title: "Tampered title" }, check: "proposal.provenance_matches" },
+    { label: "snapshot url", proposal: { ...proposal, observed: { ...proposal.observed, snapshotUrl: "https://tampered.example/snapshot.json" } }, check: "proposal.provenance_matches" },
+    { label: "owner reasons", proposal: { ...proposal, ownerApproval: { ...proposal.ownerApproval, reasons: [] } }, check: "proposal.safety_fields_match" }
+  ];
+  for (const tamperCase of safetyTamperingCases) {
+    const result = verifyProposal(tamperCase.proposal, {
+      snapshot: snapshot(V1_PRODUCTS), manifest: manifest({ generatedAt: at(-3600000) }), enrichment: verifiedEnrichment(), productPerformance: [demandRow], checkoutEvidence, now: NOW
+    });
+    assert.equal(result.verified, false, tamperCase.label);
+    assert.equal(result.checks.find((check) => check.name === tamperCase.check).ok, false, tamperCase.label);
+  }
+
+  // Verification re-runs the existing supplier gate and rejects missing gate inputs.
+  const missingGateEnrichment = verifiedEnrichment();
+  delete missingGateEnrichment.products[0].otherPerOrderCosts;
+  delete missingGateEnrichment.products[0].demandScore;
+  delete missingGateEnrichment.products[0].demoScore;
+  const missingGate = verifyProposal(proposal, {
+    snapshot: snapshot(V1_PRODUCTS), manifest: manifest({ generatedAt: at(-3600000) }), enrichment: missingGateEnrichment, productPerformance: [demandRow], checkoutEvidence, now: NOW
+  });
+  assert.equal(missingGate.verified, false);
+  assert.equal(missingGate.checks.find((check) => check.name === "economics.gate_inputs_valid").ok, false);
+  assert.equal(missingGate.checks.find((check) => check.name === "economics.supplier_gate_review").ok, false);
+
+  // Numeric-string fee rates are rejected even when Number() would compare equal.
+  const stringFeeEnrichment = verifiedEnrichment({ platformFeeRate: "0.08" });
+  const stringFee = verifyProposal(proposal, {
+    snapshot: snapshot(V1_PRODUCTS), manifest: manifest({ generatedAt: at(-3600000) }), enrichment: stringFeeEnrichment, productPerformance: [demandRow], checkoutEvidence, now: NOW
+  });
+  assert.equal(stringFee.verified, false);
+  assert.equal(stringFee.checks.find((check) => check.name === "economics.fee_rates_valid").ok, false);
+  assert.equal(stringFee.checks.find((check) => check.name === "economics.gate_inputs_valid").ok, false);
+
+  // Duplicated fulfilment evidence and required-evidence statuses are independently bound.
+  const tamperedFulfilment = verifyProposal({
+    ...proposal,
+    evidence: { ...proposal.evidence, fulfilment: { ...proposal.evidence.fulfilment, evidenceUrl: "https://tampered.example/quote" } }
+  }, {
+    snapshot: snapshot(V1_PRODUCTS), manifest: manifest({ generatedAt: at(-3600000) }), enrichment: verifiedEnrichment(), productPerformance: [demandRow], checkoutEvidence, now: NOW
+  });
+  assert.equal(tamperedFulfilment.verified, false);
+  assert.equal(tamperedFulfilment.checks.find((check) => check.name === "evidence.fulfilment_reference_matches").ok, false);
+  const tamperedRequired = verifyProposal({
+    ...proposal,
+    requiredEvidence: proposal.requiredEvidence.map((item) => item.id === "supplier_quote" ? { ...item, status: "missing" } : item)
+  }, {
+    snapshot: snapshot(V1_PRODUCTS), manifest: manifest({ generatedAt: at(-3600000) }), enrichment: verifiedEnrichment(), productPerformance: [demandRow], checkoutEvidence, now: NOW
+  });
+  assert.equal(tamperedRequired.verified, false);
+  assert.equal(tamperedRequired.checks.find((check) => check.name === "evidence.required_statuses_match").ok, false);
+
+  // Consistent but below-floor economics are rejected by both the test gate and verification.
+  const lowEnrichment = verifiedEnrichment({
+    supplierCost: 60, shippingCost: 5,
+    variants: [{ shopifyVariantId: "gid://shopify/ProductVariant/1001", supplierCost: 60, supplierStockQuantity: 50 }]
+  });
+  const lowProposal = {
+    ...proposal,
+    economics: { ...proposal.economics, supplierQuoteCents: 6000, shippingQuoteCents: 500, verifiedContributionProfitCents: -59, verifiedContributionMarginPct: -0.82 },
+    verifiedEconomics: { ...proposal.verifiedEconomics, contributionProfitCents: -59, contributionMarginPct: -0.82 }
+  };
+  const lowTest = testProposal(lowProposal, { productPerformance: [demandRow], checkoutEvidence });
+  assert.equal(lowTest.readyForOwnerApproval, false);
+  assert.equal(lowTest.checks.find((check) => check.name === "economics.profit_floor").ok, false);
+  assert.equal(lowTest.checks.find((check) => check.name === "economics.margin_floor").ok, false);
+  const lowVerify = verifyProposal(lowProposal, {
+    snapshot: snapshot(V1_PRODUCTS), manifest: manifest({ generatedAt: at(-3600000) }), enrichment: lowEnrichment, productPerformance: [demandRow], checkoutEvidence, now: NOW
+  });
+  assert.equal(lowVerify.verified, false);
+  assert.equal(lowVerify.checks.find((check) => check.name === "economics.profit_floor_met").ok, false);
+  assert.equal(lowVerify.checks.find((check) => check.name === "economics.margin_floor_met").ok, false);
+
+  // A negative platform fee cannot inflate contribution profit into a passing result.
+  const negativeFeeEnrichment = verifiedEnrichment({ platformFeeRate: -0.5 });
+  const negativeFeeProposal = {
+    ...proposal,
+    economics: { ...proposal.economics, platformFeeRate: -0.5, verifiedContributionProfitCents: 8138, verifiedContributionMarginPct: 112.46 },
+    verifiedEconomics: { ...proposal.verifiedEconomics, contributionProfitCents: 8138, contributionMarginPct: 112.46 }
+  };
+  assert.equal(testProposal(negativeFeeProposal, { productPerformance: [demandRow], checkoutEvidence }).checks.find((check) => check.name === "economics.fee_rates_valid").ok, false);
+  const negativeFeeVerify = verifyProposal(negativeFeeProposal, {
+    snapshot: snapshot(V1_PRODUCTS), manifest: manifest({ generatedAt: at(-3600000) }), enrichment: negativeFeeEnrichment, productPerformance: [demandRow], checkoutEvidence, now: NOW
+  });
+  assert.equal(negativeFeeVerify.verified, false);
+  assert.equal(negativeFeeVerify.checks.find((check) => check.name === "economics.fee_rates_valid").ok, false);
+
+  // economics.verified true alone cannot hide behind research status or a false summary flag.
+  const inconsistentFlag = {
+    ...proposal,
+    status: "RESEARCH_REQUIRED",
+    verifiedEconomics: { ...proposal.verifiedEconomics, verified: false },
+    economics: { ...proposal.economics, verified: true }
+  };
+  const inconsistentVerify = verifyProposal(inconsistentFlag, {
+    snapshot: snapshot(V1_PRODUCTS), manifest: manifest({ generatedAt: at(-3600000) }), enrichment: verifiedEnrichment(), productPerformance: [demandRow], checkoutEvidence, now: NOW
+  });
+  assert.equal(inconsistentVerify.verified, false);
+  assert.equal(inconsistentVerify.economicsVerified, false);
+  assert.equal(inconsistentVerify.checks.find((check) => check.name === "economics.verified_evidence_matches").ok, false);
+});
+
+test("cycle identity and event ids change when enrichment, orders, traffic, costs, health or checkout evidence changes", () => {
+  const base = {
+    snapshot: snapshot(V1_PRODUCTS),
+    manifest: manifest({ generatedAt: at(-3600000) }),
+    enrichment: { products: [] },
+    orders: [],
+    traffic: null,
+    productPerformance: [],
+    automationHealth: null,
+    financeLedger: null,
+    checkoutEvidence: null,
+    now: NOW
+  };
+  const baseline = runIncomeWorkflow(base);
+  const variants = [
+    ["enrichment", { enrichment: verifiedEnrichment() }],
+    ["orders", { orders: [{ id: "o1", placedAt: at(-1000), currency: "USD", status: "paid", grossCents: 1000, refundCents: 0, productCostCents: 400, shippingCents: 100, transactionFeeCents: 50, evidence: ["export"] }] }],
+    ["traffic", { traffic: { sessions: 10, source: "analytics", evidence: ["export"] } }],
+    ["performance", { productPerformance: [{ handle: "car-trunk-organizer", sessions: 10, orders: 1, evidence: ["export"] }] }],
+    ["automationHealth", { automationHealth: { status: "degraded", note: "scheduler failed" } }],
+    ["financeLedger", { financeLedger: { entries: [] } }],
+    ["checkoutEvidence", { checkoutEvidence: { handle: "car-trunk-organizer", verified: true, addToCart: true, checkoutReached: true, evidence: ["observed"] } }],
+    ["manifestCost", { manifest: { ...manifest({ generatedAt: at(-3600000) }), products: [{ ...manifest().products[0], shopifyUnitCostMin: 44.42 }] } }]
+  ];
+  for (const [label, override] of variants) {
+    const changed = runIncomeWorkflow({ ...base, ...override });
+    assert.notEqual(changed.cycleId, baseline.cycleId, label + " must change the cycle id");
+    assert.notEqual(changed.cycleEvents[0].id, baseline.cycleEvents[0].id, label + " must change event ids");
+  }
+  const absentOrders = runIncomeWorkflow({ ...base, orders: null });
+  const emptyExport = runIncomeWorkflow({ ...base, orders: [] });
+  assert.notEqual(absentOrders.cycleId, emptyExport.cycleId, "absent orders and an empty supplied export are different evidence states");
+  assert.notEqual(absentOrders.cycleEvents[0].id, emptyExport.cycleEvents[0].id);
 });
 
 test("persisting a proposal into the durable opportunity pipeline stops at awaiting owner approval", async () => {

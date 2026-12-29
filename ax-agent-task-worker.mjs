@@ -17,6 +17,7 @@
  *     completed to make a run look clean.
  */
 import { randomUUID } from "node:crypto";
+import { redactSensitiveText } from "./ax-log-redaction.mjs";
 
 export const AGENT_DIRECTIVE_KIND = "agent.run";
 
@@ -141,7 +142,8 @@ export function createFileArtifactVerifier({
       const execution = clean(executionId, 200) || null;
       const artifacts = Array.isArray(result?.artifacts) ? result.artifacts : [];
       const refuse = (reason) => ({
-        verified: false, durable: false, verifierId, taskId, executionId: execution, reason
+        verified: false, durable: false, verifierId, taskId, executionId: execution,
+        verificationScope: null, taskCorrectnessVerified: false, reason
       });
       if (!ready) return refuse("durable_artifact_verifier_unconfigured");
       if (!taskId || !execution) return refuse("artifact_identity_missing");
@@ -159,7 +161,9 @@ export function createFileArtifactVerifier({
           verifierId: clean(verdict?.verifierId, 120) || verifierId,
           taskId: clean(verdict?.taskId, 200) || null,
           executionId: clean(verdict?.executionId, 200) || null,
-          reason: bound ? null : clean(verdict?.reason, 240) || "artifact_provenance_mismatch"
+          verificationScope: clean(verdict?.verificationScope, 80) || "artifact_persistence",
+          taskCorrectnessVerified: verdict?.taskCorrectnessVerified === true,
+          reason: bound ? null : clean(redactSensitiveText(verdict?.reason, { max: 240 }), 240) || "artifact_provenance_mismatch"
         };
       } catch {
         return refuse("artifact_verification_unavailable");
@@ -465,7 +469,7 @@ export async function runAgentTaskWorker({
     await complete(taskId, "failed", {
       ...evidenceBase,
       code: "verification_refused",
-      reason: clean(verdict?.reason || verdict?.code, 240) || "the independent verifier did not accept the result"
+      reason: clean(redactSensitiveText(verdict?.reason || verdict?.code, { max: 240 }), 240) || "the independent verifier did not accept the result"
     });
     const verified = await readBack(taskId);
     return {
@@ -477,12 +481,30 @@ export async function runAgentTaskWorker({
     };
   }
 
+  const rawArtifacts = Array.isArray(result.artifacts) ? result.artifacts : [];
+  if (rawArtifacts.length > MAX_ARTIFACTS) {
+    await complete(taskId, "failed", {
+      ...evidenceBase,
+      code: "verification_refused",
+      reason: "provider_artifact_count_exceeded"
+    });
+    const verified = await readBack(taskId);
+    return {
+      ok: false,
+      status: verified.task?.state === "failed" ? "failed" : "running",
+      taskId,
+      executionId,
+      code: verified.task?.state === "failed" ? "verification_refused" : "completion_not_visible"
+    };
+  }
   const evidence = {
     ...evidenceBase,
     verified: true,
     verifierId: clean(verdict.verifierId, 120) || null,
-    summary: clean(result.summary, 400) || null,
-    artifacts: (Array.isArray(result.artifacts) ? result.artifacts : []).slice(0, MAX_ARTIFACTS).map((item) => clean(item, 200))
+    verificationScope: clean(verdict.verificationScope, 80) || null,
+    taskCorrectnessVerified: verdict.taskCorrectnessVerified === true,
+    summary: clean(redactSensitiveText(result.summary, { max: 400 }), 400) || null,
+    artifacts: rawArtifacts.map((item) => clean(redactSensitiveText(item, { max: 200 }), 200))
   };
   // Fail closed. A task may not report success unless the durable execution ledger proves that
   // every execution for this task is terminal, durably written and owned by this task. Each refusal

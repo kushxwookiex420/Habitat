@@ -1121,6 +1121,95 @@ function clientApp() {
     overview.appendChild(el("p", { class: "small muted", text: "Read through the Ax command token from the control plane that owns each value. Supervision detail, consultations and durable sessions below need a separate gateway client token." }));
     cards.push(overview);
 
+    const ops = state.operations || {};
+    const live = ops.liveStagingHealth || {};
+    const localTests = ops.localTestHealth || {};
+    const agentHealth = ops.agentExecutionHealth || {};
+    const verifierHealth = ops.verifierHealth || {};
+    const queueHealth = ops.queueAndSchedulerHealth || {};
+    const opsRecovery = ops.recoveryState || {};
+    const opsApprovals = ops.pendingOwnerApprovals || {};
+    const dropPilot = ops.dropPilot || null;
+    const blockedWork = ops.failedOrBlockedWork || {};
+    const lastTask = ops.lastSuccessfulAutonomousTask || {};
+    const opsCard = el("div", { class: "card" }, el("h2", { text: "Operating status" }));
+    opsCard.appendChild(row(
+      "Live staging health",
+      (live.isStaging === true ? "staging" : "environment " + (live.environment || "unknown"))
+        + " · " + (live.state || "unknown")
+        + " · backend " + (live.backendState || "unknown")
+        + " · scheduler " + (live.schedulerState || "unknown")
+        + " · recovery " + (live.recoveryState || "unknown"),
+      live.state === "healthy" ? "good" : "warn"
+    ));
+    opsCard.appendChild(row(
+      "Local test health",
+      (localTests.status || "unknown")
+        + (localTests.passed !== null && localTests.passed !== undefined ? " · " + localTests.passed + " passed / " + (localTests.failed ?? "unknown") + " failed" : "")
+        + (localTests.generatedAt ? " · " + localTests.generatedAt : ""),
+      localTests.status === "passed" ? "good" : "warn"
+    ));
+    opsCard.appendChild(row(
+      "Agent execution",
+      "enabled " + (agentHealth.executionEnabled === true ? "yes" : agentHealth.executionEnabled === false ? "no" : "unknown")
+        + " · ready " + (agentHealth.readyForDispatch === true ? "yes" : agentHealth.readyForDispatch === false ? "no" : "unknown")
+        + (agentHealth.providersCount !== null && agentHealth.providersCount !== undefined ? " · providers " + agentHealth.providersCount : "")
+        + ((agentHealth.reasons || []).length ? " · " + agentHealth.reasons.join(", ") : ""),
+      agentHealth.readyForDispatch === true ? "good" : "warn"
+    ));
+    opsCard.appendChild(row(
+      "Verifier",
+      (verifierHealth.ready === true ? "ready" : verifierHealth.ready === false ? "not ready" : "unknown")
+        + (verifierHealth.mode ? " · " + verifierHealth.mode : "")
+        + (verifierHealth.verifierId ? " · " + verifierHealth.verifierId : ""),
+      verifierHealth.ready === true ? "good" : "warn"
+    ));
+    opsCard.appendChild(row(
+      "Queue and scheduler",
+      "scheduler " + (queueHealth.schedulerState || "unknown")
+        + " · enabled " + (queueHealth.schedulerEnabled === true ? "yes" : queueHealth.schedulerEnabled === false ? "no" : "unknown")
+        + (queueHealth.queue ? " · queue eligible " + queueHealth.queue.eligible + " / blocked " + queueHealth.queue.blocked : "")
+        + (queueHealth.missedTicks !== null && queueHealth.missedTicks !== undefined ? " · missed " + queueHealth.missedTicks : ""),
+      queueHealth.schedulerState === "healthy" ? "good" : "warn"
+    ));
+    opsCard.appendChild(row("Recovery state", (opsRecovery.state || "unknown") + (opsRecovery.lastSuccessfulRunAt ? " · last success " + opsRecovery.lastSuccessfulRunAt : ""), ["observed", "healthy"].includes(opsRecovery.state) ? "good" : "warn"));
+    opsCard.appendChild(row("Pending owner approvals", String(opsApprovals.total ?? "unknown") + " total · cockpit " + String(opsApprovals.cockpit ?? "unknown") + " · DropPilot " + String(opsApprovals.droppilot ?? "unknown"), (opsApprovals.total || 0) > 0 ? "warn" : "good"));
+    if (dropPilot && dropPilot.available === false) {
+      opsCard.appendChild(row("DropPilot orders and profit", dropPilot.note || "report unreadable", "warn"));
+    } else if (dropPilot) {
+      const sales = dropPilot.actualSales || {};
+      opsCard.appendChild(row(
+        "DropPilot orders and profit",
+        sales.status + " · orders " + (sales.orders ?? "unknown")
+          + " · contribution " + (sales.contributionProfitCents === null || sales.contributionProfitCents === undefined ? "not verified" : "$" + (sales.contributionProfitCents / 100).toFixed(2))
+          + " · traffic " + (sales.trafficVerified === true ? "verified" : "not verified"),
+        sales.verified === true ? "good" : "warn"
+      ));
+      const topResearch = (dropPilot.researchOpportunities || [])[0];
+      opsCard.appendChild(row(
+        "DropPilot research opportunities",
+        String((dropPilot.researchOpportunities || []).length) + " shown · " + (dropPilot.bookkeepingCandidateCount ?? "unknown") + " bookkeeping candidates · top " + (topResearch ? topResearch.handle + " (spread only, unverified)" : "none")
+          + " · verified-economics eligible " + (dropPilot.verifiedEconomicsEligibleCount ?? "unknown"),
+        "warn"
+      ));
+    } else {
+      opsCard.appendChild(row("DropPilot orders and profit", "report not supplied; actual sales not verified", "warn"));
+    }
+    opsCard.appendChild(row(
+      "Failed or blocked work",
+      String(blockedWork.count ?? 0) + (blockedWork.items?.length ? " · " + blockedWork.items.slice(0, 3).map(item => item.label || item.source).filter(Boolean).join("; ") : ""),
+      (blockedWork.count || 0) > 0 ? "warn" : "good"
+    ));
+    opsCard.appendChild(row(
+      "Last successful autonomous task",
+      lastTask.observed === true
+        ? (lastTask.id || "unknown") + " · " + (lastTask.status || "unknown") + " · " + (lastTask.at || "time unknown") + " · verified " + (lastTask.verified === true ? "yes" : lastTask.verified === false ? "no" : "unknown")
+        : (lastTask.note || "not observed"),
+      lastTask.observed === true ? "good" : "warn"
+    ));
+    opsCard.appendChild(el("p", { class: "small muted", text: "Local tests, staging health and DropPilot estimates are shown separately. Supplier economics are verified only through the enrichment gate; bookkeeping spread is never profit." }));
+    cards.push(opsCard);
+
     // The autonomy model reports every non-operational capability with its state and reason. This is
     // the owner's shortest path from "not operational" to the actual blocked subsystem.
     const autonomyBlockers = Array.isArray(autonomy.blockers) ? autonomy.blockers.slice(0, 12) : [];

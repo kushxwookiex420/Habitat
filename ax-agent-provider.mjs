@@ -20,6 +20,7 @@
  * tests, in acceptance and in a worker.
  */
 import { createHash } from "node:crypto";
+import { redactSensitiveText } from "./ax-log-redaction.mjs";
 
 /** The permission ladder. Every provider is granted a subset and can never grant itself more. */
 export const CAPABILITY_LEVELS = Object.freeze([
@@ -649,9 +650,14 @@ export function createAgentProviderGateway({
     if (reported?.ok === false) {
       return refusal(reported.code || "provider_result_failed", { executionId });
     }
-    const artifacts = Array.isArray(reported?.artifacts) ? reported.artifacts.map(value => clean(value, 400)).filter(Boolean) : [];
+    const artifacts = Array.isArray(reported?.artifacts)
+      ? reported.artifacts.map(value => clean(redactSensitiveText(value, { max: 400 }), 400)).filter(Boolean)
+      : [];
     if (artifacts.length > 100) return refusal("artifact_limit", { executionId, count: artifacts.length });
-    execution.result = { summary: clean(reported?.summary, 2000), artifacts };
+    execution.result = {
+      summary: clean(redactSensitiveText(reported?.summary, { max: 2000 }), 2000),
+      artifacts
+    };
     await persist(
       () => executionStore.saveResult({ executionId, summary: execution.result.summary, artifacts, at: now() }),
       execution,
@@ -810,11 +816,19 @@ export function createAgentProviderGateway({
       event: execution.verified ? "execution.verified" : "execution.verification_refused",
       executionId, providerId: execution.providerId,
       outcome: execution.verified ? "verified" : "refused",
-      detail: { verifierId: execution.verifierId, reason: clean(verdict?.reason, 160) }
+      detail: {
+        verifierId: execution.verifierId,
+        verificationScope: clean(verdict?.verificationScope, 80),
+        taskCorrectnessVerified: verdict?.taskCorrectnessVerified === true,
+        reason: clean(redactSensitiveText(verdict?.reason, { max: 160 }), 160)
+      }
     });
     return {
       ok: true, executionId, verified: execution.verified,
-      verifierId: execution.verifierId, reason: clean(verdict?.reason, 400)
+      verifierId: execution.verifierId,
+      verificationScope: clean(verdict?.verificationScope, 80),
+      taskCorrectnessVerified: verdict?.taskCorrectnessVerified === true,
+      reason: clean(redactSensitiveText(verdict?.reason, { max: 400 }), 400)
     };
   }
 

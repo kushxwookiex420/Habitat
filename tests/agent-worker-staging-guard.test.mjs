@@ -11,7 +11,6 @@ const VALID = Object.freeze({
   HABITAT_BASE_URL: "https://" + STAGING_HOST,
   HABITAT_WORKER_TOKEN: "worker-token",
   WORKER_ID: "worker-test",
-  HABITAT_AGENT_ARTIFACTS_DIR: "/tmp/habitat-artifacts",
   HABITAT_PROVIDER_EXECUTION_ENABLED: "true",
   HABITAT_AGENT_PROVIDER: "openhands",
   HABITAT_OPENHANDS_BASE_URL: "https://openhands.example.test",

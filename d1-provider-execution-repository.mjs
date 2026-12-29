@@ -30,6 +30,10 @@ export const PROVIDER_EXECUTION_STATES = Object.freeze([
   "timeout"
 ]);
 export const PROVIDER_EXECUTION_TERMINAL = Object.freeze(["succeeded", "failed", "cancelled", "timeout"]);
+export const PROVIDER_EXECUTION_COLUMNS = Object.freeze([
+  "execution_id", "provider_id", "task_id", "idempotency_key", "attempt", "intent_digest", "state",
+  "provider_execution_id", "failure_code", "result_json", "verified", "verifier_id", "submitted_at", "updated_at"
+]);
 
 export const PROVIDER_EXECUTION_DDL = Object.freeze([
   "CREATE TABLE IF NOT EXISTS " + PROVIDER_EXECUTION_TABLE + " (" +
@@ -115,7 +119,22 @@ export function createProviderExecutionStore({ query, now = () => new Date().toI
         "SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?",
         [PROVIDER_EXECUTION_TABLE]
       );
-      return { ok: (rows || []).length === 1, migration: PROVIDER_EXECUTION_MIGRATION, missing: (rows || []).length === 1 ? [] : [PROVIDER_EXECUTION_TABLE] };
+      const present = (rows || []).length === 1;
+      const missing = present ? [] : [PROVIDER_EXECUTION_TABLE];
+      const missingColumns = [];
+      if (present) {
+        const columns = await query("SELECT name FROM pragma_table_info('" + PROVIDER_EXECUTION_TABLE + "')");
+        const names = new Set((columns || []).map(row => String(row.name)));
+        for (const column of PROVIDER_EXECUTION_COLUMNS) {
+          if (!names.has(column)) missingColumns.push(PROVIDER_EXECUTION_TABLE + "." + column);
+        }
+      }
+      return {
+        ok: missing.length === 0 && missingColumns.length === 0,
+        migration: PROVIDER_EXECUTION_MIGRATION,
+        missing,
+        missingColumns
+      };
     },
 
     async get(executionId) {

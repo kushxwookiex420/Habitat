@@ -12,17 +12,24 @@
  *   - the record is then read back and must name this exact task id and provider execution id;
  *   - the verdict returned to the gateway is bound to both ids and `durable: true`.
  *
- * Nothing here contacts an external provider. A missing store, a missing execution id, a stale or
- * mismatched execution id, and a missing objective all fail closed.
+ * Verification scope is explicit: this proves the provider result was persisted, integrity-bound and
+ * re-read from durable storage. It does NOT prove the task objective was semantically satisfied.
+ * That is a separate acceptance check and is reported as `taskCorrectnessVerified: false`.
+ *
+ * Nothing here contacts an external provider. Missing store, missing execution id, stale or
+ * mismatched execution id, an empty result, and a missing objective all fail closed. Provider text
+ * is redacted before it enters the durable record.
  */
-import { createFileArtifactVerifier } from "./ax-agent-task-worker.mjs";
 import { createArtifactStore } from "./ax-artifact-store.mjs";
 import { createD1ArtifactBackend } from "./d1-artifact-store.mjs";
 import { createDurableArtifactVerifier } from "./ax-durable-artifact-verifier.mjs";
+import { redactSensitiveText } from "./ax-log-redaction.mjs";
 
 export const DURABLE_PROVIDER_VERIFIER_ID = "verifier:durable-provider-artifacts";
+export const DURABLE_PROVIDER_VERIFICATION_SCOPE = "provider_result_persistence";
 const TASK_ID = /^[A-Za-z0-9_-]{1,80}$/;
 const ARTIFACT_NAME = "provider-result.json";
+const MAX_PROVIDER_ARTIFACTS = 20;
 
 function clean(value, max = 200) {
   if (value === null || value === undefined) return "";
@@ -74,12 +81,24 @@ export function createDurableAgentArtifactVerifier({
       taskId: id || null,
       executionId: execution || null,
       verifierId,
+      verificationScope: DURABLE_PROVIDER_VERIFICATION_SCOPE,
+      taskCorrectnessVerified: false,
       reason: clean(reason, 240) || "provider_artifact_unverified"
     });
     if (!TASK_ID.test(id)) return refuse("provider_task_id_invalid");
     if (!execution) return refuse("provider_execution_id_missing");
     const objective = clean(task?.objective, 4000);
     if (!objective) return refuse("provider_objective_missing");
+
+    const summary = result?.summary === null || result?.summary === undefined
+      ? null
+      : clean(redactSensitiveText(result.summary, { max: 2000 }), 2000) || null;
+    const rawArtifacts = Array.isArray(result?.artifacts) ? result.artifacts : [];
+    if (rawArtifacts.length > MAX_PROVIDER_ARTIFACTS) return refuse("provider_artifact_count_exceeded");
+    const providerArtifacts = rawArtifacts
+      .map((item) => clean(redactSensitiveText(item, { max: 200 }), 200))
+      .filter(Boolean);
+    if (!summary && providerArtifacts.length === 0) return refuse("provider_result_empty");
 
     // Deterministic bytes: no wall clock, so replaying verification for the same execution yields
     // the same digest and the immutable manifest binding is idempotent.
@@ -89,12 +108,12 @@ export function createDurableAgentArtifactVerifier({
       executionId: execution,
       provider: clean(task?.providerId, 80) || null,
       source: "habitat-agent-worker",
-      summary: result?.summary === null || result?.summary === undefined ? null : String(result.summary).slice(0, 2000),
-      // The durable verifier's `provider-result.json` structure check requires an `artifacts`
-      // array. These are provider-claimed names recorded as data, not independent proof.
-      artifacts: Array.isArray(result?.artifacts)
-        ? result.artifacts.map((item) => clean(item, 200)).filter(Boolean).slice(0, 100)
-        : []
+      verificationScope: DURABLE_PROVIDER_VERIFICATION_SCOPE,
+      taskCorrectnessVerified: false,
+      providerArtifactCount: providerArtifacts.length,
+      summary,
+      // Provider-claimed names are recorded as data, never trusted as independent proof.
+      artifacts: providerArtifacts
     };
     const content = JSON.stringify(record, null, 2) + "\n";
 
@@ -118,6 +137,9 @@ export function createDurableAgentArtifactVerifier({
       let boundRecord = null;
       try { boundRecord = JSON.parse(bound.text); } catch { boundRecord = null; }
       if (!boundRecord || boundRecord.taskId !== id) return refuse("provider_record_task_mismatch", true);
+      if (boundRecord.verificationScope !== DURABLE_PROVIDER_VERIFICATION_SCOPE) {
+        return refuse("provider_record_scope_mismatch", true);
+      }
       if (boundRecord.executionId !== execution) return refuse("provider_record_execution_mismatch", true);
       if (bound.text !== content) return refuse("provider_record_conflict", true);
     } else if (existingManifest?.code && existingManifest.code !== "missing") {
@@ -142,7 +164,7 @@ export function createDurableAgentArtifactVerifier({
       verdict = await durableVerifier.verify({
         task: { id, objective },
         executionId: execution,
-        result
+        result: { summary, artifacts: providerArtifacts }
       });
     } catch (error) {
       return refuse("verification_unavailable: " + clean(error?.message || error, 160));
@@ -172,6 +194,9 @@ export function createDurableAgentArtifactVerifier({
       return refuse("provider_record_invalid_json", true);
     }
     if (parsed?.version !== 1 || parsed?.taskId !== id) return refuse("provider_record_task_mismatch", true);
+    if (parsed?.verificationScope !== DURABLE_PROVIDER_VERIFICATION_SCOPE) {
+      return refuse("provider_record_scope_mismatch", true);
+    }
     if (parsed?.executionId !== execution) return refuse("provider_record_execution_mismatch", true);
 
     return {
@@ -180,25 +205,30 @@ export function createDurableAgentArtifactVerifier({
       taskId: id,
       executionId: execution,
       verifierId: verdict.verifierId || verifierId,
+      verificationScope: DURABLE_PROVIDER_VERIFICATION_SCOPE,
+      taskCorrectnessVerified: false,
       reason: null
     };
   }
 
-  // Reuse Habitat's existing artifact-count / identity guard. The durable record itself is the
-  // required evidence; provider-claimed artifact names are kept inside that record, never trusted
-  // as separate proof.
-  const fileVerifier = createFileArtifactVerifier({ verifyArtifact, verifierId, require: 1 });
   return Object.freeze({
     verifierId,
     durable: true,
     ready: true,
     mode: "durable-provider-artifacts",
+    verificationScope: DURABLE_PROVIDER_VERIFICATION_SCOPE,
     async verify({ task, executionId, result } = {}) {
-      return fileVerifier.verify({
-        task,
-        executionId,
-        result: { ...(result || {}), artifacts: [ARTIFACT_NAME] }
-      });
+      const taskId = clean(task?.id, 200);
+      const execution = clean(executionId, 200);
+      if (!taskId || !execution) {
+        return {
+          verified: false, durable: false, verifierId,
+          taskId: taskId || null, executionId: execution || null,
+          verificationScope: null, taskCorrectnessVerified: false,
+          reason: "artifact_identity_missing"
+        };
+      }
+      return verifyArtifact({ task, taskId, executionId, result });
     }
   });
 }

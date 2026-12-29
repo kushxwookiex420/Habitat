@@ -35,7 +35,7 @@ function openDb() {
  * A provider that lives outside the Habitat process. Its submit count and execution state survive a
  * new gateway object, which is what makes an adoption test meaningful.
  */
-function externalService({ outcome = "succeeded", readsBeforeOutcome = 1, configured = true, capabilities = ["research"] } = {}) {
+function externalService({ outcome = "succeeded", readsBeforeOutcome = 1, configured = true, capabilities = ["research"], artifacts = null } = {}) {
   const executions = new Map();
   const reads = new Map();
   const calls = { submit: 0, status: 0, result: 0 };
@@ -50,7 +50,7 @@ function externalService({ outcome = "succeeded", readsBeforeOutcome = 1, config
       async submit({ task, executionId }) {
         calls.submit += 1;
         const providerExecutionId = "ext_" + calls.submit;
-        const record = { state: "running", summary: "agent finished " + task.id, artifacts: ["agent-output.txt"], task };
+        const record = { state: "running", summary: "agent finished " + task.id, artifacts: artifacts === null ? ["agent-output.txt"] : [...artifacts], task };
         executions.set(providerExecutionId, record);
         executions.set(executionId, record);
         return { ok: true, providerExecutionId, state: "running" };
@@ -215,6 +215,25 @@ test("one authenticated tick claims, dispatches, proves progress and persists a 
   assert.ok(started, "execution started only through the separate authenticated start route");
   assert.ok(completed, "the completion went through the authenticated gateway route");
   assert.equal(audit.some((entry) => entry.outcome === "gateway_scope_required"), false);
+  stack.db.close();
+});
+
+test("a provider result over the artifact limit fails the task instead of truncating evidence", async () => {
+  const service = externalService({ artifacts: Array.from({ length: 21 }, (_, index) => `artifact-${index}.md`) });
+  const stack = await app({ service });
+  const taskId = await seed(stack.query, { directive: directive({ prompt: PROMPT }) });
+
+  const outcome = await runAgentTaskWorker({
+    baseUrl: stack.baseUrl, token: stack.token, workerId: "worker-artifacts",
+    gateway: stack.gateway, pollMs: 10, heartbeatEveryMs: 60_000
+  });
+
+  assert.equal(outcome.ok, false);
+  assert.equal(outcome.code, "verification_refused");
+  const saved = await row(stack.query, taskId);
+  assert.equal(saved.state, "failed");
+  const evidence = JSON.parse(saved.last_error);
+  assert.equal(evidence.reason, "provider_artifact_count_exceeded");
   stack.db.close();
 });
 
@@ -400,7 +419,6 @@ test("the CLI refuses before claiming when the activation gate or provider is mi
     HABITAT_BASE_URL: "https://staging.example.test",
     HABITAT_WORKER_TOKEN: "token",
     WORKER_ID: "worker-config",
-    HABITAT_AGENT_ARTIFACTS_DIR: "/tmp/artifacts",
     CLOUDFLARE_ACCOUNT_ID: "a".repeat(32),
     HABITAT_STAGING_HOST: "staging.example.test",
     HABITAT_PRODUCTION_HOST: "habitat.example.test",

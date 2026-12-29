@@ -15,6 +15,7 @@ import { createSchedulerOverrunAckRepository } from "./d1-scheduler-overrun-ack-
 import { buildReadOnlyNexusAdapters, READ_ONLY_ADAPTER_NAMES, READ_ONLY_ADAPTER_PREFIXES } from "./nexus-adapter-registration.mjs";
 import { createTaskVerifier } from "./ax-task-verifier.mjs";
 import path from "node:path";
+import fs from "node:fs/promises";
 import { createAxOrchestrator, resolveAxOrchestratorConfig } from "./ax-orchestrator.mjs";
 import { createImprovementMonitor } from "./ax-improvement.mjs";
 import {
@@ -480,6 +481,15 @@ export function registerDeviceCommandBridge(app, {
     ? createSchedulerCompat({ bounded: boundedScheduler, legacy: () => resolveScheduler(), log })
     : null;
 
+  async function readOptionalCockpitJson(file) {
+    if (!file) return null;
+    try {
+      return JSON.parse(await fs.readFile(String(file), "utf8"));
+    } catch {
+      return { __unreadable: true, source: path.basename(String(file)) };
+    }
+  }
+
   /** The composed cockpit payload. Every field is owned by another module; nothing is re-derived. */
   async function cockpitProvider() {
     const snapshot = controls ? await controls.snapshot().catch(() => null) : null;
@@ -508,6 +518,18 @@ export function registerDeviceCommandBridge(app, {
     // made the owner's phone show "unknown" and "never" while recovery was in fact healthy.
     const run = await latestTickRun();
     status.components.recovery = tickRunStore ? recoveryFromTickRun(run) : null;
+    if (env.HABITAT_ENVIRONMENT) {
+      status.components.environment = { name: String(env.HABITAT_ENVIRONMENT).trim().slice(0, 40) };
+    }
+    const [localTests, incomeReport] = await Promise.all([
+      readOptionalCockpitJson(env.HABITAT_LOCAL_TEST_HEALTH_PATH),
+      readOptionalCockpitJson(env.HABITAT_INCOME_REPORT_PATH)
+    ]);
+    const completedTasks = (Array.isArray(tasks) ? tasks : [])
+      .filter((task) => task && ["completed", "verified"].includes(String(task.status || "").toLowerCase()))
+      .sort((left, right) => String(right.completedAt || right.updatedAt || right.createdAt || "")
+        .localeCompare(String(left.completedAt || left.updatedAt || left.createdAt || "")));
+    const lastAutonomousTask = completedTasks[0] || null;
     const autonomy = autonomyFromSystemStatus(status, {
       queue,
       ...artifactObservationsFromProviderStatus(providerRuntime ? providerRuntime.status() : {}),
@@ -534,7 +556,22 @@ export function registerDeviceCommandBridge(app, {
         : null,
       workloads: describeWorkloads().ready,
       events: Array.isArray(events) ? events : events?.events || [],
-      exceptions: detectExceptions({ status, queue, controls: snapshot })
+      exceptions: detectExceptions({ status, queue, controls: snapshot }),
+      providerGateway: providerRuntime ? providerRuntime.status() : null,
+      localTests,
+      income: incomeReport,
+      lastAutonomousTask: lastAutonomousTask
+        ? {
+            id: lastAutonomousTask.id,
+            title: lastAutonomousTask.title,
+            status: lastAutonomousTask.status,
+            adapter: lastAutonomousTask.adapter,
+            completedAt: lastAutonomousTask.completedAt,
+            updatedAt: lastAutonomousTask.updatedAt,
+            createdAt: lastAutonomousTask.createdAt,
+            verified: typeof lastAutonomousTask.verified === "boolean" ? lastAutonomousTask.verified : undefined
+          }
+        : null
     });
   }
 

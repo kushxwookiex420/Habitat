@@ -24,8 +24,226 @@ function copyList(value, limit = 25) {
 }
 
 function numberOrNull(value) {
+  if (value === null || value === undefined || value === "") return null;
   const numeric = Number(value);
   return Number.isFinite(numeric) ? numeric : null;
+}
+
+function stringOrNull(value, max = 200) {
+  if (value === null || value === undefined) return null;
+  const text = String(value).replace(/\s+/g, " ").trim().slice(0, max);
+  return text || null;
+}
+
+function summarizeLocalTests(value) {
+  const model = objectOrNull(value);
+  if (!model) {
+    return {
+      status: "unknown",
+      generatedAt: null, passed: null, failed: null, scope: null, evidenceRef: null,
+      note: "No local test health file was supplied. The live cockpit does not run tests."
+    };
+  }
+  if (model.__unreadable === true) {
+    return {
+      status: "unavailable",
+      generatedAt: null, passed: null, failed: null, scope: null, evidenceRef: null,
+      note: "The configured local test health file could not be read."
+    };
+  }
+  const passed = numberOrNull(model.passed);
+  const failed = numberOrNull(model.failed);
+  return {
+    status: stringOrNull(model.status, 40) || (failed === 0 && passed !== null && passed > 0 ? "passed" : "unknown"),
+    generatedAt: stringOrNull(model.generatedAt, 60),
+    passed,
+    failed,
+    scope: stringOrNull(model.scope, 200),
+    evidenceRef: stringOrNull(model.evidenceRef, 300),
+    note: stringOrNull(model.note, 300) || "Supplied local verification record; it is separate from live staging health."
+  };
+}
+
+function summarizeProviderGateway(value) {
+  const model = objectOrNull(value);
+  if (!model) return { available: false, note: "No provider gateway status was supplied." };
+  const verifier = objectOrNull(model.verifier);
+  const gateway = objectOrNull(model.gateway);
+  const counts = objectOrNull(model.counts);
+  return {
+    available: true,
+    executionEnabled: typeof model.executionEnabled === "boolean" ? model.executionEnabled : null,
+    readyForDispatch: typeof model.readyForDispatch === "boolean" ? model.readyForDispatch : null,
+    durable: stringOrNull(model.durable, 40),
+    providersCount: numberOrNull(model.providers?.count),
+    activeExecutions: numberOrNull(model.activeExecutions),
+    counts: counts ? { total: numberOrNull(counts.total), verified: numberOrNull(counts.verified) } : null,
+    reasons: copyList(model.reasons, 10).map((item) => stringOrNull(item, 120)).filter(Boolean),
+    verifier: verifier ? {
+      mode: stringOrNull(verifier.mode, 80),
+      verifierId: stringOrNull(verifier.verifierId, 120),
+      ready: typeof verifier.ready === "boolean" ? verifier.ready : null,
+      durable: typeof verifier.durable === "boolean" ? verifier.durable : null
+    } : null,
+    gatewayOk: typeof gateway?.ok === "boolean" ? gateway.ok : null,
+    gatewayExecutionEnabled: typeof gateway?.executionEnabled === "boolean" ? gateway.executionEnabled : null
+  };
+}
+
+function summarizeIncomeReport(value) {
+  const report = objectOrNull(value);
+  if (!report) return null;
+  if (report.__unreadable === true) {
+    return { available: false, note: "The configured income report could not be read." };
+  }
+  const dashboard = objectOrNull(report.dashboard) || {};
+  const sales = objectOrNull(dashboard.actualSales) || {};
+  const estimate = objectOrNull(dashboard.estimatedOpportunity) || {};
+  const issues = copyList(report.issues, 50);
+  const pending = copyList(dashboard.pendingOwnerApprovals, 20).map((item) => ({
+    id: stringOrNull(item?.id, 160),
+    title: stringOrNull(item?.title, 200),
+    reason: stringOrNull(item?.reason, 300),
+    kind: stringOrNull(item?.kind, 80)
+  }));
+  return {
+    available: true,
+    generatedAt: stringOrNull(report.generatedAt, 60),
+    cycleId: stringOrNull(report.cycleId, 80),
+    actualSales: {
+      status: stringOrNull(sales.status, 60) || "unknown",
+      verified: sales.verified === true,
+      orders: numberOrNull(sales.orders),
+      grossSalesCents: numberOrNull(sales.grossSalesCents),
+      contributionProfitCents: numberOrNull(sales.contributionProfitCents),
+      trafficVerified: sales.trafficVerified === true,
+      note: stringOrNull(sales.note, 300)
+    },
+    verifiedEconomicsEligibleCount: numberOrNull(estimate.verifiedEconomicsEligibleCount),
+    bookkeepingCandidateCount: numberOrNull(estimate.bookkeepingCandidateCount),
+    researchOpportunities: copyList(report.catalogAudit?.researchCandidates, 5).map((candidate) => ({
+      handle: stringOrNull(candidate?.handle, 200),
+      title: stringOrNull(candidate?.title, 200),
+      sellingPriceCents: numberOrNull(candidate?.sellingPriceCents),
+      bookkeepingSpreadCents: numberOrNull(candidate?.bookkeepingSpreadCents),
+      researchPriorityScore: numberOrNull(candidate?.researchPriorityScore),
+      label: "BOOKKEEPING_SPREAD_UNVERIFIED"
+    })),
+    proposal: report.proposal ? {
+      handle: stringOrNull(report.proposal.handle, 200),
+      status: stringOrNull(report.proposal.status, 60),
+      verifiedEconomics: report.proposal.verifiedEconomics?.verified === true,
+      readyForOwnerApproval: report.tests?.readyForOwnerApproval === true
+    } : null,
+    pendingOwnerApprovals: pending,
+    blockedOrFailedWork: issues
+      .filter((issue) => issue?.ownerApprovalRequired === true || issue?.severity === "high")
+      .slice(0, 12)
+      .map((issue) => ({
+        id: stringOrNull(issue?.id, 160),
+        kind: stringOrNull(issue?.kind, 80),
+        severity: stringOrNull(issue?.severity, 30),
+        title: stringOrNull(issue?.title, 200),
+        ownerApprovalRequired: issue?.ownerApprovalRequired === true
+      }))
+  };
+}
+
+function summarizeLastAutonomousTask(value) {
+  const task = objectOrNull(value);
+  if (!task) {
+    return { observed: false, note: "No completed task was reported by the task store." };
+  }
+  return {
+    observed: true,
+    id: stringOrNull(task.id, 160),
+    title: stringOrNull(task.title, 200),
+    status: stringOrNull(task.status, 40),
+    adapter: stringOrNull(task.adapter, 80),
+    at: stringOrNull(task.completedAt || task.updatedAt || task.createdAt, 60),
+    verified: typeof task.verified === "boolean" ? task.verified : null
+  };
+}
+
+function buildOperations({
+  status, schedule, controls, queue, approvals, exceptions, failures,
+  providerGateway, localTests, income, lastAutonomousTask
+}) {
+  const components = objectOrNull(status?.components) || {};
+  const environment = objectOrNull(components.environment);
+  const backendState = objectOrNull(components.backend)?.state ?? null;
+  const schedulerState = objectOrNull(schedule)?.state ?? objectOrNull(components.scheduler)?.state ?? null;
+  const recoveryState = objectOrNull(components.recovery)?.state ?? null;
+  const staging = environment?.name === "staging" ? true : environment?.name ? false : null;
+  const gateway = summarizeProviderGateway(providerGateway);
+  const report = summarizeIncomeReport(income);
+  const cockpitApprovals = Array.isArray(approvals?.pending) ? approvals.pending.length : numberOrNull(approvals?.count);
+  const incomeApprovals = report?.available ? report.pendingOwnerApprovals.length : null;
+  const blocking = copyList(exceptions, 10).map((item) => ({
+    source: "exceptions",
+    label: stringOrNull(item?.kind || item?.title || item?.code, 160)
+  })).concat(copyList(failures, 10).map((item) => ({
+    source: "failures",
+    label: stringOrNull(item?.kind || item?.title || item?.code || item?.taskId, 160)
+  }))).concat((report?.blockedOrFailedWork || []).map((item) => ({
+    source: "droppilot",
+    label: item.title,
+    ownerApprovalRequired: item.ownerApprovalRequired
+  }))).slice(0, 20);
+  return {
+    liveStagingHealth: {
+      environment: stringOrNull(environment?.name, 40),
+      isStaging: staging,
+      backendState,
+      schedulerState,
+      recoveryState,
+      state: !status || !environment?.name
+        ? "unknown"
+        : staging === true
+          ? (backendState === "healthy" && schedulerState === "healthy" && ["observed", "healthy"].includes(recoveryState) ? "healthy" : "degraded_or_unverified")
+          : "non_staging_unverified",
+      note: "Read from the live process status and scheduler/recovery inputs. Never copied from local tests."
+    },
+    localTestHealth: summarizeLocalTests(localTests),
+    agentExecutionHealth: {
+      available: gateway.available,
+      executionEnabled: gateway.executionEnabled,
+      readyForDispatch: gateway.readyForDispatch,
+      providersCount: gateway.providersCount,
+      activeExecutions: gateway.activeExecutions,
+      counts: gateway.counts,
+      reasons: gateway.reasons,
+      controlState: stringOrNull(controls?.state, 40),
+      queue: objectOrNull(queue) ? {
+        eligible: numberOrNull(queue.eligible), blocked: numberOrNull(queue.blocked), stale: typeof queue.stale === "boolean" ? queue.stale : null
+      } : null
+    },
+    verifierHealth: gateway.verifier || { ready: null, note: "No verifier status was supplied." },
+    queueAndSchedulerHealth: {
+      schedulerEnabled: typeof schedule?.enabled === "boolean" ? schedule.enabled : null,
+      schedulerState,
+      stale: typeof schedule?.stale === "boolean" ? schedule.stale : null,
+      missedTicks: numberOrNull(schedule?.missedTicks),
+      queue: objectOrNull(queue) ? {
+        eligible: numberOrNull(queue.eligible), blocked: numberOrNull(queue.blocked), stale: typeof queue.stale === "boolean" ? queue.stale : null
+      } : null,
+      taskBlocked: numberOrNull(components.tasks?.blocked)
+    },
+    recoveryState: { state: recoveryState, lastSuccessfulRunAt: objectOrNull(components.recovery)?.lastSuccessfulRunAt ?? null },
+    pendingOwnerApprovals: {
+      cockpit: cockpitApprovals,
+      droppilot: incomeApprovals,
+      total: cockpitApprovals !== null || incomeApprovals !== null
+        ? (cockpitApprovals || 0) + (incomeApprovals || 0)
+        : null
+    },
+    dropPilot: report,
+    failedOrBlockedWork: {
+      count: blocking.length,
+      items: blocking
+    },
+    lastSuccessfulAutonomousTask: summarizeLastAutonomousTask(lastAutonomousTask)
+  };
 }
 
 /**
@@ -115,6 +333,10 @@ function coreFrom(status) {
  * @param {Array}      [input.failures]   bounded recent failures reported by the task owner
  * @param {Array}      [input.workloads]  business-workload readiness from ax-workloads.mjs
  * @param {object}     [input.autonomy]   authoritative output of ax-autonomy-status.mjs
+ * @param {object}     [input.providerGateway] provider runtime status for agent/verifier health
+ * @param {object}     [input.localTests] local verification record (never mixed with live staging)
+ * @param {object}     [input.income]     DropPilot income-cycle report (actuals vs estimates kept apart)
+ * @param {object}     [input.lastAutonomousTask] latest completed task row from the task store
  * @param {string}     [input.now]        caller-supplied timestamp
  */
 export function normalizeCockpitRecovery(value) {
@@ -142,6 +364,10 @@ export function buildCockpitPayload({
   workloads = [],
   autonomy = null,
   operational = null,
+  providerGateway = null,
+  localTests = null,
+  income = null,
+  lastAutonomousTask = null,
   now = null
 } = {}) {
   const statusObject = objectOrNull(status);
@@ -175,6 +401,22 @@ export function buildCockpitPayload({
     workloads: copyList(workloads, 20),
     // One authoritative status model. Null means it was not supplied; it is never synthesized here.
     autonomy: summarizeAutonomy(autonomy),
+    // Owner operating surfaces. Each distinction is explicit: live staging vs local tests, agent
+    // execution vs verifier, queue/scheduler vs recovery, approvals vs failures, actual sales vs
+    // unverified research opportunity. Missing inputs stay unknown/null.
+    operations: buildOperations({
+      status: statusObject,
+      schedule,
+      controls: control,
+      queue,
+      approvals,
+      exceptions,
+      failures,
+      providerGateway,
+      localTests,
+      income,
+      lastAutonomousTask
+    }),
     controls: {
       state: control?.state ?? null,
       limits: objectOrNull(control?.limits),

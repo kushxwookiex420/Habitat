@@ -21,9 +21,34 @@ the module that owns it, so the cockpit can never disagree with the API:
 | Approvals | approval owner | pending requests with expiry |
 | Recent events | control audit log | owner decisions and execution events |
 | Exceptions | `ax-exceptions.mjs` | concise, deduplicated, actionable |
+| Operating status | payload `operations` | sees below |
 
 A section that a subsystem did not report is shown as **unknown**, never as healthy. Zero is shown as
 zero. The page has no sample data.
+
+## Operating status (Mission 030)
+
+The existing cockpit (`GET /ax/command/cockpit` and the Control tab) carries an `operations` section
+that separates facts an owner must not confuse:
+
+| Surface | Source | Distinction |
+|---|---|---|
+| Live staging health | live process `status`, scheduler and recovery inputs | environment, backend, scheduler and recovery state. Never copied from local tests |
+| Local test health | optional JSON at `HABITAT_LOCAL_TEST_HEALTH_PATH` | `unknown` when no file is configured; the live cockpit never runs tests itself |
+| Agent execution | durable provider gateway status | execution gate, readiness, provider count, active executions, reasons |
+| Verifier health | provider gateway verifier status | ready/mode/verifier id; persistence verification is not task correctness |
+| Queue and scheduler | scheduler status and queue health | enabled/state/stale/missed ticks/eligible/blocked |
+| Recovery state | tick-run ledger projection | last observed run and success time; failed or stale is not healthy |
+| Pending owner approvals | cockpit approvals plus DropPilot report | separate counts, then total |
+| DropPilot orders and profit | optional income report at `HABITAT_INCOME_REPORT_PATH` | verified actuals stay separate from unverified bookkeeping spread; missing orders read `not verified`, never `$0` profit |
+| DropPilot research opportunities | same income report | bounded candidate list explicitly labelled bookkeeping spread, not demand or profit |
+| Failed or blocked work | detected exceptions, task failures and high/owner-approval income issues | bounded labels only |
+| Last successful autonomous task | latest completed/verified task row | id, status, time; verification stays `unknown` unless recorded |
+
+Neither path is required. When a file is absent the surface reads `unknown`; when a configured file
+is unreadable it reads `unavailable`. The paths are configured in the Render service environment,
+not in this repository. No credential is copied into the payload; only selected bounded fields from
+the income report are summarized.
 
 ## Controls and their authorization
 
@@ -97,7 +122,9 @@ task owned by a live worker answers `409 task_owned_by_worker`, which the page r
 ## What the owner should do with it
 
 1. Read AX Core and Nexus first: if either is unknown or degraded, nothing else is trustworthy.
-2. Check the scheduler and recovery rows for staleness before expecting queued work to move.
+2. Read Operating status next: live staging health is separate from local test results, and DropPilot
+   actual orders are separate from bookkeeping-spread research candidates.
+3. Check the scheduler and recovery rows for staleness before expecting queued work to move.
 3. Clear pending approvals oldest-first; an expired approval is not an approval.
 4. Use pause for planned stops and emergency stop only when execution must not continue.
 5. After an emergency stop, inspect the recovery row and the audit tail before resetting.

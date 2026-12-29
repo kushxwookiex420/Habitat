@@ -43,6 +43,12 @@ export const RESEARCH_FILTERS = Object.freeze({
 
 const DEFAULT_TITLE = "DropPilot";
 const TASK_SAFE = /^[A-Za-z0-9._-]{1,64}$/;
+const OWNER_APPROVAL_REASONS = Object.freeze([
+  "Approve verified supplier evidence before economics is treated as reviewed.",
+  "Approve any Shopify title, description, price or publication change.",
+  "Approve any TikTok campaign publication or scheduling.",
+  "Approve separately any sample order, ad spend or paid tool."
+]);
 
 function hash(value, length = 24) {
   return createHash("sha256").update(String(value)).digest("hex").slice(0, length);
@@ -102,6 +108,13 @@ function normalizeManifest(manifest) {
 function normalizeEnrichment(enrichment) {
   if (Array.isArray(enrichment)) return enrichment;
   return Array.isArray(enrichment?.products) ? enrichment.products : [];
+}
+
+/** Stable JSON so cycle identity does not depend on object key order. */
+function stableStringify(value) {
+  if (value === null || typeof value !== "object") return JSON.stringify(value);
+  if (Array.isArray(value)) return "[" + value.map(stableStringify).join(",") + "]";
+  return "{" + Object.keys(value).sort().map((key) => JSON.stringify(key) + ":" + stableStringify(value[key])).join(",") + "}";
 }
 
 /** Normalize one public Shopify product without claiming Admin-only fields. */
@@ -183,6 +196,7 @@ function researchRiskFlags(candidate) {
     flags.push("high_ticket_or_fragile");
   }
   if (candidate.variantCount === 1) flags.push("single_variant");
+  if (Number.isFinite(candidate.inventorySnapshot) && candidate.inventorySnapshot <= 1) flags.push("single_unit_shopify_inventory");
   return flags;
 }
 
@@ -211,6 +225,7 @@ export function rankResearchCandidates(candidates = [], { limit = 25 } = {}) {
     if (risks.includes("collectible_or_graded")) score -= 15;
     if (risks.includes("high_ticket_or_fragile")) score -= 10;
     if (risks.includes("single_variant")) score -= 2;
+    if (risks.includes("single_unit_shopify_inventory")) score -= 10;
     return {
       ...candidate,
       verifiedEconomics: false,
@@ -232,6 +247,39 @@ export function rankResearchCandidates(candidates = [], { limit = 25 } = {}) {
  *   - bookkeeping spread from the old manifest's unverified unit cost;
  *   - verified economics that pass the existing supplier-evidence gate (usually zero here).
  */
+/** Bind manifest variant prices and availability to the fresh live snapshot, strictly by variant id. */
+function bindManifestItemToLive(item, liveProduct) {
+  if (!liveProduct) return { item: null, complete: false, reason: "live_snapshot_product_missing" };
+  const variants = Array.isArray(item?.variants) ? item.variants : [];
+  if (variants.length === 0) return { item: null, complete: false, reason: "live_snapshot_variant_binding_incomplete" };
+  const liveById = new Map((Array.isArray(liveProduct.variants) ? liveProduct.variants : [])
+    .filter((variant) => variant?.shopifyVariantId)
+    .map((variant) => [String(variant.shopifyVariantId), variant]));
+  const boundVariants = [];
+  for (const variant of variants) {
+    const id = String(variant?.shopifyVariantId ?? variant?.id ?? "");
+    const liveVariant = liveById.get(id);
+    if (!liveVariant || liveVariant.priceCents === null) {
+      return { item: null, complete: false, reason: "live_snapshot_variant_binding_incomplete" };
+    }
+    boundVariants.push({
+      ...variant,
+      price: liveVariant.priceCents / 100,
+      availableForSale: liveVariant.available === true
+    });
+  }
+  const prices = boundVariants.map((variant) => Number(variant.price)).filter(Number.isFinite);
+  return {
+    item: {
+      ...item,
+      minVariantPrice: prices.length ? Math.min(...prices) : null,
+      variants: boundVariants
+    },
+    complete: true,
+    reason: null
+  };
+}
+
 export function auditCatalog({ snapshot, manifest, enrichment = { products: [] }, now = Date.now() } = {}) {
   const manifestDoc = normalizeManifest(manifest);
   const baseStoreUrl = normalizeSnapshot(snapshot).storeUrl || manifestDoc.storeUrl;
@@ -296,6 +344,7 @@ export function auditCatalog({ snapshot, manifest, enrichment = { products: [] }
       availability: product.availability,
       availableVariantCount: product.availableVariantCount,
       variantCount: product.variantCount,
+      inventorySnapshot: Number.isFinite(Number(manifestProduct?.totalInventory)) ? Number(manifestProduct.totalInventory) : null,
       bookkeepingCostSource: {
         generatedAt: manifestDoc.generatedAt,
         field: "shopifyUnitCostMin",
@@ -330,7 +379,20 @@ export function auditCatalog({ snapshot, manifest, enrichment = { products: [] }
   for (const item of manifestProducts) {
     const record = enrichmentById.get(String(item?.shopifyProductId || "")) || enrichmentByHandle.get(String(item?.handle || ""));
     if (!record) continue;
-    const result = evaluateProductVariants(item, record);
+    const handle = clean(item?.handle, 300) || null;
+    const liveProduct = handle ? liveByHandle.get(handle) : null;
+    const liveBinding = bindManifestItemToLive(item, liveProduct);
+    const result = liveBinding.complete
+      ? evaluateProductVariants(liveBinding.item, record)
+      : {
+          shopifyProductId: item?.shopifyProductId ?? null,
+          title: item?.title ?? "",
+          productUrl: liveProduct?.productUrl ?? null,
+          eligibleForRanking: false,
+          decision: "HOLD_FOR_EVIDENCE",
+          missing: [liveBinding.reason],
+          variantDecisions: []
+        };
     const fresh = manifestFreshness.fresh;
     const bound = fresh ? result : {
       ...result,
@@ -352,14 +414,69 @@ export function auditCatalog({ snapshot, manifest, enrichment = { products: [] }
           estimatedNetMarginPercent: variantMargins.length ? Math.min(...variantMargins) : bound.estimatedNetMarginPercent ?? null
         }
       : {};
+    const manifestVariantIds = new Set((Array.isArray(item?.variants) ? item.variants : [])
+      .map((variant) => String(variant?.shopifyVariantId ?? variant?.id ?? ""))
+      .filter(Boolean));
+    const supplierStockValues = (Array.isArray(record?.variants) ? record.variants : [])
+      .filter((variant) => manifestVariantIds.size === 0 || manifestVariantIds.has(String(variant?.shopifyVariantId)))
+      .map((variant) => Number(variant?.supplierStockQuantity))
+      .filter((value) => Number.isFinite(value));
+    const minSupplierStock = supplierStockValues.length
+      ? Math.min(...supplierStockValues)
+      : (Number.isFinite(Number(record?.supplierStockQuantity)) ? Number(record.supplierStockQuantity) : null);
+    const recordedCostCents = centsFrom(item?.shopifyUnitCostMin ?? item?.shopifyUnitCost);
+    const sellingPriceCents = liveProduct?.priceMinCents ?? null;
+    const spreadCents = recordedCostCents !== null && sellingPriceCents !== null ? sellingPriceCents - recordedCostCents : null;
+    const inventorySnapshot = Number.isFinite(Number(item?.totalInventory)) ? Number(item.totalInventory) : null;
+    const riskFlags = [];
+    if (minSupplierStock !== null && minSupplierStock <= 1) riskFlags.push("single_unit_supplier_stock");
+    if (inventorySnapshot !== null && inventorySnapshot <= 1) riskFlags.push("single_unit_shopify_inventory");
     verifiedResults.push({
       ...bound,
       ...worstCase,
-      handle: clean(item?.handle, 300) || null,
-      productType: clean(item?.productType, 120)
+      handle,
+      title: clean(bound.title, 300) || liveProduct?.title || handle,
+      productUrl: bound.productUrl || liveProduct?.productUrl || null,
+      productType: clean(item?.productType, 120),
+      sellingPriceCents,
+      availability: liveProduct?.availability ?? null,
+      availableVariantCount: liveProduct?.availableVariantCount ?? null,
+      variantCount: liveProduct?.variantCount ?? null,
+      inventorySnapshot,
+      bookkeepingUnitCostCents: recordedCostCents,
+      bookkeepingSpreadCents: spreadCents,
+      bookkeepingSpreadPct: spreadCents !== null && sellingPriceCents > 0 ? round2((spreadCents / sellingPriceCents) * 100) : null,
+      verifiedEconomics: bound.eligibleForRanking === true,
+      riskFlags,
+      supplierEvidence: {
+        supplierCostCents: centsFrom(record?.supplierCost),
+        shippingCostCents: centsFrom(record?.shippingCost),
+        otherPerOrderCostsCents: centsFrom(record?.otherPerOrderCosts ?? 0),
+        platformFeeRate: Number(record?.platformFeeRate),
+        paymentFeeRate: Number(record?.paymentFeeRate),
+        supplierReliabilityScore: Number.isFinite(Number(record?.supplierReliabilityScore)) ? Number(record.supplierReliabilityScore) : null,
+        demandScore: Number.isFinite(Number(record?.demandScore)) ? Number(record.demandScore) : null,
+        demoScore: Number.isFinite(Number(record?.demoScore)) ? Number(record.demoScore) : null,
+        minSupplierStockQuantity: minSupplierStock,
+        evidenceUrl: clean(record?.evidenceUrl, 500) || null,
+        evidenceCheckedAt: isoFrom(record?.evidenceCheckedAt),
+        variants: (Array.isArray(record?.variants) ? record.variants : []).map((variant) => ({
+          shopifyVariantId: clean(variant?.shopifyVariantId, 180) || null,
+          supplierCostCents: centsFrom(variant?.supplierCost),
+          supplierStockQuantity: Number.isFinite(Number(variant?.supplierStockQuantity)) ? Number(variant.supplierStockQuantity) : null
+        }))
+      }
     });
   }
-  const verifiedEligible = verifiedResults.filter((result) => result.eligibleForRanking === true);
+  const verifiedEligible = verifiedResults
+    .filter((result) => result.eligibleForRanking === true && result.sellingPriceCents !== null && result.availability === "all")
+    .sort((left, right) => (Number(right.estimatedNetProfitPerOrder) || 0) - (Number(left.estimatedNetProfitPerOrder) || 0) || String(left.handle).localeCompare(String(right.handle)));
+  const selectedVerifiedCandidate = verifiedEligible[0]
+    ? {
+        ...verifiedEligible[0],
+        selectionBasis: "highest worst-case verified contribution profit among fresh enrichment candidates that passed the supplier gate"
+      }
+    : null;
 
   return {
     ok: true,
@@ -417,6 +534,7 @@ export function auditCatalog({ snapshot, manifest, enrichment = { products: [] }
       candidates: verifiedEligible.slice(0, 25),
       note: "Only enrichment with verified:true, HTTPS evidenceUrl, fresh evidenceCheckedAt, per-variant supplier stock and passing profit/margin floors can enter this list."
     },
+    selectedVerifiedCandidate,
     researchCandidates,
     selectedResearchCandidate,
     missingEvidence: [
@@ -482,6 +600,7 @@ function normalizeTraffic(traffic, ordersCount) {
     verified: false, sessions: null, orders: ordersCount, conversionPct: null,
     source: null, reason
   });
+  const orderCount = Number.isInteger(ordersCount) && ordersCount >= 0 ? ordersCount : null;
   if (!traffic || typeof traffic !== "object") return unavailable("traffic_evidence_missing");
   const evidence = Array.isArray(traffic.evidence) ? traffic.evidence.map((item) => clean(item, 300)).filter(Boolean) : [];
   const sessions = Number(traffic.sessions);
@@ -491,8 +610,8 @@ function normalizeTraffic(traffic, ordersCount) {
   return {
     verified: true,
     sessions,
-    orders: ordersCount,
-    conversionPct: sessions > 0 ? round2((ordersCount / sessions) * 100) : null,
+    orders: orderCount,
+    conversionPct: sessions > 0 && orderCount !== null ? round2((orderCount / sessions) * 100) : null,
     source,
     evidence,
     reason: sessions > 0 ? null : "no_sessions_recorded"
@@ -502,10 +621,12 @@ function normalizeTraffic(traffic, ordersCount) {
 /**
  * Actual sales ledger. An order is only "verified" when it has evidence and every cost field
  * (product cost, shipping, transaction fees) is an explicit non-negative integer of cents.
- * Missing costs make contribution profit null, not zero.
+ * Missing costs make contribution profit null, not zero. An absent orders dataset is reported as
+ * not supplied (null totals), distinct from an explicitly supplied empty export (zero orders).
  */
-export function summarizeSalesLedger({ orders = [], traffic = null, now = Date.now() } = {}) {
-  const source = Array.isArray(orders) ? orders : [];
+export function summarizeSalesLedger({ orders = null, traffic = null, now = Date.now() } = {}) {
+  const supplied = Array.isArray(orders);
+  const source = supplied ? orders : [];
   const countedStatuses = new Set(["paid", "fulfilled", "partially_refunded", "refunded"]);
   const rejected = [];
   const incomplete = [];
@@ -517,16 +638,57 @@ export function summarizeSalesLedger({ orders = [], traffic = null, now = Date.n
   let transactionFeeCents = 0;
   let completeCount = 0;
   const missingByField = new Set();
+  const seenOrderIds = new Set();
+  const duplicateOrderIds = [];
+
+  if (!supplied) {
+    return {
+      ok: true,
+      currency: INCOME_CURRENCY,
+      generatedAt: new Date(now).toISOString(),
+      ordersSupplied: false,
+      orderCount: null,
+      completeOrders: null,
+      incompleteOrders: [],
+      rejectedOrders: [],
+      duplicateOrderIds: [],
+      grossSalesCents: null,
+      refundsCents: null,
+      netRevenueCents: null,
+      productCostsCents: null,
+      shippingCostsCents: null,
+      transactionFeeCents: null,
+      contributionProfitCents: null,
+      contributionMarginPct: null,
+      aovCents: null,
+      refundRatePct: null,
+      verified: false,
+      revenueStatus: "orders_not_supplied",
+      missingCostEvidence: [],
+      traffic: normalizeTraffic(traffic, null),
+      note: "No Shopify orders dataset was supplied. Sales, costs and profit are unknown (null), not zero."
+    };
+  }
 
   for (const raw of source) {
     const id = clean(raw?.id, 120);
     if (!id) { rejected.push({ id: null, code: "order_id_required" }); continue; }
+    if (seenOrderIds.has(id)) {
+      duplicateOrderIds.push(id);
+      rejected.push({ id, code: "order_id_duplicate" });
+      continue;
+    }
+    seenOrderIds.add(id);
     const placedAt = isoFrom(raw?.placedAt);
     const currency = clean(raw?.currency, 3).toUpperCase();
     const status = clean(raw?.status, 30).toLowerCase();
     const evidence = Array.isArray(raw?.evidence) ? raw.evidence.map((item) => clean(item, 300)).filter(Boolean) : [];
     if (!placedAt) { rejected.push({ id, code: "order_placed_at_invalid" }); continue; }
     if (!/^[A-Z]{3}$/.test(currency)) { rejected.push({ id, code: "order_currency_invalid" }); continue; }
+    if (currency !== INCOME_CURRENCY) {
+      rejected.push({ id, code: "order_currency_unsupported", currency, expectedCurrency: INCOME_CURRENCY });
+      continue;
+    }
     if (!countedStatuses.has(status)) { rejected.push({ id, code: "order_not_verified_sale", status }); continue; }
     if (evidence.length === 0) { rejected.push({ id, code: "order_evidence_required" }); continue; }
 
@@ -574,10 +736,12 @@ export function summarizeSalesLedger({ orders = [], traffic = null, now = Date.n
     ok: true,
     currency: INCOME_CURRENCY,
     generatedAt: new Date(now).toISOString(),
+    ordersSupplied: true,
     orderCount,
     completeOrders: completeCount,
     incompleteOrders: incomplete,
     rejectedOrders: rejected,
+    duplicateOrderIds,
     grossSalesCents,
     refundsCents,
     netRevenueCents,
@@ -781,7 +945,7 @@ export function diagnoseWorkItems({
     });
   }
 
-  if (!sales || sales.revenueStatus === "no_verified_orders" || !sales.traffic?.verified) {
+  if (!sales || sales.revenueStatus === "no_verified_orders" || sales.revenueStatus === "orders_not_supplied" || !sales.traffic?.verified) {
     add({
       kind: "missing_demand_and_analytics_evidence",
       severity: "high",
@@ -789,7 +953,9 @@ export function diagnoseWorkItems({
       subjectKey: "analytics",
       diagnosis: sales?.verified
         ? "Orders are verified, but traffic/session evidence is missing, so conversion cannot be computed."
-        : "No verified Shopify order ledger or traffic evidence is available in this cycle, so revenue, conversion and profit cannot be claimed.",
+        : sales?.revenueStatus === "orders_not_supplied"
+          ? "No Shopify orders dataset was supplied to this cycle, so sales are unknown, not zero; revenue, conversion and profit cannot be claimed."
+          : "No verified Shopify order ledger or traffic evidence is available in this cycle, so revenue, conversion and profit cannot be claimed.",
       evidence: [
         { claim: "No verified sales ledger was supplied to the income cycle", source: "income cycle input", checkedAt: new Date(now).toISOString() }
       ],
@@ -936,23 +1102,95 @@ export function diagnoseWorkItems({
   };
 }
 
-/** Build the owner-review execution proposal for the chosen research candidate. */
-export function buildExecutionProposal({ candidate, catalogAudit, now = Date.now() } = {}) {
+function normalizeDemandEvidence({ handle, productPerformance = [] } = {}) {
+  const row = (Array.isArray(productPerformance) ? productPerformance : []).find((item) =>
+    clean(item?.handle, 300) === handle &&
+    Array.isArray(item?.evidence) && item.evidence.map((entry) => clean(entry, 300)).filter(Boolean).length > 0 &&
+    Number.isInteger(item?.sessions) && item.sessions >= 0 &&
+    Number.isInteger(item?.orders) && item.orders >= 0
+  );
+  if (!row) {
+    return {
+      verified: false,
+      reason: "no_product_level_sessions_orders_evidence",
+      note: "Demand is not inferred from catalog prices, enrichment scores or absent data."
+    };
+  }
+  return {
+    verified: true,
+    sessions: row.sessions,
+    orders: row.orders,
+    source: "product_performance_evidence",
+    evidence: row.evidence.map((entry) => clean(entry, 300)).filter(Boolean).slice(0, 10),
+    checkedAt: isoFrom(row.checkedAt) || null,
+    note: "Supplied product-level performance evidence; the engine does not independently audit it."
+  };
+}
+
+function normalizeCheckoutEvidence({ handle, checkoutEvidence = null } = {}) {
+  if (!checkoutEvidence || typeof checkoutEvidence !== "object" || clean(checkoutEvidence.handle, 300) !== handle) {
+    return {
+      verified: false,
+      reason: checkoutEvidence ? "checkout_evidence_handle_mismatch" : "checkout_evidence_missing",
+      note: "Checkout completion is not inferred from catalog availability."
+    };
+  }
+  const evidence = Array.isArray(checkoutEvidence.evidence)
+    ? checkoutEvidence.evidence.map((entry) => clean(entry, 300)).filter(Boolean)
+    : [];
+  const addToCart = checkoutEvidence.addToCart === true;
+  const checkoutReached = checkoutEvidence.checkoutReached === true;
+  const verified = checkoutEvidence.verified === true && addToCart && checkoutReached && evidence.length > 0;
+  return {
+    verified,
+    addToCart,
+    checkoutReached,
+    source: clean(checkoutEvidence.source, 200) || null,
+    evidence: evidence.slice(0, 10),
+    checkedAt: isoFrom(checkoutEvidence.checkedAt) || null,
+    reason: verified ? null : "checkout_evidence_incomplete_or_unverified",
+    note: "Observed add-to-cart and checkout readiness only; no test purchase is performed."
+  };
+}
+
+/** Build the owner-review execution proposal for the chosen candidate (verified path first). */
+export function buildExecutionProposal({
+  candidate, catalogAudit, productPerformance = [], checkoutEvidence = null, now = Date.now()
+} = {}) {
   if (!candidate) return null;
   const verified = candidate.verifiedEconomics === true;
   const ready = verified && candidate.decision === "REVIEW_FOR_LISTING";
-  const missing = [
-    "verified supplier quote",
-    "verified supplier shipping cost",
-    "platform and payment fee evidence",
-    "demand/traffic evidence",
-    "fulfilment reliability evidence",
-    "checkout verification",
-    "independent evidence review"
-  ];
+  const supplier = candidate.supplierEvidence || {};
+  const demand = normalizeDemandEvidence({ handle: candidate.handle, productPerformance });
+  const checkout = normalizeCheckoutEvidence({ handle: candidate.handle, checkoutEvidence });
+  const fulfilment = {
+    verified: verified === true && Number.isFinite(Number(supplier.supplierReliabilityScore)),
+    supplierReliabilityScore: verified ? supplier.supplierReliabilityScore ?? null : null,
+    minSupplierStockQuantity: verified ? supplier.minSupplierStockQuantity ?? null : null,
+    evidenceUrl: verified ? supplier.evidenceUrl ?? null : null,
+    evidenceCheckedAt: verified ? supplier.evidenceCheckedAt ?? null : null,
+    note: verified
+      ? "Supplier reliability and stock come from the verified enrichment record; independent review is still required."
+      : "No verified supplier reliability evidence."
+  };
+  const missing = [];
+  if (!verified) missing.push("verified supplier quote", "verified supplier shipping cost", "platform and payment fee evidence");
+  if (!verified || Number(supplier.minSupplierStockQuantity) <= 1) missing.push("dependable supplier stock (more than one unit)");
+  if (!demand.verified) missing.push("demand/traffic evidence");
+  if (!checkout.verified) missing.push("checkout verification");
+  if (!fulfilment.verified) missing.push("fulfilment reliability evidence");
+  const verifiedProfitCents = verified && Number.isFinite(Number(candidate.estimatedNetProfitPerOrder))
+    ? Math.round(Number(candidate.estimatedNetProfitPerOrder) * 100)
+    : null;
+  const verifiedMarginPct = verified && Number.isFinite(Number(candidate.estimatedNetMarginPercent))
+    ? Number(candidate.estimatedNetMarginPercent)
+    : null;
   const title = candidate.title;
   const productUrl = candidate.productUrl || null;
   const observedAt = catalogAudit?.sources?.snapshotFetchedAt || new Date(now).toISOString();
+  const inventorySnapshot = Number.isFinite(Number(candidate.inventorySnapshot)) ? Number(candidate.inventorySnapshot) : null;
+  if (inventorySnapshot === null || inventorySnapshot <= 1) missing.push("dependable Shopify inventory (more than one unit)");
+  const evidenceStatus = (ok) => (ok ? "verified" : "missing");
   return {
     id: "proposal_" + hash(candidate.handle, 16),
     handle: candidate.handle,
@@ -970,35 +1208,45 @@ export function buildExecutionProposal({ candidate, catalogAudit, now = Date.now
       variantCount: candidate.variantCount,
       snapshotUrl: catalogAudit?.sources?.snapshotUrl || null,
       snapshotFetchedAt: observedAt,
+      inventorySnapshot,
       bookkeepingCostVerified: false
     },
     verifiedEconomics: {
       verified: ready,
-      contributionProfitCents: verified ? Math.round(Number(candidate.estimatedNetProfitPerOrder) * 100) : null,
-      contributionMarginPct: verified && Number.isFinite(Number(candidate.estimatedNetMarginPercent)) ? Number(candidate.estimatedNetMarginPercent) : null,
-      missing: ready ? [] : missing,
-      note: "No verified contribution profit exists until a live supplier quote, shipping, fee evidence and independent review pass the existing gate."
+      contributionProfitCents: ready ? verifiedProfitCents : null,
+      contributionMarginPct: ready ? verifiedMarginPct : null,
+      minSupplierStockQuantity: verified ? supplier.minSupplierStockQuantity ?? null : null,
+      evidenceUrl: verified ? supplier.evidenceUrl ?? null : null,
+      evidenceCheckedAt: verified ? supplier.evidenceCheckedAt ?? null : null,
+      missing: ready && demand.verified && checkout.verified && fulfilment.verified && inventorySnapshot !== null && inventorySnapshot > 1 ? [] : missing,
+      note: "No verified contribution profit exists until a live supplier quote, shipping, fee evidence and the existing profit/margin gate pass."
     },
     economics: {
       sellingPriceCents: candidate.sellingPriceCents,
       bookkeepingUnitCostCents: candidate.bookkeepingUnitCostCents,
       bookkeepingSpreadCents: candidate.bookkeepingSpreadCents,
-      supplierQuoteCents: null,
-      shippingQuoteCents: null,
-      platformFeeRate: null,
-      paymentFeeRate: null,
-      verifiedContributionProfitCents: null,
-      verifiedContributionMarginPct: null,
-      breakEvenFormula: "net revenue - product cost - shipping - transaction fees - platform fees - refund allowance",
+      supplierQuoteCents: ready ? supplier.supplierCostCents ?? null : null,
+      shippingQuoteCents: ready ? supplier.shippingCostCents ?? null : null,
+      otherPerOrderCostsCents: ready ? supplier.otherPerOrderCostsCents ?? 0 : null,
+      platformFeeRate: ready ? supplier.platformFeeRate ?? null : null,
+      paymentFeeRate: ready ? supplier.paymentFeeRate ?? null : null,
+      verifiedContributionProfitCents: ready ? verifiedProfitCents : null,
+      verifiedContributionMarginPct: ready ? verifiedMarginPct : null,
+      verified: ready,
+      evidenceUrl: ready ? supplier.evidenceUrl ?? null : null,
+      evidenceCheckedAt: ready ? supplier.evidenceCheckedAt ?? null : null,
+      breakEvenFormula: "net revenue - product cost - shipping - other per-order costs - transaction fees - platform fees - refund allowance",
       note: "Bookkeeping spread is not contribution profit and must not be used as one."
     },
+    evidence: { demand, checkout, fulfilment },
     requiredEvidence: [
-      { id: "supplier_quote", required: true, status: "missing", description: "Live supplier quote with HTTPS URL, checkedAt within 7 days, item cost and per-variant stock." },
-      { id: "shipping_and_fees", required: true, status: "missing", description: "Supplier shipping, platform fee rate and payment fee rate with source evidence." },
-      { id: "demand_evidence", required: true, status: "missing", description: "Actual sessions/orders or sourced demand evidence; no invented forecasts." },
-      { id: "fulfilment_reliability", required: true, status: "missing", description: "Supplier processing time, tracking and stock reliability evidence." },
-      { id: "checkout_verification", required: true, status: "missing", description: "Observed add-to-cart and checkout readiness; no test purchase without approval." },
-      { id: "independent_review", required: true, status: "missing", description: "Separate reviewer re-checks every quote and arithmetic before owner sign-off." }
+      { id: "supplier_quote", required: true, status: evidenceStatus(ready), description: "Live supplier quote with HTTPS URL, checkedAt within 7 days, item cost and per-variant stock." },
+      { id: "supplier_stock", required: true, status: evidenceStatus(verified && Number(supplier.minSupplierStockQuantity) > 1 && inventorySnapshot !== null && inventorySnapshot > 1), description: "More than one unit in supplier stock and snapshot inventory; a single available unit is not a dependable offer." },
+      { id: "shipping_and_fees", required: true, status: evidenceStatus(ready && Number.isFinite(Number(supplier.platformFeeRate)) && Number.isFinite(Number(supplier.paymentFeeRate))), description: "Supplier shipping, platform fee rate and payment fee rate with source evidence." },
+      { id: "demand_evidence", required: true, status: evidenceStatus(demand.verified), description: "Actual product-level sessions/orders evidence; no invented forecasts." },
+      { id: "fulfilment_reliability", required: true, status: evidenceStatus(fulfilment.verified), description: "Supplier reliability evidence and stock; independent review still required." },
+      { id: "checkout_verification", required: true, status: evidenceStatus(checkout.verified), description: "Observed add-to-cart and checkout readiness; no test purchase without approval." },
+      { id: "independent_review", required: true, status: "pending_owner_review", description: "Separate reviewer re-checks every quote and arithmetic before owner sign-off." }
     ],
     operationalRisks: candidate.riskFlags || [],
     listingDraft: {
@@ -1033,12 +1281,7 @@ export function buildExecutionProposal({ candidate, catalogAudit, now = Date.now
     ownerApproval: {
       required: true,
       status: "pending",
-      reasons: [
-        "Approve verified supplier evidence before economics is treated as reviewed.",
-        "Approve any Shopify title, description, price or publication change.",
-        "Approve any TikTok campaign publication or scheduling.",
-        "Approve separately any sample order, ad spend or paid tool."
-      ]
+      reasons: [...OWNER_APPROVAL_REASONS]
     },
     nextAction: ready
       ? "Owner review of the evidence package and proposed listing/campaign changes."
@@ -1046,13 +1289,29 @@ export function buildExecutionProposal({ candidate, catalogAudit, now = Date.now
   };
 }
 
+function evidenceRecordMatches(actual, expected) {
+  if (!actual || !expected || typeof actual !== "object" || typeof expected !== "object") return false;
+  if (actual.verified !== expected.verified) return false;
+  if ((actual.sessions ?? null) !== (expected.sessions ?? null)) return false;
+  if ((actual.orders ?? null) !== (expected.orders ?? null)) return false;
+  if ((actual.source ?? null) !== (expected.source ?? null)) return false;
+  if ((actual.checkedAt ?? null) !== (expected.checkedAt ?? null)) return false;
+  if ((actual.addToCart ?? null) !== (expected.addToCart ?? null)) return false;
+  if ((actual.checkoutReached ?? null) !== (expected.checkoutReached ?? null)) return false;
+  const left = Array.isArray(actual.evidence) ? actual.evidence : [];
+  const right = Array.isArray(expected.evidence) ? expected.evidence : [];
+  return left.length === right.length && left.every((value, index) => value === right[index]);
+}
+
 /** TEST: arithmetic and gates for a proposal. Missing evidence fails closed. */
-export function testProposal(proposal) {
+export function testProposal(proposal, { productPerformance = [], checkoutEvidence = null } = {}) {
   if (!proposal) {
     return { ok: false, status: "NO_PROPOSAL", passed: 0, failed: 1, checks: [], readyForOwnerApproval: false };
   }
   const observed = proposal.observed;
   const recomputedSpread = observed.sellingPriceCents - observed.bookkeepingUnitCostCents;
+  const expectedDemand = normalizeDemandEvidence({ handle: proposal.handle, productPerformance });
+  const expectedCheckout = normalizeCheckoutEvidence({ handle: proposal.handle, checkoutEvidence });
   const checks = [
     {
       name: "arithmetic.bookkeeping_spread",
@@ -1067,10 +1326,45 @@ export function testProposal(proposal) {
       detail: `${observed.availableVariantCount}/${observed.variantCount} available`
     },
     {
+      name: "stock.dependable_inventory",
+      ok: Number.isFinite(observed.inventorySnapshot) && observed.inventorySnapshot > 1,
+      required: true,
+      detail: observed.inventorySnapshot === null || observed.inventorySnapshot === undefined
+        ? "unit count unknown; one unit is not a dependable offer"
+        : `${observed.inventorySnapshot} unit(s) in Shopify snapshot`
+    },
+    {
+      name: "economics.fee_rates_valid",
+      ok: typeof proposal.economics?.platformFeeRate === "number" && Number.isFinite(proposal.economics.platformFeeRate) && proposal.economics.platformFeeRate >= 0 && proposal.economics.platformFeeRate < 1 &&
+        typeof proposal.economics?.paymentFeeRate === "number" && Number.isFinite(proposal.economics.paymentFeeRate) && proposal.economics.paymentFeeRate >= 0 && proposal.economics.paymentFeeRate < 1,
+      required: true,
+      detail: `platform ${proposal.economics?.platformFeeRate}, payment ${proposal.economics?.paymentFeeRate}`
+    },
+    {
+      name: "economics.profit_floor",
+      ok: proposal.economics?.verified === true && Number.isInteger(proposal.economics.verifiedContributionProfitCents) && proposal.economics.verifiedContributionProfitCents >= Math.round(MIN_NET_PROFIT_PER_ORDER * 100),
+      required: true,
+      detail: `profit ${proposal.economics?.verifiedContributionProfitCents} cents vs minimum ${Math.round(MIN_NET_PROFIT_PER_ORDER * 100)} cents`
+    },
+    {
+      name: "economics.margin_floor",
+      ok: proposal.economics?.verified === true && Number.isFinite(proposal.economics.verifiedContributionMarginPct) && proposal.economics.verifiedContributionMarginPct >= MIN_NET_MARGIN_PERCENT,
+      required: true,
+      detail: `margin ${proposal.economics?.verifiedContributionMarginPct}% vs minimum ${MIN_NET_MARGIN_PERCENT}%`
+    },
+    {
       name: "economics.verified_supplier_evidence",
       ok: proposal.verifiedEconomics.verified === true,
       required: true,
       detail: proposal.verifiedEconomics.verified ? "verified economics present" : "missing: " + proposal.verifiedEconomics.missing.join("; ")
+    },
+    {
+      name: "economics.dependable_supplier_stock",
+      ok: proposal.verifiedEconomics.verified === true && Number(proposal.verifiedEconomics.minSupplierStockQuantity) > 1,
+      required: true,
+      detail: proposal.verifiedEconomics.minSupplierStockQuantity === null || proposal.verifiedEconomics.minSupplierStockQuantity === undefined
+        ? "no verified supplier stock; one unit is not a dependable offer"
+        : `${proposal.verifiedEconomics.minSupplierStockQuantity} supplier unit(s)`
     },
     {
       name: "economics.verified_contribution_profit",
@@ -1080,15 +1374,31 @@ export function testProposal(proposal) {
     },
     {
       name: "evidence.demand_present",
-      ok: false,
+      ok: expectedDemand.verified === true && proposal.evidence?.demand?.verified === true && evidenceRecordMatches(proposal.evidence?.demand, expectedDemand),
       required: true,
-      detail: "No verified demand/traffic evidence attached to this proposal."
+      detail: expectedDemand.verified === true && evidenceRecordMatches(proposal.evidence?.demand, expectedDemand)
+        ? `${expectedDemand.sessions} sessions / ${expectedDemand.orders} orders supplied`
+        : proposal.evidence?.demand?.verified === true
+          ? "Proposal demand evidence does not match the supplied product performance records."
+          : "No verified product-level demand/traffic evidence attached to this proposal."
+    },
+    {
+      name: "evidence.fulfilment_present",
+      ok: proposal.evidence?.fulfilment?.verified === true && Number(proposal.evidence.fulfilment.minSupplierStockQuantity) > 1,
+      required: true,
+      detail: proposal.evidence?.fulfilment?.verified === true
+        ? `supplier reliability score ${proposal.evidence.fulfilment.supplierReliabilityScore}; stock ${proposal.evidence.fulfilment.minSupplierStockQuantity}`
+        : "No verified supplier reliability evidence."
     },
     {
       name: "evidence.checkout_verified",
-      ok: false,
+      ok: expectedCheckout.verified === true && proposal.evidence?.checkout?.verified === true && evidenceRecordMatches(proposal.evidence?.checkout, expectedCheckout) && expectedCheckout.addToCart === true && expectedCheckout.checkoutReached === true,
       required: true,
-      detail: "Checkout completion has not been verified."
+      detail: expectedCheckout.verified === true && evidenceRecordMatches(proposal.evidence?.checkout, expectedCheckout)
+        ? "add-to-cart and checkout readiness evidence supplied"
+        : proposal.evidence?.checkout?.verified === true
+          ? "Proposal checkout evidence does not match the supplied checkout records."
+          : "Checkout completion has not been verified."
     },
     {
       name: "safety.owner_approval_required",
@@ -1118,7 +1428,7 @@ export function testProposal(proposal) {
  * VERIFY: independently recompute a proposal's observed facts from a fresh snapshot and manifest.
  * For a research proposal this verifies catalog observations only and says economics are NOT verified.
  */
-export function verifyProposal(proposal, { snapshot, manifest, enrichment = { products: [] }, now = Date.now() } = {}) {
+export function verifyProposal(proposal, { snapshot, manifest, enrichment = { products: [] }, productPerformance = [], checkoutEvidence = null, now = Date.now() } = {}) {
   const verifiedAt = new Date(now).toISOString();
   const checks = [];
   const add = (name, ok, detail) => checks.push({ name, ok: ok === true, detail: String(detail ?? "").slice(0, 240) });
@@ -1129,7 +1439,8 @@ export function verifyProposal(proposal, { snapshot, manifest, enrichment = { pr
       reason: "proposal_or_snapshot_missing"
     };
   }
-  const storeUrl = normalizeSnapshot(snapshot).storeUrl;
+  const snapshotDoc = normalizeSnapshot(snapshot);
+  const storeUrl = snapshotDoc.storeUrl;
   const current = catalogProducts(snapshot, storeUrl);
   const product = current.products.find((item) => item.handle === proposal.handle) || null;
   add("snapshot.product_present", Boolean(product), product ? "found" : "handle not found in fresh snapshot");
@@ -1147,18 +1458,219 @@ export function verifyProposal(proposal, { snapshot, manifest, enrichment = { pr
   const costCents = centsFrom(manifestProduct?.shopifyUnitCostMin ?? manifestProduct?.shopifyUnitCost);
   add("manifest.cost_matches", costCents !== null && costCents === proposal.observed.bookkeepingUnitCostCents, `${costCents} vs ${proposal.observed.bookkeepingUnitCostCents}`);
   const recomputedSpread = product.priceMinCents - proposal.observed.bookkeepingUnitCostCents;
+  const recomputedSpreadPct = product.priceMinCents > 0 ? round2((recomputedSpread / product.priceMinCents) * 100) : null;
   add("arithmetic.spread_matches", recomputedSpread === proposal.observed.bookkeepingSpreadCents, `${recomputedSpread} vs ${proposal.observed.bookkeepingSpreadCents}`);
+  const manifestInventory = Number.isFinite(Number(manifestProduct?.totalInventory)) ? Number(manifestProduct.totalInventory) : null;
+  add("manifest.inventory_snapshot_matches", proposal.observed.inventorySnapshot === manifestInventory, `${manifestInventory} vs ${proposal.observed.inventorySnapshot}`);
+  const duplicatedCatalogFieldsMatch =
+    proposal.economics?.sellingPriceCents === product.priceMinCents &&
+    proposal.economics?.bookkeepingUnitCostCents === costCents &&
+    proposal.economics?.bookkeepingSpreadCents === recomputedSpread &&
+    proposal.observed?.bookkeepingSpreadPct === recomputedSpreadPct;
+  add("catalog.duplicated_fields_match", duplicatedCatalogFieldsMatch, duplicatedCatalogFieldsMatch ? "duplicated catalog/economics fields match fresh manifest and snapshot" : "a duplicated catalog/economics field does not match fresh manifest and snapshot");
+  const expectedDemand = normalizeDemandEvidence({ handle: proposal.handle, productPerformance });
+  const expectedCheckout = normalizeCheckoutEvidence({ handle: proposal.handle, checkoutEvidence });
+  add("evidence.demand_matches_source", evidenceRecordMatches(proposal.evidence?.demand, expectedDemand), evidenceRecordMatches(proposal.evidence?.demand, expectedDemand) ? "demand evidence matches supplied product performance" : "demand evidence does not match supplied product performance");
+  add("evidence.checkout_matches_source", evidenceRecordMatches(proposal.evidence?.checkout, expectedCheckout), evidenceRecordMatches(proposal.evidence?.checkout, expectedCheckout) ? "checkout evidence matches supplied checkout records" : "checkout evidence does not match supplied checkout records");
 
   const enrichmentList = normalizeEnrichment(enrichment);
   const record = enrichmentList.find((item) => String(item?.shopifyProductId || "") === String(product.shopifyProductId || ""))
     || enrichmentList.find((item) => String(item?.handle || "") === proposal.handle);
-  const economicsClaimed = proposal.status === "READY_FOR_OWNER_REVIEW" || proposal.verifiedEconomics.verified === true;
+  const summaryVerified = proposal.verifiedEconomics?.verified === true;
+  const readyStatus = proposal.status === "READY_FOR_OWNER_REVIEW";
+  const economicsClaimed = readyStatus || summaryVerified || proposal.economics?.verified === true;
+  const expectedTitle = summaryVerified
+    ? (manifestProduct?.title || product.title || proposal.handle)
+    : (product.title || proposal.handle);
+  const expectedProductUrl = summaryVerified
+    ? (manifestProduct?.productUrl || product.productUrl || null)
+    : (product.productUrl || null);
+  const provenanceMatches =
+    proposal.title === expectedTitle &&
+    proposal.productUrl === expectedProductUrl &&
+    proposal.observed?.snapshotUrl === (snapshotDoc.sourceUrl || null) &&
+    proposal.observed?.snapshotFetchedAt === (snapshotDoc.fetchedAt || null) &&
+    proposal.observed?.currency === INCOME_CURRENCY &&
+    proposal.observed?.bookkeepingCostVerified === false;
+  add("proposal.provenance_matches", provenanceMatches, provenanceMatches ? "title, URL, snapshot source/time and currency match fresh evidence" : "title, URL, snapshot source/time or currency does not match fresh evidence");
+  const safetyFieldsMatch = proposal.listingDraft?.approvalRequired === true &&
+    proposal.campaignDraft?.approvalRequired === true &&
+    proposal.campaignDraft?.disclosureRequired === true &&
+    Array.isArray(proposal.ownerApproval?.reasons) &&
+    proposal.ownerApproval.reasons.length === OWNER_APPROVAL_REASONS.length &&
+    proposal.ownerApproval.reasons.every((reason, index) => reason === OWNER_APPROVAL_REASONS[index]);
+  add("proposal.safety_fields_match", safetyFieldsMatch, safetyFieldsMatch ? "draft approval, disclosure and owner-reason fields match the generated contract" : "a draft approval, disclosure or owner-reason field does not match the generated contract");
   if (economicsClaimed) {
-    const economicsOk = Boolean(record && record.verified === true && proposal.verifiedEconomics.verified === true);
-    add("economics.verified_evidence_matches", economicsOk, economicsOk ? "verified enrichment exists" : "verified economics was claimed without matching verified enrichment");
+    const manifestFreshness = evaluateManifestFreshness({ generatedAt: manifestDoc.generatedAt }, now);
+    add("manifest.freshness", manifestFreshness.fresh === true, manifestFreshness.fresh ? "manifest is fresh" : `manifest is stale or undated (age ${manifestFreshness.ageHours ?? "unknown"}h)`);
+    const manifestActive = String(manifestProduct?.status || "").trim().toUpperCase() === "ACTIVE";
+    add("manifest.product_active", manifestActive, manifestActive ? "manifest product is ACTIVE" : `manifest product status is ${String(manifestProduct?.status || "missing")}, not ACTIVE`);
+    add("manifest.dependable_inventory", manifestInventory !== null && manifestInventory > 1, manifestInventory !== null && manifestInventory > 1 ? `${manifestInventory} units in manifest snapshot` : "manifest inventory is missing or one unit; one unit is not a dependable offer");
+    const evidenceTime = Date.parse(record?.evidenceCheckedAt ?? "");
+    const evidenceFresh = Number.isFinite(evidenceTime) && now - evidenceTime >= -5 * 60 * 1000 && now - evidenceTime <= 7 * 24 * 60 * 60 * 1000;
+    const baseEvidenceOk = Boolean(record && record.verified === true && /^https:\/\//i.test(String(record.evidenceUrl || "")) && evidenceFresh && manifestProduct && proposal.verifiedEconomics.verified === true);
+    add("economics.verified_evidence_matches", baseEvidenceOk, baseEvidenceOk ? "verified fresh enrichment exists" : "verified economics was claimed without matching fresh verified enrichment");
+    const evidenceReferenceMatches = baseEvidenceOk &&
+      String(record.evidenceUrl || "") === String(proposal.economics.evidenceUrl || "") &&
+      isoFrom(record.evidenceCheckedAt) === proposal.economics.evidenceCheckedAt;
+    add("economics.evidence_reference_matches", evidenceReferenceMatches, evidenceReferenceMatches ? "quote URL and checked date match fresh enrichment" : "proposal quote URL or checked date does not match fresh enrichment");
+    const feeRateValid = (value) => typeof value === "number" && Number.isFinite(value) && value >= 0 && value < 1;
+    const feeRatesValid = feeRateValid(record?.platformFeeRate) && feeRateValid(record?.paymentFeeRate);
+    add("economics.fee_rates_valid", baseEvidenceOk && feeRatesValid, feeRatesValid ? `fee rates are in range (${record.platformFeeRate}, ${record.paymentFeeRate})` : "platform or payment fee rate is missing or outside [0, 1)");
+    const supplierOk = baseEvidenceOk &&
+      centsFrom(record.supplierCost) === proposal.economics.supplierQuoteCents &&
+      centsFrom(record.shippingCost) === proposal.economics.shippingQuoteCents &&
+      centsFrom(record.otherPerOrderCosts ?? 0) === proposal.economics.otherPerOrderCostsCents &&
+      Number(record.platformFeeRate) === proposal.economics.platformFeeRate &&
+      Number(record.paymentFeeRate) === proposal.economics.paymentFeeRate;
+    add("economics.supplier_evidence_matches", supplierOk, supplierOk ? "supplier cost, shipping and fee inputs match fresh enrichment" : "proposal supplier inputs do not match fresh enrichment");
+    const reliability = Number(record.supplierReliabilityScore);
+    const reliabilityMatches = baseEvidenceOk && typeof record.supplierReliabilityScore === "number" && Number.isFinite(record.supplierReliabilityScore) && record.supplierReliabilityScore >= 0 && record.supplierReliabilityScore <= 100 &&
+      record.supplierReliabilityScore === proposal.evidence?.fulfilment?.supplierReliabilityScore && proposal.evidence?.fulfilment?.verified === true;
+    add("economics.supplier_reliability_matches", reliabilityMatches, reliabilityMatches ? `supplier reliability score ${record.supplierReliabilityScore} matches fresh enrichment` : "proposal fulfilment reliability does not match fresh enrichment");
+    const fulfilmentEvidenceMatches = baseEvidenceOk &&
+      String(proposal.evidence?.fulfilment?.evidenceUrl || "") === String(record.evidenceUrl || "") &&
+      proposal.evidence?.fulfilment?.evidenceCheckedAt === isoFrom(record.evidenceCheckedAt);
+    add("evidence.fulfilment_reference_matches", fulfilmentEvidenceMatches, fulfilmentEvidenceMatches ? "fulfilment quote URL and checked date match fresh enrichment" : "proposal fulfilment quote URL or checked date does not match fresh enrichment");
+    const enrichmentVariants = Array.isArray(record?.variants) ? record.variants : [];
+    const manifestVariantIds = new Set((Array.isArray(manifestProduct.variants) ? manifestProduct.variants : [])
+      .map((variant) => String(variant?.shopifyVariantId ?? variant?.id ?? ""))
+      .filter(Boolean));
+    const stockValues = enrichmentVariants
+      .filter((variant) => manifestVariantIds.size === 0 || manifestVariantIds.has(String(variant?.shopifyVariantId)))
+      .map((variant) => Number(variant?.supplierStockQuantity))
+      .filter(Number.isFinite);
+    const minSupplierStock = stockValues.length
+      ? Math.min(...stockValues)
+      : (Number.isFinite(Number(record?.supplierStockQuantity)) ? Number(record.supplierStockQuantity) : null);
+    const stockMatches = baseEvidenceOk && minSupplierStock !== null && minSupplierStock > 1 &&
+      minSupplierStock === Number(proposal.verifiedEconomics.minSupplierStockQuantity) &&
+      Number(proposal.evidence?.fulfilment?.minSupplierStockQuantity) === minSupplierStock;
+    add("economics.supplier_stock_matches", stockMatches, stockMatches ? `minimum supplier stock ${minSupplierStock} matches fresh enrichment` : "proposal supplier stock does not match fresh enrichment");
+    const manifestVariants = Array.isArray(manifestProduct.variants) ? manifestProduct.variants : [];
+    const gateVariantInputsValid = manifestVariants.length > 0 && manifestVariants.every((variant) => {
+      const variantId = variant.shopifyVariantId ?? variant.id ?? null;
+      const variantRecord = enrichmentVariants.find((entry) => String(entry.shopifyVariantId) === String(variantId));
+      const variantCost = variantRecord?.supplierCost ?? variant.supplierCost ?? record.supplierCost;
+      return Boolean(variantRecord) &&
+        typeof variantRecord.supplierStockQuantity === "number" && Number.isFinite(variantRecord.supplierStockQuantity) && variantRecord.supplierStockQuantity > 1 &&
+        (variantRecord.supplierCost === undefined || (typeof variantRecord.supplierCost === "number" && Number.isFinite(variantRecord.supplierCost) && variantRecord.supplierCost >= 0)) &&
+        typeof variantCost === "number" && Number.isFinite(variantCost) && variantCost >= 0;
+    });
+    const gateInputsValid = baseEvidenceOk &&
+      typeof record.supplierCost === "number" && Number.isFinite(record.supplierCost) && record.supplierCost >= 0 &&
+      typeof record.shippingCost === "number" && Number.isFinite(record.shippingCost) && record.shippingCost >= 0 &&
+      typeof record.otherPerOrderCosts === "number" && Number.isFinite(record.otherPerOrderCosts) && record.otherPerOrderCosts >= 0 &&
+      feeRatesValid &&
+      typeof record.demandScore === "number" && Number.isFinite(record.demandScore) && record.demandScore >= 0 && record.demandScore <= 100 &&
+      typeof record.demoScore === "number" && Number.isFinite(record.demoScore) && record.demoScore >= 0 && record.demoScore <= 100 &&
+      typeof record.supplierReliabilityScore === "number" && Number.isFinite(record.supplierReliabilityScore) && record.supplierReliabilityScore >= 0 && record.supplierReliabilityScore <= 100 &&
+      gateVariantInputsValid;
+    add("economics.gate_inputs_valid", gateInputsValid, gateInputsValid ? "supplier gate inputs are strict numbers within bounds" : "a supplier gate input is missing, a numeric string, or outside its allowed bounds");
+    let liveVariantBindingOk = false;
+    let profitCents = null;
+    let marginPct = null;
+    if (baseEvidenceOk && supplierOk && reliabilityMatches && stockMatches && gateInputsValid && Array.isArray(manifestProduct.variants) && manifestProduct.variants.length > 0) {
+      const liveVariants = new Map(product.variants
+        .filter((variant) => variant?.shopifyVariantId)
+        .map((variant) => [String(variant.shopifyVariantId), variant]));
+      const variantProfits = [];
+      const variantMargins = [];
+      let allBound = true;
+      for (const variant of manifestProduct.variants) {
+        const variantId = variant.shopifyVariantId ?? variant.id ?? null;
+        const liveVariant = liveVariants.get(String(variantId));
+        const variantRecord = enrichmentVariants.find((entry) => String(entry.shopifyVariantId) === String(variantId));
+        if (!liveVariant || liveVariant.priceCents === null || liveVariant.available !== true || !variantRecord) {
+          allBound = false;
+          break;
+        }
+        const variantStock = variantRecord.supplierStockQuantity;
+        const variantCost = variantRecord.supplierCost ?? record.supplierCost;
+        if (typeof variantStock !== "number" || !Number.isFinite(variantStock) || variantStock <= 1 || typeof variantCost !== "number" || !Number.isFinite(variantCost) || variantCost < 0) {
+          allBound = false;
+          break;
+        }
+        const price = liveVariant.priceCents / 100;
+        const supplierCost = variantCost;
+        const shipping = record.shippingCost;
+        const other = record.otherPerOrderCosts;
+        const fees = price * (record.platformFeeRate + record.paymentFeeRate);
+        if (![price, supplierCost, shipping, other, fees].every(Number.isFinite)) {
+          allBound = false;
+          break;
+        }
+        const profit = price - supplierCost - shipping - other - fees;
+        variantProfits.push(profit);
+        variantMargins.push(round2((profit / price) * 100));
+      }
+      liveVariantBindingOk = allBound && variantProfits.length === manifestProduct.variants.length && variantMargins.length === manifestProduct.variants.length;
+      if (liveVariantBindingOk) {
+        profitCents = Math.round(Math.min(...variantProfits) * 100);
+        marginPct = Math.min(...variantMargins);
+      }
+    }
+    add("economics.live_snapshot_variants_match", liveVariantBindingOk, liveVariantBindingOk ? "live variant prices and availability are bound, with per-variant supplier stock" : "live snapshot price/availability/supplier stock binding is incomplete");
+    const liveBound = manifestProduct ? bindManifestItemToLive(manifestProduct, product) : { complete: false, item: null };
+    const gate = liveBound.complete ? evaluateProductVariants(liveBound.item, record) : null;
+    const gateDecisions = Array.isArray(gate?.variantDecisions) ? gate.variantDecisions : [];
+    const gateProfits = gateDecisions.map((decision) => decision?.estimatedNetProfitPerOrder).filter((value) => typeof value === "number" && Number.isFinite(value));
+    const gateMargins = gateDecisions.map((decision) => decision?.estimatedNetMarginPercent).filter((value) => typeof value === "number" && Number.isFinite(value));
+    const gateProfitCents = gateProfits.length ? Math.round(Math.min(...gateProfits) * 100) : null;
+    const gateMarginPct = gateMargins.length ? Math.min(...gateMargins) : null;
+    const gateReview = baseEvidenceOk && gateInputsValid && gate?.eligibleForRanking === true && gate?.decision === "REVIEW_FOR_LISTING";
+    add("economics.supplier_gate_review", gateReview, gateReview ? "existing supplier gate returned REVIEW_FOR_LISTING" : `existing supplier gate returned ${gate?.decision || "no decision"}`);
+    const gateValuesMatch = gateReview && gateProfitCents !== null && gateMarginPct !== null && gateProfitCents === profitCents && gateMarginPct === marginPct;
+    add("economics.supplier_gate_values_match", gateValuesMatch, gateValuesMatch ? "existing supplier gate profit and margin match live recomputation" : `existing gate ${gateProfitCents}/${gateMarginPct} vs live ${profitCents}/${marginPct}`);
+    const economics = proposal.economics || {};
+    const verifiedSummary = proposal.verifiedEconomics || {};
+    const profitFieldsMatch = profitCents !== null &&
+      economics.verifiedContributionProfitCents === profitCents &&
+      verifiedSummary.contributionProfitCents === profitCents;
+    const profitOk = baseEvidenceOk && supplierOk && reliabilityMatches && stockMatches && liveVariantBindingOk && profitFieldsMatch;
+    add("economics.verified_contribution_matches", profitOk, profitOk ? `recomputed worst-case contribution ${profitCents} cents from live prices` : `recomputed ${profitCents} vs proposed ${economics.verifiedContributionProfitCents}/${verifiedSummary.contributionProfitCents}`);
+    const profitFloorOk = baseEvidenceOk && profitCents !== null && profitCents >= Math.round(MIN_NET_PROFIT_PER_ORDER * 100);
+    add("economics.profit_floor_met", profitFloorOk, profitFloorOk ? `contribution ${profitCents} cents meets minimum ${Math.round(MIN_NET_PROFIT_PER_ORDER * 100)} cents` : `contribution ${profitCents} cents is below minimum ${Math.round(MIN_NET_PROFIT_PER_ORDER * 100)} cents`);
+    const marginFieldsMatch = marginPct !== null &&
+      economics.verifiedContributionMarginPct === marginPct &&
+      verifiedSummary.contributionMarginPct === marginPct;
+    const marginOk = baseEvidenceOk && liveVariantBindingOk && marginFieldsMatch;
+    add("economics.verified_margin_matches", marginOk, marginOk ? `recomputed worst-case margin ${marginPct}% from live prices` : `recomputed ${marginPct} vs proposed ${economics.verifiedContributionMarginPct}/${verifiedSummary.contributionMarginPct}`);
+    const marginFloorOk = baseEvidenceOk && marginPct !== null && marginPct >= MIN_NET_MARGIN_PERCENT;
+    add("economics.margin_floor_met", marginFloorOk, marginFloorOk ? `margin ${marginPct}% meets minimum ${MIN_NET_MARGIN_PERCENT}%` : `margin ${marginPct}% is below minimum ${MIN_NET_MARGIN_PERCENT}%`);
+    const duplicateFieldsMatch = economics.verified === true && verifiedSummary.verified === true &&
+      verifiedSummary.minSupplierStockQuantity === minSupplierStock &&
+      verifiedSummary.evidenceUrl === record.evidenceUrl &&
+      verifiedSummary.evidenceCheckedAt === isoFrom(record.evidenceCheckedAt);
+    add("economics.verified_fields_match", duplicateFieldsMatch, duplicateFieldsMatch ? "duplicated verified economics fields agree with fresh enrichment" : "a duplicated verified-economics field does not match fresh enrichment");
   } else {
     add("economics.not_overclaimed", true, "research proposal does not claim verified economics");
   }
+  const expectedMissing = [];
+  if (!summaryVerified) expectedMissing.push("verified supplier quote", "verified supplier shipping cost", "platform and payment fee evidence");
+  if (!summaryVerified || !(Number(proposal.verifiedEconomics?.minSupplierStockQuantity) > 1)) expectedMissing.push("dependable supplier stock (more than one unit)");
+  if (!expectedDemand.verified) expectedMissing.push("demand/traffic evidence");
+  if (!expectedCheckout.verified) expectedMissing.push("checkout verification");
+  if (!(summaryVerified && proposal.evidence?.fulfilment?.verified === true)) expectedMissing.push("fulfilment reliability evidence");
+  if (!(Number(proposal.observed?.inventorySnapshot) > 1)) expectedMissing.push("dependable Shopify inventory (more than one unit)");
+  const actualMissing = Array.isArray(proposal.verifiedEconomics?.missing) ? proposal.verifiedEconomics.missing : null;
+  const missingMatches = actualMissing !== null && actualMissing.length === expectedMissing.length && expectedMissing.every((value, index) => actualMissing[index] === value);
+  add("economics.missing_evidence_matches", missingMatches, missingMatches ? "verified-economics missing-evidence list matches derived state" : "verified-economics missing-evidence list does not match derived state");
+  const requiredList = Array.isArray(proposal.requiredEvidence) ? proposal.requiredEvidence : [];
+  const expectedRequiredStatuses = {
+    supplier_quote: readyStatus ? "verified" : "missing",
+    supplier_stock: summaryVerified && Number(proposal.verifiedEconomics?.minSupplierStockQuantity) > 1 && Number(proposal.observed?.inventorySnapshot) > 1 ? "verified" : "missing",
+    shipping_and_fees: readyStatus ? "verified" : "missing",
+    demand_evidence: expectedDemand.verified ? "verified" : "missing",
+    fulfilment_reliability: summaryVerified && proposal.evidence?.fulfilment?.verified === true ? "verified" : "missing",
+    checkout_verification: expectedCheckout.verified ? "verified" : "missing",
+    independent_review: "pending_owner_review"
+  };
+  const actualRequiredStatuses = new Map(requiredList.map((item) => [item?.id, item?.status]));
+  const requiredEvidenceMatches = actualRequiredStatuses.size === Object.keys(expectedRequiredStatuses).length &&
+    requiredList.every((item) => item?.required === true) &&
+    Object.entries(expectedRequiredStatuses).every(([id, status]) => actualRequiredStatuses.get(id) === status);
+  add("evidence.required_statuses_match", requiredEvidenceMatches, requiredEvidenceMatches ? "required-evidence statuses match derived evidence state" : "a required-evidence status does not match the derived evidence state");
   add("safety.no_publication", proposal.listingDraft?.status === "draft_only_not_published" && proposal.campaignDraft?.status === "draft_only_not_published", "draft-only");
   add("safety.owner_approval_pending", proposal.ownerApproval?.required === true && proposal.ownerApproval?.status === "pending", "pending owner approval");
 
@@ -1229,17 +1741,73 @@ export function reconcileIncomeCycle({
   };
 }
 
-function cycleIdFor(snapshot, audit) {
+function sortByKey(list, keyFn) {
+  return [...(Array.isArray(list) ? list : [])].sort((left, right) => String(keyFn(left) ?? "").localeCompare(String(keyFn(right) ?? "")));
+}
+
+/**
+ * Cycle identity covers every evidence input that can change the diagnosis, proposal, tests or
+ * verification. A new quote, order, traffic row, cost or health probe must produce a new cycle id
+ * so the prior log cannot swallow changed VERIFY/TEST outcomes.
+ */
+function cycleIdFor({ snapshot, manifest, enrichment, orders, traffic, productPerformance, automationHealth, financeLedger, checkoutEvidence, audit } = {}) {
   const doc = normalizeSnapshot(snapshot);
-  const material = JSON.stringify({
-    sourceUrl: doc.sourceUrl,
-    fetchedAt: doc.fetchedAt,
-    products: doc.products.map((product) => ({
-      handle: product?.handle,
-      prices: (Array.isArray(product?.variants) ? product.variants : []).map((variant) => [variant?.price, variant?.available === true])
-    }))
-  });
-  return "cyc_" + hash(material + "|" + audit.sources.manifestGeneratedAt, 24);
+  const man = normalizeManifest(manifest);
+  const material = {
+    snapshot: {
+      sourceUrl: doc.sourceUrl,
+      fetchedAt: doc.fetchedAt,
+      storeUrl: doc.storeUrl,
+      products: sortByKey(doc.products, (product) => clean(product?.handle, 300)).map((product) => ({
+        id: product?.id ?? null,
+        handle: product?.handle ?? null,
+        status: product?.status ?? null,
+        productType: product?.product_type ?? product?.productType ?? null,
+        variants: sortByKey(product?.variants, (variant) => variant?.id ?? variant?.shopifyVariantId ?? variant?.title ?? "").map((variant) => ({
+          id: variant?.id ?? variant?.shopifyVariantId ?? null,
+          title: variant?.title ?? null,
+          price: variant?.price ?? null,
+          available: variant?.available === true || variant?.availableForSale === true
+        }))
+      }))
+    },
+    manifest: {
+      generatedAt: man.generatedAt,
+      storeUrl: man.storeUrl,
+      products: sortByKey(man.products, (product) => clean(product?.handle, 300)).map((product) => ({
+        handle: product?.handle ?? null,
+        shopifyProductId: product?.shopifyProductId ?? null,
+        status: product?.status ?? null,
+        shopifyUnitCostMin: product?.shopifyUnitCostMin ?? null,
+        shopifyUnitCost: product?.shopifyUnitCost ?? null,
+        minVariantPrice: product?.minVariantPrice ?? null,
+        totalInventory: product?.totalInventory ?? null,
+        variants: sortByKey(product?.variants, (variant) => variant?.shopifyVariantId ?? variant?.id ?? variant?.title ?? "").map((variant) => ({
+          shopifyVariantId: variant?.shopifyVariantId ?? variant?.id ?? null,
+          price: variant?.price ?? null,
+          availableForSale: variant?.availableForSale === true,
+          inventoryQuantity: variant?.inventoryQuantity ?? null
+        }))
+      }))
+    },
+    enrichment: sortByKey(normalizeEnrichment(enrichment), (record) => clean(record?.shopifyProductId || record?.handle, 300)),
+    ordersSupplied: Array.isArray(orders),
+    orders: sortByKey(orders, (order) => clean(order?.id, 120)),
+    traffic: traffic ?? null,
+    productPerformance: sortByKey(productPerformance, (row) => clean(row?.handle, 300)),
+    automationHealth: automationHealth ?? null,
+    financeLedger: financeLedger ?? null,
+    checkoutEvidence: checkoutEvidence ?? null,
+    audit: audit
+      ? {
+          manifestGeneratedAt: audit.sources?.manifestGeneratedAt ?? null,
+          manifestFresh: audit.sources?.manifestFresh ?? null,
+          enrichmentRecordCount: audit.sources?.enrichmentRecordCount ?? null,
+          verifiedEligible: audit.verifiedEconomics?.eligibleCount ?? null
+        }
+      : null
+  };
+  return "cyc_" + hash(stableStringify(material), 24);
 }
 
 function buildCycleEvents({
@@ -1370,6 +1938,7 @@ export function buildOwnerDashboard({
     actualSales: {
       status: sales.revenueStatus,
       verified: sales.verified,
+      ordersSupplied: sales.ordersSupplied,
       orders: sales.orderCount,
       completeOrders: sales.completeOrders,
       grossSalesCents: sales.grossSalesCents,
@@ -1444,8 +2013,9 @@ export function buildOwnerDashboard({
  */
 export function runIncomeWorkflow({
   snapshot, manifest, enrichment = { products: [] }, previousSnapshot = null,
-  orders = [], traffic = null, productPerformance = [], automationHealth = null,
-  financeLedger = null, priorEvents = [], now = Date.now(), actor = "ax:income", selectedHandle = null
+  orders = null, traffic = null, productPerformance = [], automationHealth = null,
+  financeLedger = null, priorEvents = [], now = Date.now(), actor = "ax:income", selectedHandle = null,
+  checkoutEvidence = null
 } = {}) {
   const at = new Date(now).toISOString();
   const catalogAudit = auditCatalog({ snapshot, manifest, enrichment, now });
@@ -1455,15 +2025,19 @@ export function runIncomeWorkflow({
   const work = diagnoseWorkItems({
     catalogAudit, diff: catalogDiff, sales, underperformers, automationHealth, now
   });
+  const verifiedList = catalogAudit.verifiedEconomics.candidates;
   const candidate = selectedHandle
-    ? (catalogAudit.researchCandidates.find((item) => item.handle === selectedHandle) || null)
-    : catalogAudit.selectedResearchCandidate;
-  const proposal = buildExecutionProposal({ candidate, catalogAudit, now });
-  const tests = testProposal(proposal);
+    ? ((verifiedList.find((item) => item.handle === selectedHandle) || catalogAudit.researchCandidates.find((item) => item.handle === selectedHandle)) || null)
+    : (catalogAudit.selectedVerifiedCandidate || catalogAudit.selectedResearchCandidate);
+  const proposal = buildExecutionProposal({ candidate, catalogAudit, productPerformance, checkoutEvidence, now });
+  const tests = testProposal(proposal, { productPerformance, checkoutEvidence });
   const verification = proposal
-    ? verifyProposal(proposal, { snapshot, manifest, enrichment, now })
+    ? verifyProposal(proposal, { snapshot, manifest, enrichment, productPerformance, checkoutEvidence, now })
     : { verified: false, scope: "none", economicsVerified: false, checks: [], reason: "no_research_candidate", verifiedAt: at };
-  const cycleId = cycleIdFor(snapshot, catalogAudit);
+  const cycleId = cycleIdFor({
+    snapshot, manifest, enrichment, orders, traffic, productPerformance,
+    automationHealth, financeLedger, checkoutEvidence, audit: catalogAudit
+  });
   const cycleEvents = buildCycleEvents({
     cycleId, catalogAudit, diff: catalogDiff, issues: work.issues, actions: work.actions,
     workloads: work.workloads, proposal, tests, verification, now
@@ -1564,10 +2138,18 @@ export async function persistIncomeOpportunity({ service, proposal, actor = "ax:
         checkedAt: observed.snapshotFetchedAt
       }
     ],
-    // Only the verified public price is supplied. Missing supplier/shipping/fee inputs stay missing,
-    // so computeEconomics returns complete:false and margin:null.
-    economics: { price: observed.sellingPriceCents / 100, currency: INCOME_CURRENCY },
-    confidence: 20,
+    // Research candidates only have the public price, so missing supplier/shipping/fee inputs stay
+    // missing and computeEconomics returns complete:false. Verified proposals supply the gate inputs.
+    economics: proposal.economics.verified === true
+      ? {
+          price: observed.sellingPriceCents / 100,
+          supplierCost: (proposal.economics.supplierQuoteCents ?? 0) / 100,
+          shipping: ((proposal.economics.shippingQuoteCents ?? 0) + (proposal.economics.otherPerOrderCostsCents ?? 0)) / 100,
+          fees: round2((observed.sellingPriceCents / 100) * ((proposal.economics.platformFeeRate ?? 0) + (proposal.economics.paymentFeeRate ?? 0))),
+          currency: INCOME_CURRENCY
+        }
+      : { price: observed.sellingPriceCents / 100, currency: INCOME_CURRENCY },
+    confidence: proposal.economics.verified === true ? 70 : 20,
     nextAction: proposal.nextAction,
     actor,
     approvalRequired: true,

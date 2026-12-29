@@ -15,6 +15,7 @@
  *   --performance <product-performance.json>
  *   --ledger <finance-ledger.json>          (existing ax-finance ledger shape)
  *   --automation-health <health.json>
+ *   --checkout-evidence <checkout.json>     observed add-to-cart/checkout evidence for one handle
  *   --log <income-events.jsonl>             append-only, de-duplicated by event id
  *   --selected-handle <shopify-handle>
  *   --store-url <https://store.example>
@@ -94,16 +95,17 @@ function renderDashboard(report) {
   lines.push("## Actual results (evidence-only)");
   lines.push("");
   const a = d.actualSales;
+  const actualMoney = (cents) => cents === null || cents === undefined ? "not supplied" : money(cents);
   lines.push("| Metric | Value |");
   lines.push("| --- | --- |");
   lines.push("| Revenue status | `" + a.status + "` |");
-  lines.push("| Orders | " + a.orders + " |");
-  lines.push("| Gross sales | " + money(a.grossSalesCents) + " |");
-  lines.push("| Refunds | " + money(a.refundsCents) + " |");
-  lines.push("| Net revenue | " + money(a.netRevenueCents) + " |");
-  lines.push("| Product costs | " + money(a.productCostsCents) + " |");
-  lines.push("| Shipping costs | " + money(a.shippingCostsCents) + " |");
-  lines.push("| Transaction fees | " + money(a.transactionFeeCents) + " |");
+  lines.push("| Orders | " + (a.orders === null || a.orders === undefined ? "not supplied" : a.orders) + " |");
+  lines.push("| Gross sales | " + actualMoney(a.grossSalesCents) + " |");
+  lines.push("| Refunds | " + actualMoney(a.refundsCents) + " |");
+  lines.push("| Net revenue | " + actualMoney(a.netRevenueCents) + " |");
+  lines.push("| Product costs | " + actualMoney(a.productCostsCents) + " |");
+  lines.push("| Shipping costs | " + actualMoney(a.shippingCostsCents) + " |");
+  lines.push("| Transaction fees | " + actualMoney(a.transactionFeeCents) + " |");
   lines.push("| Contribution profit | " + (a.contributionProfitCents === null ? "not verified (null)" : money(a.contributionProfitCents)) + " |");
   lines.push("| Contribution margin | " + pct(a.contributionMarginPct) + " |");
   lines.push("| Traffic / sessions | " + (a.trafficVerified ? String(a.trafficSessions) : "not verified") + " |");
@@ -140,7 +142,8 @@ function renderDashboard(report) {
     lines.push("- Status: `" + p.status + "`");
     lines.push("- Observed price: " + money(p.observed.sellingPriceCents) + " | Availability: " + p.observed.availableVariantCount + "/" + p.observed.variantCount + " (" + p.observed.availability + ")");
     lines.push("- Bookkeeping cost (UNVERIFIED): " + money(p.observed.bookkeepingUnitCostCents) + " | Bookkeeping spread (NOT PROFIT): " + money(p.observed.bookkeepingSpreadCents) + " (" + pct(p.observed.bookkeepingSpreadPct) + ")");
-    lines.push("- Verified contribution profit: " + (p.economics.verifiedContributionProfitCents === null ? "not verified (null)" : money(p.economics.verifiedContributionProfitCents)));
+    lines.push("- Verified contribution profit: " + (p.economics.verifiedContributionProfitCents === null ? "not verified (null)" : money(p.economics.verifiedContributionProfitCents)) + " | Supplier quote: " + money(p.economics.supplierQuoteCents) + " | Shipping: " + money(p.economics.shippingQuoteCents) + " (evidence: " + (p.economics.evidenceUrl || "none") + " checked " + (p.economics.evidenceCheckedAt || "unknown") + ")");
+    lines.push("- Evidence: demand " + (p.evidence.demand.verified ? "verified" : "missing") + " | fulfilment " + (p.evidence.fulfilment.verified ? "verified" : "missing") + " | checkout " + (p.evidence.checkout.verified ? "verified" : "missing") + " | manifest inventory snapshot (unverified, not supplier stock): " + (p.observed.inventorySnapshot === null ? "unknown" : p.observed.inventorySnapshot + " units"));
     lines.push("- Tests: " + report.tests.passed + " passed, " + report.tests.failed + " failed | Ready for owner approval: " + (report.tests.readyForOwnerApproval ? "yes" : "no"));
     lines.push("- Independent verification: " + (report.verification.verified ? "observations verified" : "failed") + " (`" + report.verification.scope + "`, economics verified: " + report.verification.economicsVerified + ")");
     lines.push("- Selection basis: " + (report.selectionBasis || "none"));
@@ -228,12 +231,15 @@ async function main() {
   const enrichment = await readJson(arg("--enrichment", "data/droppilot-supplier-enrichment.json"), { products: [] });
   const previousSnapshot = await readJson(arg("--previous"), null);
   const ordersDoc = await readJson(arg("--orders"), null);
-  const orders = Array.isArray(ordersDoc) ? ordersDoc : (Array.isArray(ordersDoc?.orders) ? ordersDoc.orders : []);
+  const orders = Array.isArray(ordersDoc)
+    ? ordersDoc
+    : (Array.isArray(ordersDoc?.orders) ? ordersDoc.orders : null);
   const traffic = !Array.isArray(ordersDoc) && ordersDoc && typeof ordersDoc === "object" ? (ordersDoc.traffic || null) : null;
   const performanceDoc = await readJson(arg("--performance"), null);
   const productPerformance = Array.isArray(performanceDoc) ? performanceDoc : (Array.isArray(performanceDoc?.products) ? performanceDoc.products : []);
   const financeLedger = await readJson(arg("--ledger"), null);
   const automationHealth = await readJson(arg("--automation-health"), null);
+  const checkoutEvidence = await readJson(arg("--checkout-evidence"), null);
   const priorLogEvents = [];
   const logPath = arg("--log");
   if (logPath) {
@@ -260,6 +266,7 @@ async function main() {
     productPerformance,
     automationHealth,
     financeLedger,
+    checkoutEvidence,
     priorEvents: priorLogEvents,
     selectedHandle: arg("--selected-handle"),
     now
@@ -283,6 +290,7 @@ async function main() {
     products: report.catalogAudit.catalog.productCount,
     availability: report.catalogAudit.catalog.availability,
     verifiedEconomicsEligible: report.catalogAudit.verifiedEconomics.eligibleCount,
+    selectionBasis: report.selectionBasis,
     selectedProposal: report.proposal ? { handle: report.proposal.handle, status: report.proposal.status, testsReady: report.tests.readyForOwnerApproval } : null,
     pendingOwnerApprovals: report.dashboard.pendingOwnerApprovals.length,
     workloadsPrepared: report.agentWorkloads.length,
