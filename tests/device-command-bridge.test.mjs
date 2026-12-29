@@ -119,7 +119,7 @@ test("pairing codes are one-time and issue individual phone credentials", async 
   });
 
   const noSharedToken = await invoke(app, "GET /device/commands/next", {
-    headers: { authorization: "Bearer phone-secret" }, query: { deviceId: "s26" }
+    headers: { authorization: "Bearer ax-secret" }, query: { deviceId: "s26" }
   });
   assert.equal(noSharedToken.statusCode, 401);
 
