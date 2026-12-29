@@ -522,10 +522,12 @@ test("the console page exposes a read-only durable command receipt panel", async
 test("legacy HOME RELAY phone controls are blocked while status uses the durable queue", async () => {
   const { app, calls } = setup();
   const bad = await invoke(app, "POST /bridge/console/send", { ...operator, body: { action: "shell", arg: "id" } });
-  assert.equal(bad.statusCode, 400);
+  assert.equal(bad.statusCode, 403);
+  assert.equal(bad.body.code, "device_status_only");
   for (const action of ["page", "app", "torch", "clear", "remote", "url"]) {
     const blocked = await invoke(app, "POST /bridge/console/send", { ...operator, body: { action, arg: "on" } });
-    assert.equal(blocked.statusCode, 400, action);
+    assert.equal(blocked.statusCode, 403, action);
+    assert.equal(blocked.body.code, "device_status_only", action);
     assert.match(blocked.body.error, /status/);
   }
   assert.equal(calls.some((call) => call.path === "/send"), false, "no legacy phone-control request may reach HOME RELAY");
