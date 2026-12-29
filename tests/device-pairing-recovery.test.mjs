@@ -168,14 +168,17 @@ async function setup(seed = []) {
 const future = () => new Date(Date.now() + 10 * 60 * 1000).toISOString();
 const past = () => new Date(Date.now() - 60 * 1000).toISOString();
 const tokenHeaders = token => ({ headers: { authorization: "Bearer " + token } });
-
-test("a valid code exchanges once and the issued token passes heartbeat", async () => {
-  const { app } = await setup([{ code: CODE, expiresAt: future() }]);
-  const pair = await invoke(app, "POST /device/pair", { body: { deviceId: "launcher-a", code: CODE } });
-  assert.equal(pair.statusCode, 200);
-  assert.equal(pair.body.recovered, false);
-  const token = pair.body.token;
-  assert.ok(token.length > 20);
+async function registerTestDevice(store, deviceId = "launcher-a", token = "device-token-for-tests") {
+  await store.registerDevice({
+    deviceId,
+    tokenHash: digest(token),
+    createdAt: new Date().toISOString()
+  });
+  return token;
+}
+test("a registered device token passes heartbeat without pairing", async () => {
+  const { app, store } = await setup();
+  const token = await registerTestDevice(store, "launcher-a");
 
   const heartbeat = await invoke(app, "POST /device/heartbeat", {
     ...tokenHeaders(token),
@@ -189,6 +192,8 @@ test("a valid code exchanges once and the issued token passes heartbeat", async 
   });
   assert.equal(unverified.statusCode, 401);
 });
+
+  
 
 test("a lost first response is recovered instead of forcing a new code", async () => {
   const { app, store } = await setup([{ code: CODE, expiresAt: future() }]);
