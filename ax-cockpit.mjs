@@ -11,6 +11,8 @@
  * task, approval or scheduler state is impossible by construction.
  */
 
+import { diagnoseStagingStatus, summarizeAutonomyProofEvidence } from "./ax-autonomy-proof.mjs";
+
 export const COCKPIT_VERSION = 1;
 
 const TASK_COUNT_KEYS = Object.freeze(["total", "queued", "claimed", "running", "completed", "failed", "blocked", "other"]);
@@ -165,9 +167,37 @@ function summarizeLastAutonomousTask(value) {
   };
 }
 
+function summarizeBusinessPerformance(report) {
+  const sales = report?.available ? report.actualSales || null : null;
+  if (!sales) {
+    return {
+      observed: false,
+      verified: false,
+      orders: null,
+      grossSalesCents: null,
+      contributionProfitCents: null,
+      trafficVerified: false,
+      verifiedEconomicsEligibleCount: null,
+      note: "No verified DropPilot business performance is available; missing sales are unknown, not zero."
+    };
+  }
+  return {
+    observed: true,
+    verified: sales.verified === true,
+    orders: sales.verified === true ? numberOrNull(sales.orders) : null,
+    grossSalesCents: sales.verified === true ? numberOrNull(sales.grossSalesCents) : null,
+    contributionProfitCents: sales.verified === true ? numberOrNull(sales.contributionProfitCents) : null,
+    trafficVerified: sales.trafficVerified === true,
+    verifiedEconomicsEligibleCount: numberOrNull(report.verifiedEconomicsEligibleCount),
+    note: sales.note || (sales.verified === true
+      ? "Copied from the verified DropPilot income report."
+      : "Sales are not verified; reported values stay unknown until verified.")
+  };
+}
+
 function buildOperations({
   status, schedule, controls, queue, approvals, exceptions, failures,
-  providerGateway, localTests, income, lastAutonomousTask
+  providerGateway, localTests, income, lastAutonomousTask, autonomyProof
 }) {
   const components = objectOrNull(status?.components) || {};
   const environment = objectOrNull(components.environment);
@@ -179,6 +209,25 @@ function buildOperations({
   const report = summarizeIncomeReport(income);
   const cockpitApprovals = Array.isArray(approvals?.pending) ? approvals.pending.length : numberOrNull(approvals?.count);
   const incomeApprovals = report?.available ? report.pendingOwnerApprovals.length : null;
+  const diagnosisInput = status ? {
+    ...status,
+    components: {
+      ...components,
+      ...(schedule ? { scheduler: schedule } : {}),
+      ...(providerGateway ? { providerGateway } : {})
+    }
+  } : null;
+  // The bridge status is assembled from sections, so missing sections stay unknown instead of
+  // becoming invented blockers. Each observed section still contributes its real blocker.
+  const diagnosis = diagnosisInput
+    ? diagnoseStagingStatus(diagnosisInput, { requireStaging: false, includeMissing: false })
+    : { ok: false, code: "status_unavailable" };
+  const observedBlockers = diagnosis.ok === true ? diagnosis.blockers : null;
+  const approvalItems = [];
+  if (numberOrNull(cockpitApprovals) > 0) approvalItems.push("cockpit_pending_approvals");
+  if (numberOrNull(incomeApprovals) > 0) approvalItems.push("droppilot_pending_approvals");
+  if (components.scheduler?.acknowledgementRequired === true) approvalItems.push("scheduler_overrun_acknowledgement");
+  if (observedBlockers && observedBlockers.includes("provider_execution_disabled")) approvalItems.push("provider_execution_review");
   const blocking = copyList(exceptions, 10).map((item) => ({
     source: "exceptions",
     label: stringOrNull(item?.kind || item?.title || item?.code, 160)
@@ -238,6 +287,29 @@ function buildOperations({
         : null
     },
     dropPilot: report,
+    businessPerformance: summarizeBusinessPerformance(report),
+    diagnoses: {
+      observed: diagnosis.ok === true,
+      healthy: diagnosis.ok === true ? diagnosis.healthy : null,
+      incomplete: diagnosis.ok === true ? diagnosis.diagnosis.health.incomplete === true : null,
+      missing: diagnosis.ok === true ? (diagnosis.diagnosis.health.missing || []).slice(0, 10) : null,
+      blockers: observedBlockers ? observedBlockers.slice(0, 25) : null,
+      note: diagnosis.ok === true
+        ? "Derived from the live status sections; each blocker names an observed condition and missing sections stay unknown."
+        : "No status document was supplied; diagnoses are unknown."
+    },
+    repairs: {
+      recoveryState,
+      lastRecoveryResult: stringOrNull(components.recovery?.lastResult, 60),
+      lastRecoveryAt: stringOrNull(components.recovery?.lastRun?.finishedAt || components.recovery?.lastRun?.startedAt, 60),
+      lastSuccessfulRecoveryAt: stringOrNull(components.recovery?.lastSuccessfulRunAt, 60),
+      deliveryRecovery: summarizeDeliveryRecovery(objectOrNull(components.missions)?.deliveryRecovery)
+    },
+    autonomyProof: summarizeAutonomyProofEvidence(autonomyProof),
+    approvalRequirements: {
+      count: approvalItems.length,
+      items: approvalItems
+    },
     failedOrBlockedWork: {
       count: blocking.length,
       items: blocking
@@ -368,6 +440,7 @@ export function buildCockpitPayload({
   localTests = null,
   income = null,
   lastAutonomousTask = null,
+  autonomyProof = null,
   now = null
 } = {}) {
   const statusObject = objectOrNull(status);
@@ -415,7 +488,8 @@ export function buildCockpitPayload({
       providerGateway,
       localTests,
       income,
-      lastAutonomousTask
+      lastAutonomousTask,
+      autonomyProof
     }),
     controls: {
       state: control?.state ?? null,

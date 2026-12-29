@@ -203,13 +203,19 @@ export async function intakeGithubEvent({
  * retry returns the same row. `prepared` is never claimable by the worker.
  */
 export async function prepareMissionTask({
-  query, clientId, idempotencyKey, commit, missionId = null, now = () => new Date().toISOString(), id = () => randomUUID()
+  query, clientId, idempotencyKey, commit, kind = "ci.status", missionId = null, now = () => new Date().toISOString(), id = () => randomUUID()
 } = {}) {
   const owner = String(clientId || "").trim();
   const key = String(idempotencyKey || "").trim();
   const sha = String(commit || "").trim().toLowerCase();
+  const taskKind = String(kind || "ci.status").trim();
   if (!owner || !key || !sha) return { ok: false, code: "mission_task_arguments_required" };
-  if (!/^[0-9a-f]{7,40}$/.test(sha)) return { ok: false, code: "delivery_commit_invalid" };
+  if (!["ci.status", "autonomy.proof"].includes(taskKind)) return { ok: false, code: "delivery_kind_unsupported" };
+  if (taskKind === "autonomy.proof") {
+    if (!/^[0-9a-f]{40}$/.test(sha)) return { ok: false, code: "delivery_commit_invalid" };
+  } else if (!/^[0-9a-f]{7,40}$/.test(sha)) {
+    return { ok: false, code: "delivery_commit_invalid" };
+  }
 
   const source = "chatgpt";
   const externalId = source + ":" + owner + ":" + key;
@@ -218,9 +224,9 @@ export async function prepareMissionTask({
   const inserted = await query(
     "INSERT INTO habitat_ax_task_deliveries " +
     "(delivery_id, source, github_delivery_id, actor_id, issue_number, kind, directive, state, mission_id, created_at, updated_at) " +
-    "VALUES (?, ?, ?, ?, NULL, 'ci.status', ?, 'prepared', ?, ?, ?) " +
+    "VALUES (?, ?, ?, ?, NULL, ?, ?, 'prepared', ?, ?, ?) " +
     "ON CONFLICT (source, github_delivery_id) DO NOTHING RETURNING delivery_id",
-    [taskId, source, externalId, owner, DIRECTIVE_MARKER + " ci.status " + sha, missionId ? String(missionId) : null, at, at]
+    [taskId, source, externalId, owner, taskKind, DIRECTIVE_MARKER + " " + taskKind + " " + sha, missionId ? String(missionId) : null, at, at]
   );
   if (Array.isArray(inserted) && inserted.length === 1) return { ok: true, taskId, state: "prepared", replay: false };
   const rows = await query(

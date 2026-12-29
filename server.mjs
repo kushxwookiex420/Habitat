@@ -28,6 +28,7 @@ import { createWorkforceRuntime } from "./ax-workforce-runtime.mjs";
 import { createMissionRuntime } from "./ax-mission-runtime.mjs";
 import { registerAxGateway, gatewayEnabled, GATEWAY_FLAG, resolveClientToken } from "./ax-gateway.mjs";
 import { createGithubCiVerifier } from "./ax-ci-verifier.mjs";
+import { createAutonomyProofLedgerProvider, createAutonomyProofVerifier } from "./ax-autonomy-proof.mjs";
 import { createTaskSweeper, resolveSweeperConfig } from "./ax-task-sweeper.mjs";
 import { reconcilePreparedTasks, sweepExpiredLeases } from "./ax-task-deliveries.mjs";
 import { createShutdownHandler } from "./ax-shutdown.mjs";
@@ -474,6 +475,14 @@ registerAxGateway(app, {
       ? String(process.env.HABITAT_CI_WORKFLOWS).split(",").map(item => item.trim()).filter(Boolean)
       : undefined
   }),
+  // Completion of a read-only `autonomy.proof` task needs the existing durable D1 artifact store,
+  // the independent durable verifier, and a fresh server-side status read. A local/non-durable
+  // store or missing schema refuses completion. The callback resolves the runtime lazily because
+  // the provider runtime is constructed after gateway registration.
+  autonomyProofVerifier: createAutonomyProofVerifier({
+    artifacts: () => providerRuntime.artifacts(),
+    statusProvider: collectSystemStatus
+  }),
   statusProvider: collectSystemStatus,
   // Shared Vision is a read-only projection: repository captures plus one public health check.
   // The lead registry and proposals live outside the repository on purpose and are only served when
@@ -502,7 +511,10 @@ const deviceCommandBridge = registerDeviceCommandBridge(app, {
   workforceIntake: workforceRuntime.intake,
   workforceRunner: workforceRuntime.run,
   missions: workforceRuntime.missions,
-  missionTick: missionRuntime.advance
+  missionTick: missionRuntime.advance,
+  // Existing cockpit extension: read the latest durable autonomy.proof task and its verified
+  // evidence, or report truthfully that it is absent/unavailable. Read-only; no new dashboard.
+  autonomyProofProvider: createAutonomyProofLedgerProvider({ repositoryProvider: () => gatewayRepository })
 });
 chatCommandAuthorizer = createChatCommandAuthorizer({ env: process.env, deviceBridge: deviceCommandBridge });
 

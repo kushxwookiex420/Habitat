@@ -23,7 +23,7 @@ function queryFrom(db) {
   };
 }
 
-export async function createMission020Stack({ ciVerifier = null, advanceFailure = null, wrapRuntime = null, commit = "a".repeat(40) } = {}) {
+export async function createMission020Stack({ ciVerifier = null, autonomyProofVerifier = null, advanceFailure = null, wrapRuntime = null, commit = "a".repeat(40) } = {}) {
   const db = new DatabaseSync(":memory:");
   db.exec(readFileSync(new URL("../../migrations/0025_ax_task_deliveries.sql", import.meta.url), "utf8"));
   const query = queryFrom(db);
@@ -101,6 +101,7 @@ export async function createMission020Stack({ ciVerifier = null, advanceFailure 
     repository: gatewayRepo,
     missionRuntime: exposed,
     ownerVerifier,
+    autonomyProofVerifier,
     ciVerifier: ciVerifier || (async ({ commit }) => ({
       ok: true,
       evidence: {

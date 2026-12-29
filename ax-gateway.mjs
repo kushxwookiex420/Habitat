@@ -9,6 +9,7 @@ import { admitOnce, admissionKeyFor } from "./ax-admission.mjs";
 import { DELIVERY_EVIDENCE_MAX, blockMissionTask, boundedDeliveryEvidence, claimExpectedTask, claimNextTask, claimTask, completeTask, deliveryFailure, githubIntakeConfig, intakeGithubEvent, listTasks, prepareMissionTask, promoteMissionTask, readTask, recordProgress, renewLease, startTask, verifyGithubSignature } from "./ax-task-deliveries.mjs";
 import { bridgeDeliveryToCommand } from "./ax-command-intake.mjs";
 import { isProviderAgentDirective } from "./ax-agent-task-worker.mjs";
+import { parseAutonomyProofDirective } from "./ax-autonomy-proof.mjs";
 
 /**
  * Bound a failure reason for the one free-text column without losing its meaning. The document keeps the
@@ -238,6 +239,10 @@ export function registerAxGateway(app, {
   // workflow run for the exact commit. Absent means those tasks cannot complete, never that any
   // worker text is accepted.
   ciVerifier = null,
+  // Independent durable artifact verification for the read-only `autonomy.proof` task. Completion
+  // requires a verified durable diagnosis artifact for the exact task and commit. Absent means
+  // those tasks cannot complete, never that worker text is accepted.
+  autonomyProofVerifier = null,
   heartbeat = null,
   // Workforce v1 lease layer: an object, or a provider called per request so a lazily-initialised runtime
   // does not leave the routes permanently detached.
@@ -761,8 +766,47 @@ export function registerAxGateway(app, {
     // A deterministic CI task completes only on independently verified CI evidence. The worker's
     // text is ignored for this kind; only the verifier's record is stored.
     const ciCommit = ciTaskCommit(existing.task?.directive);
+    const proofDirective = parseAutonomyProofDirective(existing.task?.directive);
+    const proofDirectivePresent = proofDirective !== null;
+    const proofCommit = proofDirective?.ok === true ? proofDirective.commit : null;
+    const verifiedDelivery = Boolean(ciCommit || proofCommit);
     let verified = null;
-    // A completed task answers a replay from its stored proof without a network call, so an outage
+    if (proofDirective && proofDirective.ok !== true && outcome === "completed") {
+      return fail(res, req, 409, proofDirective.code || "autonomy_proof_directive_invalid", { retryable: false });
+    }
+    // A completed proof task replays through the durable verifier, so a restart re-reads and
+    // re-verifies the immutable artifact instead of trusting a process-local flag. The mission step
+    // still runs: a crash after the delivery write leaves it behind, and a replay is the repair path.
+    if (proofCommit && outcome === "completed" && existing.task?.state === "completed" && existing.task?.lease_owner === taskOwner(req)) {
+      if (typeof autonomyProofVerifier !== "function") return fail(res, req, 503, "autonomy_proof_verification_unavailable", { retryable: true });
+      let replayed;
+      try {
+        replayed = await autonomyProofVerifier({ task: existing.task, commit: proofCommit, replay: true });
+      } catch {
+        replayed = { ok: false, code: "autonomy_proof_verifier_unavailable", retryable: true };
+      }
+      if (!replayed || replayed.ok !== true) {
+        const code = replayed?.code || "autonomy_proof_verifier_unavailable";
+        const retryable = replayed?.retryable === true || ["autonomy_proof_verifier_unavailable", "autonomy_proof_artifact_store_unavailable", "autonomy_proof_artifact_store_not_durable"].includes(code);
+        return fail(res, req, retryable ? 503 : 409, code, { taskId: req.params.id, retryable });
+      }
+      const advanced = await advanceParentMission({
+        task: existing.task,
+        evidence: replayed.evidence || parseStoredEvidence(existing.task?.evidence),
+        outcome: "completed"
+      });
+      if (!advanced.ok) return refuseAdvance(req, res, advanced, req.params.id);
+      return ok(res, req, {
+        taskId: req.params.id,
+        state: "completed",
+        replay: true,
+        recovered: replayed.recovered === true,
+        missionId: advanced.missionId || null,
+        missionStatus: advanced.missionStatus || null,
+        missionSkipped: advanced.skipped === true
+      }, 200, "task_completed");
+    }
+    // A completed CI task answers a replay from its stored proof without a network call, so an outage
     // can never turn a real success into an error. The mission step still runs: a crash after the
     // delivery write leaves it behind, and a replay is the repair path.
     if (ciCommit && outcome === "completed" && existing.task?.state === "completed" && existing.task?.lease_owner === taskOwner(req)) {
@@ -792,11 +836,25 @@ export function registerAxGateway(app, {
       }
       body.evidence = verified.evidence;
     }
+    if (proofCommit && outcome === "completed") {
+      if (typeof autonomyProofVerifier !== "function") return fail(res, req, 503, "autonomy_proof_verification_unavailable", { retryable: true });
+      try {
+        verified = await autonomyProofVerifier({ task: existing.task, commit: proofCommit });
+      } catch {
+        verified = { ok: false, code: "autonomy_proof_verifier_unavailable", retryable: true };
+      }
+      if (!verified || verified.ok !== true) {
+        const code = verified?.code || "autonomy_proof_verifier_unavailable";
+        const retryable = verified?.retryable === true || ["autonomy_proof_verifier_unavailable", "autonomy_proof_artifact_store_unavailable", "autonomy_proof_artifact_store_not_durable"].includes(code);
+        return fail(res, req, retryable ? 503 : 409, code, { taskId: req.params.id, retryable });
+      }
+      body.evidence = verified.evidence;
+    }
     // A delivery proof shares one bounded column with the failure reason. Normalize it to compact JSON
     // and refuse an oversized value with a clear 413, so no caller is told a proof is stored when it
     // was cut. A completed generic task is refused for the same reason; a failed reason keeps the
     // previous bounded behavior and the delivery path always sends a marked document.
-    if (ciCommit) {
+    if (ciCommit || proofDirectivePresent) {
       const supplied = typeof body.evidence === "string" ? body.evidence : body.evidence ?? null;
       if (outcome === "failed") {
         // A failure reason is a diagnostic, not a proof. It is stored as a bounded, explicitly marked
@@ -844,7 +902,7 @@ export function registerAxGateway(app, {
       // error, and it never rewrites evidence or the completion time.
       const current = await readTask({ query: repository.query, taskId: req.params.id });
       if (current.ok && current.task?.state === outcome && current.task?.lease_owner === taskOwner(req)) {
-        const advanced = ciCommit
+        const advanced = verifiedDelivery
           ? await advanceParentMission({
               task: current.task,
               evidence: outcome === "failed" ? parseStoredEvidence(current.task?.last_error) : parseStoredEvidence(current.task?.evidence),
@@ -872,7 +930,7 @@ export function registerAxGateway(app, {
     const missionEvidence = outcome === "failed"
       ? parseStoredEvidence(evidence)
       : verified?.evidence || parseStoredEvidence(existing.task?.evidence);
-    const advanced = ciCommit
+    const advanced = verifiedDelivery
       ? await advanceParentMission({
           task: existing.task,
           evidence: missionEvidence,
@@ -1007,6 +1065,7 @@ export function registerAxGateway(app, {
         clientId,
         idempotencyKey,
         commit: delivery.commit,
+        kind: delivery.kind,
         missionId: predictedMissionId,
         now: () => new Date(now()).toISOString()
       });

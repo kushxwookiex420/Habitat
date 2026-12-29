@@ -178,6 +178,9 @@ export function registerDeviceCommandBridge(app, {
   // exposes its truthful status through /health, /system/status and one authenticated AX route. No
   // submit route is mounted, and the gateway itself refuses dispatch while its execution gate is off.
   providerRuntime = null,
+  // Existing cockpit extension: optional read-only provider for the latest durable autonomy.proof
+  // evidence. Absent means the cockpit reports it as unknown/absent, never as verified.
+  autonomyProofProvider = null,
   // Owner attestation for memory writes. Verification happens here when a key is configured;
   // enforcement is a separate switch so an existing route-authenticated owner write is not silently
   // broken by installing a key. Attestations that are supplied are always verified.
@@ -535,9 +538,18 @@ export function registerDeviceCommandBridge(app, {
       ...artifactObservationsFromProviderStatus(providerRuntime ? providerRuntime.status() : {}),
       cockpit: { configured: true, mounted: true, healthy: true, evidence: { route: "/ax/command/cockpit" } }
     });
+    let autonomyProof = null;
+    if (typeof autonomyProofProvider === "function") {
+      try {
+        autonomyProof = await autonomyProofProvider();
+      } catch {
+        autonomyProof = { observed: false, available: false, note: "Autonomy proof readback failed." };
+      }
+    }
     return buildCockpitPayload({
       status,
       autonomy,
+      autonomyProof,
       controls: snapshot,
       scheduler: boundedScheduler ? await boundedScheduler.status().catch(() => null) : null,
       operational,
