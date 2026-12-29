@@ -65,12 +65,8 @@ jobs:
             auth=(-H "X-Scheduler-Token: ${AX_SCHEDULER_TOKEN}")
           elif [ -n "${HABITAT_AX_BRIDGE_TOKEN:-}" ]; then
             auth=(-H "Authorization: Bearer ${HABITAT_AX_BRIDGE_TOKEN}")
-          elif [ -n "${HABITAT_AX_COMMAND_TOKEN:-}" ]; then
-            # The existing command token is already proven on the staging identity
-            # endpoint and is accepted by the scheduler status read endpoint.
-            auth=(-H "Authorization: Bearer ${HABITAT_AX_COMMAND_TOKEN}")
           else
-            echo "::error::Scheduler, bridge, or staging command read credential missing"
+            echo "::error::Scheduler/bridge read credential missing"
             exit 1
           fi
           code="$(curl -sS --max-time 60 -o "${dir}/scheduler.json" -w '%{http_code}' "${base}/ax/command/scheduler/status" "${auth[@]}")"
