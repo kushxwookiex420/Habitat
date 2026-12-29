@@ -224,11 +224,16 @@ test("expired pairing codes cannot enroll a phone while lockdown is active", asy
   assert.equal(store.devices.size, 0);
 });
 
-test("an unknown code is not confused with an expired one", async () => {
-  const { app } = await setup();
-  const pair = await invoke(app, "POST /device/pair", { body: { deviceId: "launcher-a", code: "x".repeat(32) } });
-  assert.equal(pair.statusCode, 401);
-  assert.equal(pair.body.code, "pairing_unknown");
+test("unknown pairing codes remain blocked while owner-phone enrollment is disabled", async () => {
+  const { app, store } = await setup();
+
+  const pair = await invoke(app, "POST /device/pair", {
+    body: { deviceId: "launcher-a", code: "x".repeat(32) }
+  });
+
+  assert.equal(pair.statusCode, 403);
+  assert.equal(pair.body.code, "device_pairing_disabled");
+  assert.equal(store.devices.size, 0);
 });
 
 test("a previously consumed pairing code remains blocked by owner-phone lockdown", async () => {
@@ -295,22 +300,31 @@ test("simultaneous pairing submissions are both blocked by owner-phone lockdown"
   assert.equal(two.body.code, "device_pairing_disabled");
   assert.equal(store.devices.size, 0);
 });
-  assert.equal(one.statusCode, 200);
-  assert.equal(two.statusCode, 200);
-  // The last issued token is the valid one; exactly one token is stored for the device.
-  assert.equal(store.devices.size, 1);
-  const stored = store.devices.get("launcher-a");
-  assert.ok([one.body.token, two.body.token].map(digest).includes(stored));
-});
+  
 
-test("the Control Center can mint a fresh code, and only with its credential", async () => {
-  const { app } = await setup();
-  const anonymous = await invoke(app, "POST /bridge/console/pairing", { body: {} });
+test("the Control Center cannot mint pairing codes while owner-phone enrollment is disabled", async () => {
+  const { app, store } = await setup();
+
+  const anonymous = await invoke(app, "POST /bridge/console/pairing", {
+    body: {}
+  });
   assert.equal(anonymous.statusCode, 401);
+
   const wrong = await invoke(app, "POST /bridge/console/pairing", {
     headers: { authorization: "Bearer wrong" },
     body: {}
   });
+  assert.equal(wrong.statusCode, 401);
+
+  const operator = await invoke(app, "POST /bridge/console/pairing", {
+    ...tokenHeaders(OPERATOR),
+    body: {}
+  });
+  assert.equal(operator.statusCode, 403);
+  assert.equal(operator.body.error, "device_pairing_disabled");
+
+  assert.equal(store.devices.size, 0);
+});
   assert.equal(wrong.statusCode, 401);
 
   const minted = await invoke(app, "POST /bridge/console/pairing", {
@@ -326,27 +340,36 @@ test("the Control Center can mint a fresh code, and only with its credential", a
   assert.equal(exchanged.statusCode, 200);
 });
 
-test("the pairing response never contains the operator credential", async () => {
-  const { app } = await setup([{ code: CODE, expiresAt: future() }]);
-  const pair = await invoke(app, "POST /device/pair", { body: { deviceId: "launcher-a", code: CODE } });
+test("pairing responses remain blocked and never expose credentials", async () => {
+  const { app, store } = await setup([{ code: CODE, expiresAt: future() }]);
+
+  const pair = await invoke(app, "POST /device/pair", {
+    body: { deviceId: "launcher-a", code: CODE }
+  });
+
   const minted = await invoke(app, "POST /bridge/console/pairing", {
-    headers: { authorization: "Bearer " + OPERATOR },
+    ...tokenHeaders(OPERATOR),
     body: {}
   });
+
+  assert.equal(pair.statusCode, 403);
+  assert.equal(pair.body.error, "device_pairing_disabled");
+  assert.equal(minted.statusCode, 403);
+  assert.equal(minted.body.error, "device_pairing_disabled");
+
   assert.equal(JSON.stringify(pair.body).includes(OPERATOR), false);
   assert.equal(JSON.stringify(minted.body).includes(OPERATOR), false);
   assert.equal(JSON.stringify(pair.body).includes(CODE), false);
+  assert.equal(JSON.stringify(minted.body).includes(CODE), false);
+  assert.equal(store.devices.size, 0);
 });
 
 test("phone last check-in falls back to the device registry when the relay is unavailable", async () => {
-  // This harness mounts the bridge without HOME_BRIDGE_* roles, exactly like production.
-  const { app } = await setup([{ code: CODE, expiresAt: future() }]);
-  const minted = await invoke(app, "POST /bridge/console/pairing", { ...tokenHeaders(OPERATOR), body: { deviceId: "launcher-a" } });
-  assert.equal(minted.statusCode, 201);
-  const paired = await invoke(app, "POST /device/pair", { body: { deviceId: "launcher-a", code: minted.body.pairing.code } });
-  assert.equal(paired.statusCode, 200);
+  const { app, store } = await setup();
+  const token = await registerTestDevice(store, "launcher-a");
+
   const heartbeat = await invoke(app, "POST /device/heartbeat", {
-    headers: { authorization: "Bearer " + paired.body.token },
+    ...tokenHeaders(token),
     body: { deviceId: "launcher-a", details: { model: "Pixel" } }
   });
   assert.equal(heartbeat.statusCode, 200);
@@ -362,38 +385,41 @@ test("phone last check-in falls back to the device registry when the relay is un
 });
 
 test("durable status command lifecycle: queue, claim, result, completion, then no replay", async () => {
-  const { app } = await setup([{ code: CODE, expiresAt: future() }]);
-  const minted = await invoke(app, "POST /bridge/console/pairing", { ...tokenHeaders(OPERATOR), body: { deviceId: "launcher-a" } });
-  assert.equal(minted.statusCode, 201);
-  const paired = await invoke(app, "POST /device/pair", { body: { deviceId: "launcher-a", code: minted.body.pairing.code } });
-  assert.equal(paired.statusCode, 200);
-  const deviceAuth = { authorization: "Bearer " + paired.body.token };
-  const heartbeat = await invoke(app, "POST /device/heartbeat", { headers: deviceAuth, body: { deviceId: "launcher-a", details: { model: "Pixel" } } });
+  const { app, store } = await setup();
+  const token = await registerTestDevice(store, "launcher-a");
+  const deviceAuth = { headers: { authorization: "Bearer " + token } };
+
+  const heartbeat = await invoke(app, "POST /device/heartbeat", {
+    ...deviceAuth,
+    body: { deviceId: "launcher-a", details: { model: "Pixel" } }
+  });
   assert.equal(heartbeat.statusCode, 200);
 
-  // 1. the dashboard queues device.status in the durable queue; no HOME RELAY role is configured here
-  const queued = await invoke(app, "POST /bridge/console/send", { ...tokenHeaders(OPERATOR), body: { action: "status", arg: "" } });
+  const queued = await invoke(app, "POST /bridge/console/send", {
+    ...tokenHeaders(OPERATOR),
+    body: { action: "status", arg: "" }
+  });
   assert.equal(queued.statusCode, 202);
   assert.equal(queued.body.type, "device.status");
   assert.equal(queued.body.deviceId, "launcher-a");
 
-  // 2. the paired phone claims it
-  const claimed = await invoke(app, "GET /device/commands/next", { headers: deviceAuth, query: { deviceId: "launcher-a" } });
+  const claimed = await invoke(app, "GET /device/commands/next", {
+    ...deviceAuth,
+    query: { deviceId: "launcher-a" }
+  });
   assert.equal(claimed.statusCode, 200);
   assert.equal(claimed.body.command.id, queued.body.id);
   assert.equal(claimed.body.command.type, "device.status");
 
-  // 3. the phone submits its execution result
   const summary = "Habitat Android device is online and responding";
   const result = await invoke(app, "POST /device/commands/:id/result", {
-    headers: deviceAuth,
+    ...deviceAuth,
     params: { id: queued.body.id },
     body: { deviceId: "launcher-a", result: { ok: true, summary, details: { model: "Pixel" } } }
   });
   assert.equal(result.statusCode, 200);
   assert.equal(result.body.status, "completed");
 
-  // 4. the server records completion and the dashboard shows the receipt read-only
   const dashboard = await invoke(app, "GET /bridge/console/dashboard", tokenHeaders(OPERATOR));
   assert.equal(dashboard.statusCode, 200);
   assert.equal(dashboard.body.deviceCommands.available, true);
@@ -406,45 +432,41 @@ test("durable status command lifecycle: queue, claim, result, completion, then n
   assert.ok(receipt.receivedAt, "the claim time is recorded");
   assert.ok(receipt.completedAt, "the completion time is recorded");
 
-  // 5. a later poll must not return the completed command again
-  const again = await invoke(app, "GET /device/commands/next", { headers: deviceAuth, query: { deviceId: "launcher-a" } });
+  const again = await invoke(app, "GET /device/commands/next", {
+    ...deviceAuth,
+    query: { deviceId: "launcher-a" }
+  });
   assert.equal(again.statusCode, 200);
   assert.equal(again.body.command, null);
 });
 
-test("the Control Center page exposes the pairing-code generator", async () => {
+test("the Control Center shows read-only phone registration status without pairing controls", async () => {
   const { renderConsole } = await import("../home-bridge-console.mjs");
   const html = renderConsole();
-  // Without these controls the owner has no way to mint the code the Bridge asks for.
-  assert.match(html, /id="pair-create"/);
-  assert.match(html, /id="pair-device"/);
-  assert.match(html, /id="pair-value"/);
-  assert.match(html, /\/bridge\/console\/pairing/);
-  // A code is only ever written from the API response, never rendered into the page on the server.
-  assert.match(html, /text\("pair-value",r\.pairing\.code\)/);
-  assert.equal(/id="pair-value"[^>]*>\s*[A-Za-z0-9_-]{20,}/.test(html), false);
+
+  assert.match(html, /PHONE REGISTRATION STATUS/);
+  assert.match(html, /id="pair-link"/);
+  assert.match(html, /id="pair-device-id"/);
+  assert.match(html, /id="pair-paired-at"/);
+  assert.match(html, /id="pair-confirmed"/);
+
+  assert.match(html, /id="send-cmd"/);
+  assert.match(html, /id="phone-refresh"/);
+  assert.match(html, /PHONE STATUS CHECK/);
+
+  assert.doesNotMatch(html, /id="pair-create"/);
+  assert.doesNotMatch(html, /id="pair-device"/);
+  assert.doesNotMatch(html, /id="pair-value"/);
+  assert.doesNotMatch(html, /\/bridge\/console\/pairing/);
+  assert.doesNotMatch(html, /text\("pair-value",r\.pairing\.code\)/);
 });
 
 test("the dashboard reports the registered phone and its confirmed timestamp without leaking secrets", async () => {
-  const { app } = await setup([{ code: CODE, expiresAt: future() }]);
-  const minted = await invoke(app, "POST /bridge/console/pairing", {
-    ...tokenHeaders(OPERATOR),
-    body: { deviceId: "launcher-a" }
-  });
-  assert.equal(minted.statusCode, 201);
-  const code = minted.body.pairing.code;
-
-  const before = await invoke(app, "GET /bridge/console/dashboard", tokenHeaders(OPERATOR));
-  assert.equal(before.statusCode, 200);
-  assert.equal(before.body.devices.link, "UNPAIRED");
-  assert.equal(before.body.devices.count, 0);
-
-  const paired = await invoke(app, "POST /device/pair", { body: { deviceId: "launcher-a", code } });
-  assert.equal(paired.statusCode, 200);
-  const token = paired.body.token;
+  const { app, store } = await setup();
+  const token = await registerTestDevice(store, "launcher-a");
 
   const heartbeat = await invoke(app, "POST /device/heartbeat", {
-    headers: { authorization: "Bearer " + token },
+    ...tokenHeaders(token),
     body: { deviceId: "launcher-a", details: { model: "Pixel" } }
   });
   assert.equal(heartbeat.statusCode, 200);
@@ -453,11 +475,10 @@ test("the dashboard reports the registered phone and its confirmed timestamp wit
   assert.equal(after.statusCode, 200);
   assert.equal(after.body.devices.link, "LIVE");
   assert.equal(after.body.devices.device.deviceId, "launcher-a");
-  assert.ok(after.body.devices.device.pairedAt, "paired timestamp is reported");
+  assert.ok(after.body.devices.device.pairedAt, "registered timestamp is reported");
   assert.equal(after.body.devices.device.lastSeenAt, heartbeat.body.lastSeenAt);
 
   const serialized = JSON.stringify(after.body);
-  assert.equal(serialized.includes(code), false, "pairing code is never echoed to the console");
   assert.equal(serialized.includes(token), false, "device token is never echoed to the console");
   assert.equal(serialized.includes(OPERATOR), false, "operator credential is never echoed");
 });
@@ -490,19 +511,16 @@ test("a dedicated operator token opens the console while the bridge token no lon
   const session = { headers: { cookie: setCookie.split(";")[0] } };
   const dashboard = await invoke(app, "GET /bridge/console/dashboard", session);
   assert.equal(dashboard.statusCode, 200);
+  const blockedPairing = await invoke(app, "POST /bridge/console/pairing", {
+    ...session,
+    body: { deviceId: "launcher-a" }
+  });
+  assert.equal(blockedPairing.statusCode, 403);
+  assert.equal(blockedPairing.body.code, "device_pairing_disabled");
+  assert.equal(store.devices.size, 0);
 
-  const minted = await invoke(app, "POST /bridge/console/pairing", { ...session, body: { deviceId: "launcher-a" } });
-  assert.equal(minted.statusCode, 201);
-  assert.equal(minted.headers["cache-control"], "no-store", "a short-lived code is never cached");
-  const code = minted.body.pairing.code;
-  assert.equal(code.length, 22, "16 random bytes encode to 22 base64url characters");
-  const ttlSeconds = Math.round((Date.parse(minted.body.pairing.expiresAt) - Date.now()) / 1000);
-  assert.ok(ttlSeconds > 590 && ttlSeconds <= 600, "the code expires in 600 seconds, got " + ttlSeconds);
-  assert.equal(minted.body.pairing.singleUse, true);
-
-  // The minted code exists only in that one response: not in the dashboard, not in the page.
-  const afterMint = await invoke(app, "GET /bridge/console/dashboard", session);
-  assert.equal(afterMint.statusCode, 200);
-  assert.equal(JSON.stringify(afterMint.body).includes(code), false);
-  assert.equal(JSON.stringify(afterMint.body).includes(OPERATOR_ONLY), false);
+  const afterBlockedAttempt = await invoke(app, "GET /bridge/console/dashboard", session);
+  assert.equal(afterBlockedAttempt.statusCode, 200);
+  assert.equal(JSON.stringify(afterBlockedAttempt.body).includes(OPERATOR_ONLY), false);
 });
+  
