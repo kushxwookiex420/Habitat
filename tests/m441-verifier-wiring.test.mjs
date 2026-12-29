@@ -92,7 +92,8 @@ test("M441-W04 acknowledgement-only and tick routes keep verification, persisten
     "controls.audit({",
     "outcome: \"attempted\"",
     "schedulerAckStore.beginAcknowledgement(record)",
-    "outcome: \"acknowledged\"",
+    "event: ACK_CONFIRMATION_AUDIT_EVENT",
+    "outcome: ACK_CONFIRMATION_AUDIT_OUTCOME",
     "schedulerAckStore.confirmAcknowledgement({"
   ];
   let previous = -1;
@@ -103,7 +104,9 @@ test("M441-W04 acknowledgement-only and tick routes keep verification, persisten
   }
   assert.match(ackRoute, /consumeReplay: false/);
   assert.match(ackRoute, /outcome: "attempted"/);
-  assert.match(ackRoute, /outcome: "acknowledged"/);
+  assert.match(ackRoute, /event: ACK_CONFIRMATION_AUDIT_EVENT/);
+  assert.match(ackRoute, /outcome: ACK_CONFIRMATION_AUDIT_OUTCOME/);
+  assert.equal(ackRoute.includes("scheduler.duration_exceeded_acknowledged"), false, "the pre-finalization audit never claims a completed acknowledgement");
   assert.equal(ackRoute.includes("consumeAcknowledgement"), false, "the route no longer has a single-phase success-before-persist path");
   assert.equal(ackRoute.includes("resolveService(schedulerProvider)"), false, "acknowledgement route never resolves the scheduler");
   assert.equal(ackRoute.includes("scheduler.tick("), false, "acknowledgement route never runs a tick");

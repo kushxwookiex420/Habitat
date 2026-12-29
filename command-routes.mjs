@@ -10,6 +10,9 @@ import { memoryInsights } from "./ax-memory-insights.mjs";
 import { auditPairingLifecycle, capabilityManifest, deriveDeviceState, pairingGuidance } from "./ax-device-capabilities.mjs";
 import { AUTH_LEVELS, authLevelOf, authNameOf, markAuth } from "./ax-route-policy.mjs";
 import {
+  ACK_ATTEMPT_AUDIT_EVENT,
+  ACK_CONFIRMATION_AUDIT_EVENT,
+  ACK_CONFIRMATION_AUDIT_OUTCOME,
   ACK_MAX_FUTURE_SKEW_MS,
   ACK_NONCE_RE,
   ACK_TTL_MS,
@@ -2172,7 +2175,7 @@ export function registerUniversalCommandRoutes(app, {
     try {
       if (!controls || typeof controls.audit !== "function") throw new Error("acknowledgement audit function is not configured");
       attemptAudit = await controls.audit({
-        event: "scheduler.duration_exceeded_acknowledgement_attempted",
+        event: ACK_ATTEMPT_AUDIT_EVENT,
         actor: auditActor,
         subject: "scheduler",
         detail: "previous run " + facts.previousRunId + " " + facts.durationMs + "ms exceeded " + facts.maxTickDurationMs + "ms; verified owner acknowledgement attempt; pending persistence; not executable; no scheduler execution; ackKey=" + proof.ackKey + "; keyId=" + proof.keyId + "; ownerDeviceId=" + ownerDeviceId,
@@ -2244,8 +2247,8 @@ export function registerUniversalCommandRoutes(app, {
       if (!existing || existing.ok !== true || existing.state !== "prepared" ||
           existing.nonce !== record.nonce || existing.ackKey !== record.ackKey ||
           existing.statementHash !== record.statementHash ||
-          !existing.audit || existing.audit.event !== "scheduler.duration_exceeded_acknowledged" ||
-          existing.audit.outcome !== "acknowledged") {
+          !existing.audit || existing.audit.event !== ACK_CONFIRMATION_AUDIT_EVENT ||
+          existing.audit.outcome !== ACK_CONFIRMATION_AUDIT_OUTCOME) {
         return res.status(409).json({
           ok: false, acknowledged: false, confirmed: false, ran: false, code: "overrun_ack_replayed",
           error: "The acknowledgement nonce was already used."
@@ -2263,23 +2266,25 @@ export function registerUniversalCommandRoutes(app, {
       };
     } else {
       // State transition 3: durable 'prepared' confirmation (migration 0038), still NOT executable.
-      // It stores the exact success-audit payload that must become durable before finalization.
+      // It stores the exact prepared-confirmation audit payload that must become durable before
+      // finalization. The audit event and outcome say 'prepared', never 'acknowledged', because a
+      // later expiry or database failure can still leave this confirmation unconfirmed.
       const auditDetail = cleanAuditField(
-        "owner acknowledgement confirmation prepared; no scheduler execution; ackKey=" + proof.ackKey +
+        "owner acknowledgement confirmation prepared; not yet confirmed; finalization pending; not executable until confirmed; no scheduler execution; ackKey=" + proof.ackKey +
         "; keyId=" + proof.keyId + "; ownerDeviceId=" + ownerDeviceId +
         "; previous run " + facts.previousRunId + " " + facts.durationMs + "ms exceeded " + facts.maxTickDurationMs +
-        "ms; confirmation audit recorded; finalization pending; not executable until confirmed",
+        "ms",
         500
       );
       const dedupeKey = cleanAuditField(acknowledgementAuditDedupeKey(proof.ackKey), 160);
       const newAudit = {
         eventId: controlEventIdFor(dedupeKey),
         dedupeKey,
-        event: "scheduler.duration_exceeded_acknowledged",
+        event: ACK_CONFIRMATION_AUDIT_EVENT,
         actor: cleanAuditField(auditActor, 80),
         subject: "scheduler",
         detail: auditDetail,
-        outcome: "acknowledged"
+        outcome: ACK_CONFIRMATION_AUDIT_OUTCOME
       };
       let prepared;
       try {
@@ -2309,9 +2314,10 @@ export function registerUniversalCommandRoutes(app, {
       confirmationAudit = newAudit;
     }
 
-    // State transition 4: record the success confirmation audit with a dedupe key bound to this
-    // exact ack key. If this fails, the prepared row stays non-executable. A retry of the same
-    // signed proof resumes here; the audit insert is idempotent by dedupe key.
+    // State transition 4: record the prepared-confirmation audit with a dedupe key bound to this
+    // exact ack key. It honestly records preparation only, never final confirmation. If this
+    // fails, the prepared row stays non-executable. A retry of the same signed proof resumes here;
+    // the audit insert is idempotent by dedupe key.
     let confirmedAudit;
     try {
       if (!controls || typeof controls.audit !== "function") throw new Error("acknowledgement audit function is not configured");
@@ -2340,9 +2346,9 @@ export function registerUniversalCommandRoutes(app, {
     }
 
     // State transition 5: durable finalization (migration 0038). This single atomic UPDATE moves
-    // 'prepared' to 'confirmed' only if the exact success audit row is already durable and the nonce
-    // is unexpired. Only a confirmed row is executable by the tick claim. Failure leaves the
-    // prepared row non-claimable.
+    // 'prepared' to 'confirmed' only if the exact prepared-confirmation audit row is already durable
+    // and the nonce is unexpired. Only a confirmed row is executable by the tick claim. Failure
+    // leaves the prepared row non-claimable and the audit row still says 'prepared'.
     let confirmed;
     try {
       confirmed = await schedulerAckStore.confirmAcknowledgement({

@@ -103,8 +103,8 @@ test("SEP-01 acknowledgement-only route persists and audits with zero scheduler 
   const [attemptAudit, audit] = h.auditEvents;
   assert.equal(attemptAudit.event, "scheduler.duration_exceeded_acknowledgement_attempted");
   assert.equal(attemptAudit.outcome, "attempted");
-  assert.equal(audit.event, "scheduler.duration_exceeded_acknowledged");
-  assert.equal(audit.outcome, "acknowledged");
+  assert.equal(audit.event, "scheduler.duration_exceeded_acknowledgement_confirmation_prepared");
+  assert.equal(audit.outcome, "prepared");
   assert.equal(audit.actor, "owner:" + TEST_OWNER_ID);
   assert.match(audit.detail, /no scheduler execution/);
   assert.match(audit.detail, /ackKey=[0-9a-f]{64}/);
@@ -136,7 +136,7 @@ test("SEP-02 a later authorized tick atomically claims the acknowledgement exact
   assert.equal(h.counters.lockAcquisitions, 1);
   assert.equal(h.counters.ledgerBegins, 1);
   assert.equal(h.counters.runOnceCalls, 1);
-  assert.equal(h.counters.auditCalls, 3, "attempt audit, confirmed audit and tick execution audit");
+  assert.equal(h.counters.auditCalls, 3, "attempt audit, prepared-confirmation audit and tick execution audit");
   assert.equal(claimRows(db).length, 1, "one durable claim row exists");
   const [claim] = claimRows(db);
   assert.equal(claim.nonce, body.attestation.nonce);

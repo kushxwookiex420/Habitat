@@ -192,11 +192,11 @@ test("M441-H03 nonce repository is single-use, fail-closed and has no release pa
   const audit = {
     eventId: controlEventIdFor(dedupeKey),
     dedupeKey,
-    event: "scheduler.duration_exceeded_acknowledged",
+    event: "scheduler.duration_exceeded_acknowledgement_confirmation_prepared",
     actor: "owner:" + TEST_OWNER_ID,
     subject: "scheduler",
-    detail: "durable owner acknowledgement confirmation audit",
-    outcome: "acknowledged"
+    detail: "durable owner acknowledgement confirmation prepared audit",
+    outcome: "prepared"
   };
   const preparedAt = new Date(now).toISOString();
   const prepared = await repo.prepareAcknowledgementConfirmation({
@@ -346,9 +346,9 @@ test("M441-R01 signed acknowledgement-only route persists with zero execution; a
   assert.equal(h.auditEvents.length, 2);
   assert.equal(h.auditEvents[0].event, "scheduler.duration_exceeded_acknowledgement_attempted");
   assert.equal(h.auditEvents[0].outcome, "attempted");
-  assert.equal(h.auditEvents[1].event, "scheduler.duration_exceeded_acknowledged");
+  assert.equal(h.auditEvents[1].event, "scheduler.duration_exceeded_acknowledgement_confirmation_prepared");
   assert.equal(h.auditEvents[1].actor, "owner:" + TEST_OWNER_ID, "body trigger cannot become the audit actor");
-  assert.equal(h.auditEvents[1].outcome, "acknowledged");
+  assert.equal(h.auditEvents[1].outcome, "prepared");
   assert.match(h.auditEvents[1].detail, /ackKey=[a-f0-9]{64}/);
   assert.match(h.auditEvents[1].detail, /keyId=owner-1/);
   assert.match(h.auditEvents[1].detail, /ownerDeviceId=owner-phone/);
@@ -595,7 +595,7 @@ test("M441-F01 refusal and failure paths on the acknowledgement route stay fail-
     assert.equal(fresh.statusCode, 200, JSON.stringify(fresh.body));
     assert.equal(fresh.body.acknowledged, true);
     assert.equal(h.counters.runOnceCalls, 0);
-    assert.equal(h.counters.auditCalls, 3, "failed attempt audit plus fresh attempt and confirmation audits");
+    assert.equal(h.counters.auditCalls, 3, "failed attempt audit plus fresh attempt and prepared-confirmation audits");
     assert.equal(countRows(db), 1);
   });
 

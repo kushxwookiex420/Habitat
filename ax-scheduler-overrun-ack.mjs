@@ -12,6 +12,12 @@ import { createHash } from "node:crypto";
 export const ACK_OPERATION = "scheduler.overrun.acknowledge";
 export const ACK_KIND = "scheduler-overrun";
 export const ACK_PROJECT = "habitat";
+export const ACK_ATTEMPT_AUDIT_EVENT = "scheduler.duration_exceeded_acknowledgement_attempted";
+// This audit row is written before finalization, so its event and outcome say only that the
+// confirmation was prepared. It must never read as a completed acknowledgement when the later
+// prepared -> confirmed update fails or expires.
+export const ACK_CONFIRMATION_AUDIT_EVENT = "scheduler.duration_exceeded_acknowledgement_confirmation_prepared";
+export const ACK_CONFIRMATION_AUDIT_OUTCOME = "prepared";
 export const ACK_TTL_MS = 300_000;
 export const ACK_MAX_FUTURE_SKEW_MS = 60_000;
 export const ACK_NONCE_RE = /^[a-f0-9]{16,64}$/i;
@@ -52,7 +58,7 @@ export function sha256Hex(value) {
 
 /** Dedupe key binding one acknowledgement confirmation audit to its exact ack key. */
 export function acknowledgementAuditDedupeKey(ackKey) {
-  return "scheduler.duration_exceeded_acknowledged:" + String(ackKey);
+  return ACK_CONFIRMATION_AUDIT_EVENT + ":" + String(ackKey);
 }
 
 /** Mirrors the control-plane event id derivation, so the confirmation can bind its exact audit row. */

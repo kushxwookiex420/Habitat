@@ -145,14 +145,14 @@ test("M437-09 valid owner proof acknowledges only; a later tick executes exactly
   assert.equal(res.body.confirmed, true);
   assert.equal(res.body.ran, false);
   noExecution(h.counters, "valid owner proof acknowledges with no execution");
-  assert.equal(h.counters.auditCalls, 2, "attempt audit then confirmed-success audit");
+  assert.equal(h.counters.auditCalls, 2, "attempt audit then prepared-confirmation audit");
   assert.equal(h.counters.storeCalls, 1);
   assert.equal(h.counters.confirmCalls, 1);
   assert.equal(h.counters.deviceVerifications, 1);
   assert.equal(h.auditEvents[0].event, "scheduler.duration_exceeded_acknowledgement_attempted");
   assert.equal(h.auditEvents[0].outcome, "attempted");
-  assert.equal(h.auditEvents[1].event, "scheduler.duration_exceeded_acknowledged");
-  assert.equal(h.auditEvents[1].outcome, "acknowledged");
+  assert.equal(h.auditEvents[1].event, "scheduler.duration_exceeded_acknowledgement_confirmation_prepared");
+  assert.equal(h.auditEvents[1].outcome, "prepared");
 
   const tick = await h.request({ headers: schedulerHeaders, body: { trigger: "cron" } });
   assert.equal(tick.statusCode, 200, JSON.stringify(tick.body));
@@ -223,8 +223,8 @@ test("M437-14 audit actor is the verified owner identity, not trigger or body", 
     }
   });
   assert.equal(res.statusCode, 200, JSON.stringify(res.body));
-  const ackAudit = h.auditEvents.find(entry => entry.outcome === "acknowledged");
-  assert.ok(ackAudit, "acknowledgement audit event was recorded");
+  const ackAudit = h.auditEvents.find(entry => entry.outcome === "prepared");
+  assert.ok(ackAudit, "prepared-confirmation audit event was recorded");
   assert.equal(ackAudit.actor, "owner:" + TEST_OWNER_ID);
   assert.notEqual(ackAudit.actor, "spoofed-trigger");
   assert.notEqual(ackAudit.actor, "owner:attacker");

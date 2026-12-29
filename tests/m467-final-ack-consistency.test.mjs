@@ -3,6 +3,8 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import path from "node:path";
 import {
+  ACK_CONFIRMATION_AUDIT_EVENT,
+  ACK_CONFIRMATION_AUDIT_OUTCOME,
   ACK_OPERATION,
   ACK_TTL_MS,
   acknowledgementAuditDedupeKey,
@@ -83,11 +85,11 @@ function auditFor(proof, detail = "m467 durable confirmation audit") {
   return {
     eventId: controlEventIdFor(dedupeKey),
     dedupeKey,
-    event: "scheduler.duration_exceeded_acknowledged",
+    event: ACK_CONFIRMATION_AUDIT_EVENT,
     actor: "owner:" + TEST_OWNER_ID,
     subject: "scheduler",
     detail,
-    outcome: "acknowledged"
+    outcome: ACK_CONFIRMATION_AUDIT_OUTCOME
   };
 }
 
@@ -167,7 +169,7 @@ test("M467-01 finalization is atomic with durable audit: prepared is never claim
   db.prepare(
     "INSERT INTO " + CONTROL_EVENTS +
     " (event_id, event, actor, subject, detail, outcome, dedupe_key, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)"
-  ).run("ctl_other", "scheduler.duration_exceeded_acknowledged", "owner:other", "scheduler", "other", "acknowledged", "other:key", preparedAt);
+  ).run("ctl_other", ACK_CONFIRMATION_AUDIT_EVENT, "owner:other", "scheduler", "other", ACK_CONFIRMATION_AUDIT_OUTCOME, "other:key", preparedAt);
   assert.deepEqual(await repo.confirmAcknowledgement(confirmation), { ok: false, code: "overrun_ack_confirmation_unavailable" });
   assert.equal(db.prepare("SELECT state FROM " + CONFIRMATION_TABLE).get().state, "prepared");
   db.prepare("DELETE FROM " + CONTROL_EVENTS).run();
@@ -186,9 +188,9 @@ test("M467-01 finalization is atomic with durable audit: prepared is never claim
   assert.equal(row.audit_dedupe_key, audit.dedupeKey);
   const auditRow = db.prepare("SELECT * FROM " + CONTROL_EVENTS + " WHERE dedupe_key = ?").get(audit.dedupeKey);
   assert.equal(auditRow.event_id, audit.eventId);
-  assert.equal(auditRow.event, "scheduler.duration_exceeded_acknowledged");
+  assert.equal(auditRow.event, ACK_CONFIRMATION_AUDIT_EVENT);
   assert.equal(auditRow.actor, "owner:" + TEST_OWNER_ID);
-  assert.equal(auditRow.outcome, "acknowledged");
+  assert.equal(auditRow.outcome, ACK_CONFIRMATION_AUDIT_OUTCOME);
 
   const claimed = await repo.claimAcknowledgement(claimRequest(facts));
   assert.equal(claimed.ok, true, JSON.stringify(claimed));
@@ -274,7 +276,7 @@ test("M467-03 preparation failure boundaries record only the attempt audit and p
     assert.equal(res.body.ran, false, kind);
     assert.equal(h.counters.storeCalls, 1, kind);
     assert.equal(h.counters.confirmCalls, 0, kind);
-    assert.equal(h.counters.auditCalls, 1, kind + " records no success audit");
+    assert.equal(h.counters.auditCalls, 1, kind + " records no prepared-confirmation audit");
     assert.deepEqual(outcomes(h), ["attempted"], kind);
     assert.equal(rowCount(db, SCHEDULER_ACK_TABLE), 1, kind);
     assert.equal(rowCount(db, CONFIRMATION_TABLE), 0, kind);
@@ -315,9 +317,9 @@ test("M467-04 post-prepare audit failure leaves prepared until an idempotent ret
     assert.equal(retry.body.confirmed, true, auditMode);
     assert.equal(h.counters.prepareCalls, 1, auditMode + " retry resumes the same prepared row");
     assert.equal(db.prepare("SELECT state FROM " + CONFIRMATION_TABLE).get().state, "confirmed", auditMode);
-    assert.equal(db.prepare("SELECT COUNT(*) AS n FROM " + CONTROL_EVENTS + " WHERE outcome = 'acknowledged'").get().n, 1, auditMode + " exactly one deduped success audit");
+    assert.equal(db.prepare("SELECT COUNT(*) AS n FROM " + CONTROL_EVENTS + " WHERE outcome = 'prepared'").get().n, 1, auditMode + " exactly one deduped prepared-confirmation audit");
     assert.equal(db.prepare("SELECT COUNT(*) AS n FROM " + CONTROL_EVENTS + " WHERE outcome = 'attempted'").get().n, 2, auditMode + " one attempt audit per verified request");
-    assert.equal(h.auditEvents.filter(entry => entry.outcome === "acknowledged").length, 1, auditMode);
+    assert.equal(h.auditEvents.filter(entry => entry.outcome === "prepared").length, 1, auditMode);
     const finalTick = await h.request({ headers: schedulerHeaders, body: {} });
     assert.equal(finalTick.statusCode, 200, auditMode + " " + JSON.stringify(finalTick.body));
     assert.equal(h.counters.runOnceCalls, 1, auditMode);
@@ -352,7 +354,7 @@ test("M467-05 interruption after durable preparation resumes the same prepared c
   assert.equal(first.body.confirmed, false);
   assert.equal(h.counters.prepareCalls, 1);
   assert.equal(h.counters.confirmCalls, 0);
-  assert.equal(h.counters.auditCalls, 1, "no success audit before the interruption");
+  assert.equal(h.counters.auditCalls, 1, "no prepared-confirmation audit before the interruption");
   assert.equal(rowCount(db, CONFIRMATION_TABLE), 1);
   assert.equal(db.prepare("SELECT state FROM " + CONFIRMATION_TABLE).get().state, "prepared");
   assert.equal(rowCount(db, CONTROL_EVENTS), 1, "only attempt audit");
@@ -369,9 +371,9 @@ test("M467-05 interruption after durable preparation resumes the same prepared c
   assert.equal(h.counters.prepareCalls, 1, "retry does not prepare a second row");
   assert.equal(h.counters.storeReplay, 1, "same nonce is single-use but resumes prepared state");
   assert.equal(db.prepare("SELECT state FROM " + CONFIRMATION_TABLE).get().state, "confirmed");
-  assert.equal(db.prepare("SELECT COUNT(*) AS n FROM " + CONTROL_EVENTS + " WHERE outcome = 'acknowledged'").get().n, 1);
+  assert.equal(db.prepare("SELECT COUNT(*) AS n FROM " + CONTROL_EVENTS + " WHERE outcome = 'prepared'").get().n, 1);
   assert.equal(db.prepare("SELECT COUNT(*) AS n FROM " + CONTROL_EVENTS + " WHERE outcome = 'attempted'").get().n, 2);
-  assert.equal(h.auditEvents.filter(entry => entry.outcome === "acknowledged").length, 1);
+  assert.equal(h.auditEvents.filter(entry => entry.outcome === "prepared").length, 1);
   const finalTick = await h.request({ headers: schedulerHeaders, body: {} });
   assert.equal(finalTick.statusCode, 200, JSON.stringify(finalTick.body));
   assert.equal(h.counters.runOnceCalls, 1);
@@ -402,8 +404,8 @@ test("M467-06 interruption after durable audit before finalization retries with 
   assert.equal(first.body.confirmed, false);
   assert.equal(h.counters.confirmCalls, 0, "interrupted before the store call");
   assert.equal(db.prepare("SELECT state FROM " + CONFIRMATION_TABLE).get().state, "prepared");
-  assert.equal(rowCount(db, CONTROL_EVENTS), 2, "attempt audit and one durable success audit");
-  const ackAuditRows = db.prepare("SELECT COUNT(*) AS n FROM " + CONTROL_EVENTS + " WHERE outcome = 'acknowledged'").get().n;
+  assert.equal(rowCount(db, CONTROL_EVENTS), 2, "attempt audit and one durable prepared-confirmation audit");
+  const ackAuditRows = db.prepare("SELECT COUNT(*) AS n FROM " + CONTROL_EVENTS + " WHERE outcome = 'prepared'").get().n;
   assert.equal(ackAuditRows, 1);
   assert.equal(rowCount(db, SCHEDULER_ACK_CLAIM_TABLE), 0);
   const tick = await h.request({ headers: schedulerHeaders, body: {} });
@@ -415,8 +417,8 @@ test("M467-06 interruption after durable audit before finalization retries with 
   assert.equal(retry.statusCode, 200, JSON.stringify(retry.body));
   assert.equal(retry.body.confirmed, true);
   assert.equal(db.prepare("SELECT state FROM " + CONFIRMATION_TABLE).get().state, "confirmed");
-  assert.equal(h.auditEvents.filter(entry => entry.outcome === "acknowledged").length, 1, "retry audit is deduped");
-  assert.equal(db.prepare("SELECT COUNT(*) AS n FROM " + CONTROL_EVENTS + " WHERE outcome = 'acknowledged'").get().n, 1);
+  assert.equal(h.auditEvents.filter(entry => entry.outcome === "prepared").length, 1, "retry audit is deduped");
+  assert.equal(db.prepare("SELECT COUNT(*) AS n FROM " + CONTROL_EVENTS + " WHERE outcome = 'prepared'").get().n, 1);
   const finalTick = await h.request({ headers: schedulerHeaders, body: {} });
   assert.equal(finalTick.statusCode, 200, JSON.stringify(finalTick.body));
   assert.equal(h.counters.runOnceCalls, 1);
@@ -446,14 +448,14 @@ test("M467-07 interruption after durable finalization recovers as an already-con
   assert.equal(first.body.confirmed, false, "response never claims confirmed on a failed call");
   assert.equal(db.prepare("SELECT state FROM " + CONFIRMATION_TABLE).get().state, "confirmed");
   assert.equal(rowCount(db, CONTROL_EVENTS), 2);
-  const ackAuditRows = db.prepare("SELECT COUNT(*) AS n FROM " + CONTROL_EVENTS + " WHERE outcome = 'acknowledged'").get().n;
+  const ackAuditRows = db.prepare("SELECT COUNT(*) AS n FROM " + CONTROL_EVENTS + " WHERE outcome = 'prepared'").get().n;
   assert.equal(ackAuditRows, 1);
   assert.equal(rowCount(db, SCHEDULER_ACK_CLAIM_TABLE), 0);
 
   const replay = await h.ackRequest({ headers: ownerSchedulerHeaders, body });
   assert.equal(replay.statusCode, 409, JSON.stringify(replay.body));
   assert.equal(replay.body.code, "overrun_ack_replayed");
-  assert.equal(h.auditEvents.filter(entry => entry.outcome === "acknowledged").length, 1);
+  assert.equal(h.auditEvents.filter(entry => entry.outcome === "prepared").length, 1);
   const tick = await h.request({ headers: schedulerHeaders, body: {} });
   assert.equal(tick.statusCode, 200, JSON.stringify(tick.body));
   assert.equal(tick.body.ran, true);
@@ -534,8 +536,8 @@ test("M467-09 concurrent retries of a prepared confirmation finalize once and al
   assert.equal(retries.filter(result => result.statusCode === 409).length, 2);
   assert.equal(rowCount(db, CONFIRMATION_TABLE), 1);
   assert.equal(db.prepare("SELECT state FROM " + CONFIRMATION_TABLE).get().state, "confirmed");
-  assert.equal(h.auditEvents.filter(entry => entry.outcome === "acknowledged").length, 1);
-  assert.equal(db.prepare("SELECT COUNT(*) AS n FROM " + CONTROL_EVENTS + " WHERE outcome = 'acknowledged'").get().n, 1);
+  assert.equal(h.auditEvents.filter(entry => entry.outcome === "prepared").length, 1);
+  assert.equal(db.prepare("SELECT COUNT(*) AS n FROM " + CONTROL_EVENTS + " WHERE outcome = 'prepared'").get().n, 1);
   const ticks = await Promise.all(Array.from({ length: 10 }, () => h.request({ headers: schedulerHeaders, body: {} })));
   assert.equal(ticks.filter(result => result.statusCode === 200 && result.body.ran === true).length, 1);
   assert.equal(h.counters.runOnceCalls, 1);

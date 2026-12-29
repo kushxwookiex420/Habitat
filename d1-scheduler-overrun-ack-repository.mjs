@@ -14,8 +14,9 @@ import {
  *   prepareAcknowledgementConfirmation   records one 'prepared' confirmation row with its exact audit
  *                                        payload; still NOT claimable
  *   confirmAcknowledgement               atomically moves 'prepared' -> 'confirmed' only when the exact
- *                                        success audit row is already durable in control_events and
- *                                        the nonce is unexpired; only then is it executable
+ *                                        prepared-confirmation audit row is already durable in
+ *                                        control_events and the nonce is unexpired; only then is it
+ *                                        executable
  *   claimAcknowledgement                 atomically claims one confirmed acknowledgement for exact fresh facts
  *
  * Durable confirmation and the audit service write are separate D1 HTTP calls, so they cannot be
@@ -63,14 +64,27 @@ const CONFIRMATION_COLUMNS =
   "audit_actor, audit_subject, audit_detail, audit_outcome, prepared_at, audited_at, confirmed_at";
 
 // A confirmation is executable only when its state is 'confirmed' AND the exact audit row bound at
-// preparation is durably present in the control-event log. The same predicate gates the atomic
-// claim and every read-only diagnosis, so no partially confirmed or audit-failed row can be used.
-const CONFIRMED_CONFIRMATION_PREDICATE =
-  "f.nonce = n.nonce AND f.ack_key = n.ack_key AND f.statement_hash = n.statement_hash " +
-  "AND f.state = 'confirmed' AND f.audited_at IS NOT NULL AND f.confirmed_at IS NOT NULL " +
-  "AND EXISTS (SELECT 1 FROM " + SCHEDULER_CONTROL_EVENTS_TABLE + " e " +
-  "WHERE e.event_id = f.audit_event_id AND e.dedupe_key = f.audit_dedupe_key " +
-  "AND e.event = f.audit_event AND e.actor = f.audit_actor AND e.outcome = f.audit_outcome)";
+// preparation is durably present in the control-event log, including its subject and detail. The
+// same predicate gates the atomic claim, finalization and every read-only diagnosis, so no
+// partially confirmed or audit-failed row can be used.
+function confirmedConfirmationPredicate(confirmationAlias, nonceAlias) {
+  return confirmationAlias + ".nonce = " + nonceAlias + ".nonce " +
+    "AND " + confirmationAlias + ".ack_key = " + nonceAlias + ".ack_key " +
+    "AND " + confirmationAlias + ".statement_hash = " + nonceAlias + ".statement_hash " +
+    "AND " + confirmationAlias + ".state = 'confirmed' " +
+    "AND " + confirmationAlias + ".audited_at IS NOT NULL " +
+    "AND " + confirmationAlias + ".confirmed_at IS NOT NULL " +
+    "AND EXISTS (SELECT 1 FROM " + SCHEDULER_CONTROL_EVENTS_TABLE + " e " +
+    "WHERE e.event_id = " + confirmationAlias + ".audit_event_id " +
+    "AND e.dedupe_key = " + confirmationAlias + ".audit_dedupe_key " +
+    "AND e.event = " + confirmationAlias + ".audit_event " +
+    "AND e.actor = " + confirmationAlias + ".audit_actor " +
+    "AND e.subject = " + confirmationAlias + ".audit_subject " +
+    "AND e.detail = " + confirmationAlias + ".audit_detail " +
+    "AND e.outcome = " + confirmationAlias + ".audit_outcome)";
+}
+const CONFIRMED_CONFIRMATION_PREDICATE = confirmedConfirmationPredicate("f", "n");
+const CLAIM_CANDIDATE_PREDICATE = confirmedConfirmationPredicate("f2", "n2");
 
 const INSERT_SQL =
   "INSERT INTO " + SCHEDULER_ACK_TABLE + " (" +
@@ -80,7 +94,8 @@ const INSERT_SQL =
 
 // Atomic single-claim statement. The candidate is selected in one SQL statement, so two concurrent
 // ticks can never claim the same nonce: the claim primary key and the NOT EXISTS both refuse it.
-// The JOIN only admits a confirmed row whose exact durable audit row exists.
+// Candidate selection AND the outer JOIN both require a confirmed row with its exact durable audit
+// row, so a newer unconfirmed or audit-failed row can never shadow a confirmed eligible row.
 const CLAIM_SQL =
   "INSERT INTO " + SCHEDULER_ACK_CLAIM_TABLE + " (" + CLAIM_COLUMNS + ") " +
   "SELECT n.nonce, n.ack_key, n.key_id, n.owner_device_id, n.operation, n.previous_run_id, " +
@@ -89,6 +104,7 @@ const CLAIM_SQL =
   "FROM " + SCHEDULER_ACK_TABLE + " n " +
   "JOIN " + SCHEDULER_ACK_CONFIRMATION_TABLE + " f ON " + CONFIRMED_CONFIRMATION_PREDICATE + " " +
   "WHERE n.nonce = (SELECT n2.nonce FROM " + SCHEDULER_ACK_TABLE + " n2 " +
+  "JOIN " + SCHEDULER_ACK_CONFIRMATION_TABLE + " f2 ON " + CLAIM_CANDIDATE_PREDICATE + " " +
   "WHERE n2.previous_run_id = ? AND n2.previous_started_at = ? AND n2.previous_finished_at = ? " +
   "AND n2.max_tick_duration_ms = ? AND n2.operation = ? AND n2.expires_at > ? " +
   "AND n2.owner_device_id IN (__OWNERS__) " +
@@ -145,8 +161,9 @@ const PREPARE_SQL =
   "RETURNING nonce, ack_key, statement_hash, state, prepared_at";
 
 // Finalize: one atomic SQLite UPDATE. The state transition and the requirement that the exact
-// success audit row is durable are checked in the same statement. If the audit row is missing, the
-// row is expired, or another writer already confirmed, zero rows return and nothing changes.
+// prepared-confirmation audit row is durable are checked in the same statement. If the audit row
+// is missing or differs, the row is expired, or another writer already confirmed, zero rows return
+// and nothing changes.
 const CONFIRM_SQL =
   "UPDATE " + SCHEDULER_ACK_CONFIRMATION_TABLE +
   " SET state = 'confirmed', audited_at = ?, confirmed_at = ? " +
@@ -162,6 +179,8 @@ const CONFIRM_SQL =
   "AND e.dedupe_key = " + SCHEDULER_ACK_CONFIRMATION_TABLE + ".audit_dedupe_key " +
   "AND e.event = " + SCHEDULER_ACK_CONFIRMATION_TABLE + ".audit_event " +
   "AND e.actor = " + SCHEDULER_ACK_CONFIRMATION_TABLE + ".audit_actor " +
+  "AND e.subject = " + SCHEDULER_ACK_CONFIRMATION_TABLE + ".audit_subject " +
+  "AND e.detail = " + SCHEDULER_ACK_CONFIRMATION_TABLE + ".audit_detail " +
   "AND e.outcome = " + SCHEDULER_ACK_CONFIRMATION_TABLE + ".audit_outcome) " +
   "RETURNING nonce, ack_key, statement_hash, state, audited_at, confirmed_at";
 
@@ -457,8 +476,8 @@ export function createSchedulerOverrunAckRepository({ query = null, now = () => 
 
   /**
    * Atomically make one prepared acknowledgement executable. The UPDATE requires the exact durable
-   * success audit row, an unexpired nonce and the 'prepared' state in the same statement; any
-   * missing condition changes nothing and fails closed.
+   * prepared-confirmation audit row, an unexpired nonce and the 'prepared' state in the same
+   * statement; any missing condition changes nothing and fails closed.
    */
   async function confirmAcknowledgement(confirmation = {}) {
     if (typeof query !== "function") return confirmationUnavailable();

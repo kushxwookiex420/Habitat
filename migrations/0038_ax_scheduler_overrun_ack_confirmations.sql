@@ -8,7 +8,9 @@
 -- A 0036 nonce row is a durable pending acknowledgement. A row in this table, keyed by the same
 -- nonce, ack_key and statement_hash, starts in state 'prepared' and is NOT claimable. Only the
 -- atomic transition to state 'confirmed' can make the acknowledgement executable, and that
--- transition requires the exact success audit row in habitat_ax_control_events. The table stores
+-- transition requires the exact prepared-confirmation audit row in habitat_ax_control_events.
+-- That audit row records the confirmation as prepared, not as a completed acknowledgement, so a
+-- failed or expired finalization cannot leave a misleading success audit record. The table stores
 -- no MAC, token, owner secret or request body.
 -- Rollback (only with owner approval, with acknowledgement claims and confirmations disabled):
 --   DROP INDEX IF EXISTS habitat_ax_scheduler_overrun_ack_confirmations_confirmed_at;
