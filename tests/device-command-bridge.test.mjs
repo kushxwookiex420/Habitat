@@ -234,5 +234,5 @@ test("Android agent rejects every non-status command before command dispatch", a
   const guardedSection = source.slice(guard, dispatch);
   assert.match(guardedSection, /Owner-phone safety lockdown permits status checks only/);
   assert.match(guardedSection, /return/);
-  assert.doesNotMatch(guardedSection, /service\\.(tap|swipe|type|key)|captureScreenshot/);
+  assert.doesNotMatch(guardedSection, /service\.(tap|swipe|type|key)|captureScreenshot/);
 });
