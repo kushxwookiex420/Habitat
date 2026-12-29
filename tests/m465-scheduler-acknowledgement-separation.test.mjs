@@ -706,7 +706,7 @@ test("MIG-0037-05 workflow is manual-only, owner-gated, fixed to 0037 and limite
   assert.doesNotMatch(workflow, /^\s+schedule:/m);
   assert.doesNotMatch(workflow, /^\s+pull_request:/m);
   assert.match(workflow, /^permissions:\n  contents: read$/m);
-  assert.match(workflow, /^concurrency:\n  group: habitat-staging-d1-migration-0037\n  cancel-in-progress: false$/m);
+  assert.match(workflow, /^concurrency:\n  group: habitat-staging-d1-operations\n  cancel-in-progress: false$/m);
   assert.match(workflow, /if: github\.ref == 'refs\/heads\/staging\/integration'/);
   assert.match(workflow, /node scripts\/staging-d1-0037-gate\.mjs/);
   assert.match(workflow, /SCOPE_FROM: "0037"/);

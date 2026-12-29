@@ -29,7 +29,7 @@ permissions:
   actions: read
 
 concurrency:
-  group: habitat-agent-worker
+  group: habitat-staging-d1-operations
   cancel-in-progress: false
 
 jobs:

@@ -18,7 +18,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: habitat-staging-device-audit
+  group: habitat-staging-d1-operations
   cancel-in-progress: false
 
 jobs:

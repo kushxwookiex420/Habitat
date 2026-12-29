@@ -18,7 +18,7 @@ on:
   # A push to main no longer starts production content work. Manual dispatch only.
 
 concurrency:
-  group: vice-city-files-video-production
+  group: habitat-staging-d1-operations
   cancel-in-progress: false
 
 jobs:

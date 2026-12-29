@@ -12,6 +12,11 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  # Shared repository-wide staging D1 mutual exclusion (not a FIFO queue).
+  group: habitat-staging-d1-operations
+  cancel-in-progress: false
+
 jobs:
   probe:
     if: github.actor == github.repository_owner

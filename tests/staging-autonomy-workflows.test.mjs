@@ -20,7 +20,7 @@ test("the 0031 migration is branch-pinned, confirmation-gated and cannot run on 
   assert.match(text, /inputs:\n\s+confirm:/);
   assert.match(text, /if: \(github\.actor == github\.repository_owner\) && \(github\.ref == 'refs\/heads\/staging\/integration'\)/);
   assert.match(text, /timeout-minutes: 15/);
-  assert.match(text, /concurrency:\n\s+group: habitat-staging-d1-migration-0031/);
+  assert.match(text, /concurrency:\n\s+group: habitat-staging-d1-operations/);
 });
 
 test("the 0031 migration proves staging identity and refuses production", () => {
@@ -55,7 +55,7 @@ test("the recurring tick is staging-only, gated and bounded", () => {
   assert.match(text, new RegExp(STAGING_HOST.replace(/\./g, "\\.")));
   assert.equal(text.includes(PRODUCTION_HOST), false);
   assert.match(text, /timeout-minutes: 6/);
-  assert.match(text, /concurrency:\n\s+group: staging-scheduler-recurring\n\s+cancel-in-progress: false/);
+  assert.match(text, /concurrency:\n\s+group: habitat-staging-d1-operations\n\s+cancel-in-progress: false/);
   assert.match(text, /--max-time 90 --fail-with-body/);
   assert.equal(/NEXUS_RUNTIME_ENABLED: "true"/.test(text), false);
   assert.equal(/wrangler deploy|render deploy/.test(text), false);
@@ -101,7 +101,7 @@ test("the 0032 artifact migration is manual-dispatch only with no push, schedule
   assert.match(text, /Apply exactly 0032 and verify schema/);
   assert.match(text, /Prove artifact persistence against staging D1/);
   assert.equal((text.match(/if: steps\.gate\.outputs\.execute == 'true'/g) || []).length, 3);
-  assert.match(text, /concurrency:\n\s+group: habitat-staging-d1-migration-0032/);
+  assert.match(text, /concurrency:\n\s+group: habitat-staging-d1-operations/);
   assert.match(text, /if: github\.ref == 'refs\/heads\/staging\/integration'/);
 });
 

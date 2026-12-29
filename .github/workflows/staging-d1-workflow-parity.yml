@@ -1,0 +1,60 @@
+name: Staging D1 workflow parity
+
+on:
+  pull_request:
+  push:
+    branches: [main, staging/integration, mission-031/autonomy-proof]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: workflow-parity-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  parity:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 0
+
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: "22"
+
+      - name: Validate staging D1 concurrency policy and acceptance copy parity
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BASE_REF: ${{ github.base_ref }}
+          HEAD_REF: ${{ github.head_ref }}
+        run: |
+          set -euo pipefail
+          git fetch --no-tags origin \
+            +refs/heads/main:refs/remotes/origin/main \
+            +refs/heads/staging/integration:refs/remotes/origin/staging/integration \
+            +refs/heads/mission-031/autonomy-proof:refs/remotes/origin/mission-031/autonomy-proof
+          refs=()
+          if [ "$EVENT_NAME" = "pull_request" ]; then
+            if [ "$BASE_REF" = "main" ]; then
+              refs+=(origin/mission-031/autonomy-proof)
+            fi
+            if [ "$BASE_REF" = "staging/integration" ] || [ "$HEAD_REF" = "mission-031/autonomy-proof" ]; then
+              refs+=(origin/main)
+            fi
+          else
+            refs+=(origin/main origin/mission-031/autonomy-proof)
+          fi
+          args=()
+          for ref in "${refs[@]}"; do
+            args+=(--other-ref "$ref")
+          done
+          if [ "${#args[@]}" -eq 0 ]; then
+            echo "No paired branch for this event; running local parity validation only."
+            node scripts/check-staging-d1-workflow-parity.mjs
+          else
+            node scripts/check-staging-d1-workflow-parity.mjs "${args[@]}"
+          fi

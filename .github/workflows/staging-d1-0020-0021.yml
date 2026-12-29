@@ -29,7 +29,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: staging-d1-migrate
+  group: habitat-staging-d1-operations
   cancel-in-progress: false
 
 jobs:
