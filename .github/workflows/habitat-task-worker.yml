@@ -22,7 +22,7 @@ on:
     - cron: "7,22,37,52 * * * *"
 
 concurrency:
-  group: habitat-task-worker
+  group: habitat-staging-d1-operations
   cancel-in-progress: false
 
 permissions:

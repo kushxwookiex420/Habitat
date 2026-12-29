@@ -31,7 +31,7 @@ permissions:
   pull-requests: write
 
 concurrency:
-  group: ax-comment-bridge-${{ github.event.issue.number || 'manual' }}
+  group: habitat-staging-d1-operations
   cancel-in-progress: false
 
 jobs:

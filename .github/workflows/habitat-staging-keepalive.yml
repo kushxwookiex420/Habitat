@@ -11,7 +11,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: habitat-staging-keepalive
+  group: habitat-staging-d1-operations
   cancel-in-progress: false
 
 jobs:
