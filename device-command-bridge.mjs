@@ -564,6 +564,16 @@ export function registerDeviceCommandBridge(app, {
       if (!validation.ok) {
         return res.status(400).json({ ok: false, code: "invalid_device_command", error: "Invalid command: " + validation.error });
       }
+      // Owner-phone lockdown: the only command this bridge may queue is a basic status check.
+      // Screen text, screenshots and every accessibility action remain blocked server-side,
+      // even if a caller supplies approved:true. This is a hard default, not a configurable flag.
+      if (type !== "device.status") {
+        return res.status(403).json({
+          ok: false,
+          code: "device_status_only",
+          error: "Owner-phone safety lockdown permits device.status only; screen access and phone controls are disabled."
+        });
+      }
       // Taps, typing, gestures and key events change the phone. They are refused unless the caller
       // states that the owner approved this exact action; approval is per command, never implicit.
       if (!isDeviceCommandApproved(type, req.body?.approved)) {
@@ -648,6 +658,8 @@ export function registerDeviceCommandBridge(app, {
   // A phone uploads one bounded screenshot after executing device.screenshot. Base64 keeps this
   // transport free of a new body parser; the decoded size, mime type and timestamp are enforced here.
   app.post("/device/screenshots", requireStore, requireDevice, async (req, res) => {
+    // Defense in depth: no screenshot uploads while owner-phone status-only mode is active.
+    return res.status(403).json({ ok: false, code: "device_status_only", error: "Screenshot capture and upload are disabled by owner-phone safety lockdown." });
     try {
       if (!screenshotStore) {
         return res.status(503).json({ ok: false, error: "Screenshot storage is unavailable." });
@@ -731,6 +743,8 @@ export function registerDeviceCommandBridge(app, {
   // (bearer token) and to the console (operator session), so the owner can look at a capture in the
   // Console without ever receiving the device credential.
   async function serveScreenshot(req, res) {
+    // Defense in depth: previously stored captures are not exposed through either API surface.
+    return res.status(403).json({ ok: false, code: "device_status_only", error: "Screenshot access is disabled by owner-phone safety lockdown." });
     try {
       if (!screenshotStore) {
         return res.status(503).json({ ok: false, error: "Screenshot storage is unavailable." });
