@@ -355,7 +355,7 @@ async function readStoredRecord({ store, taskId, objective, commit, artifactId =
  * existing binding or a failed verifier refuses completion.
  */
 export async function verifyAndRecordAutonomyProof({
-  task, commit, status, store, verifier, now = () => new Date().toISOString()
+  task, commit, status = null, statusProvider = null, store, verifier, now = () => new Date().toISOString()
 } = {}) {
   const taskId = taskIdOf(task);
   const sha = text(commit).toLowerCase();
@@ -364,14 +364,6 @@ export async function verifyAndRecordAutonomyProof({
   if (!COMMIT.test(sha)) return bindingError("autonomy_proof_commit_invalid");
   if (!store || store.durable !== true) return bindingError("autonomy_proof_artifact_store_not_durable", { retryable: true });
   if (!verifier || typeof verifier.verify !== "function") return bindingError("autonomy_proof_verifier_unavailable", { retryable: true });
-
-  const diagnosed = diagnoseStagingStatus(status, { expectedCommit: sha, requireStaging: true });
-  if (!diagnosed.ok) return bindingError("autonomy_proof_status_invalid");
-  if (!diagnosed.stagingIdentityOk) return bindingError("autonomy_proof_staging_identity_not_proven");
-  if (diagnosed.commit !== sha) return bindingError("autonomy_proof_commit_mismatch");
-
-  const built = buildAutonomyProofRecord({ task, commit: sha, diagnosis: diagnosed.diagnosis });
-  if (!built.ok) return built;
 
   let existing;
   try {
@@ -383,11 +375,28 @@ export async function verifyAndRecordAutonomyProof({
   let recovered = false;
   let artifactId;
   if (existing.ok) {
+    // Replay/recovery reads the immutable artifact only. A sleeping staging instance or a fresh
+    // status outage cannot block repair of an already-completed proof.
     recovered = true;
     const stored = await readStoredRecord({ store, taskId, objective, commit: sha });
     if (!stored.ok) return bindingError(stored.code === "proof_manifest_unreadable" ? "autonomy_proof_artifact_store_unavailable" : stored.code, { retryable: stored.code === "autonomy_proof_artifact_store_unavailable" });
     artifactId = stored.artifactId;
   } else if (existing.code === "missing") {
+    let resolvedStatus = status;
+    if (resolvedStatus === null || resolvedStatus === undefined) {
+      if (typeof statusProvider !== "function") return bindingError("autonomy_proof_status_unavailable", { retryable: true });
+      try {
+        resolvedStatus = await statusProvider();
+      } catch {
+        return bindingError("autonomy_proof_status_unavailable", { retryable: true });
+      }
+    }
+    const diagnosed = diagnoseStagingStatus(resolvedStatus, { expectedCommit: sha, requireStaging: true });
+    if (!diagnosed.ok) return bindingError("autonomy_proof_status_invalid");
+    if (!diagnosed.stagingIdentityOk) return bindingError("autonomy_proof_staging_identity_not_proven");
+    if (diagnosed.commit !== sha) return bindingError("autonomy_proof_commit_mismatch");
+    const built = buildAutonomyProofRecord({ task, commit: sha, diagnosis: diagnosed.diagnosis });
+    if (!built.ok) return built;
     let written;
     try {
       written = await store.put({
@@ -427,19 +436,20 @@ export async function verifyAndRecordAutonomyProof({
   if (!stored.ok) return bindingError("autonomy_proof_readback_failed", { detail: stored.code, retryable: stored.code.includes("unavailable") });
 
   const rawBackend = store.backend?.raw;
-  if (rawBackend && typeof rawBackend.getVerification === "function") {
-    let recorded;
-    try {
-      recorded = await rawBackend.getVerification({ taskId, artifactId });
-    } catch {
-      return bindingError("autonomy_proof_verification_readback_failed", { retryable: true });
-    }
-    if (!recorded ||
-        recorded.state !== "verified" ||
-        text(recorded.verifierId) !== text(verdict.verifierId || DURABLE_VERIFIER_ID) ||
-        text(recorded.objectiveSha256) !== stored.record.objectiveSha256) {
-      return bindingError("autonomy_proof_verification_not_persisted", { retryable: false });
-    }
+  if (!rawBackend || typeof rawBackend.getVerification !== "function") {
+    return bindingError("autonomy_proof_verification_backend_unavailable", { retryable: true });
+  }
+  let recorded;
+  try {
+    recorded = await rawBackend.getVerification({ taskId, artifactId });
+  } catch {
+    return bindingError("autonomy_proof_verification_readback_failed", { retryable: true });
+  }
+  if (!recorded ||
+      recorded.state !== "verified" ||
+      text(recorded.verifierId) !== text(verdict.verifierId || DURABLE_VERIFIER_ID) ||
+      text(recorded.objectiveSha256) !== stored.record.objectiveSha256) {
+    return bindingError("autonomy_proof_verification_not_persisted", { retryable: false });
   }
 
   return {
@@ -636,9 +646,10 @@ export function summarizeAutonomyProofEvidence(value) {
 
 /**
  * Production wiring for the gateway completion gate. Lazy providers keep the runtime dependency
- * out of construction order; a non-durable/missing artifact store or missing status refuses
- * completion instead of falling back. Exported so the real wiring is unit-testable without booting
- * the full server module.
+ * out of construction order; a non-durable/missing artifact store or missing status refuses a new
+ * proof instead of falling back. An existing immutable artifact is replay-verified without a
+ * fresh status read. Exported so the real wiring is unit-testable without booting the full server
+ * module.
  */
 export function createAutonomyProofVerifier({
   artifacts = () => null,
@@ -659,17 +670,10 @@ export function createAutonomyProofVerifier({
     if (!backend || typeof backend.recordVerification !== "function" || typeof backend.getVerification !== "function") {
       return { ok: false, code: "autonomy_proof_artifact_store_not_durable", retryable: true };
     }
-    if (typeof statusProvider !== "function") {
-      return { ok: false, code: "autonomy_proof_status_unavailable", retryable: true };
-    }
-    let status;
-    try {
-      status = await statusProvider();
-    } catch {
-      return { ok: false, code: "autonomy_proof_status_unavailable", retryable: true };
-    }
     const verifier = verifierFactory({ store, backend, requireDurable: true });
-    return verifyAndRecordAutonomyProof({ task, commit, status, store, verifier });
+    return verifyAndRecordAutonomyProof({
+      task, commit, statusProvider: typeof statusProvider === "function" ? statusProvider : null, store, verifier
+    });
   };
 }
 
@@ -692,7 +696,7 @@ export function createAutonomyProofLedgerProvider({ repositoryProvider = () => n
     let rows;
     try {
       rows = await repository.query(
-        "SELECT delivery_id, mission_id, state, evidence, updated_at FROM habitat_ax_task_deliveries WHERE kind = ? ORDER BY updated_at DESC LIMIT 5",
+        "SELECT delivery_id, mission_id, state, last_error, updated_at FROM habitat_ax_task_deliveries WHERE kind = ? ORDER BY updated_at DESC LIMIT 5",
         [AUTONOMY_PROOF_KIND]
       );
     } catch {
@@ -702,7 +706,8 @@ export function createAutonomyProofLedgerProvider({ repositoryProvider = () => n
     if (!row) return { observed: true, available: false, note: "No completed autonomy proof task is recorded." };
     let evidence = null;
     try {
-      evidence = typeof row.evidence === "string" ? JSON.parse(row.evidence) : (row.evidence || null);
+      const stored = row.last_error;
+      evidence = typeof stored === "string" ? JSON.parse(stored) : (stored || null);
     } catch {
       evidence = null;
     }

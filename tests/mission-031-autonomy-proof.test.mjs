@@ -23,9 +23,13 @@ import {
 import { buildCockpitPayload } from "../ax-cockpit.mjs";
 import { runRemoteWorker, workerExitCode } from "../scripts/habitat-worker.mjs";
 import {
+  PRODUCTION_D1_DATABASE_ID,
   STAGING_BASE,
+  STAGING_D1_DATABASE_ID,
+  activeTasks,
   acceptanceKeyFor,
   acceptancePayload,
+  parkedBlockedTasks,
   validateConfig,
   validateQueuedTask,
   validateTerminalTask,
@@ -240,6 +244,16 @@ test("proof fails closed for non-durable storage, wrong commit, missing verifier
   });
   assert.equal(rejected.ok, false);
   assert.equal(rejected.code, "autonomy_proof_verification_failed");
+
+  const noReadbackBackend = durableMemoryBackend();
+  const noReadbackStore = createArtifactStore({ backend: noReadbackBackend, maxBytes: 65_536 });
+  const noReadbackVerifier = createDurableArtifactVerifier({ store: noReadbackStore, backend: noReadbackBackend, requireDurable: true });
+  delete noReadbackBackend.getVerification;
+  const noReadback = await verifyAndRecordAutonomyProof({
+    task: { id: "tsk_proof_no_readback" }, commit: SHA, status: statusFixture(), store: noReadbackStore, verifier: noReadbackVerifier
+  });
+  assert.equal(noReadback.ok, false);
+  assert.equal(noReadback.code, "autonomy_proof_verification_backend_unavailable");
 
   // First-writer-wins conflict: a different immutable artifact already bound to this task cannot be replaced.
   const objective = proofObjectiveFor({ id: "tsk_proof_conflict" }, SHA);
@@ -499,15 +513,21 @@ test("production wiring factories bind the durable artifact store, status provid
   assert.equal(recorded.evidence.artifact.durable, true);
   const nonDurable = await createAutonomyProofVerifier({ artifacts: () => ({ durable: false }), statusProvider: async () => statusFixture() })({ task: { delivery_id: TASK_ID }, commit: SHA });
   assert.equal(nonDurable.code, "autonomy_proof_artifact_store_not_durable");
-  const noStatus = await createAutonomyProofVerifier({ artifacts: () => store, statusProvider: async () => { throw new Error("down"); } })({ task: { delivery_id: TASK_ID }, commit: SHA });
+  const emptyStack = proofStack();
+  const noStatus = await createAutonomyProofVerifier({ artifacts: () => emptyStack.store, statusProvider: async () => { throw new Error("down"); } })({ task: { delivery_id: TASK_ID }, commit: SHA });
   assert.equal(noStatus.code, "autonomy_proof_status_unavailable");
+  const offlineReplay = await createAutonomyProofVerifier({ artifacts: () => store, statusProvider: async () => { throw new Error("down"); } })({ task: { delivery_id: TASK_ID }, commit: SHA });
+  assert.equal(offlineReplay.ok, true, JSON.stringify(offlineReplay));
+  assert.equal(offlineReplay.recovered, true, "completed proof replay must not depend on a fresh staging status read");
 
   const provider = createAutonomyProofLedgerProvider({
     repositoryProvider: () => ({
-      async query() {
+      async query(sql) {
+        assert.equal(/\bevidence\b/.test(sql), false, "query must not select the non-existent evidence column");
+        assert.match(sql, /last_error/);
         return [{
           delivery_id: TASK_ID, mission_id: "msn_031", state: "completed",
-          evidence: JSON.stringify(recorded.evidence), updated_at: new Date(NOW).toISOString()
+          last_error: JSON.stringify(recorded.evidence), updated_at: new Date(NOW).toISOString()
         }];
       }
     })
@@ -586,15 +606,16 @@ test("acceptance config, payload, queued task and terminal evidence fail closed"
     HABITAT_STAGING_MISSIONS_TOKEN: "axg_mission-031_abcdefghijklmnopqrstuvwxyz0123456789",
     HABITAT_STAGING_TASKS_TOKEN: "worker-task-token-separate",
     HABITAT_EXPECTED_STAGING_COMMIT: SHA,
-    HABITAT_STAGING_D1_DATABASE_ID: "staging-db",
-    HABITAT_D1_DATABASE_ID: "production-db",
+    HABITAT_STAGING_D1_DATABASE_ID: STAGING_D1_DATABASE_ID,
+    HABITAT_D1_DATABASE_ID: PRODUCTION_D1_DATABASE_ID,
     HABITAT_ACCEPTANCE_IDEMPOTENCY_KEY: acceptanceKeyFor(SHA),
     WORKER_ID: "worker-mission-031-test"
   };
   const config = validateConfig(env);
   assert.equal(config.ok, true, JSON.stringify(config));
   assert.equal(validateConfig({ ...env, STAGING_BASE_URL: "https://example.com" }).code, "staging_target_not_pinned");
-  assert.equal(validateConfig({ ...env, HABITAT_D1_DATABASE_ID: "staging-db" }).code, "staging_database_is_production");
+  assert.equal(validateConfig({ ...env, HABITAT_STAGING_D1_DATABASE_ID: "other-staging-db" }).code, "staging_database_id_not_pinned");
+  assert.equal(validateConfig({ ...env, HABITAT_D1_DATABASE_ID: STAGING_D1_DATABASE_ID }).code, "staging_database_is_production");
   assert.equal(validateConfig({ ...env, HABITAT_STAGING_TASKS_TOKEN: env.HABITAT_STAGING_MISSIONS_TOKEN }).code, "tokens_must_be_separate");
   assert.equal(validateConfig({ ...env, HABITAT_EXPECTED_STAGING_COMMIT: SHA.slice(0, 12) }).code, "expected_commit_must_be_full_sha");
 
@@ -670,8 +691,8 @@ test("acceptance verify independently re-reads the task/mission and verifies the
       HABITAT_STAGING_MISSIONS_TOKEN: "axg_mission-031_abcdefghijklmnopqrstuvwxyz0123456789",
       HABITAT_STAGING_TASKS_TOKEN: "worker-task-token-separate",
       HABITAT_EXPECTED_STAGING_COMMIT: SHA,
-      HABITAT_STAGING_D1_DATABASE_ID: "staging-db",
-      HABITAT_D1_DATABASE_ID: "production-db",
+      HABITAT_STAGING_D1_DATABASE_ID: STAGING_D1_DATABASE_ID,
+      HABITAT_D1_DATABASE_ID: PRODUCTION_D1_DATABASE_ID,
       HABITAT_ACCEPTANCE_IDEMPOTENCY_KEY: acceptanceKeyFor(SHA),
       WORKER_ID: "worker-mission-031-test"
     };
@@ -700,6 +721,13 @@ test("Mission 031 workflow is manual, owner-only, pinned and cannot deploy, migr
   assert.equal(workflow.includes("run-autonomy-proof"), true);
   assert.match(workflow, /ref: staging\/integration/);
   assert.match(workflow, /actions: read/);
+  assert.match(workflow, /group: habitat-staging-d1-operations/);
+  assert.match(workflow, /actions\/checkout@11d5960a326750d5838078e36cf38b85af677262/);
+  assert.match(workflow, /actions\/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020/);
+  assert.match(workflow, /actions\/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02/);
+  assert.equal(/uses:\s+\S+@v\d/.test(workflow), false, "actions must be pinned by commit SHA");
+  assert.equal(workflow.includes(STAGING_D1_DATABASE_ID), true);
+  assert.equal(workflow.includes("restore-point.json"), true);
   assert.match(workflow, /git rev-parse HEAD/);
   assert.equal(workflow.includes("mission-031-autonomy-proof-${{ inputs.expected_commit }}"), true);
   assert.equal(workflow.includes("mission-031-live-${{ github.run_id }}"), false);
@@ -716,5 +744,56 @@ test("Mission 031 workflow is manual, owner-only, pinned and cannot deploy, migr
     } else {
       assert.equal(workflow.includes(forbidden), false, forbidden);
     }
+  }
+});
+
+test("acceptance queue isolation ignores parked blocked rows but still rejects claimable active work", () => {
+  const parked = { delivery_id: "tsk_54cdfeb5-3bba-4f9a-ac52-0f971578c810", state: "blocked", attempts: 1 };
+  const completed = { delivery_id: "tsk_done", state: "completed" };
+  const queued = { delivery_id: "tsk_queued", state: "queued" };
+  const running = { delivery_id: "tsk_running", state: "running" };
+  assert.deepEqual(activeTasks([parked, completed]), [], "parked blocked and terminal rows do not fail queue isolation");
+  assert.deepEqual(parkedBlockedTasks([parked, completed]).map((task) => task.delivery_id), [parked.delivery_id]);
+  assert.deepEqual(activeTasks([parked, queued]).map((task) => task.delivery_id), [queued.delivery_id]);
+  assert.deepEqual(activeTasks([parked, running]).map((task) => task.delivery_id), [running.delivery_id]);
+});
+
+test("acceptance verify writes a structured FAIL lifecycle when verification fails", async () => {
+  const reportDir = path.join(process.cwd(), ".scratch/mission-031");
+  const workerPath = ".scratch/mission-031/worker-result-fail-test.json";
+  try {
+    await mkdir(reportDir, { recursive: true });
+    await writeFile(path.join(reportDir, "submission.json"), JSON.stringify({
+      at: new Date(NOW).toISOString(), status: 202, missionId: "msn_031", taskId: TASK_ID,
+      idempotencyKey: acceptanceKeyFor(SHA), commit: SHA, preflightTaskIds: []
+    }));
+    await writeFile(path.join(process.cwd(), workerPath), JSON.stringify({
+      ok: false, status: "failed", taskId: TASK_ID, workerId: "worker-mission-031-test", code: "worker_failed"
+    }));
+    const env = {
+      STAGING_BASE_URL: STAGING_BASE,
+      HABITAT_STAGING_MISSIONS_TOKEN: "axg_mission-031_abcdefghijklmnopqrstuvwxyz0123456789",
+      HABITAT_STAGING_TASKS_TOKEN: "worker-task-token-separate",
+      HABITAT_EXPECTED_STAGING_COMMIT: SHA,
+      HABITAT_STAGING_D1_DATABASE_ID: STAGING_D1_DATABASE_ID,
+      HABITAT_D1_DATABASE_ID: PRODUCTION_D1_DATABASE_ID,
+      HABITAT_ACCEPTANCE_IDEMPOTENCY_KEY: acceptanceKeyFor(SHA),
+      WORKER_ID: "worker-mission-031-test"
+    };
+    const result = await verify(env, {
+      workerResultPath: workerPath,
+      fetchImpl: async () => { throw new Error("verification failure must occur before any network read"); }
+    });
+    assert.equal(result.ok, false);
+    assert.equal(result.code, "worker_not_completed");
+    const lifecycle = JSON.parse(await readFile(path.join(reportDir, "lifecycle.json"), "utf8"));
+    assert.equal(lifecycle.outcome.state, "FAIL");
+    assert.equal(lifecycle.outcome.code, "worker_not_completed");
+    assert.equal(lifecycle.submission.taskId, TASK_ID);
+    assert.equal(lifecycle.production.touched, false);
+  } finally {
+    await rm(path.join(process.cwd(), workerPath), { force: true });
+    await rm(path.join(reportDir, "submission.json"), { force: true });
+    await rm(path.join(reportDir, "lifecycle.json"), { force: true });
   }
 });

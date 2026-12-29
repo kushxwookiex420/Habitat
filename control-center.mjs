@@ -1195,10 +1195,11 @@ function clientApp() {
     } else {
       opsCard.appendChild(row("DropPilot orders and profit", "report not supplied; actual sales not verified", "warn"));
     }
+    const blockedWorkKnown = typeof blockedWork.count === "number" && Number.isFinite(blockedWork.count);
     opsCard.appendChild(row(
       "Failed or blocked work",
-      String(blockedWork.count ?? 0) + (blockedWork.items?.length ? " · " + blockedWork.items.slice(0, 3).map(item => item.label || item.source).filter(Boolean).join("; ") : ""),
-      (blockedWork.count || 0) > 0 ? "warn" : "good"
+      (blockedWorkKnown ? String(blockedWork.count) : "unknown") + (blockedWork.items?.length ? " · " + blockedWork.items.slice(0, 3).map(item => item.label || item.source).filter(Boolean).join("; ") : ""),
+      blockedWorkKnown && blockedWork.count === 0 ? "good" : "warn"
     ));
     opsCard.appendChild(row(
       "Last successful autonomous task",

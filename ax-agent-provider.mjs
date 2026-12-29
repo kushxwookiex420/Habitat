@@ -634,7 +634,9 @@ export function createAgentProviderGateway({
     if (execution.result) {
       return {
         ok: true, executionId: execution.executionId, state: execution.state,
-        summary: execution.result.summary, artifacts: [...execution.result.artifacts],
+        summary: clean(redactSensitiveText(execution.result.summary, { max: 2000 }), 2000),
+        artifacts: (Array.isArray(execution.result.artifacts) ? execution.result.artifacts : [])
+          .map(value => clean(redactSensitiveText(value, { max: 400 }), 400)).filter(Boolean),
         verified: execution.verified === true, verifierId: execution.verifierId || null
       };
     }

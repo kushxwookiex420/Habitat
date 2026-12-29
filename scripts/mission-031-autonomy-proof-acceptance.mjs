@@ -21,6 +21,7 @@ import { verifyAutonomyProofReadOnly, AUTONOMY_PROOF_KIND } from "../ax-autonomy
 
 export const STAGING_BASE = "https://habitat-staging-e3ie.onrender.com";
 export const PRODUCTION_D1_DATABASE_ID = "3a906029-bc64-4e2a-b648-163e34a2d502";
+export const STAGING_D1_DATABASE_ID = "0fdf1ac9-65a3-4e83-8042-f3fa52282068";
 export const REPOSITORY = "kushxwookiex420/Habitat";
 export const REPORT_DIR = ".scratch/mission-031";
 export const PREFLIGHT_PATH = REPORT_DIR + "/preflight.json";
@@ -28,6 +29,10 @@ export const SUBMISSION_PATH = REPORT_DIR + "/submission.json";
 export const LIFECYCLE_PATH = REPORT_DIR + "/lifecycle.json";
 export const WORKER_RESULT_PATH = REPORT_DIR + "/worker-result.json";
 export const TERMINAL_TASK_STATES = Object.freeze(["completed", "failed", "timed_out", "cancelled"]);
+// A parked `blocked` task is not selected by claimNextTask; it needs an explicit claim by id.
+// The acceptance worker only takes the next queued task, so a pre-existing blocked row cannot
+// race this bounded run. Other active states still block the isolated queue.
+export const NON_CLAIMABLE_TASK_STATES = Object.freeze([...TERMINAL_TASK_STATES, "blocked"]);
 export const ACCEPTANCE_KEY_PREFIX = "mission-031-autonomy-proof-";
 export const DELIVERY_PLAN_TASK_ID = "delivery";
 export const COMPETING_WORKER_WORKFLOW = "habitat-task-worker.yml";
@@ -84,6 +89,7 @@ export function validateConfig(env = {}, { requireWorker = true } = {}) {
   if (stagingDb === productionDb || stagingDb === PRODUCTION_D1_DATABASE_ID) {
     return failed("staging_database_is_production");
   }
+  if (stagingDb !== STAGING_D1_DATABASE_ID) return failed("staging_database_id_not_pinned");
   const idempotencyKey = acceptanceKeyFor(commit);
   const suppliedKey = text(env.HABITAT_ACCEPTANCE_IDEMPOTENCY_KEY);
   if (suppliedKey && suppliedKey !== idempotencyKey) return failed("idempotency_key_not_durable");
@@ -108,7 +114,11 @@ export function validateStagingIdentity(status, expectedCommit) {
 }
 
 export function activeTasks(tasks) {
-  return (Array.isArray(tasks) ? tasks : []).filter((task) => !TERMINAL_TASK_STATES.includes(String(task?.state || "")));
+  return (Array.isArray(tasks) ? tasks : []).filter((task) => !NON_CLAIMABLE_TASK_STATES.includes(String(task?.state || "")));
+}
+
+export function parkedBlockedTasks(tasks) {
+  return (Array.isArray(tasks) ? tasks : []).filter((task) => String(task?.state || "") === "blocked");
 }
 
 export function taskDifference(before, after) {
@@ -163,6 +173,27 @@ async function writeJson(file, value) {
   const target = path.join(process.cwd(), file);
   await mkdir(path.dirname(target), { recursive: true });
   await writeFile(target, JSON.stringify(value, null, 2) + "\n", "utf8");
+}
+
+async function writeFailureLifecycle(config, submission, code, extra = {}) {
+  const lifecycle = {
+    schemaVersion: 1,
+    at: new Date().toISOString(),
+    target: config?.base || null,
+    commit: config?.commit || null,
+    production: { touched: false, requestsToProductionHosts: 0 },
+    submission: submission ? {
+      missionId: text(submission.missionId) || null,
+      taskId: text(submission.taskId) || null,
+      idempotencyKey: text(submission.idempotencyKey) || null
+    } : null,
+    outcome: { state: "FAIL", code: text(code) || "unknown_failure" },
+    detail: extra && typeof extra === "object" ? extra : {}
+  };
+  try {
+    await writeJson(LIFECYCLE_PATH, lifecycle);
+  } catch { /* keep the original verification failure */ }
+  return failed(code, extra);
 }
 
 async function findExistingAcceptance(base, token, tasks, commit, fetchImpl) {
@@ -223,6 +254,7 @@ export async function preflight(env = process.env, {
   if (!identity.ok) return identity;
   const queue = await listAllTasks(config.base, config.tasksToken, fetchImpl);
   if (!queue.ok) return queue;
+  const blocked = parkedBlockedTasks(queue.tasks);
   const active = activeTasks(queue.tasks);
   if (active.length) {
     return failed("queue_not_isolated", { activeTasks: active.map((task) => ({ id: task.delivery_id, state: task.state })) });
@@ -251,7 +283,12 @@ export async function preflight(env = process.env, {
     staging: { commit: identity.commit, environment: identity.environment },
     acceptance: { idempotencyKey: config.idempotencyKey, durable: true },
     database: { stagingConfigured: true, productionConfigured: true, distinct: true },
-    queue: { count: queue.tasks.length, taskIds: queue.tasks.map((task) => task.delivery_id), active: [] },
+    queue: {
+      count: queue.tasks.length,
+      taskIds: queue.tasks.map((task) => task.delivery_id),
+      active: [],
+      blockedParked: blocked.map((task) => ({ id: task.delivery_id, state: task.state, attempts: task.attempts ?? null }))
+    },
     competingWorker: { workflow: COMPETING_WORKER_WORKFLOW, state: competing.state, activeRuns: competing.activeRuns },
     missionReadScope: { proven: true, status: probe.status }
   };
@@ -466,39 +503,41 @@ export async function verify(env = process.env, {
   const config = validateConfig(env);
   if (!config.ok) return config;
   let submission;
-  try { submission = await readJson(SUBMISSION_PATH); } catch { return failed("submission_required"); }
-  if (submission.commit !== config.commit) return failed("submission_commit_mismatch");
+  try { submission = await readJson(SUBMISSION_PATH); } catch { return writeFailureLifecycle(config, null, "submission_required"); }
+  if (submission.commit !== config.commit) return writeFailureLifecycle(config, submission, "submission_commit_mismatch");
+  const fail = (code, extra = {}) => writeFailureLifecycle(config, submission, code, extra);
   let worker;
-  try { worker = await readJson(workerResultPath); } catch { return failed("worker_result_required"); }
-  if (worker.taskId !== submission.taskId) return failed("worker_task_mismatch");
-  if (worker.status !== "completed" || worker.ok !== true) return failed("worker_not_completed", { workerStatus: worker.status ?? null, workerCode: worker.code ?? null });
+  try { worker = await readJson(workerResultPath); } catch { return fail("worker_result_required"); }
+  if (worker.taskId !== submission.taskId) return fail("worker_task_mismatch");
+  if (worker.status !== "completed" || worker.ok !== true) return fail("worker_not_completed", { workerStatus: worker.status ?? null, workerCode: worker.code ?? null });
   const leaseOwner = text(worker.leaseOwner);
-  if (!leaseOwner) return failed("worker_lease_owner_missing");
+  if (!leaseOwner) return fail("worker_lease_owner_missing");
 
   const taskRead = await call(config.base, "/ax/v1/tasks/" + encodeURIComponent(submission.taskId), { token: config.tasksToken, fetchImpl });
-  if (!taskRead.ok || !taskRead.json?.task) return failed(taskRead.json?.code || "task_read_failed");
+  if (!taskRead.ok || !taskRead.json?.task) return fail(taskRead.json?.code || "task_read_failed");
   const terminal = validateTerminalTask(taskRead.json.task, {
     taskId: submission.taskId, missionId: submission.missionId, commit: config.commit, leaseOwner
   });
-  if (!terminal.ok) return terminal;
+  if (!terminal.ok) return fail(terminal.code, terminal);
 
   const missionRead = await call(config.base, "/ax/v1/missions/" + encodeURIComponent(submission.missionId), {
     token: config.missionToken, fetchImpl
   });
-  if (!missionRead.ok || !missionRead.json?.mission) return failed(missionRead.json?.code || "mission_read_failed");
+  if (!missionRead.ok || !missionRead.json?.mission) return fail(missionRead.json?.code || "mission_read_failed");
   const missionStatus = validateMissionStatus(missionRead.json);
-  if (!missionStatus.ok) return missionStatus;
+  if (!missionStatus.ok) return fail(missionStatus.code, missionStatus);
   const plan = validateMissionPlan(missionRead.json, { missionId: submission.missionId, requireCompleted: true });
-  if (!plan.ok) return plan;
+  if (!plan.ok) return fail(plan.code, plan);
 
   const queue = await listAllTasks(config.base, config.tasksToken, fetchImpl);
-  if (!queue.ok) return queue;
+  if (!queue.ok) return fail(queue.code || "task_queue_read_failed", queue);
   const added = taskDifference(submission.preflightTaskIds || [], queue.tasks);
   if (added.length !== 1 || String(added[0].delivery_id) !== submission.taskId || added[0].state !== "completed") {
-    return failed("new_task_count_invalid", { added: added.map((task) => ({ id: task.delivery_id, state: task.state })) });
+    return fail("new_task_count_invalid", { added: added.map((task) => ({ id: task.delivery_id, state: task.state })) });
   }
   const otherActive = activeTasks(queue.tasks);
-  if (otherActive.length) return failed("queue_not_isolated_after_run", { activeTasks: otherActive.map((task) => ({ id: task.delivery_id, state: task.state })) });
+  if (otherActive.length) return fail("queue_not_isolated_after_run", { activeTasks: otherActive.map((task) => ({ id: task.delivery_id, state: task.state })) });
+  const blockedParked = parkedBlockedTasks(queue.tasks).filter((task) => String(task.delivery_id) !== submission.taskId);
 
   let store = verificationStore;
   if (!store) {
@@ -511,7 +550,7 @@ export async function verify(env = process.env, {
         HABITAT_PRODUCTION_D1_DATABASE_ID: config.productionDb
       }, { fetchImpl, maxBytes: 262144 });
     } catch {
-      return failed("d1_artifact_backend_unavailable");
+      return fail("d1_artifact_backend_unavailable");
     }
     store = createArtifactStore({ backend, maxBytes: 262144 });
   }
@@ -521,7 +560,7 @@ export async function verify(env = process.env, {
     evidence: terminal.evidence,
     store
   });
-  if (!independent.ok) return failed(independent.code || "proof_independent_verification_failed", { checks: independent.checks || [] });
+  if (!independent.ok) return fail(independent.code || "proof_independent_verification_failed", { checks: independent.checks || [] });
 
   const lifecycle = {
     schemaVersion: 1,
@@ -569,7 +608,13 @@ export async function verify(env = process.env, {
       missionStatus: missionStatus.status,
       missionVerified: missionRead.json.delivery.verified === true
     },
-    queueAfter: { count: queue.tasks.length, newTasks: added.length, newTaskId: added[0].delivery_id, activeOther: 0 },
+    queueAfter: {
+      count: queue.tasks.length,
+      newTasks: added.length,
+      newTaskId: added[0].delivery_id,
+      activeOther: 0,
+      blockedParked: blockedParked.map((task) => ({ id: task.delivery_id, state: task.state }))
+    },
     outcome: { state: "PASS", code: null }
   };
   await writeJson(LIFECYCLE_PATH, lifecycle);

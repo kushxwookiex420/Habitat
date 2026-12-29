@@ -451,7 +451,7 @@ export function auditCatalog({ snapshot, manifest, enrichment = { products: [] }
       supplierEvidence: {
         supplierCostCents: centsFrom(record?.supplierCost),
         shippingCostCents: centsFrom(record?.shippingCost),
-        otherPerOrderCostsCents: centsFrom(record?.otherPerOrderCosts ?? 0),
+        otherPerOrderCostsCents: centsFrom(record?.otherPerOrderCosts),
         platformFeeRate: Number(record?.platformFeeRate),
         paymentFeeRate: Number(record?.paymentFeeRate),
         supplierReliabilityScore: Number.isFinite(Number(record?.supplierReliabilityScore)) ? Number(record.supplierReliabilityScore) : null,
@@ -1227,7 +1227,7 @@ export function buildExecutionProposal({
       bookkeepingSpreadCents: candidate.bookkeepingSpreadCents,
       supplierQuoteCents: ready ? supplier.supplierCostCents ?? null : null,
       shippingQuoteCents: ready ? supplier.shippingCostCents ?? null : null,
-      otherPerOrderCostsCents: ready ? supplier.otherPerOrderCostsCents ?? 0 : null,
+      otherPerOrderCostsCents: ready ? supplier.otherPerOrderCostsCents ?? null : null,
       platformFeeRate: ready ? supplier.platformFeeRate ?? null : null,
       paymentFeeRate: ready ? supplier.paymentFeeRate ?? null : null,
       verifiedContributionProfitCents: ready ? verifiedProfitCents : null,
@@ -1520,7 +1520,7 @@ export function verifyProposal(proposal, { snapshot, manifest, enrichment = { pr
     const supplierOk = baseEvidenceOk &&
       centsFrom(record.supplierCost) === proposal.economics.supplierQuoteCents &&
       centsFrom(record.shippingCost) === proposal.economics.shippingQuoteCents &&
-      centsFrom(record.otherPerOrderCosts ?? 0) === proposal.economics.otherPerOrderCostsCents &&
+      centsFrom(record.otherPerOrderCosts) === proposal.economics.otherPerOrderCostsCents &&
       Number(record.platformFeeRate) === proposal.economics.platformFeeRate &&
       Number(record.paymentFeeRate) === proposal.economics.paymentFeeRate;
     add("economics.supplier_evidence_matches", supplierOk, supplierOk ? "supplier cost, shipping and fee inputs match fresh enrichment" : "proposal supplier inputs do not match fresh enrichment");
@@ -2119,6 +2119,11 @@ export async function persistIncomeOpportunity({ service, proposal, actor = "ax:
   if (!service || typeof service.create !== "function") return { ok: false, code: "opportunity_service_required" };
   if (!proposal) return { ok: false, code: "proposal_required" };
   const observed = proposal.observed;
+  const economics = proposal.economics || {};
+  const verifiedCostInputsComplete = economics.verified === true &&
+    Number.isFinite(observed?.sellingPriceCents) &&
+    [economics.supplierQuoteCents, economics.shippingQuoteCents, economics.otherPerOrderCostsCents].every(Number.isFinite) &&
+    [economics.platformFeeRate, economics.paymentFeeRate].every(Number.isFinite);
   const created = await service.create({
     kind: "product",
     title: "DropPilot: " + proposal.title,
@@ -2140,16 +2145,16 @@ export async function persistIncomeOpportunity({ service, proposal, actor = "ax:
     ],
     // Research candidates only have the public price, so missing supplier/shipping/fee inputs stay
     // missing and computeEconomics returns complete:false. Verified proposals supply the gate inputs.
-    economics: proposal.economics.verified === true
+    economics: verifiedCostInputsComplete
       ? {
           price: observed.sellingPriceCents / 100,
-          supplierCost: (proposal.economics.supplierQuoteCents ?? 0) / 100,
-          shipping: ((proposal.economics.shippingQuoteCents ?? 0) + (proposal.economics.otherPerOrderCostsCents ?? 0)) / 100,
-          fees: round2((observed.sellingPriceCents / 100) * ((proposal.economics.platformFeeRate ?? 0) + (proposal.economics.paymentFeeRate ?? 0))),
+          supplierCost: economics.supplierQuoteCents / 100,
+          shipping: (economics.shippingQuoteCents + economics.otherPerOrderCostsCents) / 100,
+          fees: round2((observed.sellingPriceCents / 100) * (economics.platformFeeRate + economics.paymentFeeRate)),
           currency: INCOME_CURRENCY
         }
       : { price: observed.sellingPriceCents / 100, currency: INCOME_CURRENCY },
-    confidence: proposal.economics.verified === true ? 70 : 20,
+    confidence: verifiedCostInputsComplete ? 70 : 20,
     nextAction: proposal.nextAction,
     actor,
     approvalRequired: true,

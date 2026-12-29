@@ -226,7 +226,9 @@ function buildOperations({
   const approvalItems = [];
   if (numberOrNull(cockpitApprovals) > 0) approvalItems.push("cockpit_pending_approvals");
   if (numberOrNull(incomeApprovals) > 0) approvalItems.push("droppilot_pending_approvals");
-  if (components.scheduler?.acknowledgementRequired === true) approvalItems.push("scheduler_overrun_acknowledgement");
+  if (schedule?.acknowledgementRequired === true || components.scheduler?.acknowledgementRequired === true) {
+    approvalItems.push("scheduler_overrun_acknowledgement");
+  }
   if (observedBlockers && observedBlockers.includes("provider_execution_disabled")) approvalItems.push("provider_execution_review");
   const blocking = copyList(exceptions, 10).map((item) => ({
     source: "exceptions",
