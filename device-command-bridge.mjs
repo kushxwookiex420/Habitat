@@ -48,7 +48,6 @@ import {
   isDeviceCommandApproved
 } from "./device-commands.mjs";
 import { createD1DeviceScreenshotRepository } from "./d1-device-screenshot-repository.mjs";
-const PAIRING_TTL_MS = 10 * 60 * 1000;
 // The read-only adapter path allowlist lives in nexus-adapter-registration so the mounted runtime
 // and the one-shot tick cannot drift apart. It resolves symlinks and refuses anything outside these
 // prefixes, so a command objective cannot read the host filesystem.
@@ -412,35 +411,14 @@ export function registerDeviceCommandBridge(app, {
 
   let ready = false;
 
-  // Ax creates a short-lived one-time code. Only its SHA-256 digest is persisted.
-  app.post("/ax/device/pairings", requireAx, requireStore, async (req, res) => {
-    try {
-      const deviceId = String(req.body?.deviceId || "").trim();
-      if (!validDeviceId(deviceId)) {
-        return res.status(400).json({ ok: false, error: "A valid deviceId is required." });
-      }
-      const code = randomBytes(16).toString("base64url");
-      const createdAt = new Date().toISOString();
-      const expiresAt = new Date(Date.now() + PAIRING_TTL_MS).toISOString();
-      await store.createPairing({ codeHash: digest(code), deviceId, createdAt, expiresAt });
-      securityEvents?.record({
-        category: "device.pairing",
-        severity: "info",
-        outcome: "recorded",
-        actor: "ax",
-        deviceId,
-        correlationId: String(req.headers?.["x-correlation-id"] || "").slice(0, 120) || null,
-        summary: "Pairing challenge issued (single use, short lived)",
-        evidence: JSON.stringify({ expiresAt, singleUse: true })
-      }).catch?.(() => {});
-      return res.status(201).json({ ok: true, pairing: { code, deviceId, expiresAt, singleUse: true } });
-    } catch (error) {
-      console.error("DEVICE_PAIRING_CREATE_FAILED", String(error?.message || error));
-      return res.status(500).json({ ok: false, error: "Unable to create device pairing." });
-    }
-  });
+  // Owner-phone pairing is deliberately disabled until a separately approved enrollment flow exists.
+  app.post("/ax/device/pairings", requireAx, (_req, res) => res.status(403).json({
+    ok: false, code: "device_pairing_disabled",
+    error: "Owner-phone pairing is disabled by the safety lockdown."
+  }));
 
-  // The phone exchanges the one-time code for a per-device bearer token.
+  // The phone exchanges the one-time code for a per-device bearer token; enrollment is disabled.
+
   // The raw token is returned once and never stored server-side.
   app.post("/device/heartbeat", requireStore, requireDevice, async (req, res) => {
     const details = sanitizeDeviceDetails(req.body?.details);
@@ -455,82 +433,10 @@ export function registerDeviceCommandBridge(app, {
     }
   });
 
-  app.post("/device/pair", requireStore, async (req, res) => {
-    try {
-      // Accept the field names used by both the regular Habitat app and Bridge APK.
-      const deviceId = String(req.body?.deviceId || req.body?.phoneId || req.body?.device_id || "").trim();
-      const code = String(req.body?.code || req.body?.pairingCode || req.body?.pairing_code || "").trim();
-      if (!validDeviceId(deviceId) || code.length < 20 || code.length > 128) {
-        return res.status(400).json({ ok: false, error: "A valid deviceId and pairing code are required." });
-      }
-      const now = new Date().toISOString();
-      const codeHash = digest(code);
-
-      async function issueToken(recovered) {
-        const deviceToken = randomBytes(32).toString("base64url");
-        await store.registerDevice({ deviceId, tokenHash: digest(deviceToken), createdAt: now });
-        securityEvents?.record({
-          category: "device.pairing",
-          severity: "info",
-          outcome: "allowed",
-          actor: "device:" + deviceId,
-          deviceId,
-          summary: recovered ? "Pairing exchange recovered after a lost response" : "Pairing exchange completed; device token issued",
-          evidence: JSON.stringify({ recovered })
-        }).catch?.(() => {});
-        // Keep the canonical nested object and expose top-level aliases for older Bridge APK parsers.
-        // The raw credential is returned only in this one-time exchange response.
-        return res.status(200).json({
-          ok: true,
-          deviceId,
-          recovered,
-          token: deviceToken,
-          deviceToken,
-          device: { deviceId, token: deviceToken, deviceToken }
-        });
-      }
-
-      const paired = await store.consumePairing({ codeHash, deviceId, consumedAt: now });
-      if (paired) return issueToken(false);
-
-      // A failed exchange is explained, not just refused: the phone must be able to tell the owner
-      // whether to ask for a new code. The code itself is never returned here.
-      const pairing = typeof store.findPairing === "function" ? await store.findPairing({ codeHash }) : null;
-      if (!pairing) {
-        return res.status(401).json({
-          ok: false,
-          code: "pairing_unknown",
-          error: "This pairing code was never issued. Generate a fresh code in the Control Center."
-        });
-      }
-      if (Date.parse(pairing.expiresAt) <= Date.parse(now)) {
-        return res.status(401).json({
-          ok: false,
-          code: "pairing_expired",
-          error: "This pairing code expired. Generate a fresh code in the Control Center."
-        });
-      }
-      if (pairing.consumedAt) {
-        // The same code, already consumed by this device, means the first response was lost
-        // (app closed, network dropped). Recover instead of punishing the owner with a new code;
-        // the old token stops working because registerDevice replaces its hash.
-        if (pairing.deviceId === deviceId) return issueToken(true);
-        return res.status(409).json({
-          ok: false,
-          code: "pairing_used_other_device",
-          error: "This pairing code was already used by another device. Generate a fresh code."
-        });
-      }
-      return res.status(401).json({
-        ok: false,
-        code: "pairing_invalid",
-        error: "This pairing code does not match this device. Generate a fresh code."
-      });
-    } catch (error) {
-      console.error("DEVICE_PAIRING_EXCHANGE_FAILED", String(error?.message || error));
-      return res.status(500).json({ ok: false, error: "Unable to complete device pairing." });
-    }
-  });
+  app.post("/device/pair", (_req, res) => res.status(403).json({
+    ok: false, code: "device_pairing_disabled",
+    error: "Owner-phone pairing is disabled by the safety lockdown."
+  }));
 
   app.get("/ax/device/devices", requireAx, requireStore, async (_req, res) => {
     try {
@@ -710,30 +616,11 @@ export function registerDeviceCommandBridge(app, {
   app.get("/ax/device/screenshots/:id", requireAx, denyScreenshotAccess);
   app.get("/bridge/console/screenshots/:id", (consoleApi?.requireOperator || requireAx), denyScreenshotAccess);
 
-  // The Control Center mints a fresh pairing code itself, using its own operator session (or the
-  // Ax bridge credential). The Ax token stays server-side: the browser never receives it.
-  app.post("/bridge/console/pairing", (consoleApi?.requireOperator || requireAx), requireStore, async (req, res) => {
-    try {
-      const deviceId = String(req.body?.deviceId || "").trim();
-      if (deviceId && !validDeviceId(deviceId)) {
-        return res.status(400).json({ ok: false, error: "A valid deviceId is required when one is supplied." });
-      }
-      const code = randomBytes(16).toString("base64url");
-      const createdAt = new Date().toISOString();
-      const expiresAt = new Date(Date.now() + PAIRING_TTL_MS).toISOString();
-      // Without a device id the code is bound to the first device that uses it.
-      await store.createPairing({ codeHash: digest(code), deviceId: deviceId || "*", createdAt, expiresAt });
-      // A short-lived credential response must never be cached by a proxy or the browser.
-      res.setHeader("Cache-Control", "no-store");
-      return res.status(201).json({
-        ok: true,
-        pairing: { code, deviceId: deviceId || null, expiresAt, singleUse: true }
-      });
-    } catch (error) {
-      console.error("CONSOLE_PAIRING_CREATE_FAILED", String(error?.message || error));
-      return res.status(500).json({ ok: false, error: "Unable to create a pairing code." });
-    }
-  });
+  // The Control Center cannot mint pairing codes while owner-phone enrollment is disabled.
+  app.post("/bridge/console/pairing", (consoleApi?.requireOperator || requireAx), (_req, res) => res.status(403).json({
+    ok: false, code: "device_pairing_disabled",
+    error: "Owner-phone pairing is disabled by the safety lockdown."
+  }));
 
   // The launcher's Habitat panel reads through this endpoint with its own device token, so the
   // relay's ax credential never ships inside the APK.
@@ -1211,16 +1098,7 @@ export function registerDeviceCommandBridge(app, {
       } catch (error) {
         console.error("AX_IDENTITY_INIT_FAILED", String(error?.message || error));
       }
-      const bootstrapHash = String(env.HABITAT_DEVICE_PAIRING_BOOTSTRAP_CODE_HASH || "").trim().toLowerCase();
-      const bootstrapExpiresAt = String(env.HABITAT_DEVICE_PAIRING_BOOTSTRAP_EXPIRES_AT || "").trim();
-      const bootstrapExpiryMs = Date.parse(bootstrapExpiresAt);
-      if (/^[a-f0-9]{64}$/.test(bootstrapHash) && Number.isFinite(bootstrapExpiryMs) && bootstrapExpiryMs > Date.now()) {
-        await store.seedBootstrapPairing({
-          codeHash: bootstrapHash,
-          createdAt: new Date().toISOString(),
-          expiresAt: new Date(bootstrapExpiryMs).toISOString()
-        });
-      }
+      // Bootstrap pairing is intentionally not seeded while owner-phone enrollment is disabled.
       ready = true;
       console.log("DEVICE_COMMAND_BRIDGE: durable D1 queue ready");
       // Storage is ready, so the worker may claim. A failure here leaves the device bridge usable
