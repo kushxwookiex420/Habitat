@@ -645,19 +645,12 @@ footer{color:#527080;font-size:10px;letter-spacing:.1em;text-align:center;paddin
         <div class="item cyan"><div class="meta" id="pair-meta"></div><div class="body" id="pair-value" style="font-size:16px;letter-spacing:.14em;user-select:all"></div></div>
         <p class="note">Open the Bridge app → LINK → paste this as the one-time AX pairing code. Single use, shown only once, expires after 10 minutes.</p>
       </div>
-      <h2 style="margin-top:14px">APPROVED COMMAND</h2>
-      <select id="cmd-action" aria-label="Action">
-        <option value="status">status</option>
-        <option value="page">page</option>
-        <option value="app">app</option>
-        <option value="torch">torch</option>
-        <option value="clear">clear</option>
-        <option value="remote">remote</option>
-        <option value="url">url</option>
+      <h2 style="margin-top:14px">PHONE STATUS CHECK</h2>
+      <select id="cmd-action" aria-label="Phone action" disabled>
+        <option value="status" selected>status only</option>
       </select>
-      <div style="height:8px"></div>
-      <input id="cmd-arg" placeholder="argument (page name, app, on|off, key|device, https link)" aria-label="Command argument">
-      <div class="grid2"><button id="send-cmd">QUEUE COMMAND</button><button class="ghost" id="phone-refresh">REFRESH</button></div>
+      <p class="note">Status checks only. Phone control actions are disabled by the owner-phone safety lock.</p>
+      <div class="grid2"><button id="send-cmd">REQUEST STATUS</button><button class="ghost" id="phone-refresh">REFRESH</button></div>
       <div class="err" id="cmd-err"></div>
       <h2 style="margin-top:14px">RESULTS</h2>
       <div class="list" id="cmd-list"></div>
@@ -847,8 +840,8 @@ footer{color:#527080;font-size:10px;letter-spacing:.1em;text-align:center;paddin
   });
   $("send-cmd").addEventListener("click",async function(){
     text("cmd-err","");
-    try{var r=await api("/bridge/console/send",{method:"POST",headers:{"content-type":"application/json"},body:JSON.stringify({action:$("cmd-action").value,arg:$("cmd-arg").value.trim()})});
-      $("cmd-arg").value="";text("cmd-err","queued "+String(r.id).slice(0,8)+" — waiting for Habitat Bridge to receive and acknowledge it");await load();
+    try{var r=await api("/bridge/console/send",{method:"POST",headers:{"content-type":"application/json"},body:JSON.stringify({action:"status"})});
+      text("cmd-err","status request queued — waiting for Habitat Bridge to receive and acknowledge it");await load();
     }catch(e){text("cmd-err",e.message)}
   });
 
