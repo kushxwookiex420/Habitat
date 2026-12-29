@@ -77,53 +77,29 @@ function memoryRepository() {
 }
 
 
-test("bootstrap pairing is short-lived, single-use, and never exposes an Ax token", async () => {
+test("pairing issuance and exchange routes fail closed while owner-phone enrollment is disabled", async () => {
   const app = makeApp();
   const repository = memoryRepository();
-  const code = "habitat-bootstrap-" + "x".repeat(32);
-  const codeHash = createHash("sha256").update(code).digest("hex");
   const bridge = registerDeviceCommandBridge(app, {
     env: {
-      HABITAT_DEVICE_PAIRING_BOOTSTRAP_CODE_HASH: codeHash,
+      HABITAT_AX_BRIDGE_TOKEN: "ax-secret",
+      HABITAT_DEVICE_PAIRING_BOOTSTRAP_CODE_HASH: createHash("sha256").update("unused-bootstrap-code").digest("hex"),
       HABITAT_DEVICE_PAIRING_BOOTSTRAP_EXPIRES_AT: new Date(Date.now() + 10 * 60 * 1000).toISOString()
     },
     repository
   });
   await bridge.initialize();
-
-  const paired = await invoke(app, "POST /device/pair", {
-    headers: {}, body: { deviceId: "s26-ultra", code }
-  });
-  assert.equal(paired.statusCode, 200);
-  assert.equal(paired.body.device.deviceId, "s26-ultra");
-  assert.ok(paired.body.device.token);
-
-  const replay = await invoke(app, "POST /device/pair", {
-    headers: {}, body: { deviceId: "another-device", code }
-  });
-  assert.equal(replay.statusCode, 401);
-});
-
-test("Bridge APK field aliases receive the same one-time credential response", async () => {
-  const app = makeApp();
-  const repository = memoryRepository();
-  const bridge = registerDeviceCommandBridge(app, { env: { HABITAT_AX_BRIDGE_TOKEN: "ax-secret" }, repository });
-  await bridge.initialize();
   const issued = await invoke(app, "POST /ax/device/pairings", {
-    headers: { authorization: "Bearer ax-secret" }, body: { deviceId: "android-s26" }
+    headers: { authorization: "Bearer ax-secret" }, body: { deviceId: "s26-ultra" }
   });
-  assert.equal(issued.statusCode, 201);
-  const code = issued.body.pairing.code;
-  const paired = await invoke(app, "POST /device/pair", {
-    headers: { "content-type": "application/json" },
-    body: { phoneId: "android-s26", pairingCode: code }
+  assert.equal(issued.statusCode, 403);
+  assert.equal(issued.body.code, "device_pairing_disabled");
+  const exchanged = await invoke(app, "POST /device/pair", {
+    headers: {}, body: { deviceId: "s26-ultra", code: "unused-bootstrap-code" }
   });
-  assert.equal(paired.statusCode, 200);
-  assert.equal(paired.body.ok, true);
-  assert.equal(paired.body.deviceId, "android-s26");
-  assert.equal(paired.body.device.deviceId, "android-s26");
-  assert.equal(paired.body.token, paired.body.device.token);
-  assert.equal(paired.body.deviceToken, paired.body.device.token);
+  assert.equal(exchanged.statusCode, 403);
+  assert.equal(exchanged.body.code, "device_pairing_disabled");
+  assert.equal((await repository.listDevices()).length, 0, "blocked pairing must not register a device");
 });
 
 test("pairing codes are one-time and issue individual phone credentials", async () => {
@@ -135,29 +111,12 @@ test("pairing codes are one-time and issue individual phone credentials", async 
   });
   await bridge.initialize();
 
-  const unauthorized = await invoke(app, "POST /ax/device/pairings", {
-    headers: {}, body: { deviceId: "s26" }
+  const token = "phone-secret";
+  await repository.registerDevice({
+    deviceId: "s26",
+    tokenHash: createHash("sha256").update(token).digest("hex"),
+    createdAt: new Date().toISOString()
   });
-  assert.equal(unauthorized.statusCode, 401);
-
-  const pairing = await invoke(app, "POST /ax/device/pairings", {
-    headers: { authorization: "Bearer ax-secret" }, body: { deviceId: "s26" }
-  });
-  assert.equal(pairing.statusCode, 201);
-  assert.equal(pairing.body.pairing.singleUse, true);
-  const code = pairing.body.pairing.code;
-
-  const paired = await invoke(app, "POST /device/pair", {
-    headers: {}, body: { deviceId: "s26", code }
-  });
-  assert.equal(paired.statusCode, 200);
-  const token = paired.body.device.token;
-  assert.ok(token.length >= 40);
-
-  const replay = await invoke(app, "POST /device/pair", {
-    headers: {}, body: { deviceId: "s26", code }
-  });
-  assert.equal(replay.statusCode, 401);
 
   const noSharedToken = await invoke(app, "GET /device/commands/next", {
     headers: { authorization: "Bearer phone-secret" }, query: { deviceId: "s26" }
