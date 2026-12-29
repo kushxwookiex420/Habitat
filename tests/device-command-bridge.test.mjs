@@ -1,5 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { readFile } from "node:fs/promises";
 import { createHash } from "node:crypto";
 import { registerDeviceCommandBridge } from "../device-command-bridge.mjs";
 
@@ -221,4 +222,17 @@ test("pairing codes are one-time and issue individual phone credentials", async 
     headers: { authorization: "Bearer " + token }, query: { deviceId: "s26" }
   });
   assert.equal(afterRevoke.statusCode, 401);
+});
+
+
+test("Android agent rejects every non-status command before command dispatch", async () => {
+  const source = await readFile(new URL("../app/src/main/java/com/habitat/AndroidDeviceBridge.kt", import.meta.url), "utf8");
+  const guard = source.indexOf('if (type != "device.status")');
+  const dispatch = source.indexOf("val result = when (type)", guard);
+  assert.ok(guard >= 0, "client-side status-only guard exists");
+  assert.ok(dispatch > guard, "guard executes before command dispatch");
+  const guardedSection = source.slice(guard, dispatch);
+  assert.match(guardedSection, /Owner-phone safety lockdown permits status checks only/);
+  assert.match(guardedSection, /return/);
+  assert.doesNotMatch(guardedSection, /service\\.(tap|swipe|type|key)|captureScreenshot/);
 });
