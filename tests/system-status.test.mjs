@@ -29,7 +29,7 @@ const registry = new Map([
 
 const missingExecution = { configured: false, reason: "disabled_by_config" };
 
-function statusFor({ tasks = [], env = {}, execution = missingExecution, deviceBridge = {}, devicePresence = {} } = {}) {
+function statusFor({ tasks = [], env = {}, execution = missingExecution, deviceBridge = {}, devicePresence = {}, workforceV1 = null } = {}) {
   return buildSystemStatus({
     env,
     now: NOW,
@@ -44,7 +44,8 @@ function statusFor({ tasks = [], env = {}, execution = missingExecution, deviceB
     storage: { taskRepositoryReady: true, contentJobRepositoryReady: true, dispatchLeaseReady: true, secretVaultReady: true },
     providers: { groq: true, gemini: true, openrouter: true, cerebras: false, cloudflare: false },
     routes: { chat: true, deviceCommands: true, axCommand: true, nexusRuntime: execution.configured === true },
-    execution
+    execution,
+    workforceV1
   });
 }
 
@@ -332,6 +333,43 @@ test("environment reports whether the production-database guard is actually in f
   }));
   assert.equal(serialized.includes(STAGING), false);
   assert.equal(serialized.includes(PRODUCTION), false);
+});
+
+test("workforce lease heartbeat liveness is exposed as redacted runtime evidence", () => {
+  const status = statusFor({
+    workforceV1: {
+      attached: true,
+      ready: true,
+      enforced: true,
+      migration: "0018_ax_workforce_v1",
+      liveness: {
+        timerRunning: true,
+        intervalMs: 30000,
+        beats: 4,
+        lastBeatAt: "2026-12-30T22:15:00.000Z",
+        lastError: "private-worker-id:provider-secret-error"
+      }
+    }
+  });
+  const leases = status.components.workforce.leases;
+  assert.equal(leases.attached, true);
+  assert.equal(leases.ready, true);
+  assert.equal(leases.enforced, true);
+  assert.equal(leases.liveness.timerRunning, true);
+  assert.equal(leases.liveness.intervalMs, 30000);
+  assert.equal(leases.liveness.beats, 4);
+  assert.equal(leases.liveness.lastBeatAt, "2026-12-30T22:15:00.000Z");
+  assert.equal(leases.liveness.lastError, "heartbeat_failed");
+  const serialized = JSON.stringify(status);
+  assert.equal(serialized.includes("private-worker-id"), false);
+  assert.equal(serialized.includes("provider-secret-error"), false);
+});
+
+test("missing workforce lease evidence remains explicitly unavailable", () => {
+  const status = statusFor();
+  assert.deepEqual(status.components.workforce.leases, {
+    attached: false, ready: null, enforced: false, migration: null, liveness: null
+  });
 });
 
 test("mission artifact storage readiness is projected without credentials", () => {
