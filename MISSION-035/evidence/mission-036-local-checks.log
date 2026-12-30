@@ -347,3 +347,16 @@ main diff vs origin/main for artifact_001/002/003: []
 --- /workspace/chats/ba5ed9c2da4869729db3fcbe/MISSION-033/worktree ---
  M AX_CONTINUITY.md
 ?? MISSION-035/
+
+=== PR357 repository research citation regression (snapshot copies removed) ===
+$ node --test --test-name-pattern='repository research returns real file citations' tests/ax-agent-transports.test.mjs
+✔ repository research returns real file citations with digests (55.663013ms)
+ℹ tests 1
+ℹ suites 0
+ℹ pass 1
+ℹ fail 0
+ℹ cancelled 0
+ℹ skipped 0
+ℹ todo 0
+ℹ duration_ms 140.352157
+
