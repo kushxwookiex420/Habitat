@@ -21,7 +21,7 @@ permissions:
   issues: write
 
 concurrency:
-  group: staging-scheduler-health
+  group: habitat-staging-d1-operations
   cancel-in-progress: false
 
 jobs:

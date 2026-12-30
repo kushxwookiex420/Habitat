@@ -4,6 +4,11 @@ on:
   # A push to main no longer starts production content work. Manual dispatch only.
   workflow_dispatch:
 
+concurrency:
+  # Shared repository-wide staging D1 mutual exclusion (not a FIFO queue).
+  group: habitat-staging-d1-operations
+  cancel-in-progress: false
+
 jobs:
   execute-artifact-003:
     runs-on: ubuntu-latest

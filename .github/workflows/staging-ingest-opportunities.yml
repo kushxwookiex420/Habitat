@@ -19,7 +19,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: staging-opportunity-ingest
+  group: habitat-staging-d1-operations
   cancel-in-progress: false
 
 jobs:

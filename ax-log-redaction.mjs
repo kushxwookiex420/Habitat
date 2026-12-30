@@ -9,6 +9,8 @@
 const MAX_DEFAULT = 2000;
 
 const SECRET_PATTERNS = Object.freeze([
+  [/\b(authorization\s*[:=]\s*)(?:basic|digest|bearer|token)\s+[^\r\n"']+/gi, "Authorization: [REDACTED]"],
+  [/\b(?:basic|digest)\s+[A-Za-z0-9+/=._~-]{6,}(?:[,\s]+[a-z0-9_-]+=(?:"[^"]*"|[^\s,;]+))*/gi, "[REDACTED]"],
   [/\bBearer\s+[A-Za-z0-9._~+/=-]{6,}/gi, "Bearer [REDACTED]"],
   [/\b(?:sk|pk|rk)-[A-Za-z0-9_-]{12,}/g, "[REDACTED]"],
   [/\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}\b/g, "[REDACTED]"],

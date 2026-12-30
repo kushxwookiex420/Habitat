@@ -112,6 +112,19 @@ test("operations copy provider gateway, verifier, approvals, failures and last t
   assert.equal(text.includes("should-not-be-copied"), false, "unselected income fields never enter the payload");
 });
 
+test("bridge-shaped status keeps scheduler overrun acknowledgement in approval requirements", () => {
+  const status = statusFixture();
+  delete status.components.scheduler;
+  const payload = buildCockpitPayload({
+    status,
+    scheduler: { enabled: true, state: "failed", overrunBlocked: true, acknowledgementRequired: true, stale: true },
+    controls: { state: "running", limits: {} },
+    queue: { eligible: 0, blocked: 0, stale: false }
+  });
+  assert.ok(payload.operations.diagnoses.blockers.includes("scheduler_acknowledgement_required"));
+  assert.ok(payload.operations.approvalRequirements.items.includes("scheduler_overrun_acknowledgement"));
+});
+
 test("configured but unreadable local test or income files report unavailable, not healthy", () => {
   const payload = buildCockpitPayload({
     status: statusFixture(),

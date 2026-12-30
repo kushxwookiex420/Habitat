@@ -387,7 +387,7 @@ test("M441-MIG-10 workflow is manual-only, fixed to 0036 and limited to the stag
   assert.doesNotMatch(workflow, /^\s+schedule:/m);
   assert.doesNotMatch(workflow, /^\s+pull_request:/m);
   assert.match(workflow, /^permissions:\n  contents: read$/m);
-  assert.match(workflow, /^concurrency:\n  group: habitat-staging-d1-migration-0036\n  cancel-in-progress: false$/m);
+  assert.match(workflow, /^concurrency:\n  group: habitat-staging-d1-operations\n  cancel-in-progress: false$/m);
   assert.match(workflow, /if: github\.ref == 'refs\/heads\/staging\/integration'/);
   assert.match(workflow, /uses: actions\/checkout@v4/);
   assert.match(workflow, /timeout-minutes: 15/);

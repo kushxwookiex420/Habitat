@@ -538,7 +538,7 @@ test("the cold-start warm-up is bounded, read-only and cannot bypass preflight",
   assert.equal(workflow.includes("if: github.actor == github.repository_owner"), true);
   assert.equal(workflow.includes("workflow_dispatch:"), true);
   assert.equal(workflow.includes("schedule:"), false);
-  assert.match(workflow, /concurrency:\s*\n\s*group: staging-one-task-acceptance/);
+  assert.match(workflow, /concurrency:\s*\n\s*group: habitat-staging-d1-operations/);
   assert.match(source, /AbortSignal\.timeout\(90_000\)/);
 });
 

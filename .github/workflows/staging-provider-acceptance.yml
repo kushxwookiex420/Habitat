@@ -30,7 +30,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: staging-provider-acceptance
+  group: habitat-staging-d1-operations
   cancel-in-progress: false
 
 jobs:

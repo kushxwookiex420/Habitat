@@ -13,7 +13,7 @@ on:
     - cron: "*/15 * * * *"
 
 concurrency:
-  group: habitat-task-worker
+  group: habitat-staging-d1-operations
   cancel-in-progress: false
 
 permissions:

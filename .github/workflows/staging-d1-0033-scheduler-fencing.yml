@@ -20,7 +20,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: habitat-staging-d1-migration-0033
+  group: habitat-staging-d1-operations
   cancel-in-progress: false
 
 jobs:

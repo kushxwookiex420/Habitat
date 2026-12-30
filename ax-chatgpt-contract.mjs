@@ -75,9 +75,14 @@ export function validateSubmission(body) {
     return { ok: false, code: "delivery_required" };
   }
   const kind = String(delivery.kind || "").trim();
-  if (kind !== "ci.status") return { ok: false, code: "delivery_kind_unsupported" };
+  if (!["ci.status", "autonomy.proof"].includes(kind)) return { ok: false, code: "delivery_kind_unsupported" };
   const commit = String(delivery.commit || "").trim().toLowerCase();
-  if (!/^[0-9a-f]{7,40}$/.test(commit)) return { ok: false, code: "delivery_commit_invalid" };
+  if (kind === "autonomy.proof") {
+    // The read-only proof binds one exact deployed commit; a prefix is not enough.
+    if (!/^[0-9a-f]{40}$/.test(commit)) return { ok: false, code: "delivery_commit_invalid" };
+  } else if (!/^[0-9a-f]{7,40}$/.test(commit)) {
+    return { ok: false, code: "delivery_commit_invalid" };
+  }
   const normalizedDelivery = { kind, commit };
   return {
     ok: true,
@@ -254,10 +259,10 @@ export function chatgptOpenApi(source) {
                   type: "object",
                   required: ["kind", "commit"],
                   properties: {
-                    kind: { type: "string", enum: ["ci.status"] },
+                    kind: { type: "string", enum: ["ci.status", "autonomy.proof"] },
                     commit: { type: "string", pattern: "^[0-9a-fA-F]{7,40}$" }
                   },
-                  description: "The durable task the unattended worker must run. Only the deterministic ci.status handler is accepted."
+                  description: "The durable task the unattended worker must run. Only the deterministic ci.status and read-only autonomy.proof handlers are accepted; autonomy.proof requires the full 40-character commit."
                 }
               }
             }

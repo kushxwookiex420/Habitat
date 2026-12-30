@@ -46,9 +46,26 @@ async function readJson(file, fallback = null) {
   }
 }
 
+export const APPROVED_PUBLIC_STORE_HOSTS = Object.freeze(["2tanuk-yx.myshopify.com"]);
+
+export function validatePublicStoreUrl(storeUrl) {
+  const raw = String(storeUrl || "https://2tanuk-yx.myshopify.com");
+  let url;
+  try { url = new URL(raw); } catch { throw new Error("public catalog fetch requires an approved https Shopify store URL"); }
+  if (url.protocol !== "https:" || url.username || url.password) {
+    throw new Error("public catalog fetch requires an approved https Shopify store URL");
+  }
+  if (!APPROVED_PUBLIC_STORE_HOSTS.includes(url.hostname.toLowerCase())) {
+    throw new Error("public catalog fetch host is not approved");
+  }
+  if (url.pathname !== "/" && url.pathname !== "") {
+    throw new Error("public catalog fetch requires the bare store origin");
+  }
+  return url.origin;
+}
+
 async function fetchPublicSnapshot(storeUrl) {
-  const base = String(storeUrl || "https://2tanuk-yx.myshopify.com").replace(/\/+$/, "");
-  if (!/^https:\/\//i.test(base)) throw new Error("public catalog fetch requires an https store URL");
+  const base = validatePublicStoreUrl(storeUrl);
   const products = [];
   let sourceUrl = base + "/products.json";
   for (let page = 1; page <= 10; page += 1) {
@@ -149,7 +166,9 @@ function renderDashboard(report) {
     lines.push("- Selection basis: " + (report.selectionBasis || "none"));
     lines.push("");
     lines.push("### Required evidence still missing");
-    for (const item of p.requiredEvidence) lines.push("- [ ] " + item.description);
+    const missingEvidence = p.requiredEvidence.filter((item) => item.status !== "verified");
+    if (missingEvidence.length === 0) lines.push("- None; all required evidence is verified. Independent review still needs owner sign-off.");
+    for (const item of missingEvidence) lines.push("- [ ] " + item.description + " (status: " + item.status + ")");
     lines.push("");
     lines.push("### Campaign draft (not published)");
     lines.push("- Channel: " + p.campaignDraft.channel + " / " + p.campaignDraft.account + " — " + p.campaignDraft.status);

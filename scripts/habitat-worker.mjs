@@ -10,6 +10,7 @@
 import { randomUUID } from "node:crypto";
 import { pathToFileURL } from "node:url";
 import { STAGING_BASE_URL } from "./habitat-worker-preflight.mjs";
+import { diagnoseStagingStatus } from "../ax-autonomy-proof.mjs";
 
 // The only workflow allowed to exclude its own run from a ci.status check. Any other workflow keeps
 // the fail-closed rule: every run for the commit counts, including its own.
@@ -154,6 +155,67 @@ export async function runRemoteWorker({
   }
 
   const { kind, args } = parseWorkerDirective(task.directive);
+
+  // Read-only autonomy proof: GET the deployed process status, diagnose it deterministically, and
+  // submit the observation. The gateway independently re-reads status, stores the durable proof
+  // artifact and verifies it; worker text is never treated as proof.
+  if (kind === "autonomy.proof") {
+    const commit = String(args || "").trim().toLowerCase();
+    if (!/^[0-9a-f]{40}$/.test(commit)) {
+      await complete("failed", "autonomy.proof rejected: commit SHA must be 40 hexadecimal characters");
+      const verified = await readBack("failed");
+      return tracked({ ok: false, status: verified.ok ? "failed" : "running", taskId, kind, code: verified.ok ? "autonomy_proof_commit_invalid" : verified.code });
+    }
+    try {
+      await progress("handler autonomy.proof started for " + commit);
+      let response;
+      try {
+        response = await fetchImpl(base + "/system/status", {
+          headers: { accept: "application/json", "cache-control": "no-store" },
+          redirect: "error"
+        });
+      } catch {
+        await complete("failed", "autonomy.proof: staging status request failed");
+        const verified = await readBack("failed");
+        return tracked({ ok: false, status: verified.ok ? "failed" : "running", taskId, kind, code: verified.ok ? "staging_status_unavailable" : verified.code });
+      }
+      if (!response.ok) {
+        await complete("failed", "autonomy.proof: staging status returned HTTP " + response.status);
+        const verified = await readBack("failed");
+        return tracked({ ok: false, status: verified.ok ? "failed" : "running", taskId, kind, code: verified.ok ? "staging_status_unavailable" : verified.code });
+      }
+      const status = await jsonResponse(response);
+      const diagnosed = diagnoseStagingStatus(status, { expectedCommit: commit, requireStaging: true });
+      if (!diagnosed.ok || !diagnosed.stagingIdentityOk || diagnosed.commit !== commit) {
+        const reason = !diagnosed.ok ? diagnosed.code : (!diagnosed.stagingIdentityOk ? "staging_identity_not_proven" : "staging_commit_mismatch");
+        await complete("failed", "autonomy.proof diagnosis refused: " + reason);
+        const verified = await readBack("failed");
+        return tracked({ ok: false, status: verified.ok ? "failed" : "running", taskId, kind, code: verified.ok ? reason : verified.code });
+      }
+      // The observation is submitted, never trusted: the gateway replaces it with its own
+      // independently verified durable proof evidence before persisting completion.
+      await complete("completed", {
+        kind: "autonomy.proof",
+        taskId,
+        commitSha: commit,
+        observed: diagnosed.diagnosis
+      });
+      const verified = await readBack("completed");
+      if (!verified.ok) return tracked({ ok: false, status: "running", taskId, kind, code: verified.code });
+      let storedEvidence = verified.task.evidence;
+      if (typeof storedEvidence === "string") {
+        try { storedEvidence = JSON.parse(storedEvidence); } catch { storedEvidence = null; }
+      }
+      return tracked({
+        ok: true, status: "completed", taskId, kind, commitSha: commit,
+        evidence: storedEvidence || null, readBack: true, workerId: worker,
+        leaseOwner: verified.task.lease_owner || null
+      });
+    } catch (error) {
+      return tracked({ ok: false, status: "running", taskId, kind, code: error.code || "worker_execution_failed" });
+    }
+  }
+
   if (kind !== "ci.status") {
     await progress("unsupported task kind: " + (kind || "(none)"), true);
     const verified = await readBack("blocked");

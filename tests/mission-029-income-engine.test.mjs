@@ -864,3 +864,53 @@ test("persisting a proposal into the durable opportunity pipeline stops at await
   assert.equal(ownerApprove.opportunity.approvedBy, "owner:phone");
   db.close();
 });
+
+test("missing supplier other per-order costs stay unknown, not zero, in evidence and persisted economics", async () => {
+  const enrichment = verifiedEnrichment();
+  delete enrichment.products[0].otherPerOrderCosts;
+  const audit = auditCatalog({
+    snapshot: snapshot(V1_PRODUCTS), manifest: manifest({ generatedAt: at(-3600000) }), enrichment, now: NOW
+  });
+  assert.equal(audit.verifiedEconomics.eligibleCount, 0, "absent cost is unknown, not $0.00");
+  assert.equal(audit.verifiedEconomics.evaluatedCount, 1);
+  assert.equal(audit.verifiedEconomics.heldCount, 1);
+  const proposalMissingCost = buildExecutionProposal({
+    candidate: {
+      handle: "missing-cost", title: "Missing Cost Product", verifiedEconomics: true, decision: "REVIEW_FOR_LISTING",
+      sellingPriceCents: 7237, bookkeepingUnitCostCents: 4342, bookkeepingSpreadCents: 2895, bookkeepingSpreadPct: 40,
+      availability: "all", availableVariantCount: 1, variantCount: 1, inventorySnapshot: 10,
+      supplierEvidence: {
+        supplierCostCents: 2000, shippingCostCents: 500, otherPerOrderCostsCents: null,
+        platformFeeRate: 0.08, paymentFeeRate: 0.03, supplierReliabilityScore: 80,
+        minSupplierStockQuantity: 50, evidenceUrl: "https://supplier.example/quote", evidenceCheckedAt: at(-3600000)
+      }
+    },
+    catalogAudit: { sources: { snapshotFetchedAt: at() } },
+    now: NOW
+  });
+  assert.equal(proposalMissingCost.economics.otherPerOrderCostsCents, null);
+
+  const created = [];
+  const service = {
+    async create(input) { created.push(input); return { ok: true, created: true, opportunity: { id: "opp_missing_cost" } }; },
+    async setStatus(id) { return { ok: true, opportunity: { id, updatedAt: at() } }; },
+    async get(id) { return { ok: true, opportunity: { id }, events: [] }; }
+  };
+  const proposal = {
+    id: "proposal_missing_cost", handle: "missing-cost", title: "Missing Cost Product",
+    productUrl: STORE + "/products/missing-cost", nextAction: "verify supplier costs",
+    observed: {
+      sellingPriceCents: 7237, availableVariantCount: 1, variantCount: 1,
+      snapshotUrl: STORE + "/products.json", snapshotFetchedAt: at(), bookkeepingUnitCostCents: 4342
+    },
+    economics: {
+      verified: true, supplierQuoteCents: 2000, shippingQuoteCents: 500,
+      otherPerOrderCostsCents: null, platformFeeRate: 0.08, paymentFeeRate: 0.03
+    }
+  };
+  const persisted = await persistIncomeOpportunity({ service, proposal });
+  assert.equal(persisted.ok, true, JSON.stringify(persisted));
+  assert.equal(created[0].confidence, 20);
+  assert.equal(created[0].economics.supplierCost, undefined, "incomplete verified costs must not be zero-filled");
+  assert.equal(created[0].economics.shipping, undefined);
+});

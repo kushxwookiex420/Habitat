@@ -1,0 +1,57 @@
+{
+  "policy": ".github/staging-d1-workflow-policy.json",
+  "sharedGroup": "habitat-staging-d1-operations",
+  "acceptanceWorkflow": ".github/workflows/staging-autonomy-proof-acceptance.yml",
+  "acceptanceSha256": "bf632ea6ed929c9f7202959566e9e46ce8d86f3a4945656c725fc688bafe9610",
+  "otherRefs": [
+    "origin/main",
+    "origin/mission-031/autonomy-proof"
+  ],
+  "branchProfile": "main",
+  "totalWorkflows": 54,
+  "discoveredStagingD1Count": 29,
+  "discoveredStagingD1": [
+    ".github/workflows/ax-comment-bridge.yml",
+    ".github/workflows/habitat-staging-keepalive.yml",
+    ".github/workflows/habitat-staging-nexus-worker.yml",
+    ".github/workflows/habitat-task-worker.yml",
+    ".github/workflows/staging-autonomy-proof-acceptance.yml",
+    ".github/workflows/staging-d1-0032-artifacts.yml",
+    ".github/workflows/staging-d1-0033-scheduler-fencing.yml",
+    ".github/workflows/staging-d1-0036-overrun-ack.yml",
+    ".github/workflows/staging-d1-0037-overrun-ack-claims.yml",
+    ".github/workflows/staging-d1-0037-readonly-preflight.yml",
+    ".github/workflows/staging-d1-0038-overrun-ack-confirmations-pinned.yml",
+    ".github/workflows/staging-d1-0038-readonly-preflight.yml",
+    ".github/workflows/staging-d1-backup-check.yml",
+    ".github/workflows/staging-d1-migrate.yml",
+    ".github/workflows/staging-d1-read-ops.yml",
+    ".github/workflows/staging-d1-readiness-check.yml",
+    ".github/workflows/staging-first-mission.yml",
+    ".github/workflows/staging-migrate-0036.yml",
+    ".github/workflows/staging-migrate-0044.yml",
+    ".github/workflows/staging-migrate.yml",
+    ".github/workflows/staging-one-task-acceptance.yml",
+    ".github/workflows/staging-scheduler-health.yml",
+    ".github/workflows/staging-scheduler-overrun-ack-only.yml",
+    ".github/workflows/staging-scheduler-readonly-evidence.yml",
+    ".github/workflows/staging-scheduler-recurring.yml",
+    ".github/workflows/staging-scheduler-tick.yml",
+    ".github/workflows/staging-task-inventory.yml",
+    ".github/workflows/staging-tasks-read-verify.yml",
+    ".github/workflows/staging-worker-scope-probe.yml"
+  ],
+  "reusableWorkflows": [
+    ".github/workflows/artifact_001.yml"
+  ],
+  "localReusableCalls": [],
+  "externalReusableCalls": [
+    {
+      "caller": ".github/workflows/habitat-autonomous-scheduler.yml",
+      "repository": "kushxwookiex420/Habitat",
+      "path": ".github/workflows/artifact_001.yml",
+      "ref": "main"
+    }
+  ],
+  "errors": []
+}

@@ -37,7 +37,7 @@ permissions:
   actions: read
 
 concurrency:
-  group: staging-one-task-acceptance
+  group: habitat-staging-d1-operations
   cancel-in-progress: false
 
 jobs:

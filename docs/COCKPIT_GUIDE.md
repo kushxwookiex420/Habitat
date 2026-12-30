@@ -125,9 +125,9 @@ task owned by a live worker answers `409 task_owned_by_worker`, which the page r
 2. Read Operating status next: live staging health is separate from local test results, and DropPilot
    actual orders are separate from bookkeeping-spread research candidates.
 3. Check the scheduler and recovery rows for staleness before expecting queued work to move.
-3. Clear pending approvals oldest-first; an expired approval is not an approval.
-4. Use pause for planned stops and emergency stop only when execution must not continue.
-5. After an emergency stop, inspect the recovery row and the audit tail before resetting.
+4. Clear pending approvals oldest-first; an expired approval is not an approval.
+5. Use pause for planned stops and emergency stop only when execution must not continue.
+6. After an emergency stop, inspect the recovery row and the audit tail before resetting.
 
 ## Home: AX presence and readiness (Mission 057)
 
