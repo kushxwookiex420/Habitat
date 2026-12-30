@@ -311,6 +311,7 @@ export function buildSystemStatus({
   routes = {},
   execution = null,
   workforce = null,
+  workforceV1 = null,
   identity = null,
   missions = null,
   gateway = null,
@@ -445,7 +446,7 @@ export function buildSystemStatus({
       // Five words that are routinely conflated are reported as five separate facts: configured
       // (binding present), initialized (hydrated from the store), enabled (the operator's flag),
       // running (the scheduler used it since boot) and verified (a result was independently verified).
-      workforce: summarizeWorkforce(workforce),
+      workforce: summarizeWorkforce(workforce, workforceV1),
       // Identity and intelligence are reported separately: a provider is not who Ax is.
       identity: summarizeIdentity(identity),
       missions: summarizeMissions(missions),
