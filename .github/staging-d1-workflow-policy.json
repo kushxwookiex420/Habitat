@@ -1,0 +1,142 @@
+{
+  "schemaVersion": 1,
+  "mission": "MISSION-035 shared staging D1 concurrency hardening",
+  "sharedGroup": "habitat-staging-d1-operations",
+  "cancelInProgress": false,
+  "concurrencyLimitation": "GitHub Actions concurrency permits one running and one pending run per group; a newer pending run can replace an older pending run. This is mutual exclusion, not a durable FIFO queue.",
+  "branchProfiles": [
+    {
+      "id": "main",
+      "present": [
+        ".github/workflows/staging-d1-backup-check.yml",
+        ".github/workflows/staging-autonomy-proof-acceptance.yml"
+      ],
+      "absent": [
+        ".github/workflows/d1-staging-verify.yml"
+      ]
+    },
+    {
+      "id": "staging",
+      "present": [
+        ".github/workflows/d1-staging-verify.yml"
+      ],
+      "absent": [
+        ".github/workflows/staging-autonomy-proof-acceptance.yml"
+      ]
+    },
+    {
+      "id": "pr357",
+      "present": [
+        ".github/workflows/d1-staging-verify.yml",
+        ".github/workflows/staging-autonomy-proof-acceptance.yml"
+      ],
+      "absent": []
+    }
+  ],
+  "acceptanceWorkflow": {
+    "path": ".github/workflows/staging-autonomy-proof-acceptance.yml",
+    "sha256": "bf632ea6ed929c9f7202959566e9e46ce8d86f3a4945656c725fc688bafe9610",
+    "requiredGroup": "habitat-staging-d1-operations",
+    "requiredCancelInProgress": false,
+    "safety": {
+      "permissions": [
+        "contents: read",
+        "actions: read"
+      ],
+      "ownerOnlyCondition": "github.actor == github.repository_owner",
+      "stagingDatabaseId": "0fdf1ac9-65a3-4e83-8042-f3fa52282068",
+      "productionGuardDatabaseId": "3a906029-bc64-4e2a-b648-163e34a2d502",
+      "restorePointPreflight": true,
+      "oneTaskLimit": true,
+      "exactCommitRequired": true,
+      "failClosed": true
+    }
+  },
+  "workflows": [
+    {"path":".github/workflows/android-apk.yml","classification":"non-staging","scope":"build"},
+    {"path":".github/workflows/artifact_001.yml","classification":"non-staging","scope":"production","profileOverrides":{"staging":{"classification":"staging-d1","scope":"staging"},"pr357":{"classification":"staging-d1","scope":"staging"}}},
+    {"path":".github/workflows/artifact_002.yml","classification":"non-staging","scope":"production","profileOverrides":{"staging":{"classification":"staging-d1","scope":"staging"},"pr357":{"classification":"staging-d1","scope":"staging"}}},
+    {"path":".github/workflows/artifact_003.yml","classification":"non-staging","scope":"production","profileOverrides":{"staging":{"classification":"staging-d1","scope":"staging"},"pr357":{"classification":"staging-d1","scope":"staging"}}},
+    {"path":".github/workflows/artifact_004.yml","classification":"non-staging","scope":"production"},
+    {"path":".github/workflows/ax-comment-bridge.yml","classification":"staging-d1","scope":"staging"},
+    {"path":".github/workflows/ax-pr-checks.yml","classification":"non-staging","scope":"ci"},
+    {"path":".github/workflows/build.yml","classification":"non-staging","scope":"build"},
+    {"path":".github/workflows/ci.yml","classification":"non-staging","scope":"ci"},
+    {"path":".github/workflows/d1-staging-verify.yml","classification":"staging-d1","scope":"staging"},
+    {"path":".github/workflows/d1-tests.yml","classification":"non-staging","scope":"ci"},
+    {"path":".github/workflows/dropilot-product-video.yml","classification":"non-staging","scope":"research"},
+    {"path":".github/workflows/droppilot-demo-research-batches.yml","classification":"non-staging","scope":"research"},
+    {"path":".github/workflows/droppilot-demo-research-daily.yml","classification":"non-staging","scope":"research"},
+    {"path":".github/workflows/droppilot-economics-gate.yml","classification":"non-staging","scope":"research"},
+    {"path":".github/workflows/droppilot-full-catalog-research.yml","classification":"non-staging","scope":"research"},
+    {"path":".github/workflows/droppilot-live-catalog-refresh.yml","classification":"non-staging","scope":"research"},
+    {"path":".github/workflows/droppilot-product-picture-videos.yml","classification":"non-staging","scope":"research"},
+    {"path":".github/workflows/habitat-agent-worker.yml","classification":"staging-d1","scope":"staging"},
+    {"path":".github/workflows/habitat-autonomous-scheduler.yml","classification":"non-staging","scope":"production"},
+    {"path":".github/workflows/habitat-health-watch.yml","classification":"non-staging","scope":"production"},
+    {"path":".github/workflows/habitat-live-smoke.yml","classification":"non-staging","scope":"production"},
+    {"path":".github/workflows/habitat-staging-keepalive.yml","classification":"staging-d1","scope":"staging"},
+    {"path":".github/workflows/habitat-staging-nexus-worker.yml","classification":"staging-d1","scope":"staging"},
+    {"path":".github/workflows/habitat-task-worker.yml","classification":"staging-d1","scope":"staging"},
+    {"path":".github/workflows/land-free-policy.yml","classification":"non-staging","scope":"policy-landing"},
+    {"path":".github/workflows/localbook-android-debug.yml","classification":"non-staging","scope":"build"},
+    {"path":".github/workflows/mission-034-ci.yml","classification":"non-staging","scope":"ci"},
+    {"path":".github/workflows/nexus-d1-live.yml","classification":"non-staging","scope":"disposable-d1"},
+    {"path":".github/workflows/nexus-free-d1-scheduler.yml","classification":"staging-d1","scope":"staging"},
+    {"path":".github/workflows/nexus-sandbox-security.yml","classification":"non-staging","scope":"ci"},
+    {"path":".github/workflows/product-demo-ci.yml","classification":"non-staging","scope":"ci"},
+    {"path":".github/workflows/release-checks.yml","classification":"non-staging","scope":"ci"},
+    {"path":".github/workflows/spark-quick-view.yml","classification":"non-staging","scope":"ci"},
+    {"path":".github/workflows/staging-acceptance.yml","classification":"staging-d1","scope":"staging"},
+    {"path":".github/workflows/staging-approval-acceptance.yml","classification":"staging-d1","scope":"staging"},
+    {"path":".github/workflows/staging-autonomy-proof-acceptance.yml","classification":"staging-d1","scope":"staging"},
+    {"path":".github/workflows/staging-ax-command-roundtrip.yml","classification":"staging-d1","scope":"staging"},
+    {"path":".github/workflows/staging-ax-execution.yml","classification":"staging-d1","scope":"staging"},
+    {"path":".github/workflows/staging-content-auth-acceptance.yml","classification":"staging-d1","scope":"staging"},
+    {"path":".github/workflows/staging-credential-inventory.yml","classification":"staging-d1","scope":"staging"},
+    {"path":".github/workflows/staging-d1-0020-0021.yml","classification":"staging-d1","scope":"staging"},
+    {"path":".github/workflows/staging-d1-0029-supervisor.yml","classification":"staging-d1","scope":"staging"},
+    {"path":".github/workflows/staging-d1-0031-provider-executions.yml","classification":"staging-d1","scope":"staging"},
+    {"path":".github/workflows/staging-d1-0032-artifacts.yml","classification":"staging-d1","scope":"staging"},
+    {"path":".github/workflows/staging-d1-0033-scheduler-fencing.yml","classification":"staging-d1","scope":"staging"},
+    {"path":".github/workflows/staging-d1-0036-overrun-ack.yml","classification":"staging-d1","scope":"staging"},
+    {"path":".github/workflows/staging-d1-0037-overrun-ack-claims.yml","classification":"staging-d1","scope":"staging"},
+    {"path":".github/workflows/staging-d1-0037-readonly-preflight.yml","classification":"staging-d1","scope":"staging"},
+    {"path":".github/workflows/staging-d1-0038-overrun-ack-confirmations-pinned.yml","classification":"staging-d1","scope":"staging"},
+    {"path":".github/workflows/staging-d1-0038-overrun-ack-confirmations.yml","classification":"staging-d1","scope":"staging"},
+    {"path":".github/workflows/staging-d1-0038-readonly-preflight.yml","classification":"staging-d1","scope":"staging"},
+    {"path":".github/workflows/staging-d1-backup-check.yml","classification":"staging-d1","scope":"staging"},
+    {"path":".github/workflows/staging-d1-migrate-0023-0027.yml","classification":"staging-d1","scope":"staging"},
+    {"path":".github/workflows/staging-d1-migrate-0024.yml","classification":"staging-d1","scope":"staging"},
+    {"path":".github/workflows/staging-d1-migrate-0030.yml","classification":"staging-d1","scope":"staging"},
+    {"path":".github/workflows/staging-d1-migrate-0032.yml","classification":"staging-d1","scope":"staging"},
+    {"path":".github/workflows/staging-d1-migrate.yml","classification":"staging-d1","scope":"staging"},
+    {"path":".github/workflows/staging-d1-read-ops.yml","classification":"staging-d1","scope":"staging"},
+    {"path":".github/workflows/staging-d1-readiness-check.yml","classification":"staging-d1","scope":"staging"},
+    {"path":".github/workflows/staging-d1-workflow-parity.yml","classification":"non-staging","scope":"ci"},
+    {"path":".github/workflows/staging-device-audit.yml","classification":"staging-d1","scope":"staging"},
+    {"path":".github/workflows/staging-escalation.yml","classification":"staging-d1","scope":"staging"},
+    {"path":".github/workflows/staging-first-mission.yml","classification":"staging-d1","scope":"staging"},
+    {"path":".github/workflows/staging-gateway-read-verify.yml","classification":"staging-d1","scope":"staging"},
+    {"path":".github/workflows/staging-ingest-opportunities.yml","classification":"staging-d1","scope":"staging"},
+    {"path":".github/workflows/staging-migrate-0036.yml","classification":"staging-d1","scope":"staging"},
+    {"path":".github/workflows/staging-migrate-0044.yml","classification":"staging-d1","scope":"staging"},
+    {"path":".github/workflows/staging-migrate.yml","classification":"staging-d1","scope":"staging"},
+    {"path":".github/workflows/staging-one-task-acceptance.yml","classification":"staging-d1","scope":"staging"},
+    {"path":".github/workflows/staging-post-deploy-verify.yml","classification":"staging-d1","scope":"staging"},
+    {"path":".github/workflows/staging-provider-acceptance.yml","classification":"staging-d1","scope":"staging"},
+    {"path":".github/workflows/staging-readonly-audit.yml","classification":"staging-d1","scope":"staging"},
+    {"path":".github/workflows/staging-roundtrip.yml","classification":"staging-d1","scope":"staging"},
+    {"path":".github/workflows/staging-scheduler-health.yml","classification":"staging-d1","scope":"staging"},
+    {"path":".github/workflows/staging-scheduler-overrun-ack-only.yml","classification":"staging-d1","scope":"staging"},
+    {"path":".github/workflows/staging-scheduler-readonly-evidence.yml","classification":"staging-d1","scope":"staging"},
+    {"path":".github/workflows/staging-scheduler-recurring.yml","classification":"staging-d1","scope":"staging"},
+    {"path":".github/workflows/staging-scheduler-tick.yml","classification":"staging-d1","scope":"staging"},
+    {"path":".github/workflows/staging-supervisor-observe.yml","classification":"staging-d1","scope":"staging"},
+    {"path":".github/workflows/staging-task-inventory.yml","classification":"staging-d1","scope":"staging"},
+    {"path":".github/workflows/staging-tasks-read-verify.yml","classification":"staging-d1","scope":"staging"},
+    {"path":".github/workflows/staging-worker-scope-probe.yml","classification":"staging-d1","scope":"staging"},
+    {"path":".github/workflows/test_runner.yml","classification":"non-staging","scope":"ci"},
+    {"path":".github/workflows/vice-city-channel-audit.yml","classification":"non-staging","scope":"production"}
+  ]
+}

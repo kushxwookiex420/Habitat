@@ -1,0 +1,60 @@
+[MISSION-035] profile=pr357; discovered 41 staging D1 workflows:
+.github/workflows/artifact_001.yml
+.github/workflows/artifact_002.yml
+.github/workflows/artifact_003.yml
+.github/workflows/d1-staging-verify.yml
+.github/workflows/habitat-agent-worker.yml
+.github/workflows/habitat-task-worker.yml
+.github/workflows/nexus-free-d1-scheduler.yml
+.github/workflows/staging-acceptance.yml
+.github/workflows/staging-approval-acceptance.yml
+.github/workflows/staging-autonomy-proof-acceptance.yml
+.github/workflows/staging-ax-command-roundtrip.yml
+.github/workflows/staging-ax-execution.yml
+.github/workflows/staging-content-auth-acceptance.yml
+.github/workflows/staging-credential-inventory.yml
+.github/workflows/staging-d1-0020-0021.yml
+.github/workflows/staging-d1-0029-supervisor.yml
+.github/workflows/staging-d1-0031-provider-executions.yml
+.github/workflows/staging-d1-0032-artifacts.yml
+.github/workflows/staging-d1-0033-scheduler-fencing.yml
+.github/workflows/staging-d1-0036-overrun-ack.yml
+.github/workflows/staging-d1-0037-overrun-ack-claims.yml
+.github/workflows/staging-d1-0038-overrun-ack-confirmations.yml
+.github/workflows/staging-d1-migrate-0023-0027.yml
+.github/workflows/staging-d1-migrate-0024.yml
+.github/workflows/staging-d1-migrate-0030.yml
+.github/workflows/staging-d1-migrate-0032.yml
+.github/workflows/staging-device-audit.yml
+.github/workflows/staging-escalation.yml
+.github/workflows/staging-first-mission.yml
+.github/workflows/staging-gateway-read-verify.yml
+.github/workflows/staging-ingest-opportunities.yml
+.github/workflows/staging-migrate.yml
+.github/workflows/staging-one-task-acceptance.yml
+.github/workflows/staging-post-deploy-verify.yml
+.github/workflows/staging-provider-acceptance.yml
+.github/workflows/staging-readonly-audit.yml
+.github/workflows/staging-roundtrip.yml
+.github/workflows/staging-scheduler-health.yml
+.github/workflows/staging-scheduler-recurring.yml
+.github/workflows/staging-scheduler-tick.yml
+.github/workflows/staging-supervisor-observe.yml
+✔ policy uses the exact shared group and documents the non-FIFO limitation (1.03851ms)
+✔ all actual workflows are registered and staging D1 workflows use the shared gate (10.161545ms)
+✔ branch-dependent content workflows use shared concurrency only on staging copies (5.385072ms)
+✔ production and disposable workflows are not pulled into staging concurrency (4.853722ms)
+✔ acceptance workflow matches the canonical policy hash and safety-critical settings (0.45765ms)
+✔ main and PR #357 acceptance copies are in parity with the canonical policy (20.277358ms)
+✔ reusable workflows cannot bypass the shared gate (11.394965ms)
+✔ missing, competing, wrong-group, cancel-true and unregistered configurations fail validation (0.74702ms)
+✔ CI parity workflow enforces cross-branch acceptance parity (0.37785ms)
+✔ policy file is compact valid JSON with classification for every workflow (0.605111ms)
+ℹ tests 10
+ℹ suites 0
+ℹ pass 10
+ℹ fail 0
+ℹ cancelled 0
+ℹ skipped 0
+ℹ todo 0
+ℹ duration_ms 138.842776

@@ -35,7 +35,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: staging-scheduler-tick
+  group: habitat-staging-d1-operations
   cancel-in-progress: false
 
 jobs:

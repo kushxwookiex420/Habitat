@@ -7,7 +7,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: habitat-staging-worker-scope-probe
+  group: habitat-staging-d1-operations
   cancel-in-progress: false
 
 jobs:
