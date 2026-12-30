@@ -365,6 +365,18 @@ test("workforce lease heartbeat liveness is exposed as redacted runtime evidence
   assert.equal(serialized.includes("provider-secret-error"), false);
 });
 
+test("phone status report prints workforce lease heartbeat evidence", () => {
+  const status = statusFor({
+    workforceV1: {
+      attached: true, ready: true, enforced: true,
+      liveness: { timerRunning: true, intervalMs: 30000, beats: 2, lastBeatAt: "2026-12-30T22:15:00.000Z", lastError: null }
+    }
+  });
+  const report = formatSystemStatus(status);
+  assert.match(report, /Workforce leases: attached=yes, ready=yes, enforced=yes/);
+  assert.match(report, /Workforce heartbeat: timerRunning=yes, beats=2, lastBeatAt=2026-12-30T22:15:00\.000Z, lastError=none/);
+});
+
 test("missing workforce lease evidence remains explicitly unavailable", () => {
   const status = statusFor();
   assert.deepEqual(status.components.workforce.leases, {
