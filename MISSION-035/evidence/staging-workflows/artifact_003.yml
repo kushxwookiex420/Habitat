@@ -1,0 +1,131 @@
+name: Artifact 003 execution
+
+on:
+  # A push to main no longer starts production content work. Manual dispatch only.
+  workflow_dispatch:
+
+jobs:
+  execute-artifact-003:
+    runs-on: ubuntu-latest
+    env:
+      HABITAT_CONTENT_BASE_URL: ${{ vars.HABITAT_CONTENT_BASE_URL }}
+    steps:
+      - name: Check out Habitat source
+        uses: actions/checkout@v4
+
+      - name: Install FFmpeg
+        run: |
+          set -e
+          sudo apt-get update
+          sudo apt-get install -y ffmpeg fonts-dejavu espeak-ng
+
+      - name: Require a staging content target
+        env:
+          HABITAT_CONTENT_BASE_URL: ${{ vars.HABITAT_CONTENT_BASE_URL }}
+        run: |
+          test -n "$HABITAT_CONTENT_BASE_URL" || { echo "HABITAT_CONTENT_BASE_URL is not configured"; exit 1; }
+          case "$HABITAT_CONTENT_BASE_URL" in
+            *habitat-1-szzd*|*production*) echo "refusing to run against the production host"; exit 1 ;;
+          esac
+          echo "content target is staging-only"
+
+      - name: Require the content API credential
+        env:
+          HABITAT_CONTENT_API_TOKEN: ${{ secrets.HABITAT_CONTENT_API_TOKEN }}
+        run: |
+          test -n "$HABITAT_CONTENT_API_TOKEN" || { echo "HABITAT_CONTENT_API_TOKEN is not configured for this repository"; exit 1; }
+
+      - name: Create content mission (tracking only)
+        continue-on-error: true
+        run: |
+          set -e
+          curl -sS -f -X POST "${HABITAT_CONTENT_BASE_URL}/content/jobs" -H "authorization: Bearer ${{ secrets.HABITAT_CONTENT_API_TOKEN }}" -H 'content-type: application/json' --data '{"project":"ViceCityFiles","objective":"Create Artifact 003: Only in Leonida — Jason & Lucia","platform":"tiktok","format":"9:16"}' > /tmp/job.json
+          python - <<'PY'
+          import json
+          d=json.load(open('/tmp/job.json'))
+          assert d.get('ok') and d.get('job',{}).get('id')
+          open('/tmp/job_id','w').write(d['job']['id'])
+          PY
+
+      - name: Research (tracking only)
+        continue-on-error: true
+        run: |
+          id=$(cat /tmp/job_id 2>/dev/null || true)
+          test -n "$id" || exit 0
+          curl -sS -f -X POST "${HABITAT_CONTENT_BASE_URL}/content/jobs/$id/research" -H "authorization: Bearer ${{ secrets.HABITAT_CONTENT_API_TOKEN }}" -H 'content-type: application/json' -d '{}' > /tmp/research.json
+          cat /tmp/research.json
+
+      - name: Script (tracking only)
+        continue-on-error: true
+        run: |
+          id=$(cat /tmp/job_id 2>/dev/null || true)
+          test -n "$id" || exit 0
+          curl -sS -f -X POST "${HABITAT_CONTENT_BASE_URL}/content/jobs/$id/script" -H "authorization: Bearer ${{ secrets.HABITAT_CONTENT_API_TOKEN }}" -H 'content-type: application/json' -d '{}' > /tmp/script.json
+          cat /tmp/script.json
+
+      - name: Render plan (tracking only)
+        continue-on-error: true
+        run: |
+          id=$(cat /tmp/job_id 2>/dev/null || true)
+          test -n "$id" || exit 0
+          curl -sS -f -X POST "${HABITAT_CONTENT_BASE_URL}/content/jobs/$id/render-plan" -H "authorization: Bearer ${{ secrets.HABITAT_CONTENT_API_TOKEN }}" -H 'content-type: application/json' -d '{}' > /tmp/plan.json
+          cat /tmp/plan.json
+
+      - name: Render Artifact 003 locally
+        run: |
+          set -e
+          chmod +x scripts/render-artifact-003.sh
+          ./scripts/render-artifact-003.sh habitat-artifact-003.mp4
+
+      - name: Verify Artifact 003 metadata
+        run: |
+          set -e
+          python - <<'PY'
+          import json, subprocess, os
+          p=json.loads(subprocess.check_output(["ffprobe","-v","error","-show_entries","format=duration,size:stream=codec_type,width,height,r_frame_rate,codec_name,channels","-of","json","habitat-artifact-003.mp4"]))
+          video=next(s for s in p["streams"] if s["codec_type"]=="video")
+          duration=float(p["format"]["duration"])
+          size=os.path.getsize("habitat-artifact-003.mp4")
+          assert size > 0 and duration >= 44
+          assert int(video["width"]) == 1080 and int(video["height"]) == 1920
+          assert video["r_frame_rate"] == "15/1"
+          audio=next(s for s in p["streams"] if s["codec_type"]=="audio")
+          assert audio["codec_name"] == "aac"
+          assert int(audio.get("channels",0)) == 2
+          print("CANONICAL ARTIFACT 003 VERIFIED")
+          print(json.dumps({"verified":True,"bytes":size,"durationSeconds":duration,"width":1080,"height":1920,"fps":"15/1","renderer":"github-actions-ffmpeg-cinematic-engine-v3","audio":"real-local-espeak-ng-voiceover","audioCodec":audio["codec_name"],"channels":2,"scenes":6,"motion":"animated-neon-city"}))
+          PY
+
+      - name: Visual QA — scene progression, blank frames, and narration
+        run: |
+          set -euo pipefail
+          # Require real audio energy so a silent placeholder cannot pass.
+          audio_stats=$(ffmpeg -hide_banner -i habitat-artifact-003.mp4 -vn -af volumedetect -f null - 2>&1 || true)
+          echo "$audio_stats" | grep -q 'mean_volume:'
+          mean_volume=$(echo "$audio_stats" | grep -oE 'mean_volume: -?[0-9.]+ dB' | awk '{print $2}' | tail -1)
+          python - "$mean_volume" <<'PY'
+          import sys
+          v=float(sys.argv[1])
+          assert v > -45, f"Audio too quiet or silent: mean_volume={v} dB"
+          print(f"Narration audio energy PASS: mean_volume={v} dB")
+          PY
+          # Distinct scene changes must be detectable; a static/frozen export is blocked.
+          ffmpeg -hide_banner -loglevel info -i habitat-artifact-003.mp4 -vf "select='gt(scene,0.02)',showinfo" -an -f null - 2> /tmp/scene-qa.log
+          transitions=$(grep -c 'showinfo.*pts_time:' /tmp/scene-qa.log || true)
+          echo "Detected visual transitions: $transitions"
+          test "$transitions" -ge 5
+          # Reject sustained full-black frames (brief fades are acceptable).
+          ffmpeg -hide_banner -loglevel info -i habitat-artifact-003.mp4 -vf 'blackdetect=d=0.60:pix_th=0.02' -an -f null - 2> /tmp/black-qa.log
+          if grep -q 'black_duration:' /tmp/black-qa.log; then
+            echo 'Visual QA FAILED: sustained black frames detected'
+            cat /tmp/black-qa.log
+            exit 1
+          fi
+          echo 'VISUAL QA PASS: scene progression, non-black visuals, narration energy'
+
+      - name: Upload Artifact 003 to GitHub Actions
+        uses: actions/upload-artifact@v4
+        with:
+          name: habitat-artifact-003
+          path: habitat-artifact-003.mp4
+          retention-days: 7

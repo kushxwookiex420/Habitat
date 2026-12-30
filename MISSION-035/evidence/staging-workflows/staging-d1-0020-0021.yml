@@ -1,0 +1,167 @@
+name: Staging D1 apply 0020-0021 (manual)
+
+# One-off apply of migrations 0020 and 0021 to the NON-PRODUCTION D1 database. It exists because the
+# general migration workflow applies 0010..latest, and this authorisation covers exactly 0020 and
+# 0021. Nothing here deploys, and there is no schedule.
+#
+# Why a push trigger: GitHub only accepts workflow_dispatch for a workflow registered on the default
+# branch, and this file lives on staging/integration. A push to staging/integration that touches
+# .github/staging-apply-0020-0021.request is the equivalent one-off trigger, and a push run uses this
+# file from the pushed commit. Removing that request file ends the apply path: the run then reports
+# "no apply request" and does nothing.
+#
+# Order: confirm -> preflight (token, ids, isolation, NEXUS off) -> scope check -> bookmark ->
+# apply -> read-only verification. scripts/staging-migrate.mjs refuses to send any SQL without a
+# bookmark, and STAGING_MIGRATE_EXPECT makes it refuse a tree whose scoped list is not exactly these
+# two files.
+#
+# This repository is public, so the Time Travel bookmark is never printed: the report carries its
+# SHA-256 fingerprint instead. Read the value in Cloudflare D1 -> Time Travel if a restore is needed.
+
+on:
+  workflow_dispatch:
+    inputs:
+      confirm:
+        description: "Type nonprod to confirm the target is not production"
+        required: true
+        type: string
+permissions:
+  contents: read
+
+concurrency:
+  group: staging-d1-migrate
+  cancel-in-progress: false
+
+jobs:
+  apply:
+    if: github.actor == github.repository_owner
+    name: Apply 0020 and 0021 to staging
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Check out staging/integration
+        uses: actions/checkout@v4
+        with:
+          ref: staging/integration
+          persist-credentials: false
+
+      - name: Record the commit under test
+        run: git rev-parse HEAD
+
+      - name: Confirm non-production intent
+        env:
+          CONFIRM: ${{ inputs.confirm || '' }}
+          REQUEST_FILE: .github/staging-apply-0020-0021.request
+        run: |
+          set -euo pipefail
+          if [ -f "${REQUEST_FILE}" ]; then
+            CONFIRM="$(tr -d '[:space:]' < "${REQUEST_FILE}")"
+          fi
+          if [ "${CONFIRM}" != "nonprod" ]; then
+            if [ "${GITHUB_EVENT_NAME}" = "push" ] && [ ! -f "${REQUEST_FILE}" ]; then
+              echo "::notice::no apply request is present; nothing to do"
+              echo "SKIP=1" >> "$GITHUB_ENV"
+              exit 0
+            fi
+            echo "::error::confirm must be exactly 'nonprod'; nothing was sent"
+            exit 1
+          fi
+          echo "confirmed: non-production target"
+
+      - uses: actions/setup-node@v4
+        if: env.SKIP != '1'
+        with:
+          node-version: "22"
+
+      - name: Preflight (no writes)
+        if: env.SKIP != '1'
+        env:
+          CLOUDFLARE_ACCOUNT_ID: ${{ vars.CLOUDFLARE_ACCOUNT_ID }}
+          CLOUDFLARE_API_TOKEN: ${{ secrets.HABITAT_D1_API_TOKEN }}
+          STAGING_D1_DATABASE_ID: ${{ vars.HABITAT_STAGING_D1_DATABASE_ID }}
+          PRODUCTION_D1_DATABASE_ID: ${{ vars.HABITAT_D1_DATABASE_ID }}
+          STAGING_D1_CONFIRM: provision
+          NEXUS_RUNTIME_ENABLED: ""
+        run: node scripts/staging-preflight.mjs
+
+      - name: Apply 0022 only
+        if: env.SKIP != '1'
+        env:
+          CLOUDFLARE_ACCOUNT_ID: ${{ vars.CLOUDFLARE_ACCOUNT_ID }}
+          HABITAT_D1_API_TOKEN: ${{ secrets.HABITAT_D1_API_TOKEN }}
+          STAGING_D1_DATABASE_ID: ${{ vars.HABITAT_STAGING_D1_DATABASE_ID }}
+          PRODUCTION_D1_DATABASE_ID: ${{ vars.HABITAT_D1_DATABASE_ID }}
+          STAGING_MIGRATE_FROM: "0022"
+          STAGING_MIGRATE_EXPECT: "0022_ax_opportunities.sql"
+        run: |
+          set -euo pipefail
+          # The repository variable carries stray whitespace; normalise before the guard sees it.
+          export STAGING_D1_DATABASE_ID="$(printf '%s' "${STAGING_D1_DATABASE_ID}" | tr -d '[:space:]')"
+          export PRODUCTION_D1_DATABASE_ID="$(printf '%s' "${PRODUCTION_D1_DATABASE_ID}" | tr -d '[:space:]')"
+          if [ -z "${STAGING_D1_DATABASE_ID}" ] || [ -z "${PRODUCTION_D1_DATABASE_ID}" ]; then
+            echo "::error::staging or production database id variable is empty; refusing"
+            exit 1
+          fi
+          if [ "${STAGING_D1_DATABASE_ID}" = "${PRODUCTION_D1_DATABASE_ID}" ]; then
+            echo "::error::target equals production; nothing was sent"
+            exit 1
+          fi
+          report="$(mktemp)"
+          status=0
+          node scripts/staging-migrate.mjs > "${report}" || status=$?
+          node - "${report}" <<'NODE'
+          const fs = require("fs");
+          const crypto = require("crypto");
+          let report;
+          try {
+            report = JSON.parse(fs.readFileSync(process.argv[2], "utf8"));
+          } catch {
+            console.error("MIGRATION_REPORT_UNREADABLE");
+            process.exit(2);
+          }
+          // Public repository: a bookmark restores the whole database, so it is treated as a
+          // credential. Only a fingerprint is printed; the value stays in Cloudflare Time Travel.
+          if (report.backup && report.backup.bookmark) {
+            report.backup.bookmarkFingerprint = crypto.createHash("sha256").update(String(report.backup.bookmark)).digest("hex").slice(0, 16);
+            report.backup.bookmark = "captured (redacted; see bookmarkFingerprint)";
+          }
+          const mask = (value) => typeof value === "string"
+            ? value.replace(/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/gi, (id) => id.slice(0, 8) + "…")
+            : value;
+          report.databaseId = mask(report.databaseId);
+          console.log(JSON.stringify(report, null, 2));
+          process.exit(report.ok === true ? 0 : 1);
+          NODE
+          redacted=$?
+          rm -f "${report}"
+          if [ "${status}" -ne 0 ]; then exit "${status}"; fi
+          exit "${redacted}"
+
+      - name: Read-only verification after the apply
+        if: env.SKIP != '1'
+        env:
+          CLOUDFLARE_ACCOUNT_ID: ${{ vars.CLOUDFLARE_ACCOUNT_ID }}
+          HABITAT_D1_API_TOKEN: ${{ secrets.HABITAT_D1_API_TOKEN }}
+          STAGING_D1_DATABASE_ID: ${{ vars.HABITAT_STAGING_D1_DATABASE_ID }}
+          PRODUCTION_D1_DATABASE_ID: ${{ vars.HABITAT_D1_DATABASE_ID }}
+        run: |
+          set -euo pipefail
+          export STAGING_D1_DATABASE_ID="$(printf '%s' "${STAGING_D1_DATABASE_ID}" | tr -d '[:space:]')"
+          export PRODUCTION_D1_DATABASE_ID="$(printf '%s' "${PRODUCTION_D1_DATABASE_ID}" | tr -d '[:space:]')"
+          node scripts/d1-staging-verify.mjs --mode verify
+
+      # Live proof: real rows written to and read back from the NON-PRODUCTION database, through a
+      # freshly built repository instance (what a restart does). It spends nothing, contacts nobody and
+      # labels everything it writes as a synthetic proof record.
+      - name: Live pipeline proof against staging D1
+        if: env.SKIP != '1'
+        env:
+          CLOUDFLARE_ACCOUNT_ID: ${{ vars.CLOUDFLARE_ACCOUNT_ID }}
+          HABITAT_D1_API_TOKEN: ${{ secrets.HABITAT_D1_API_TOKEN }}
+          STAGING_D1_DATABASE_ID: ${{ vars.HABITAT_STAGING_D1_DATABASE_ID }}
+          PRODUCTION_D1_DATABASE_ID: ${{ vars.HABITAT_D1_DATABASE_ID }}
+        run: |
+          set -euo pipefail
+          export STAGING_D1_DATABASE_ID="$(printf '%s' "${STAGING_D1_DATABASE_ID}" | tr -d '[:space:]')"
+          export PRODUCTION_D1_DATABASE_ID="$(printf '%s' "${PRODUCTION_D1_DATABASE_ID}" | tr -d '[:space:]')"
+          node scripts/staging-pipeline-proof.mjs

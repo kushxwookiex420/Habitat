@@ -1,0 +1,218 @@
+name: LocalBook Android debug APK (manual proof)
+
+# Debug-only, manual-only build proof.
+# No release signing, no GitHub environment, no secrets, no credentials,
+# no external service configuration and no deployment steps.
+# This workflow does not run on push, pull request, schedule or branch changes.
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: localbook-debug-apk-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  GRADLE_VERSION: "8.9"
+  GRADLE_DISTRIBUTION_URL: "https://services.gradle.org/distributions/gradle-8.9-bin.zip"
+  GRADLE_DISTRIBUTION_SHA256: "d725d707bfabd4dfdc958c624003b3c80accc03f7037b5122c4b1d0ef15cecab"
+  ANDROID_PLATFORM: "platforms;android-35"
+  ANDROID_BUILD_TOOLS_VERSION: "35.0.0"
+  APP_DEBUG_APK: "app/build/outputs/apk/debug/app-debug.apk"
+
+jobs:
+  debug-apk:
+    name: Build and verify debug APK (throwaway debug key)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - name: Check out repository (no persisted credentials)
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      - name: Set up JDK 17 (Temurin)
+        uses: actions/setup-java@b6effb05e454b25005698d916606bdc6ffcbf961 # v5.7.0
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Download and verify Gradle 8.9
+        shell: bash
+        run: |
+          set -euo pipefail
+          GRADLE_ZIP="$RUNNER_TEMP/gradle-${GRADLE_VERSION}-bin.zip"
+          GRADLE_DIR="$RUNNER_TEMP/gradle-dist/gradle-${GRADLE_VERSION}"
+          curl --fail --silent --show-error --location --retry 3 --output "$GRADLE_ZIP" "$GRADLE_DISTRIBUTION_URL"
+          printf '%s  %s\n' "$GRADLE_DISTRIBUTION_SHA256" "$GRADLE_ZIP" | sha256sum --check --strict
+          rm -rf "$RUNNER_TEMP/gradle-dist"
+          unzip -q "$GRADLE_ZIP" -d "$RUNNER_TEMP/gradle-dist"
+          test -x "$GRADLE_DIR/bin/gradle"
+          echo "$GRADLE_DIR/bin" >> "$GITHUB_PATH"
+          echo "GRADLE_HOME=$GRADLE_DIR" >> "$GITHUB_ENV"
+
+      - name: Pin Android SDK packages
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -n "${ANDROID_HOME:-}"
+          SDKMANAGER="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          if [ ! -x "$SDKMANAGER" ]; then SDKMANAGER="$(find "$ANDROID_HOME" -type f -name sdkmanager | head -n 1)"; fi
+          test -n "$SDKMANAGER"
+          yes | "$SDKMANAGER" --sdk_root="$ANDROID_HOME" --licenses >/dev/null 2>&1 || true
+          "$SDKMANAGER" --sdk_root="$ANDROID_HOME" "$ANDROID_PLATFORM" "build-tools;$ANDROID_BUILD_TOOLS_VERSION"
+
+      - name: Check pinned toolchain versions
+        shell: bash
+        run: |
+          set -euo pipefail
+          java -version
+          gradle --version
+          test -x "$ANDROID_HOME/build-tools/$ANDROID_BUILD_TOOLS_VERSION/apksigner"
+          test -x "$ANDROID_HOME/build-tools/$ANDROID_BUILD_TOOLS_VERSION/aapt2"
+          echo "Gradle version requested: $GRADLE_VERSION"
+          echo "Android platform requested: $ANDROID_PLATFORM"
+          echo "Android build-tools requested: $ANDROID_BUILD_TOOLS_VERSION"
+
+      - name: Build only the debug APK
+        shell: bash
+        run: |
+          set -euo pipefail
+          gradle clean :app:assembleDebug --no-daemon --stacktrace
+          test -f "$APP_DEBUG_APK"
+
+      - name: Verify debug APK, write checksum and build metadata
+        shell: bash
+        run: |
+          set -euo pipefail
+          BUILD_TOOLS="$ANDROID_HOME/build-tools/$ANDROID_BUILD_TOOLS_VERSION"
+          APKSIGNER="$BUILD_TOOLS/apksigner"
+          AAPT2="$BUILD_TOOLS/aapt2"
+          APK="$APP_DEBUG_APK"
+          RUN_SUFFIX="${GITHUB_RUN_NUMBER}-${GITHUB_RUN_ATTEMPT}"
+          APK_NAME="localbook-debug-${RUN_SUFFIX}.apk"
+          CHECKSUM_NAME="${APK_NAME}.sha256"
+          META_JSON="localbook-debug-${RUN_SUFFIX}-build-metadata.json"
+          META_TXT="localbook-debug-${RUN_SUFFIX}-build-metadata.txt"
+
+          test -f "$APK"
+          test -x "$APKSIGNER"
+          test -x "$AAPT2"
+          unzip -t "$APK" > /dev/null
+          unzip -Z1 "$APK" | grep -qx 'AndroidManifest.xml'
+
+          VERIFY_OUT="$RUNNER_TEMP/apksigner-verify.txt"
+          "$APKSIGNER" verify --verbose --print-certs "$APK" | tee "$VERIFY_OUT"
+          grep -q '^Verifies$' "$VERIFY_OUT"
+          CERT_SHA256="$(awk -F': ' '/^Signer #1 certificate SHA-256 digest:/{print $2; exit}' "$VERIFY_OUT")"
+          CERT_SHA1="$(awk -F': ' '/^Signer #1 certificate SHA-1 digest:/{print $2; exit}' "$VERIFY_OUT")"
+          printf '%s' "$CERT_SHA256" | grep -Eq '^[0-9a-f]{64}$'
+          printf '%s' "$CERT_SHA1" | grep -Eq '^[0-9a-f]{40}$'
+
+          BADGING="$RUNNER_TEMP/aapt2-badging.txt"
+          "$AAPT2" dump badging "$APK" > "$BADGING"
+          PACKAGE_NAME="$(awk -F"'" '/^package: name=/{print $2; exit}' "$BADGING")"
+          VERSION_CODE="$(awk -F"'" '/^package: name=/{print $4; exit}' "$BADGING")"
+          VERSION_NAME="$(awk -F"'" '/^package: name=/{print $6; exit}' "$BADGING")"
+          test -n "$PACKAGE_NAME"
+          test -n "$VERSION_CODE"
+          test -n "$VERSION_NAME"
+
+          APK_SHA256="$(sha256sum "$APK" | awk '{print $1}')"
+          APK_BYTES="$(stat -c %s "$APK")"
+          test "$APK_BYTES" -gt 0
+
+          rm -rf dist
+          mkdir -p dist
+          cp "$APK" "dist/$APK_NAME"
+          (cd dist && printf '%s  %s\n' "$APK_SHA256" "$APK_NAME" > "$CHECKSUM_NAME" && sha256sum --check --strict "$CHECKSUM_NAME")
+
+          cat > "dist/$META_JSON" <<EOF
+          {
+            "schema": "localbook-debug-build-metadata-v1",
+            "build_type": "debug",
+            "release_signed": false,
+            "signing_note": "Debug APK signed with a throwaway debug key generated on the runner. This is not a release identity and must not be used for updates or authorization.",
+            "repository": "${GITHUB_REPOSITORY}",
+            "commit_sha": "${GITHUB_SHA}",
+            "ref_name": "${GITHUB_REF_NAME}",
+            "run_id": "${GITHUB_RUN_ID}",
+            "run_number": "${GITHUB_RUN_NUMBER}",
+            "run_attempt": "${GITHUB_RUN_ATTEMPT}",
+            "workflow": "${GITHUB_WORKFLOW}",
+            "runner_image": "ubuntu-24.04",
+            "java_version": "17 (Temurin)",
+            "gradle_version": "${GRADLE_VERSION}",
+            "gradle_distribution_sha256": "${GRADLE_DISTRIBUTION_SHA256}",
+            "android_platform": "${ANDROID_PLATFORM}",
+            "android_build_tools": "${ANDROID_BUILD_TOOLS_VERSION}",
+            "application_id": "${PACKAGE_NAME}",
+            "version_code": "${VERSION_CODE}",
+            "version_name": "${VERSION_NAME}",
+            "apk_file": "${APK_NAME}",
+            "apk_bytes": ${APK_BYTES},
+            "apk_sha256": "${APK_SHA256}",
+            "debug_signer_cert_sha256": "${CERT_SHA256}",
+            "debug_signer_cert_sha1": "${CERT_SHA1}"
+          }
+          EOF
+
+          {
+            echo "schema=localbook-debug-build-metadata-v1"
+            echo "build_type=debug"
+            echo "release_signed=false"
+            echo "repository=${GITHUB_REPOSITORY}"
+            echo "commit_sha=${GITHUB_SHA}"
+            echo "ref_name=${GITHUB_REF_NAME}"
+            echo "run_id=${GITHUB_RUN_ID}"
+            echo "run_number=${GITHUB_RUN_NUMBER}"
+            echo "run_attempt=${GITHUB_RUN_ATTEMPT}"
+            echo "workflow=${GITHUB_WORKFLOW}"
+            echo "runner_image=ubuntu-24.04"
+            echo "java_version=17 (Temurin)"
+            echo "gradle_version=${GRADLE_VERSION}"
+            echo "gradle_distribution_sha256=${GRADLE_DISTRIBUTION_SHA256}"
+            echo "android_platform=${ANDROID_PLATFORM}"
+            echo "android_build_tools=${ANDROID_BUILD_TOOLS_VERSION}"
+            echo "application_id=${PACKAGE_NAME}"
+            echo "version_code=${VERSION_CODE}"
+            echo "version_name=${VERSION_NAME}"
+            echo "apk_file=${APK_NAME}"
+            echo "apk_bytes=${APK_BYTES}"
+            echo "apk_sha256=${APK_SHA256}"
+            echo "debug_signer_cert_sha256=${CERT_SHA256}"
+            echo "debug_signer_cert_sha1=${CERT_SHA1}"
+          } > "dist/$META_TXT"
+
+          echo "APK file: dist/$APK_NAME"
+          echo "APK SHA-256: $APK_SHA256"
+          echo "APK bytes: $APK_BYTES"
+          echo "Package: $PACKAGE_NAME version $VERSION_NAME (versionCode $VERSION_CODE)"
+          echo "Debug signer certificate SHA-256 (throwaway): $CERT_SHA256"
+
+          {
+            echo "## LocalBook Android debug APK (manual proof)"
+            echo
+            echo "- Build type: **debug only** — throwaway runner debug key, no release signing"
+            echo "- Commit: \`${GITHUB_SHA}\`"
+            echo "- Artifact: \`localbook-debug-apk-${RUN_SUFFIX}\`"
+            echo "- APK file: \`${APK_NAME}\`"
+            echo "- APK SHA-256: \`${APK_SHA256}\`"
+            echo "- APK bytes: ${APK_BYTES}"
+            echo "- Package: \`${PACKAGE_NAME}\` version \`${VERSION_NAME}\` (versionCode ${VERSION_CODE})"
+            echo "- Toolchain: Temurin JDK 17, Gradle ${GRADLE_VERSION}, Android platform 35, build-tools ${ANDROID_BUILD_TOOLS_VERSION}"
+            echo
+            echo "The APK SHA-256 is also in \`${CHECKSUM_NAME}\` and \`${META_JSON}\` inside the artifact."
+            echo "This debug key is temporary and changes on every run. Do not use this APK for updates or as an authorization identity."
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload debug APK, checksum and build metadata (one artifact)
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: localbook-debug-apk-${{ github.run_number }}-${{ github.run_attempt }}
+          path: dist/
+          if-no-files-found: error
+          retention-days: 14

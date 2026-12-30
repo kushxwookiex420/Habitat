@@ -1,0 +1,84 @@
+name: Staging read-only audit (owner dispatch)
+
+# Read-only evidence collection against the non-production staging D1 database. It writes nothing to
+# D1: every statement is a fixed SELECT in scripts/staging-readonly-audit.mjs and is re-checked by a
+# read-only guard immediately before it is sent. No push, schedule, pull_request or repository-request
+# trigger exists, so nothing in a commit can start it, and it cannot deploy, migrate or restart
+# anything.
+#
+# The report contains states, counts, identifiers and timestamps only. Tokens, message bodies,
+# directives, customer details and arbitrary rows are never selected.
+
+on:
+  workflow_dispatch:
+    inputs:
+      confirm:
+        description: "Type read-only-staging-audit to collect staging evidence"
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: staging-readonly-audit
+  cancel-in-progress: false
+
+jobs:
+  audit:
+    name: Read-only staging D1 audit
+    if: github.ref == 'refs/heads/staging/integration' && github.actor == 'kushxwookiex420'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      CLOUDFLARE_ACCOUNT_ID: ${{ vars.CLOUDFLARE_ACCOUNT_ID }}
+      STAGING_D1_DATABASE_ID: ${{ vars.HABITAT_STAGING_D1_DATABASE_ID }}
+      PRODUCTION_D1_DATABASE_ID: ${{ vars.HABITAT_D1_DATABASE_ID }}
+      HABITAT_D1_API_TOKEN: ${{ secrets.HABITAT_D1_API_TOKEN }}
+      CONFIRM: ${{ inputs.confirm }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Gate the confirmation, actor, ref and database identity
+        shell: bash
+        run: |
+          set -euo pipefail
+          refuse() { echo "::error::$1"; exit 1; }
+
+          [[ "${CONFIRM:-}" == "read-only-staging-audit" ]] || refuse "confirmation must be exactly read-only-staging-audit; nothing was sent"
+          [[ "${GITHUB_ACTOR:-}" == "kushxwookiex420" ]] || refuse "only the repository owner may dispatch this audit"
+          [[ "${GITHUB_REF:-}" == "refs/heads/staging/integration" ]] || refuse "this audit only runs from staging/integration"
+
+          staging="$(printf '%s' "${STAGING_D1_DATABASE_ID:-}" | tr -d '[:space:]')"
+          production="$(printf '%s' "${PRODUCTION_D1_DATABASE_ID:-}" | tr -d '[:space:]')"
+          uuid_re='^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$'
+          account="$(printf '%s' "${CLOUDFLARE_ACCOUNT_ID:-}" | tr -d '[:space:]')"
+
+          [[ -n "$staging" ]] || refuse "HABITAT_STAGING_D1_DATABASE_ID is not set; refusing"
+          [[ -n "$production" ]] || refuse "HABITAT_D1_DATABASE_ID is not set, so production cannot be excluded; refusing"
+          [[ "$staging" =~ $uuid_re ]] || refuse "the staging database id is malformed; refusing"
+          [[ "$production" =~ $uuid_re ]] || refuse "the production database id is malformed; refusing"
+          [[ "${staging,,}" != "${production,,}" ]] || refuse "the staging database id equals production; refusing"
+          [[ "$account" =~ ^[0-9a-fA-F]{32}$ ]] || refuse "CLOUDFLARE_ACCOUNT_ID is missing or malformed; refusing"
+          [[ -n "${HABITAT_D1_API_TOKEN:-}" ]] || refuse "HABITAT_D1_API_TOKEN is not available; refusing"
+
+          echo "gate passed: owner dispatch, exact phrase, staging ref, staging id differs from production"
+
+      - name: Collect the sanitized read-only report
+        shell: bash
+        run: |
+          set -euo pipefail
+          node scripts/staging-readonly-audit.mjs \
+            --json staging-readonly-audit.json \
+            --markdown staging-readonly-audit.md
+
+      - name: Upload the evidence artefact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: staging-readonly-audit
+          path: |
+            staging-readonly-audit.json
+            staging-readonly-audit.md
+          if-no-files-found: ignore
+          retention-days: 3
