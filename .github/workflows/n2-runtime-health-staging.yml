@@ -1,0 +1,168 @@
+name: N2 — staging runtime.health (one read-only task)
+run-name: N2 runtime.health — staging / ${{ github.actor }}
+
+# This is deliberately a one-task workflow. It never ticks the scheduler, submits a mission,
+# enables a provider, writes production, or performs an external action. The fixed idempotency key
+# makes reruns adopt the same durable task instead of creating another one.
+on:
+  workflow_dispatch:
+    inputs:
+      confirm:
+        description: "Type exactly run-n2-runtime-health"
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: habitat-staging-d1-operations
+  cancel-in-progress: false
+
+jobs:
+  runtime-health:
+    if: github.actor == 'kushxwookiex420' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 7
+    steps:
+      - name: Validate owner confirmation and pinned staging target
+        shell: bash
+        env:
+          CONFIRM: ${{ inputs.confirm || '' }}
+          HABITAT_BASE_URL: ${{ vars.HABITAT_BASE_URL }}
+          STAGING_DB: ${{ vars.HABITAT_STAGING_D1_DATABASE_ID }}
+          PROD_DB: ${{ vars.HABITAT_D1_DATABASE_ID }}
+        run: |
+          set -euo pipefail
+          refuse() { echo "::error::$1"; exit 1; }
+          [[ "${CONFIRM}" == "run-n2-runtime-health" ]] || refuse "exact confirmation phrase required"
+          [[ "${GITHUB_ACTOR}" == "kushxwookiex420" ]] || refuse "owner only"
+          [[ "${GITHUB_REF}" == "refs/heads/main" ]] || refuse "dispatch only from main"
+          [[ "${HABITAT_BASE_URL%/}" == "https://habitat-staging-e3ie.onrender.com" ]] || refuse "staging host mismatch"
+          [[ "${STAGING_DB}" == "0fdf1ac9-65a3-4e83-8042-f3fa52282068" ]] || refuse "staging database identity mismatch"
+          [[ "${PROD_DB}" == "3a906029-bc64-4e2a-b648-163e34a2d502" ]] || refuse "production guard identity mismatch"
+          [[ "${STAGING_DB}" != "${PROD_DB}" ]] || refuse "staging and production database ids must differ"
+          echo "owner, confirmation, staging host, and distinct database identities passed"
+
+      - name: Verify exact deployed staging build and guard (read only)
+        shell: bash
+        env:
+          HABITAT_BASE_URL: ${{ vars.HABITAT_BASE_URL }}
+          EXPECTED_DEPLOYED_COMMIT: "01bf553979ad5c6f89347eedd00aefa77997cf76"
+        run: |
+          set -euo pipefail
+          base="${HABITAT_BASE_URL%/}"
+          health="$(curl -fsS --max-time 30 "${base}/health")"
+          printf '%s' "${health}" | jq -e --arg expected "${EXPECTED_DEPLOYED_COMMIT}" '.commit == $expected' >/dev/null || {
+            echo "::error::deployed staging commit is not the approved N1 build; no task submitted"
+            printf '%s' "${health}" | jq '{commit, version, habitat}'
+            exit 1
+          }
+          status="$(curl -fsS --max-time 30 "${base}/system/status")"
+          printf '%s' "${status}" | jq -e '
+            .ok == true and
+            .secretsExposed == false and
+            .components.environment.name == "staging" and
+            .components.environment.databaseGuardActive == true
+          ' >/dev/null || {
+            echo "::error::staging guard preflight failed; no task submitted"
+            printf '%s' "${status}" | jq '{ok, secretsExposed, environment: .components.environment}'
+            exit 1
+          }
+          echo "verified deployed commit ${EXPECTED_DEPLOYED_COMMIT}; staging guard active; no secrets exposed"
+
+      - name: Submit exactly one idempotent runtime.health task and verify its result
+        shell: bash
+        env:
+          HABITAT_BASE_URL: ${{ vars.HABITAT_BASE_URL }}
+          EXPECTED_DEPLOYED_COMMIT: "01bf553979ad5c6f89347eedd00aefa77997cf76"
+          AX: ${{ secrets.HABITAT_AX_COMMAND_TOKEN }}
+        run: |
+          set -euo pipefail
+          base="${HABITAT_BASE_URL%/}"
+          [[ -n "${AX:-}" ]] || { echo "::error::staging Ax command credential is unavailable"; exit 1; }
+
+          # Fixed for this approved N2 attempt: every retry resolves to the same task id.
+          key="n2-runtime-health-01bf553979ad5c6f"
+          objective="N2: read-only NEXUS runtime health verification on staging"
+          body="$(jq -nc --arg key "${key}" --arg objective "${objective}" '{
+            objective: $objective,
+            role: "ax",
+            adapter: "runtime.health",
+            input: {},
+            idempotencyKey: $key
+          }')"
+
+          code="$(curl -sS --max-time 45 -o /tmp/n2-submit.json -w '%{http_code}' \
+            -X POST "${base}/ax/command/tasks" \
+            -H "Authorization: Bearer ${AX}" \
+            -H 'content-type: application/json' \
+            --data "${body}")"
+          if [[ "${code}" != "200" && "${code}" != "201" ]]; then
+            echo "::error::task submission refused (HTTP ${code}); response follows with secrets excluded"
+            jq -c '{ok, code, error, message}' /tmp/n2-submit.json 2>/dev/null || true
+            exit 1
+          fi
+          jq -e '
+            .ok == true and
+            (.task.id | type == "string") and
+            .task.adapter == "runtime.health" and
+            .task.objective == "N2: read-only NEXUS runtime health verification on staging"
+          ' /tmp/n2-submit.json >/dev/null || {
+            echo "::error::response did not confirm the exact approved adapter and objective"
+            jq -c '{ok, replayed, taskId, task: {id: .task.id, status: .task.status, adapter: .task.adapter}}' /tmp/n2-submit.json
+            exit 1
+          }
+          task_id="$(jq -r '.task.id' /tmp/n2-submit.json)"
+          replayed="$(jq -r '.replayed // false' /tmp/n2-submit.json)"
+          echo "durable task id: ${task_id} (idempotent replay: ${replayed})"
+
+          # NEXUS polls its durable queue; do not call a scheduler or tick endpoint here.
+          for attempt in $(seq 1 40); do
+            curl -fsS --max-time 25 "${base}/ax/command/tasks/${task_id}" \
+              -H "Authorization: Bearer ${AX}" -o /tmp/n2-task.json
+            state="$(jq -r '.task.status // "unknown"' /tmp/n2-task.json)"
+            adapter="$(jq -r '.task.adapter // ""' /tmp/n2-task.json)"
+            [[ "${adapter}" == "runtime.health" ]] || { echo "::error::task adapter changed; stopping"; exit 1; }
+            case "${state}" in
+              done)
+                jq -e --arg id "${task_id}" '
+                  .ok == true and
+                  .task.id == $id and
+                  .task.status == "done" and
+                  .task.adapter == "runtime.health" and
+                  (.task.result.evidence | any(.[]; test("^runtime:workers=[0-9]+:live=[0-9]+:stale=[0-9]+:stopped=[0-9]+:working=[0-9]+@observed=")))
+                ' /tmp/n2-task.json >/dev/null || {
+                  echo "::error::task closed without the required runtime.health evidence"
+                  jq -c '{task: {id: .task.id, status: .task.status, adapter: .task.adapter, result: .task.result}}' /tmp/n2-task.json
+                  exit 1
+                }
+                summary="$(jq -r '.task.result.summary' /tmp/n2-task.json)"
+                evidence="$(jq -r '.task.result.evidence[]' /tmp/n2-task.json)"
+                echo "N2 VERIFIED: ${summary}"
+                echo "${evidence}"
+                {
+                  echo "## N2 runtime.health — VERIFIED"
+                  echo ""
+                  echo "- Target: staging (${base})"
+                  echo "- Deployed code: ${EXPECTED_DEPLOYED_COMMIT:-01bf553979ad5c6f89347eedd00aefa77997cf76}"
+                  echo "- Task: ${task_id}"
+                  echo "- Idempotent replay: ${replayed}"
+                  echo "- Result: ${summary}"
+                  echo "- Evidence: \`${evidence}\`"
+                  echo "- Scope: one read-only adapter; no scheduler tick, provider execution, or production target"
+                } >> "$GITHUB_STEP_SUMMARY"
+                exit 0
+                ;;
+              failed|cancelled|needs_approval)
+                echo "::error::runtime.health task entered terminal/approval state: ${state}"
+                jq -c '{task: {id: .task.id, status: .task.status, error: .task.error, result: .task.result}}' /tmp/n2-task.json
+                exit 1
+                ;;
+              queued|working) sleep 5 ;;
+              *) echo "::error::unexpected task state: ${state}"; exit 1 ;;
+            esac
+          done
+          echo "::error::timed out waiting for task completion; durable task id is ${task_id}. Rerun uses the same idempotency key."
+          jq -c '{task: {id: .task.id, status: .task.status, adapter: .task.adapter}}' /tmp/n2-task.json
+          exit 1
