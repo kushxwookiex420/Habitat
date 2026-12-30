@@ -75,6 +75,7 @@ jobs:
         shell: bash
         env:
           HABITAT_BASE_URL: ${{ vars.HABITAT_BASE_URL }}
+          EXPECTED_DEPLOYED_COMMIT: "01bf553979ad5c6f89347eedd00aefa77997cf76"
           AX: ${{ secrets.HABITAT_AX_COMMAND_TOKEN }}
         run: |
           set -euo pipefail
