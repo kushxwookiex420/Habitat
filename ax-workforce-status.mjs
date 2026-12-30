@@ -8,7 +8,7 @@
  * Input is the runtime's own `status()`; nothing here reaches the database or the network.
  */
 
-export function summarizeWorkforce(input) {
+export function summarizeWorkforce(input, leases = null) {
   if (!input || typeof input !== "object") {
     return {
       state: "not_configured",
@@ -49,6 +49,27 @@ export function summarizeWorkforce(input) {
     lastStepAt: input.lastStepAt || null,
     lastError: input.lastError || null,
     nexusRuntimeEnabled: input.nexusRuntimeEnabled === true,
+    // Lease liveness is supplied by the durable workforce runtime. Publish only bounded,
+    // redacted facts: never expose worker IDs or raw adapter/database error messages.
+    leases: leases && typeof leases === "object" ? {
+      attached: leases.attached === true,
+      ready: leases.ready === true,
+      enforced: leases.enforced === true,
+      migration: String(leases.migration || "unknown").slice(0, 40),
+      liveness: leases.liveness && typeof leases.liveness === "object" ? {
+        timerRunning: leases.liveness.timerRunning === true,
+        intervalMs: Number.isFinite(Number(leases.liveness.intervalMs)) ? Math.max(0, Number(leases.liveness.intervalMs)) : null,
+        beats: Number.isFinite(Number(leases.liveness.beats)) ? Math.max(0, Number(leases.liveness.beats)) : 0,
+        lastBeatAt: typeof leases.liveness.lastBeatAt === "string" ? leases.liveness.lastBeatAt : null,
+        lastError: leases.liveness.lastError ? "heartbeat_failed" : null
+      } : null
+    } : {
+      attached: false,
+      ready: null,
+      enforced: false,
+      migration: null,
+      liveness: null
+    },
     detail: input.detail || "No detail reported."
   };
 }
