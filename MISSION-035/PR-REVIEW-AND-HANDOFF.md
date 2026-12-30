@@ -2,6 +2,8 @@
 
 Date: 2026-12-29 UTC
 
+> **Current status (Mission 038, 2026-12-30 UTC):** PR #359 was merged into `main` at merge commit `4513776b5c675d9efa280363140355a1d388cc9c` (2026-12-30T01:10:07Z) and PR #357 was merged into `staging/integration` at merge commit `c9c8a755d2dffbb186a8d5cece9094f25598cfc6` (2026-12-30T01:11:49Z). No merge action remains. Statements below about PRs being open/unmerged are historical Mission 035/036 records. Deployment and acceptance dispatch are still NOT performed; acceptance remains NOT_READY / NOT_DISPATCHED.
+
 ## Exact reviewable PRs and refs
 
 | Item | Main hardening PR | PR #357 update |
@@ -58,6 +60,8 @@ Local final runs (logs in `MISSION-035/evidence/`):
 
 ## Merge dependency sequence
 
+> **Superseded — historical Mission 035 plan.** PR #359 was merged into `main` at 2026-12-30T01:10:07Z (merge commit `4513776b…`) and PR #357 was merged into `staging/integration` at 2026-12-30T01:11:49Z (merge commit `c9c8a755…`) by Mission 037. No merge action remains. Deploy and acceptance are still separate owner approvals and were not performed.
+
 1. **Owner reviews and merges PR #359 to `main` first.** It installs shared concurrency on every main staging D1 workflow, the policy/detector, regression tests, and CI parity guard.
 2. **Owner reviews and merges PR #357 to `staging/integration` next.** It carries matching hardening on the staging/PR #357 workflow copies and updated legacy assertions. Do not merge it before the main hardening PR.
 3. **AX does not merge either PR.**
@@ -80,3 +84,20 @@ No merge, deployment, acceptance dispatch, D1 write, migration apply, scheduler 
 - Corrected the Mission 035 UUID statement: `nexus-d1-live.yml` gained an explicit refusal of the pinned staging D1 UUID `0fdf1ac9-65a3-4e83-8042-f3fa52282068` on both branches (added guard; pinned values unchanged). The canonical acceptance workflow was not changed by Mission 035 and remains byte-identical across both branches with SHA-256 `bf632ea6ed929c9f7202959566e9e46ce8d86f3a4945656c725fc688bafe9610`.
 - Regenerated `MISSION-035/evidence/SHA256SUMS.txt` from the final repository files and verified with `sha256sum -c`. Pre-closeout reconciliation: `MISSION-035/evidence/mission-036-reconciliation.json`; local verification: `MISSION-035/evidence/mission-036-local-checks.log` and `MISSION-035/VERIFICATION-LOG.md`.
 - Actual Mission 036 final heads were PR #359 `95f1a95acd1aa4ab02d399a08fe6ab8c1803c137` and PR #357 `84aa09194fa34145500ae78a6a858068ee92c850`; these historical heads are recorded in the PR bodies, not a promise that later heads are unchanged. Acceptance remains **NOT_READY / NOT DISPATCHED**; no merge, deploy, dispatch, D1 write, migration, scheduler acknowledgement, recovery, provider/Nexus activation, production change, or spend occurred.
+
+## Mission 037 merge close-out (2026-12-30 UTC)
+
+- Mission 036 record-correction commits (docs-only; each 7 files, +20/-16): PR #359 `1528879bea647b7909df81da0d3ce90c9481411f`; PR #357 `fb256ca17529b8ca00c537889c51528c59f484b5`.
+- PR #359 merged into `main` at 2026-12-30T01:10:07Z as merge commit `4513776b5c675d9efa280363140355a1d388cc9c` (parents `96fb035759d842e1963b3cefd9bda745c8e4c1dc` + `1528879bea647b7909df81da0d3ce90c9481411f`); merged tree equals audited head `1528879b…` (6 commits, 89 files, +20692/-24, checks 6/6 success pre-merge); production artifacts unchanged.
+- PR #357 merged into `staging/integration` at 2026-12-30T01:11:49Z as merge commit `c9c8a755d2dffbb186a8d5cece9094f25598cfc6` (parents `6b0cb1381497967180a2d252f67a37586b9ddfb7` + `fb256ca17529b8ca00c537889c51528c59f484b5`); merged tree equals audited head `fb256ca1…` (12 commits, 131 files, +23605/-76, checks 4/4 success pre-merge; draft marked ready with head unchanged); autonomy proof, 41 shared-group workflows, policy/parity, and acceptance workflow present; production untouched.
+- Merge method: merge commit with exact expected head; no force, rebase, or bypass. Independent pre-merge audit passed (SPEC 8 / DESIGN 7 / CORRECTNESS 8 / QUALITY 7); no reviews/comments/threads.
+- Final SHAs after merges: `main` `4513776b5c675d9efa280363140355a1d388cc9c`; `staging/integration` `c9c8a755d2dffbb186a8d5cece9094f25598cfc6`.
+- Post-merge push workflows: `main` ran CI, release checks, build test, D1 repository tests, parity, and GitHub Pages build/deploy (success; not Render); `staging/integration` ran `D1 staging verification` `verify` mode only (run 52652413445, success at workflow level; not proof of live application DB identity), parity, AX tests; `Staging acceptance (real D1)` skipped; live staging workflows cancelled before jobs started. Acceptance skipped / not dispatched; Render deployment not performed; no live D1 writes/migrations.
+- Status: corrections/merges/integration/parity **FIXED / VERIFIED**; live deployment **PENDING (not performed)**; live `/health.commit` and D1 identity **PENDING / UNKNOWN**; acceptance **PENDING / NOT_READY / NOT_DISPATCHED**; durable FIFO **PENDING / NOT_READY**; branch protection **UNKNOWN** (403); regressions **none observed**.
+
+## Mission 038 post-merge reconciliation (2026-12-30 UTC)
+
+- Fresh refs: `main` `4513776b…`; `staging/integration` `c9c8a755…`; PR #359 and PR #357 closed/merged; merge commits are branch ancestors; merged trees equal audited PR heads; no unexpected history or regression. `main` is not an ancestor of staging; differences are intended Mission 031/033/034 autonomy proof and staging workflow copies plus Mission 035 hardening.
+- Post-merge checks: parity `errors: []` (main 54 workflows / 29 staging D1; staging 67 / 41); concurrency tests 10/10 both; `npm run check` exit 0 both; acceptance SHA-256 `bf632ea6…` byte-identical; main production `artifact_001/002/003` unchanged from pre-merge main; staging copies keep staging content API + production refusal + shared group; autonomy proof present on staging. No accidental production-target changes.
+- Read-only live staging preflight: `/health` and `/system/status` 200 report deployed commit `aa238be3…`, not merged staging `c9c8a755…` (stale). Render deployment status/autoDeploy **UNKNOWN** (no Render API credential used). Live D1 identity **UNKNOWN** (public endpoints expose no DB UUID; available Cloudflare read-only listing sees only `habitat-diagnostic-d1`, not pinned staging `0fdf1ac9-…` or production `3a906029-…`). Staging guard active; storage ready; scheduler failed (`acknowledgementRequired=true`, missedTicks 5899); recovery degraded (`mountedCount=0`); heartbeat disconnected (30 pending); Nexus disabled; provider execution disabled/providers 0; `/system/autonomy` FAILED; 0 active/pending GitHub runs; `/storage/check` 401.
+- Autonomy proof lifecycle source audit passed (owner-only manual authorization, idempotent task, durable immutable diagnosis artifact, independent verifier + persisted verdict, D1 read-back, restart/recovery verification, sanitized fail-closed errors, cockpit visibility, no provider invocation, no production access); not dispatched. Canonical records repaired on both branches (docs-only; exact commit SHAs in Mission 038 final report). No deployment, acceptance dispatch, D1 write/migration, scheduler acknowledgement, recovery, provider/Nexus activation, production change, or spend in Mission 038.
