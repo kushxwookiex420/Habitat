@@ -1,0 +1,93 @@
+name: Habitat Continuous Health Watch
+
+# Production monitoring remains available on demand, but is not scheduled.
+# The free Render instance-hour pool is shared with staging. Staging-first
+# operation must not be starved by synthetic production traffic.
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: habitat-health-watch
+  cancel-in-progress: true
+
+jobs:
+  health:
+    name: Check live Habitat service (manual only)
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Check backend health with transient-failure retries
+        shell: bash
+        run: |
+          set -euo pipefail
+          BASE="https://habitat-1-szzd.onrender.com"
+          CURL=(curl --fail --silent --show-error --connect-timeout 10 --max-time 40 --retry 3 --retry-all-errors --retry-delay 5)
+
+          health="$("${CURL[@]}" "$BASE/health")"
+          echo "$health" | jq .
+          echo "$health" | jq -e '
+            .habitat == "online" and
+            .backend == "ready" and
+            .brain == "ready"
+          ' >/dev/null
+
+          brain="$("${CURL[@]}" "$BASE/brain/status")"
+          echo "$brain" | jq .
+          echo "$brain" | jq -e '.ok == true and .configured == true' >/dev/null
+
+          device_bridge="$("${CURL[@]}" "$BASE/health")"
+          echo "$device_bridge" | jq '{deviceBridge: .deviceBridge}'
+          bridge_ready="$(echo "$device_bridge" | jq -r '.deviceBridge.ready // false')"
+          ax_token_configured="$(echo "$device_bridge" | jq -r '.deviceBridge.axTokenConfigured // false')"
+          if [ "$bridge_ready" = "true" ] && [ "$ax_token_configured" = "true" ]; then
+            device_status="$("${CURL[@]}" "$BASE/device/status")"
+            echo "$device_status" | jq '{androidDeviceAccess, detail, deviceCount}'
+            if [ "$(echo "$device_status" | jq -r '.androidDeviceAccess')" = "PASS" ]; then
+              phone_state="paired phone checked in within its heartbeat window"
+            else
+              phone_state="bridge configured; no recent phone check-in yet"
+            fi
+          else
+            phone_state="device bridge is not fully configured yet"
+          fi
+
+          promotion="$("${CURL[@]}" "$BASE/promotion/status")"
+          echo "$promotion" | jq .
+          echo "$promotion" | jq -e '
+            .ok == true and
+            .feature == "multichannel-promotion-planner" and
+            .autoPublishing == false and
+            .requiresHumanReview == true
+          ' >/dev/null
+
+          continuity="$("${CURL[@]}" "$BASE/continuity/status")"
+          echo "$continuity" | jq .
+          echo "$continuity" | jq -e '
+            .ok == true and
+            .durableAcrossConversations == true and
+            .runtimeJobPersistence == "cloudflare-d1"
+          ' >/dev/null
+
+          {
+            echo "## Habitat production health watch: PASS"
+            echo ""
+            echo "- Production was checked only because this workflow was manually dispatched."
+            echo "- Live backend, AI provider configuration, phone bridge, promotion approval gate, and continuity checks were evaluated."
+            echo "- Checked at: $(date -u +'%Y-%m-%d %H:%M:%S UTC')"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Report failed check in workflow summary
+        if: failure()
+        shell: bash
+        run: |
+          {
+            echo "## Habitat production health watch: FAIL"
+            echo ""
+            echo "At least one live endpoint or readiness assertion failed after retries."
+            echo "Inspect this run's logs and the Render service logs before attempting a repair."
+            echo "This workflow is diagnostic only; it does not restart services, modify secrets, or change production data."
+            echo "- Checked at: $(date -u +'%Y-%m-%d %H:%M:%S UTC')"
+          } >> "$GITHUB_STEP_SUMMARY"

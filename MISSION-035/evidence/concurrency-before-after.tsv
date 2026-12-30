@@ -1,0 +1,86 @@
+workflow path	present on	before main	after main	before PR357	after PR357
+.github/workflows/android-apk.yml	staging, PR357	-	-	(none); cancel (none)	(none) (cancel (none))
+.github/workflows/artifact_001.yml	main, staging, PR357	vice-city-files-video-production; cancel false	vice-city-files-video-production (cancel false)	vice-city-files-video-production; cancel false	habitat-staging-d1-operations (cancel false)
+.github/workflows/artifact_002.yml	main, staging, PR357	(none); cancel (none)	(none) (cancel (none))	(none); cancel (none)	habitat-staging-d1-operations (cancel false)
+.github/workflows/artifact_003.yml	main, staging, PR357	(none); cancel (none)	(none) (cancel (none))	(none); cancel (none)	habitat-staging-d1-operations (cancel false)
+.github/workflows/artifact_004.yml	main, staging, PR357	(none); cancel (none)	(none) (cancel (none))	(none); cancel (none)	(none) (cancel (none))
+.github/workflows/ax-comment-bridge.yml	main	ax-comment-bridge-${{ github.event.issue.number || 'manual' }}; cancel false	habitat-staging-d1-operations (cancel false)	-	-
+.github/workflows/ax-pr-checks.yml	staging, PR357	-	-	ax-pr-checks-${{ github.ref }}; cancel true	ax-pr-checks-${{ github.ref }} (cancel true)
+.github/workflows/build.yml	main, staging, PR357	habitat-apk-latest-release; cancel false	habitat-apk-latest-release (cancel false)	habitat-apk-latest-release; cancel false	habitat-apk-latest-release (cancel false)
+.github/workflows/ci.yml	main, staging, PR357	(none); cancel (none)	(none) (cancel (none))	(none); cancel (none)	(none) (cancel (none))
+.github/workflows/d1-staging-verify.yml	staging, PR357	-	-	(none); cancel (none)	habitat-staging-d1-operations (cancel false)
+.github/workflows/d1-tests.yml	main, staging, PR357	(none); cancel (none)	(none) (cancel (none))	(none); cancel (none)	(none) (cancel (none))
+.github/workflows/dropilot-product-video.yml	main, staging, PR357	(none); cancel (none)	(none) (cancel (none))	(none); cancel (none)	(none) (cancel (none))
+.github/workflows/droppilot-demo-research-batches.yml	main, staging, PR357	(none); cancel (none)	(none) (cancel (none))	(none); cancel (none)	(none) (cancel (none))
+.github/workflows/droppilot-demo-research-daily.yml	main, staging, PR357	droppilot-demo-research-daily-v2; cancel false	droppilot-demo-research-daily-v2 (cancel false)	droppilot-demo-research-daily-v2; cancel false	droppilot-demo-research-daily-v2 (cancel false)
+.github/workflows/droppilot-economics-gate.yml	main, staging, PR357	(none); cancel (none)	(none) (cancel (none))	(none); cancel (none)	(none) (cancel (none))
+.github/workflows/droppilot-full-catalog-research.yml	main, staging, PR357	droppilot-full-catalog-research-parser-v3; cancel false	droppilot-full-catalog-research-parser-v3 (cancel false)	droppilot-full-catalog-research-parser-v3; cancel false	droppilot-full-catalog-research-parser-v3 (cancel false)
+.github/workflows/droppilot-live-catalog-refresh.yml	main, staging, PR357	(none); cancel (none)	(none) (cancel (none))	(none); cancel (none)	(none) (cancel (none))
+.github/workflows/droppilot-product-picture-videos.yml	main, staging, PR357	droppilot-product-picture-videos; cancel false	droppilot-product-picture-videos (cancel false)	droppilot-product-picture-videos; cancel false	droppilot-product-picture-videos (cancel false)
+.github/workflows/habitat-agent-worker.yml	staging, PR357	-	-	habitat-agent-worker; cancel false	habitat-staging-d1-operations (cancel false)
+.github/workflows/habitat-autonomous-scheduler.yml	main, staging, PR357	habitat-autonomous-content-v12; cancel false	habitat-autonomous-content-v12 (cancel false)	habitat-autonomous-content-v12; cancel false	habitat-autonomous-content-v12 (cancel false)
+.github/workflows/habitat-health-watch.yml	main, staging, PR357	habitat-health-watch; cancel true	habitat-health-watch (cancel true)	habitat-health-watch; cancel true	habitat-health-watch (cancel true)
+.github/workflows/habitat-live-smoke.yml	main, staging, PR357	(none); cancel (none)	(none) (cancel (none))	(none); cancel (none)	(none) (cancel (none))
+.github/workflows/habitat-staging-keepalive.yml	main	habitat-staging-keepalive; cancel false	habitat-staging-d1-operations (cancel false)	-	-
+.github/workflows/habitat-staging-nexus-worker.yml	main	habitat-staging-nexus-worker; cancel false	habitat-staging-d1-operations (cancel false)	-	-
+.github/workflows/habitat-task-worker.yml	main, staging, PR357	habitat-task-worker; cancel false	habitat-staging-d1-operations (cancel false)	habitat-task-worker; cancel false	habitat-staging-d1-operations (cancel false)
+.github/workflows/land-free-policy.yml	staging, PR357	-	-	land-free-policy; cancel false	land-free-policy (cancel false)
+.github/workflows/localbook-android-debug.yml	main	localbook-debug-apk-${{ github.ref }}; cancel false	localbook-debug-apk-${{ github.ref }} (cancel false)	-	-
+.github/workflows/mission-034-ci.yml	staging, PR357	-	-	mission-034-${{ github.ref }}; cancel false	mission-034-${{ github.ref }} (cancel false)
+.github/workflows/nexus-d1-live.yml	main, staging, PR357	(none); cancel (none)	(none) (cancel (none))	(none); cancel (none)	(none) (cancel (none))
+.github/workflows/nexus-free-d1-scheduler.yml	staging, PR357	-	-	nexus-d1-scheduler; cancel false	habitat-staging-d1-operations (cancel false)
+.github/workflows/nexus-sandbox-security.yml	staging, PR357	-	-	nexus-sandbox-security-${{ github.ref }}; cancel true	nexus-sandbox-security-${{ github.ref }} (cancel true)
+.github/workflows/product-demo-ci.yml	main, staging, PR357	product-demo-ci-${{ github.ref }}; cancel true	product-demo-ci-${{ github.ref }} (cancel true)	product-demo-ci-${{ github.ref }}; cancel true	product-demo-ci-${{ github.ref }} (cancel true)
+.github/workflows/release-checks.yml	main, staging, PR357	(none); cancel (none)	(none) (cancel (none))	(none); cancel (none)	(none) (cancel (none))
+.github/workflows/spark-quick-view.yml	main, staging, PR357	(none); cancel (none)	(none) (cancel (none))	(none); cancel (none)	(none) (cancel (none))
+.github/workflows/staging-acceptance.yml	staging, PR357	-	-	habitat-staging-acceptance; cancel false	habitat-staging-d1-operations (cancel false)
+.github/workflows/staging-approval-acceptance.yml	staging, PR357	-	-	habitat-staging-approval-acceptance; cancel false	habitat-staging-d1-operations (cancel false)
+.github/workflows/staging-autonomy-proof-acceptance.yml	main, PR357	habitat-staging-d1-operations; cancel false	habitat-staging-d1-operations (cancel false)	habitat-staging-d1-operations; cancel false	habitat-staging-d1-operations (cancel false)
+.github/workflows/staging-ax-command-roundtrip.yml	staging, PR357	-	-	staging-ax-command-roundtrip; cancel false	habitat-staging-d1-operations (cancel false)
+.github/workflows/staging-ax-execution.yml	staging, PR357	-	-	staging-ax-execution; cancel false	habitat-staging-d1-operations (cancel false)
+.github/workflows/staging-content-auth-acceptance.yml	staging, PR357	-	-	(none); cancel (none)	habitat-staging-d1-operations (cancel false)
+.github/workflows/staging-credential-inventory.yml	staging, PR357	-	-	staging-credential-inventory; cancel false	habitat-staging-d1-operations (cancel false)
+.github/workflows/staging-d1-0020-0021.yml	staging, PR357	-	-	staging-d1-migrate; cancel false	habitat-staging-d1-operations (cancel false)
+.github/workflows/staging-d1-0029-supervisor.yml	staging, PR357	-	-	habitat-staging-d1-migration-0029; cancel false	habitat-staging-d1-operations (cancel false)
+.github/workflows/staging-d1-0031-provider-executions.yml	staging, PR357	-	-	habitat-staging-d1-migration-0031; cancel false	habitat-staging-d1-operations (cancel false)
+.github/workflows/staging-d1-0032-artifacts.yml	main, staging, PR357	habitat-staging-d1-migration-0032; cancel false	habitat-staging-d1-operations (cancel false)	habitat-staging-d1-migration-0032; cancel false	habitat-staging-d1-operations (cancel false)
+.github/workflows/staging-d1-0033-scheduler-fencing.yml	main, staging, PR357	habitat-staging-d1-migration-0033; cancel false	habitat-staging-d1-operations (cancel false)	habitat-staging-d1-migration-0033; cancel false	habitat-staging-d1-operations (cancel false)
+.github/workflows/staging-d1-0036-overrun-ack.yml	main, staging, PR357	habitat-staging-d1-migration-0036; cancel false	habitat-staging-d1-operations (cancel false)	habitat-staging-d1-migration-0036; cancel false	habitat-staging-d1-operations (cancel false)
+.github/workflows/staging-d1-0037-overrun-ack-claims.yml	main, staging, PR357	habitat-staging-d1-migration-0037; cancel false	habitat-staging-d1-operations (cancel false)	habitat-staging-d1-migration-0037; cancel false	habitat-staging-d1-operations (cancel false)
+.github/workflows/staging-d1-0037-readonly-preflight.yml	main	habitat-staging-d1-0037-readonly-preflight; cancel false	habitat-staging-d1-operations (cancel false)	-	-
+.github/workflows/staging-d1-0038-overrun-ack-confirmations-pinned.yml	main	habitat-staging-d1-migration-0038; cancel false	habitat-staging-d1-operations (cancel false)	-	-
+.github/workflows/staging-d1-0038-overrun-ack-confirmations.yml	staging, PR357	-	-	habitat-staging-d1-migration-0038; cancel false	habitat-staging-d1-operations (cancel false)
+.github/workflows/staging-d1-0038-readonly-preflight.yml	main	habitat-staging-d1-0038-readonly-preflight; cancel false	habitat-staging-d1-operations (cancel false)	-	-
+.github/workflows/staging-d1-backup-check.yml	main	habitat-staging-d1-operations; cancel false	habitat-staging-d1-operations (cancel false)	-	-
+.github/workflows/staging-d1-migrate-0023-0027.yml	staging, PR357	-	-	habitat-staging-d1-migration-0028; cancel false	habitat-staging-d1-operations (cancel false)
+.github/workflows/staging-d1-migrate-0024.yml	staging, PR357	-	-	habitat-staging-d1-migration; cancel false	habitat-staging-d1-operations (cancel false)
+.github/workflows/staging-d1-migrate-0030.yml	staging, PR357	-	-	habitat-staging-d1-migration-0030; cancel false	habitat-staging-d1-operations (cancel false)
+.github/workflows/staging-d1-migrate-0032.yml	staging, PR357	-	-	habitat-staging-d1-migration-0032; cancel false	habitat-staging-d1-operations (cancel false)
+.github/workflows/staging-d1-migrate.yml	main	staging-d1-migrate; cancel false	habitat-staging-d1-operations (cancel false)	-	-
+.github/workflows/staging-d1-read-ops.yml	main	habitat-staging-d1-operations; cancel false	habitat-staging-d1-operations (cancel false)	-	-
+.github/workflows/staging-d1-readiness-check.yml	main	habitat-staging-d1-operations; cancel false	habitat-staging-d1-operations (cancel false)	-	-
+.github/workflows/staging-d1-workflow-parity.yml	main, PR357	workflow-parity-${{ github.ref }}; cancel true	workflow-parity-${{ github.ref }} (cancel true)	workflow-parity-${{ github.ref }}; cancel true	workflow-parity-${{ github.ref }} (cancel true)
+.github/workflows/staging-device-audit.yml	staging, PR357	-	-	habitat-staging-device-audit; cancel false	habitat-staging-d1-operations (cancel false)
+.github/workflows/staging-escalation.yml	staging, PR357	-	-	staging-escalation; cancel false	habitat-staging-d1-operations (cancel false)
+.github/workflows/staging-first-mission.yml	main, staging, PR357	staging-first-mission; cancel false	habitat-staging-d1-operations (cancel false)	staging-first-mission; cancel false	habitat-staging-d1-operations (cancel false)
+.github/workflows/staging-gateway-read-verify.yml	staging, PR357	-	-	staging-gateway-read-verify; cancel false	habitat-staging-d1-operations (cancel false)
+.github/workflows/staging-ingest-opportunities.yml	staging, PR357	-	-	staging-opportunity-ingest; cancel false	habitat-staging-d1-operations (cancel false)
+.github/workflows/staging-migrate-0036.yml	main	habitat-staging-d1-operations; cancel false	habitat-staging-d1-operations (cancel false)	-	-
+.github/workflows/staging-migrate-0044.yml	main	staging-migrate-0044-proposal; cancel false	habitat-staging-d1-operations (cancel false)	-	-
+.github/workflows/staging-migrate.yml	main, staging, PR357	habitat-staging-migration; cancel false	habitat-staging-d1-operations (cancel false)	habitat-staging-migration; cancel false	habitat-staging-d1-operations (cancel false)
+.github/workflows/staging-one-task-acceptance.yml	main, staging, PR357	staging-one-task-acceptance; cancel false	habitat-staging-d1-operations (cancel false)	staging-one-task-acceptance; cancel false	habitat-staging-d1-operations (cancel false)
+.github/workflows/staging-post-deploy-verify.yml	staging, PR357	-	-	staging-post-deploy-verify; cancel false	habitat-staging-d1-operations (cancel false)
+.github/workflows/staging-provider-acceptance.yml	staging, PR357	-	-	staging-provider-acceptance; cancel false	habitat-staging-d1-operations (cancel false)
+.github/workflows/staging-readonly-audit.yml	staging, PR357	-	-	staging-readonly-audit; cancel false	habitat-staging-d1-operations (cancel false)
+.github/workflows/staging-roundtrip.yml	staging, PR357	-	-	habitat-staging-roundtrip; cancel false	habitat-staging-d1-operations (cancel false)
+.github/workflows/staging-scheduler-health.yml	main, staging, PR357	staging-scheduler-health; cancel false	habitat-staging-d1-operations (cancel false)	staging-scheduler-health; cancel false	habitat-staging-d1-operations (cancel false)
+.github/workflows/staging-scheduler-overrun-ack-only.yml	main	staging-scheduler-overrun-ack-only; cancel false	habitat-staging-d1-operations (cancel false)	-	-
+.github/workflows/staging-scheduler-readonly-evidence.yml	main	staging-scheduler-readonly-evidence; cancel false	habitat-staging-d1-operations (cancel false)	-	-
+.github/workflows/staging-scheduler-recurring.yml	main, staging, PR357	staging-scheduler-recurring; cancel false	habitat-staging-d1-operations (cancel false)	staging-scheduler-recurring; cancel false	habitat-staging-d1-operations (cancel false)
+.github/workflows/staging-scheduler-tick.yml	main, staging, PR357	staging-scheduler-tick; cancel false	habitat-staging-d1-operations (cancel false)	staging-scheduler-tick; cancel false	habitat-staging-d1-operations (cancel false)
+.github/workflows/staging-supervisor-observe.yml	staging, PR357	-	-	habitat-staging-supervisor-observe; cancel false	habitat-staging-d1-operations (cancel false)
+.github/workflows/staging-task-inventory.yml	main	staging-task-inventory; cancel false	habitat-staging-d1-operations (cancel false)	-	-
+.github/workflows/staging-tasks-read-verify.yml	main	staging-tasks-read-verify; cancel false	habitat-staging-d1-operations (cancel false)	-	-
+.github/workflows/staging-worker-scope-probe.yml	main	habitat-staging-worker-scope-probe; cancel false	habitat-staging-d1-operations (cancel false)	-	-
+.github/workflows/test_runner.yml	main, staging, PR357	habitat-ci-${{ github.ref }}; cancel true	habitat-ci-${{ github.ref }} (cancel true)	habitat-ci-${{ github.ref }}; cancel true	habitat-ci-${{ github.ref }} (cancel true)
+.github/workflows/vice-city-channel-audit.yml	main, staging, PR357	(none); cancel (none)	(none) (cancel (none))	(none); cancel (none)	(none) (cancel (none))

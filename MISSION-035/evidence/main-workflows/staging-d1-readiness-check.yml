@@ -1,0 +1,1047 @@
+name: Staging D1 readiness check (owner dispatch, read-only)
+
+# AX-M391 owner-review proposal. Not published and not dispatched.
+# One Cloudflare metadata GET and parameterized SELECT-only D1 queries.
+# No SQL writes, DDL, deploy, restore, recovery, scheduler call, or bookmark lookup.
+# Verdict is READY_FOR_OWNER_REVIEW only when every check is true; UNKNOWN and NOT_READY exit non-zero.
+
+on:
+  workflow_dispatch:
+    inputs:
+      confirm:
+        description: "Type check-staging-d1-readiness to run the read-only readiness check"
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  # Shared across staging D1 operations so this read-only check cannot overlap migration or recovery.
+  group: habitat-staging-d1-operations
+  cancel-in-progress: false
+
+jobs:
+  readiness:
+    name: Read-only staging tick, scheduler and delivery readiness
+    if: >-
+      github.event_name == 'workflow_dispatch' &&
+      github.repository == 'kushxwookiex420/Habitat' &&
+      github.ref == 'refs/heads/main' &&
+      github.actor == 'kushxwookiex420'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Guard dispatch, exact phrase and pinned database identities
+        shell: bash
+        env:
+          CONFIRM: ${{ inputs.confirm }}
+          ACTOR: ${{ github.actor }}
+          REF: ${{ github.ref }}
+          REPO: ${{ github.repository }}
+          STAGING: ${{ vars.HABITAT_STAGING_D1_DATABASE_ID }}
+          PRODUCTION: ${{ vars.HABITAT_D1_DATABASE_ID }}
+          ACCOUNT: ${{ vars.CLOUDFLARE_ACCOUNT_ID }}
+        run: |
+          set -euo pipefail
+          if [ "${ACTOR:-}" != "kushxwookiex420" ]; then echo "::error::only the repository owner may dispatch this workflow"; exit 1; fi
+          if [ "${REF:-}" != "refs/heads/main" ] || [ "${REPO:-}" != "kushxwookiex420/Habitat" ]; then echo "::error::workflow must be dispatched from main in the pinned repository"; exit 1; fi
+          if [ "${CONFIRM:-}" != "check-staging-d1-readiness" ]; then echo "::error::confirmation phrase must be exactly check-staging-d1-readiness; nothing was sent"; exit 1; fi
+          if [ "${STAGING:-}" != "0fdf1ac9-65a3-4e83-8042-f3fa52282068" ]; then echo "::error::staging database id is not the pinned staging UUID; nothing was sent"; exit 1; fi
+          if [ "${PRODUCTION:-}" != "3a906029-bc64-4e2a-b648-163e34a2d502" ]; then echo "::error::production guard id is not the pinned production UUID; nothing was sent"; exit 1; fi
+          if [ "${STAGING:-}" = "${PRODUCTION:-}" ]; then echo "::error::staging target must differ from the production guard; nothing was sent"; exit 1; fi
+          if ! [[ "${ACCOUNT:-}" =~ ^[0-9a-fA-F]{32}$ ]]; then echo "::error::CLOUDFLARE_ACCOUNT_ID is missing or malformed; nothing was sent"; exit 1; fi
+          echo "guard ok: owner dispatch on main, exact confirm phrase, pinned staging UUID distinct from pinned production guard"
+
+      - name: Read-only D1 readiness evidence
+        shell: bash
+        env:
+          CONFIRM: ${{ inputs.confirm }}
+          GITHUB_ACTOR: ${{ github.actor }}
+          GITHUB_REF: ${{ github.ref }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ vars.CLOUDFLARE_ACCOUNT_ID }}
+          HABITAT_D1_API_TOKEN: ${{ secrets.HABITAT_D1_API_TOKEN }}
+          STAGING_D1_DATABASE_ID: ${{ vars.HABITAT_STAGING_D1_DATABASE_ID }}
+          PRODUCTION_D1_DATABASE_ID: ${{ vars.HABITAT_D1_DATABASE_ID }}
+        run: |
+          set -euo pipefail
+          node --input-type=module <<'NODE' > staging-d1-readiness-check.json
+          import path from "node:path";
+          import { pathToFileURL } from "node:url";
+
+          export const STAGING_UUID = "0fdf1ac9-65a3-4e83-8042-f3fa52282068";
+          export const STAGING_NAME = "ax-nexus-habitat-nonprod";
+          export const PRODUCTION_UUID = "3a906029-bc64-4e2a-b648-163e34a2d502";
+          export const CONFIRM_PHRASE = "check-staging-d1-readiness";
+          export const PINS = Object.freeze({
+            delivery: "tsk_54cdfeb5-3bba-4f9a-ac52-0f971578c810",
+            mission: "msn_18f69f41d544628896237746"
+          });
+
+          export const REQUIRED_TABLES = Object.freeze([
+            "habitat_ax_tick_runs",
+            "habitat_ax_scheduler_locks",
+            "habitat_ax_scheduler_state",
+            "habitat_ax_scheduler",
+            "habitat_ax_task_deliveries",
+            "habitat_ax_heartbeat_events",
+            "habitat_ax_heartbeat_state"
+          ]);
+
+          /**
+           * Every SQL statement this workflow can send. Constants only: no SQL is accepted from an input,
+           * an environment variable, a row value, or a file. D1 requires HTTP POST for SELECT queries, so the
+           * read-only property is enforced on statement text by assertReadOnlySql() before every request.
+           */
+          export const READ_ONLY_SQL = Object.freeze({
+            schema: "SELECT name FROM sqlite_master WHERE type = 'table' AND name LIKE 'habitat%' ORDER BY name",
+            tickActive: "SELECT COUNT(*) AS n, MIN(started_at) AS oldest_started_at FROM habitat_ax_tick_runs WHERE finished_at IS NULL OR outcome = 'running'",
+            tickActiveLanes: "SELECT lane, COUNT(*) AS n FROM habitat_ax_tick_runs WHERE finished_at IS NULL OR outcome = 'running' GROUP BY lane ORDER BY lane",
+            tickRecent: "SELECT lane, started_at, finished_at, outcome, stage, code, tasks_claimed, tasks_completed, tasks_failed FROM habitat_ax_tick_runs ORDER BY started_at DESC LIMIT 5",
+            schedulerState: "SELECT enabled, interval_ms, consecutive_failures, updated_at, lock_expires_at FROM habitat_ax_scheduler_state WHERE id = 'global' LIMIT 1",
+            schedulerLock: "SELECT fence, expires_at, updated_at FROM habitat_ax_scheduler_locks WHERE id = 'global' LIMIT 1",
+            legacyScheduler: "SELECT record_json, revision, lease_expires_at, updated_at FROM habitat_ax_scheduler WHERE id = 'primary' LIMIT 1",
+            deliveryCounts: "SELECT state, COUNT(*) AS n FROM habitat_ax_task_deliveries GROUP BY state ORDER BY state",
+            deliveryOtherActive: "SELECT COUNT(*) AS n FROM habitat_ax_task_deliveries WHERE delivery_id <> ? AND state IN ('prepared','queued','acknowledged','dispatched','running','blocked')",
+            deliveryPinned: "SELECT state, mission_id, attempts, lease_expires_at, updated_at FROM habitat_ax_task_deliveries WHERE delivery_id = ? LIMIT 1",
+            heartbeatEvents: "SELECT status, COUNT(*) AS n FROM habitat_ax_heartbeat_events GROUP BY status ORDER BY status",
+            heartbeatState: "SELECT COUNT(*) AS n, COALESCE(SUM(missed_beats), 0) AS missed, COALESCE(SUM(failures), 0) AS failures, MAX(last_beat_at) AS last_beat_at, MAX(last_seen_at) AS last_seen_at, MAX(last_ack_at) AS last_ack_at FROM habitat_ax_heartbeat_state",
+            heartbeatStateStatuses: "SELECT status, COUNT(*) AS n FROM habitat_ax_heartbeat_state GROUP BY status ORDER BY status"
+          });
+
+          const FORBIDDEN_KEYWORDS =
+            /\b(insert|update|delete|replace|create|alter|drop|attach|detach|vacuum|reindex|analyze|begin|commit|rollback|savepoint|upsert|truncate|grant|revoke|load_extension|writable_schema|pragma)\b/i;
+
+          const BASE_URL = "https://api.cloudflare.com/client/v4";
+          const ACCOUNT_RE = /^[0-9a-f]{32}$/i;
+          const ISO_RE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?Z$/;
+          const STALE_TICK_MS = 15 * 60 * 1000;
+          const TICK_OUTCOMES = Object.freeze(["running", "ok", "failed", "interrupted", "incomplete"]);
+          const DELIVERY_STATES = Object.freeze([
+            "prepared", "queued", "acknowledged", "dispatched", "running", "blocked", "completed", "failed", "cancelled"
+          ]);
+
+          export function assertReadOnlySql(sql) {
+            if (typeof sql !== "string") return { ok: false, code: "sql_not_a_string" };
+            const text = sql.trim();
+            if (!text) return { ok: false, code: "sql_empty" };
+            if (text.length > 4000) return { ok: false, code: "sql_too_long" };
+            if (text.includes(";")) return { ok: false, code: "multiple_statements" };
+            if (text.includes("--") || text.includes("/*") || text.includes("*/")) return { ok: false, code: "sql_comment" };
+            if (!/^SELECT\s/i.test(text)) return { ok: false, code: "statement_not_read_only" };
+            if (FORBIDDEN_KEYWORDS.test(text)) return { ok: false, code: "forbidden_keyword" };
+            return { ok: true, kind: "select" };
+          }
+
+          function safeToken(value, max = 40) {
+            if (value === null || value === undefined) return null;
+            const text = String(value).trim();
+            if (!text || text.length > max) return null;
+            return /^[A-Za-z0-9_.:-]+$/.test(text) ? text : null;
+          }
+
+          function toInt(value) {
+            if (typeof value === "number") return Number.isSafeInteger(value) ? value : null;
+            if (typeof value === "string" && /^-?\d+$/.test(value.trim())) {
+              const number = Number(value);
+              return Number.isSafeInteger(number) ? number : null;
+            }
+            return null;
+          }
+
+          function toCount(value) {
+            const number = toInt(value);
+            return number !== null && number >= 0 ? number : null;
+          }
+
+          function toBool01(value) {
+            if (value === true || value === 1 || value === "1") return true;
+            if (value === false || value === 0 || value === "0") return false;
+            return null;
+          }
+
+          function isoField(value) {
+            if (value === null || value === undefined) return { ok: true, value: null };
+            if (typeof value !== "string") return { ok: false, value: null };
+            const text = value.trim();
+            if (!ISO_RE.test(text) || !Number.isFinite(Date.parse(text))) return { ok: false, value: null };
+            return { ok: true, value: text };
+          }
+
+          function ageSeconds(iso, nowMs) {
+            if (!iso) return null;
+            const ms = Date.parse(iso);
+            if (!Number.isFinite(ms)) return null;
+            return Math.max(0, Math.floor((nowMs - ms) / 1000));
+          }
+
+          function createOutput(nowMs) {
+            return {
+              workflow: "staging-d1-readiness-check",
+              mode: "readiness",
+              generatedAt: new Date(nowMs).toISOString(),
+              ok: false,
+              verdict: "UNKNOWN",
+              error: null,
+              blockingReasons: [],
+              unknownReasons: [],
+              target: { stagingUuidPinned: null, stagingNamePinned: true, productionGuardPinned: null, productionGuardRejected: null },
+              checks: {
+                readOnlySqlGuardApplied: true,
+                databaseIdentityMatched: null,
+                requiredTablesPresent: null,
+                noActiveTickRun: null,
+                latestTickOutcomeOk: null,
+                schedulerDisabled: null,
+                schedulerFailuresZero: null,
+                schedulerLockInactive: null,
+                legacySchedulerLeaseInactive: null,
+                legacySchedulerNotEnabled: null,
+                legacySchedulerFailuresZero: null,
+                noOtherActiveDeliveries: null,
+                pinnedDeliveryBlocked: null,
+                noPendingHeartbeatEvents: null,
+                heartbeatFailureStateClear: null
+              },
+              data: {
+                database: { nameMatch: null, uuidMatch: null, versionProduction: null, identityMatched: null },
+                schema: {
+                  tableCount: null,
+                  requiredTables: Object.fromEntries(REQUIRED_TABLES.map((name) => [name, null])),
+                  missingRequiredTables: []
+                },
+                ticks: {
+                  available: false,
+                  activeCount: null,
+                  activeLanes: [],
+                  oldestActiveStartedAt: null,
+                  oldestActiveAgeSeconds: null,
+                  staleActiveTick: null,
+                  latest: null,
+                  recent: []
+                },
+                scheduler: {
+                  tablePresent: null,
+                  available: false,
+                  rowPresent: null,
+                  enabled: null,
+                  intervalMs: null,
+                  consecutiveFailures: null,
+                  updatedAt: null,
+                  stateLockExpiresAt: null,
+                  stateLockActive: null,
+                  lockTablePresent: null,
+                  lockRowPresent: null,
+                  lockFence: null,
+                  lockExpiresAt: null,
+                  lockActive: null
+                },
+                legacyScheduler: {
+                  tablePresent: null,
+                  available: false,
+                  rowPresent: null,
+                  recordValid: null,
+                  revision: null,
+                  updatedAt: null,
+                  leaseExpiresAt: null,
+                  leaseActive: null,
+                  enabled: null,
+                  intervalMs: null,
+                  failures: null,
+                  tickCount: null,
+                  lastStatus: null,
+                  lastStartAt: null,
+                  lastSuccessAt: null,
+                  lastOutcome: null,
+                  lastRunAt: null
+                },
+                deliveries: {
+                  tablePresent: null,
+                  available: false,
+                  counts: Object.fromEntries([...DELIVERY_STATES, "other"].map((name) => [name, 0])),
+                  total: null,
+                  activeExcludingPinned: null,
+                  pinned: {
+                    present: null,
+                    state: null,
+                    missionMatched: null,
+                    attempts: null,
+                    leaseActive: null,
+                    updatedAt: null
+                  }
+                },
+                heartbeats: {
+                  tablesPresent: null,
+                  available: false,
+                  events: { pending: null, delivered: null, acknowledged: null, dead: null, other: null, total: null },
+                  state: {
+                    rows: null,
+                    missedBeats: null,
+                    failures: null,
+                    latestBeatAt: null,
+                    latestSeenAt: null,
+                    latestAckAt: null,
+                    statusCounts: {}
+                  }
+                }
+              },
+              unreadable: []
+            };
+          }
+
+          function validateEnv(env) {
+            if (String(env.CONFIRM ?? "") !== CONFIRM_PHRASE) return { ok: false, code: "confirmation_mismatch" };
+            if (String(env.GITHUB_ACTOR ?? "") !== "kushxwookiex420") return { ok: false, code: "actor_not_allowed" };
+            if (String(env.GITHUB_REF ?? "") !== "refs/heads/main") return { ok: false, code: "ref_not_allowed" };
+            if (String(env.GITHUB_REPOSITORY ?? "") !== "kushxwookiex420/Habitat") return { ok: false, code: "repository_not_allowed" };
+            const account = String(env.CLOUDFLARE_ACCOUNT_ID ?? "").trim();
+            const token = String(env.HABITAT_D1_API_TOKEN ?? "").trim();
+            const staging = String(env.STAGING_D1_DATABASE_ID ?? "").trim();
+            const production = String(env.PRODUCTION_D1_DATABASE_ID ?? "").trim();
+            if (!ACCOUNT_RE.test(account)) return { ok: false, code: "account_id_malformed" };
+            if (!token) return { ok: false, code: "d1_token_missing" };
+            if (staging === production) return { ok: false, code: "production_guard_rejected" };
+            if (staging !== STAGING_UUID) return { ok: false, code: "staging_id_not_pinned" };
+            if (production !== PRODUCTION_UUID) return { ok: false, code: "production_guard_not_pinned" };
+            return { ok: true, account, token };
+          }
+
+          function sanitizeTickRow(row, nowMs) {
+            if (!row || typeof row !== "object" || Array.isArray(row)) return { ok: false, value: null };
+            const lane = safeToken(row.lane, 24);
+            const outcome = safeToken(row.outcome, 24);
+            const started = isoField(row.started_at);
+            const finished = isoField(row.finished_at);
+            const claimed = toCount(row.tasks_claimed);
+            const completed = toCount(row.tasks_completed);
+            const failed = toCount(row.tasks_failed);
+            let valid = !!lane && !!outcome && TICK_OUTCOMES.includes(outcome) && started.ok && !!started.value &&
+              finished.ok && claimed !== null && completed !== null && failed !== null;
+            if (valid) {
+              if (outcome === "running" && finished.value !== null) valid = false;
+              if (outcome !== "running" && finished.value === null) valid = false;
+            }
+            const value = {
+              lane,
+              outcome,
+              stage: safeToken(row.stage, 24),
+              code: safeToken(row.code, 64),
+              startedAt: started.value,
+              finishedAt: finished.value,
+              ageSeconds: ageSeconds(started.value, nowMs),
+              durationSeconds: started.value && finished.value
+                ? Math.max(0, Math.floor((Date.parse(finished.value) - Date.parse(started.value)) / 1000))
+                : null,
+              tasksClaimed: claimed,
+              tasksCompleted: completed,
+              tasksFailed: failed
+            };
+            return { ok: valid, value };
+          }
+
+          function parseLegacyScheduler(row, nowMs) {
+            const value = {
+              rowPresent: true,
+              recordValid: false,
+              revision: null,
+              updatedAt: null,
+              leaseExpiresAt: null,
+              leaseActive: null,
+              enabled: null,
+              intervalMs: null,
+              failures: null,
+              tickCount: null,
+              lastStatus: null,
+              lastStartAt: null,
+              lastSuccessAt: null,
+              lastOutcome: null,
+              lastRunAt: null
+            };
+            const problems = [];
+            let record = null;
+            try {
+              const parsed = JSON.parse(String(row.record_json ?? ""));
+              if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) record = parsed;
+            } catch {
+              record = null;
+            }
+            if (!record) return { value, problems: ["legacy_scheduler_record_invalid"], recordValid: false };
+            value.recordValid = true;
+
+            const revision = toCount(row.revision);
+            if (revision === null) problems.push("malformed_legacy_scheduler");
+            value.revision = revision;
+            const updated = isoField(row.updated_at);
+            if (!updated.ok || !updated.value) problems.push("malformed_legacy_scheduler");
+            value.updatedAt = updated.value;
+            const columnLease = isoField(row.lease_expires_at);
+            if (!columnLease.ok) problems.push("malformed_legacy_scheduler");
+            value.leaseExpiresAt = columnLease.value;
+
+            let recordLeaseKnown = true;
+            let recordLeaseExpires = null;
+            if (record.lease !== undefined && record.lease !== null) {
+              if (typeof record.lease !== "object" || Array.isArray(record.lease)) {
+                problems.push("malformed_legacy_scheduler");
+                recordLeaseKnown = false;
+              } else {
+                const field = isoField(record.lease.expiresAt);
+                if (!field.ok || !field.value) {
+                  problems.push("malformed_legacy_scheduler");
+                  recordLeaseKnown = false;
+                } else {
+                  recordLeaseExpires = field.value;
+                }
+              }
+            }
+            if (columnLease.ok && recordLeaseKnown) {
+              const activeColumn = columnLease.value !== null && Date.parse(columnLease.value) > nowMs;
+              const activeRecord = recordLeaseExpires !== null && Date.parse(recordLeaseExpires) > nowMs;
+              value.leaseActive = activeColumn || activeRecord;
+            }
+
+            let enabledKnown = true;
+            if (record.enabled === undefined || record.enabled === null) {
+              value.enabled = null;
+            } else if (typeof record.enabled === "boolean") {
+              value.enabled = record.enabled;
+            } else {
+              problems.push("malformed_legacy_scheduler");
+              enabledKnown = false;
+            }
+
+            value.intervalMs = toCount(record.intervalMs);
+            value.failures = toCount(record.failures ?? record.consecutiveFailures);
+            value.tickCount = toCount(record.tickCount);
+            value.lastStatus = safeToken(record.lastStatus, 40);
+            value.lastStartAt = isoField(record.lastStartAt).value;
+            value.lastSuccessAt = isoField(record.lastSuccessAt).value;
+            value.lastOutcome = safeToken(record.lastOutcome, 40);
+            value.lastRunAt = isoField(record.lastRunAt).value;
+
+            return { value, problems, recordValid: true, enabledKnown };
+          }
+
+          export async function runReadinessCheck({ env = process.env, fetchImpl = globalThis.fetch, nowMs = Date.now() } = {}) {
+            const at = Number.isFinite(nowMs) ? nowMs : Date.now();
+            const out = createOutput(at);
+            const envStaging = String(env.STAGING_D1_DATABASE_ID ?? "").trim();
+            const envProduction = String(env.PRODUCTION_D1_DATABASE_ID ?? "").trim();
+            out.target = {
+              stagingUuidPinned: envStaging === STAGING_UUID,
+              stagingNamePinned: true,
+              productionGuardPinned: envProduction === PRODUCTION_UUID,
+              productionGuardRejected: envStaging === STAGING_UUID && envProduction === PRODUCTION_UUID && envStaging !== envProduction
+            };
+            const addBlocking = (code) => out.blockingReasons.push(code);
+            const addUnknown = (code) => out.unknownReasons.push(code);
+
+            const finalize = () => {
+              for (const item of out.unreadable) addUnknown("query_unreadable:" + item.query);
+              out.blockingReasons = [...new Set(out.blockingReasons)].sort();
+              out.unknownReasons = [...new Set(out.unknownReasons)].sort();
+              const checks = Object.values(out.checks);
+              if (out.blockingReasons.length > 0 || checks.some((value) => value === false)) {
+                out.verdict = "NOT_READY";
+              } else if (out.unknownReasons.length > 0 || checks.some((value) => value === null) || out.error) {
+                out.verdict = "UNKNOWN";
+              } else {
+                out.verdict = "READY_FOR_OWNER_REVIEW";
+              }
+              out.ok = out.verdict === "READY_FOR_OWNER_REVIEW";
+              return out;
+            };
+
+            const fatalNotReady = (code, blockingCode = code) => {
+              out.error = code;
+              addBlocking(blockingCode);
+              return finalize();
+            };
+            const fatalUnknown = (code) => {
+              out.error = code;
+              addUnknown(code);
+              return finalize();
+            };
+
+            const validated = validateEnv(env);
+            if (!validated.ok) return fatalNotReady(validated.code);
+            const creds = { account: validated.account, token: validated.token };
+            const metaPath = "/accounts/" + creds.account + "/d1/database/" + STAGING_UUID;
+            const queryPath = metaPath + "/query";
+
+            async function cfRequest({ method, path: requestPath, body }) {
+              let allowedEndpoint = false;
+              if (method === "GET" && requestPath === metaPath && body === undefined) allowedEndpoint = true;
+              if (method === "POST" && requestPath === queryPath) allowedEndpoint = true;
+              if (!allowedEndpoint) return { ok: false, code: "endpoint_not_allowed" };
+              if (method === "POST") {
+                if (!body || typeof body !== "object" || Array.isArray(body)) return { ok: false, code: "read_only_guard_refused" };
+                const keys = Object.keys(body).sort().join(",");
+                if (keys !== "params,sql" && keys !== "sql") return { ok: false, code: "read_only_guard_refused" };
+                if (!assertReadOnlySql(body.sql).ok) return { ok: false, code: "read_only_guard_refused" };
+                if (body.params !== undefined && (!Array.isArray(body.params) || body.params.length > 10)) {
+                  return { ok: false, code: "read_only_guard_refused" };
+                }
+              }
+              if (typeof fetchImpl !== "function") return { ok: false, code: "fetch_unavailable" };
+              let response;
+              try {
+                response = await fetchImpl(BASE_URL + requestPath, {
+                  method,
+                  headers: {
+                    authorization: "Bearer " + creds.token,
+                    ...(body ? { "content-type": "application/json" } : {})
+                  },
+                  body: body ? JSON.stringify(body) : undefined,
+                  redirect: "error",
+                  signal: AbortSignal.timeout(20000)
+                });
+              } catch {
+                return { ok: false, code: "cloudflare_unreachable" };
+              }
+              if (!response || typeof response.status !== "number") return { ok: false, code: "cloudflare_invalid_response" };
+              if (!response.ok) return { ok: false, code: "cloudflare_http_" + response.status };
+              let payload;
+              try {
+                payload = await response.json();
+              } catch {
+                return { ok: false, code: "cloudflare_invalid_json" };
+              }
+              if (!payload || typeof payload !== "object" || Array.isArray(payload)) return { ok: false, code: "cloudflare_invalid_response" };
+              if (payload.success === false) return { ok: false, code: "cloudflare_api_failure" };
+              if (payload.success !== true) return { ok: false, code: "cloudflare_invalid_response" };
+              return { ok: true, payload };
+            }
+
+            async function runQuery(name, sql, params = []) {
+              const guard = assertReadOnlySql(sql);
+              if (!guard.ok) {
+                out.checks.readOnlySqlGuardApplied = false;
+                out.unreadable.push({ query: name, code: "read_only_guard_refused" });
+                return null;
+              }
+              const result = await cfRequest({ method: "POST", path: queryPath, body: { sql, params } });
+              if (!result.ok) {
+                out.unreadable.push({ query: name, code: result.code });
+                return null;
+              }
+              const batches = result.payload.result;
+              if (!Array.isArray(batches) || batches.length === 0 || !batches.every((item) => item && typeof item === "object" && Array.isArray(item.results))) {
+                out.unreadable.push({ query: name, code: "malformed_query_result" });
+                return null;
+              }
+              return batches.flatMap((item) => item.results);
+            }
+
+            const metaRes = await cfRequest({ method: "GET", path: metaPath });
+            if (!metaRes.ok) return fatalUnknown(metaRes.code);
+            const metaRaw = metaRes.payload.result;
+            const item = Array.isArray(metaRaw) ? metaRaw[0] : metaRaw;
+            if (!item || typeof item !== "object" || Array.isArray(item)) return fatalUnknown("metadata_invalid");
+            const nameMatch = String(item.name ?? "") === STAGING_NAME;
+            const uuidMatch = String(item.uuid ?? "").toLowerCase() === STAGING_UUID;
+            const versionProduction = item.version === "production";
+            const identityMatched = nameMatch && uuidMatch && versionProduction;
+            out.data.database = { nameMatch, uuidMatch, versionProduction, identityMatched };
+            out.checks.databaseIdentityMatched = identityMatched;
+            if (!identityMatched) return fatalNotReady("identity_or_version_mismatch");
+
+            const schemaRows = await runQuery("schema", READ_ONLY_SQL.schema);
+            let tableSet = null;
+            if (schemaRows) {
+              const names = [];
+              let bad = false;
+              for (const row of schemaRows) {
+                if (!row || typeof row !== "object" || Array.isArray(row) || typeof row.name !== "string" || !row.name) {
+                  bad = true;
+                  break;
+                }
+                names.push(row.name);
+              }
+              if (bad) {
+                addUnknown("malformed_schema_rows");
+              } else {
+                tableSet = new Set(names);
+                out.data.schema.tableCount = names.length;
+                const required = {};
+                const missing = [];
+                for (const table of REQUIRED_TABLES) {
+                  required[table] = tableSet.has(table);
+                  if (!tableSet.has(table)) missing.push(table);
+                }
+                out.data.schema.requiredTables = required;
+                out.data.schema.missingRequiredTables = missing;
+                out.checks.requiredTablesPresent = missing.length === 0 ? true : null;
+                for (const table of missing) addUnknown("required_table_missing:" + table);
+              }
+            }
+
+            const has = (table) => tableSet !== null && tableSet.has(table);
+
+            // ---------------------------------------------------------------- tick ledger
+            if (has("habitat_ax_tick_runs")) {
+              const activeRes = await runQuery("tick_active", READ_ONLY_SQL.tickActive);
+              const lanesRes = await runQuery("tick_active_lanes", READ_ONLY_SQL.tickActiveLanes);
+              const recentRes = await runQuery("tick_recent", READ_ONLY_SQL.tickRecent);
+              out.data.ticks.available = !!(activeRes && lanesRes && recentRes);
+
+              let activeCount = null;
+              let activeCountOk = false;
+              let oldestStarted = null;
+              if (activeRes) {
+                if (activeRes.length !== 1) {
+                  addUnknown("malformed_tick_active_count");
+                } else {
+                  const row = activeRes[0];
+                  const count = toCount(row?.n);
+                  if (count === null) addUnknown("malformed_tick_active_count");
+                  else {
+                    activeCount = count;
+                    activeCountOk = true;
+                  }
+                  const oldest = isoField(row?.oldest_started_at);
+                  if (!oldest.ok) addUnknown("malformed_tick_active_started_at");
+                  else oldestStarted = oldest.value;
+                }
+              }
+
+              let lanes = [];
+              let lanesOk = false;
+              if (lanesRes) {
+                lanesOk = true;
+                for (const row of lanesRes) {
+                  const lane = safeToken(row?.lane, 24);
+                  const count = toCount(row?.n);
+                  if (!lane || count === null) {
+                    lanesOk = false;
+                    addUnknown("malformed_tick_active_lanes");
+                    continue;
+                  }
+                  lanes.push({ lane, count });
+                }
+                out.data.ticks.activeLanes = lanes;
+                if (activeCountOk && lanes.length > 0) {
+                  const sum = lanes.reduce((total, entry) => total + entry.count, 0);
+                  if (sum !== activeCount) addUnknown("tick_active_count_mismatch");
+                }
+              }
+
+              if (activeCountOk) {
+                out.data.ticks.activeCount = activeCount;
+                if (activeCount === 0) {
+                  out.checks.noActiveTickRun = true;
+                  out.data.ticks.staleActiveTick = false;
+                } else {
+                  out.checks.noActiveTickRun = false;
+                  addBlocking("active_tick_run");
+                  out.data.ticks.oldestActiveStartedAt = oldestStarted;
+                  const age = ageSeconds(oldestStarted, at);
+                  out.data.ticks.oldestActiveAgeSeconds = age;
+                  if (oldestStarted === null || age === null) {
+                    out.data.ticks.staleActiveTick = null;
+                    addUnknown("active_tick_age_unknown");
+                  } else {
+                    const stale = at - Date.parse(oldestStarted) > STALE_TICK_MS;
+                    out.data.ticks.staleActiveTick = stale;
+                    if (stale) addBlocking("stale_active_tick_run");
+                  }
+                }
+              }
+
+              let recent = [];
+              let recentOk = false;
+              if (recentRes) {
+                recentOk = true;
+                for (const row of recentRes) {
+                  const clean = sanitizeTickRow(row, at);
+                  if (!clean.ok) {
+                    recentOk = false;
+                    addUnknown("malformed_tick_row");
+                  }
+                  if (clean.value && recent.length < 5) recent.push(clean.value);
+                }
+              }
+              out.data.ticks.recent = recent;
+              const latest = recent.length > 0 ? recent[0] : null;
+              out.data.ticks.latest = latest;
+              if (recentRes && recentRes.length === 0) addUnknown("no_tick_run_history");
+              if (recentOk && latest) {
+                if (latest.outcome === "ok" && latest.finishedAt !== null) {
+                  out.checks.latestTickOutcomeOk = true;
+                } else {
+                  out.checks.latestTickOutcomeOk = false;
+                  addBlocking("latest_tick_not_ok");
+                }
+              }
+            }
+
+            // ---------------------------------------------------------------- bounded scheduler state
+            let stateLockKnown = false;
+            if (has("habitat_ax_scheduler_state")) {
+              out.data.scheduler.tablePresent = true;
+              const rows = await runQuery("scheduler_state", READ_ONLY_SQL.schedulerState);
+              out.data.scheduler.available = rows !== null;
+              if (rows) {
+                out.data.scheduler.rowPresent = rows.length > 0;
+                if (rows.length === 0) {
+                  addUnknown("scheduler_state_row_missing");
+                } else if (rows.length !== 1) {
+                  addUnknown("malformed_scheduler_state");
+                } else {
+                  const row = rows[0];
+                  const enabled = toBool01(row.enabled);
+                  const interval = toCount(row.interval_ms);
+                  const failures = toCount(row.consecutive_failures);
+                  const updated = isoField(row.updated_at);
+                  const stateLock = isoField(row.lock_expires_at);
+                  if (enabled === null) addUnknown("malformed_scheduler_state");
+                  if (interval === null || interval <= 0) addUnknown("malformed_scheduler_state");
+                  if (failures === null) addUnknown("malformed_scheduler_state");
+                  if (!updated.ok || !updated.value) addUnknown("malformed_scheduler_state");
+                  if (!stateLock.ok) addUnknown("malformed_scheduler_state");
+                  out.data.scheduler.enabled = enabled;
+                  out.data.scheduler.intervalMs = interval;
+                  out.data.scheduler.consecutiveFailures = failures;
+                  if (failures === 0) {
+                    out.checks.schedulerFailuresZero = true;
+                  } else if (failures !== null && failures > 0) {
+                    out.checks.schedulerFailuresZero = false;
+                    addBlocking("scheduler_failure_state_present");
+                  }
+                  out.data.scheduler.updatedAt = updated.value;
+                  out.data.scheduler.stateLockExpiresAt = stateLock.value;
+                  const stateLockActive = stateLock.ok && stateLock.value !== null ? Date.parse(stateLock.value) > at : stateLock.ok ? false : null;
+                  out.data.scheduler.stateLockActive = stateLockActive;
+                  stateLockKnown = stateLock.ok;
+                  if (stateLockActive === true) addBlocking("scheduler_state_lock_active");
+                  if (enabled === true) {
+                    out.checks.schedulerDisabled = false;
+                    addBlocking("scheduler_enabled");
+                  } else if (enabled === false) {
+                    out.checks.schedulerDisabled = true;
+                  }
+                }
+              }
+            } else if (tableSet) {
+              out.data.scheduler.tablePresent = false;
+            }
+
+            // ---------------------------------------------------------------- scheduler fencing lock
+            let lockKnown = false;
+            if (has("habitat_ax_scheduler_locks")) {
+              out.data.scheduler.lockTablePresent = true;
+              const rows = await runQuery("scheduler_lock", READ_ONLY_SQL.schedulerLock);
+              if (rows) {
+                if (rows.length === 0) {
+                  out.data.scheduler.lockRowPresent = false;
+                  out.data.scheduler.lockActive = false;
+                  lockKnown = true;
+                } else if (rows.length !== 1) {
+                  addUnknown("malformed_scheduler_lock");
+                } else {
+                  const row = rows[0];
+                  const fence = toCount(row?.fence);
+                  const expires = isoField(row?.expires_at);
+                  const valid = fence !== null && expires.ok;
+                  if (!valid) addUnknown("malformed_scheduler_lock");
+                  out.data.scheduler.lockRowPresent = true;
+                  out.data.scheduler.lockFence = fence;
+                  out.data.scheduler.lockExpiresAt = expires.value;
+                  if (expires.ok) {
+                    const active = expires.value !== null && Date.parse(expires.value) > at;
+                    out.data.scheduler.lockActive = active;
+                    if (active) addBlocking("scheduler_lock_held");
+                    lockKnown = valid;
+                  }
+                }
+              }
+            } else if (tableSet) {
+              out.data.scheduler.lockTablePresent = false;
+            }
+
+            if (out.data.scheduler.lockActive === true || out.data.scheduler.stateLockActive === true) {
+              if (out.checks.schedulerLockInactive !== false) out.checks.schedulerLockInactive = false;
+            } else if (lockKnown && stateLockKnown) {
+              out.checks.schedulerLockInactive = true;
+            }
+
+            // ---------------------------------------------------------------- legacy scheduler row
+            if (has("habitat_ax_scheduler")) {
+              out.data.legacyScheduler.tablePresent = true;
+              const rows = await runQuery("legacy_scheduler", READ_ONLY_SQL.legacyScheduler);
+              out.data.legacyScheduler.available = rows !== null;
+              if (rows) {
+                if (rows.length === 0) {
+                  out.data.legacyScheduler.rowPresent = false;
+                  addUnknown("legacy_scheduler_row_missing");
+                } else if (rows.length !== 1) {
+                  out.data.legacyScheduler.rowPresent = false;
+                  addUnknown("malformed_legacy_scheduler");
+                } else {
+                  const parsed = parseLegacyScheduler(rows[0], at);
+                  Object.assign(out.data.legacyScheduler, parsed.value);
+                  for (const problem of new Set(parsed.problems)) addUnknown(problem);
+                  if (parsed.recordValid) {
+                    if (parsed.value.leaseActive === true) {
+                      out.checks.legacySchedulerLeaseInactive = false;
+                      addBlocking("legacy_scheduler_lease_active");
+                    } else if (parsed.value.leaseActive === false) {
+                      out.checks.legacySchedulerLeaseInactive = true;
+                    }
+                    if (parsed.value.enabled === true) {
+                      out.checks.legacySchedulerNotEnabled = false;
+                      addBlocking("legacy_scheduler_enabled");
+                    } else if (parsed.enabledKnown) {
+                      out.checks.legacySchedulerNotEnabled = true;
+                    }
+                    if (parsed.value.failures === null) {
+                      addUnknown("legacy_scheduler_failures_unknown");
+                    } else if (parsed.value.failures > 0 || parsed.value.lastStatus === "failed") {
+                      out.checks.legacySchedulerFailuresZero = false;
+                      addBlocking("legacy_scheduler_failure_state_present");
+                    } else {
+                      out.checks.legacySchedulerFailuresZero = true;
+                    }
+                  }
+                }
+              }
+            } else if (tableSet) {
+              out.data.legacyScheduler.tablePresent = false;
+            }
+
+            // ---------------------------------------------------------------- task deliveries
+            if (has("habitat_ax_task_deliveries")) {
+              out.data.deliveries.tablePresent = true;
+              const countsRows = await runQuery("delivery_counts", READ_ONLY_SQL.deliveryCounts);
+              const otherRows = await runQuery("delivery_other_active", READ_ONLY_SQL.deliveryOtherActive, [PINS.delivery]);
+              const pinnedRows = await runQuery("delivery_pinned", READ_ONLY_SQL.deliveryPinned, [PINS.delivery]);
+              out.data.deliveries.available = !!(countsRows && otherRows && pinnedRows);
+
+              if (countsRows) {
+                const counts = Object.fromEntries([...DELIVERY_STATES, "other"].map((name) => [name, 0]));
+                let total = 0;
+                let bad = false;
+                for (const row of countsRows) {
+                  const state = safeToken(row?.state, 24);
+                  const count = toCount(row?.n);
+                  if (!state || count === null) {
+                    bad = true;
+                    continue;
+                  }
+                  const key = DELIVERY_STATES.includes(state) ? state : "other";
+                  counts[key] += count;
+                  total += count;
+                }
+                if (bad) addUnknown("malformed_delivery_counts");
+                else {
+                  out.data.deliveries.counts = counts;
+                  out.data.deliveries.total = total;
+                }
+              }
+
+              if (otherRows) {
+                if (otherRows.length !== 1) {
+                  addUnknown("malformed_delivery_count");
+                } else {
+                  const count = toCount(otherRows[0]?.n);
+                  if (count === null) addUnknown("malformed_delivery_count");
+                  else {
+                    out.data.deliveries.activeExcludingPinned = count;
+                    if (count === 0) out.checks.noOtherActiveDeliveries = true;
+                    else {
+                      out.checks.noOtherActiveDeliveries = false;
+                      addBlocking("other_active_delivery_present");
+                    }
+                  }
+                }
+              }
+
+              if (pinnedRows) {
+                if (pinnedRows.length === 0) {
+                  out.data.deliveries.pinned.present = false;
+                  out.checks.pinnedDeliveryBlocked = false;
+                  addBlocking("pinned_delivery_missing");
+                } else if (pinnedRows.length !== 1) {
+                  addUnknown("malformed_pinned_delivery");
+                } else {
+                  const row = pinnedRows[0];
+                  const state = safeToken(row?.state, 24);
+                  const attempts = toCount(row?.attempts);
+                  const lease = isoField(row?.lease_expires_at);
+                  const updated = isoField(row?.updated_at);
+                  const missionMatched = String(row?.mission_id ?? "") === PINS.mission;
+                  let valid = !!state && attempts !== null && lease.ok && updated.ok && !!updated.value;
+                  if (!valid) addUnknown("malformed_pinned_delivery");
+                  const leaseActive = lease.ok ? (lease.value !== null && Date.parse(lease.value) > at) : null;
+                  out.data.deliveries.pinned = {
+                    present: true,
+                    state,
+                    missionMatched,
+                    attempts,
+                    leaseActive,
+                    updatedAt: updated.value
+                  };
+                  if (valid) {
+                    let ok = true;
+                    if (state !== "blocked") {
+                      ok = false;
+                      addBlocking("pinned_delivery_state_mismatch");
+                    }
+                    if (!missionMatched) {
+                      ok = false;
+                      addBlocking("pinned_delivery_mission_mismatch");
+                    }
+                    if (leaseActive === true) {
+                      ok = false;
+                      addBlocking("pinned_delivery_lease_active");
+                    }
+                    out.checks.pinnedDeliveryBlocked = ok;
+                  } else {
+                    if (leaseActive === true) {
+                      addBlocking("pinned_delivery_lease_active");
+                    }
+                  }
+                }
+              }
+            } else if (tableSet) {
+              out.data.deliveries.tablePresent = false;
+            }
+
+            // ---------------------------------------------------------------- heartbeat backlog
+            const hasHeartbeatEvents = has("habitat_ax_heartbeat_events");
+            const hasHeartbeatState = has("habitat_ax_heartbeat_state");
+            let heartbeatEventsOk = false;
+            let heartbeatStateOk = false;
+            if (tableSet) out.data.heartbeats.tablesPresent = hasHeartbeatEvents && hasHeartbeatState;
+            if (hasHeartbeatEvents) {
+              const rows = await runQuery("heartbeat_events", READ_ONLY_SQL.heartbeatEvents);
+              if (rows) {
+                const known = ["pending", "delivered", "acknowledged", "dead"];
+                const events = { pending: 0, delivered: 0, acknowledged: 0, dead: 0, other: 0, total: 0 };
+                let bad = false;
+                for (const row of rows) {
+                  const status = safeToken(row?.status, 24);
+                  const count = toCount(row?.n);
+                  if (!status || count === null) {
+                    bad = true;
+                    continue;
+                  }
+                  const key = known.includes(status) ? status : "other";
+                  events[key] += count;
+                  events.total += count;
+                }
+                if (bad) addUnknown("malformed_heartbeat_counts");
+                else {
+                  out.data.heartbeats.events = events;
+                  heartbeatEventsOk = true;
+                  out.checks.noPendingHeartbeatEvents = events.pending === 0;
+                  if (events.pending > 0) {
+                    out.checks.noPendingHeartbeatEvents = false;
+                    addBlocking("heartbeat_pending_backlog");
+                  }
+                }
+              }
+            }
+            if (hasHeartbeatState) {
+              const rows = await runQuery("heartbeat_state", READ_ONLY_SQL.heartbeatState);
+              const statusRows = await runQuery("heartbeat_state_statuses", READ_ONLY_SQL.heartbeatStateStatuses);
+              let stateQueriesOk = !!(rows && statusRows);
+              if (rows) {
+                if (rows.length !== 1) {
+                  addUnknown("malformed_heartbeat_state");
+                  stateQueriesOk = false;
+                } else {
+                  const row = rows[0];
+                  const count = toCount(row?.n);
+                  const missed = toCount(row?.missed);
+                  const failures = toCount(row?.failures);
+                  const beat = isoField(row?.last_beat_at);
+                  const seen = isoField(row?.last_seen_at);
+                  const ack = isoField(row?.last_ack_at);
+                  const valid = count !== null && missed !== null && failures !== null && beat.ok && seen.ok && ack.ok;
+                  if (!valid) {
+                    addUnknown("malformed_heartbeat_state");
+                    stateQueriesOk = false;
+                  }
+                  out.data.heartbeats.state = {
+                    rows: count,
+                    missedBeats: missed,
+                    failures,
+                    latestBeatAt: beat.value,
+                    latestSeenAt: seen.value,
+                    latestAckAt: ack.value,
+                    statusCounts: out.data.heartbeats.state.statusCounts
+                  };
+                }
+              }
+              if (statusRows) {
+                const statusCounts = {};
+                let bad = false;
+                for (const row of statusRows) {
+                  const status = safeToken(row?.status, 24);
+                  const count = toCount(row?.n);
+                  if (!status || count === null) {
+                    bad = true;
+                    continue;
+                  }
+                  statusCounts[status] = (statusCounts[status] || 0) + count;
+                }
+                if (bad) {
+                  addUnknown("malformed_heartbeat_state");
+                  stateQueriesOk = false;
+                } else {
+                  out.data.heartbeats.state.statusCounts = statusCounts;
+                }
+              }
+              if (stateQueriesOk) heartbeatStateOk = true;
+            }
+            out.data.heartbeats.available = heartbeatEventsOk && heartbeatStateOk;
+            if (heartbeatEventsOk && heartbeatStateOk) {
+              const dead = out.data.heartbeats.events.dead;
+              const missed = out.data.heartbeats.state.missedBeats;
+              const failures = out.data.heartbeats.state.failures;
+              if (dead !== null && missed !== null && failures !== null) {
+                if (dead > 0 || missed > 0 || failures > 0) {
+                  out.checks.heartbeatFailureStateClear = false;
+                  addBlocking("heartbeat_failure_state_present");
+                } else {
+                  out.checks.heartbeatFailureStateClear = true;
+                }
+              }
+            }
+
+            return finalize();
+          }
+
+          export async function main({ env = process.env, fetchImpl = globalThis.fetch, nowMs = Date.now() } = {}) {
+            let output;
+            try {
+              output = await runReadinessCheck({ env, fetchImpl, nowMs });
+            } catch {
+              output = createOutput(Number.isFinite(nowMs) ? nowMs : Date.now());
+              output.error = "unexpected_error";
+              output.unknownReasons = ["unexpected_error"];
+              output.verdict = "UNKNOWN";
+              output.ok = false;
+            }
+            return { output, exitCode: output.ok ? 0 : 1 };
+          }
+
+          const invokedFile = process.argv[1] ? pathToFileURL(path.resolve(process.argv[1])).href : null;
+          const invokedDirectly = invokedFile ? invokedFile === import.meta.url : /\/\[eval\d+\]$/.test(import.meta.url);
+          if (invokedDirectly) {
+            const result = await main();
+            process.stdout.write(JSON.stringify(result.output, null, 2) + "\n");
+            process.exitCode = result.exitCode;
+          }
+          NODE
+
+      - name: Upload sanitized evidence
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: staging-d1-readiness-check
+          path: staging-d1-readiness-check.json
+          if-no-files-found: warn
+          retention-days: 7

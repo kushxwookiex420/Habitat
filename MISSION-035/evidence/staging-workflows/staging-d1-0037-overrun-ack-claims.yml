@@ -1,0 +1,142 @@
+name: Staging D1 migration 0037 only (owner dispatch)
+
+# Proposal: applies exactly migrations/0037_ax_scheduler_overrun_ack_claims.sql to staging.
+# Manual workflow_dispatch only. No push, schedule or request-file trigger exists. Only the repository
+# owner may dispatch, the exact phrase is required, the target must be a D1 UUID different from
+# production, and the scope is fixed to the single 0037 file. The token comes only from the existing
+# repository secret and is never echoed. Preflight and post-check are read-only SELECT scripts.
+on:
+  workflow_dispatch:
+    inputs:
+      confirm:
+        description: "Type apply-0037-staging to create the acknowledgement claims table in staging only"
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: habitat-staging-d1-migration-0037
+  cancel-in-progress: false
+
+jobs:
+  migrate:
+    if: github.ref == 'refs/heads/staging/integration'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Require manual confirmation and a non-production target
+        id: gate
+        env:
+          CONFIRM: ${{ inputs.confirm }}
+          ACTOR: ${{ github.actor }}
+          OWNER: ${{ github.repository_owner }}
+          TARGET: ${{ vars.HABITAT_STAGING_D1_DATABASE_ID }}
+          PRODUCTION: ${{ vars.HABITAT_D1_DATABASE_ID }}
+          ACCOUNT: ${{ vars.CLOUDFLARE_ACCOUNT_ID }}
+          TOKEN: ${{ secrets.HABITAT_D1_API_TOKEN }}
+        run: node scripts/staging-d1-0037-gate.mjs
+
+      - name: Fix scope to 0037 only
+        if: steps.gate.outputs.execute == 'true'
+        shell: bash
+        env:
+          SCOPE_FROM: "0037"
+          SCOPE_EXPECT: "0037_ax_scheduler_overrun_ack_claims.sql"
+        run: |
+          set -euo pipefail
+          fixed="0037_ax_scheduler_overrun_ack_claims.sql"
+          if [ "${SCOPE_FROM}" != "0037" ] || [ "${SCOPE_EXPECT}" != "${fixed}" ]; then
+            echo "::error::this workflow is fixed to ${fixed}; nothing was sent"
+            exit 1
+          fi
+          echo "scope fixed: 0037_ax_scheduler_overrun_ack_claims.sql"
+
+      - name: Read-only preflight before 0037
+        if: steps.gate.outputs.execute == 'true'
+        shell: bash
+        env:
+          CLOUDFLARE_ACCOUNT_ID: ${{ vars.CLOUDFLARE_ACCOUNT_ID }}
+          HABITAT_D1_API_TOKEN: ${{ secrets.HABITAT_D1_API_TOKEN }}
+          STAGING_D1_DATABASE_ID: ${{ vars.HABITAT_STAGING_D1_DATABASE_ID }}
+          PRODUCTION_D1_DATABASE_ID: ${{ vars.HABITAT_D1_DATABASE_ID }}
+        run: |
+          set -euo pipefail
+          node scripts/staging-preflight-0037.mjs --mode pre | tee staging-0037-preflight-pre.json
+
+      - name: Apply exactly 0037 and verify schema
+        if: steps.gate.outputs.execute == 'true'
+        shell: bash
+        env:
+          CLOUDFLARE_ACCOUNT_ID: ${{ vars.CLOUDFLARE_ACCOUNT_ID }}
+          HABITAT_D1_API_TOKEN: ${{ secrets.HABITAT_D1_API_TOKEN }}
+          STAGING_D1_DATABASE_ID: ${{ vars.HABITAT_STAGING_D1_DATABASE_ID }}
+          PRODUCTION_D1_DATABASE_ID: ${{ vars.HABITAT_D1_DATABASE_ID }}
+          STAGING_MIGRATE_FROM: "0037"
+          STAGING_MIGRATE_EXPECT: "0037_ax_scheduler_overrun_ack_claims.sql"
+        run: |
+          set -euo pipefail
+          set +e
+          node scripts/staging-migrate.mjs > staging-migration-evidence.raw.json 2> staging-migration-runner.log
+          runner_status=$?
+          set -e
+          if [[ "$runner_status" -ne 0 ]]; then
+            jq 'del(.databaseId)' staging-migration-evidence.raw.json > staging-migration-evidence.json || true
+            rm -f staging-migration-evidence.raw.json
+            echo "::error::0037 staging migration failed; inspect redacted evidence"
+            exit "$runner_status"
+          fi
+          jq -e '
+            .ok == true and
+            .mode == "migrate" and
+            .fromMigration == "0037" and
+            .productionIdDiffers == true and
+            .target.environment == "staging" and
+            (.target.databaseFingerprint | type == "string" and test("^[0-9a-f]{16}$")) and
+            .applied == ["0037_ax_scheduler_overrun_ack_claims.sql"] and
+            .missingTables == [] and
+            .missingIndexes == [] and
+            .result.ok == true and
+            (.after.tables | index("habitat_ax_scheduler_overrun_ack_claims")) != null and
+            (.after.indexes | index("habitat_ax_scheduler_overrun_ack_claims_token")) != null and
+            (.after.indexes | index("habitat_ax_scheduler_overrun_ack_claims_previous_run")) != null and
+            (.after.indexes | index("habitat_ax_scheduler_overrun_ack_claims_claimed_at")) != null and
+            (.recovery.timestamp | type == "string") and
+            (.recovery.restore | type == "string") and
+            .restorePoint.verified == true
+          ' staging-migration-evidence.raw.json > /dev/null
+          jq 'del(.databaseId)' staging-migration-evidence.raw.json > staging-migration-evidence.json
+          rm -f staging-migration-evidence.raw.json
+          echo "Exactly 0037_ax_scheduler_overrun_ack_claims.sql applied; the claims table and indexes exist."
+
+      - name: Read-only post-check after 0037
+        if: steps.gate.outputs.execute == 'true'
+        shell: bash
+        env:
+          CLOUDFLARE_ACCOUNT_ID: ${{ vars.CLOUDFLARE_ACCOUNT_ID }}
+          HABITAT_D1_API_TOKEN: ${{ secrets.HABITAT_D1_API_TOKEN }}
+          STAGING_D1_DATABASE_ID: ${{ vars.HABITAT_STAGING_D1_DATABASE_ID }}
+          PRODUCTION_D1_DATABASE_ID: ${{ vars.HABITAT_D1_DATABASE_ID }}
+        run: |
+          set -euo pipefail
+          node scripts/staging-preflight-0037.mjs --mode post | tee staging-0037-preflight-post.json
+
+      - name: Upload redacted preflight and migration evidence
+        if: always() && steps.gate.outputs.execute == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: staging-0037-migration-evidence
+          path: |
+            staging-0037-preflight-pre.json
+            staging-0037-preflight-post.json
+            staging-migration-evidence.json
+            staging-migration-runner.log
+          if-no-files-found: warn
+          retention-days: 30

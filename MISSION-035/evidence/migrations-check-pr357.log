@@ -1,0 +1,610 @@
+
+> habitat-audrey-backend@0.5.0 migrations:check
+> node scripts/migration-check.mjs
+
+{
+  "ok": true,
+  "files": [
+    "0001_habitat_tasks.sql",
+    "0002_habitat_command_tasks.sql",
+    "0003_ax_memory_notifications.sql",
+    "0004_ax_objectives_incidents.sql",
+    "0005_ax_security_scheduler.sql",
+    "0006_ax_nexus_messages.sql",
+    "0007_ax_cost_ledger.sql",
+    "0008_ax_capability_registry.sql",
+    "0009_ax_fulfillment_treasury.sql",
+    "0010_ax_workforce.sql",
+    "0011_ax_missions.sql",
+    "0012_ax_gateway.sql",
+    "0013_ax_heartbeat.sql",
+    "0014_ax_gateway_rate_limits.sql",
+    "0015_ax_mcp_events.sql",
+    "0016_ax_mcp_delivery_leases.sql",
+    "0017_ax_approval_nonces.sql",
+    "0018_ax_workforce_v1.sql",
+    "0019_ax_workforce_identity.sql",
+    "0020_ax_browser.sql",
+    "0021_ax_cockpit.sql",
+    "0022_ax_opportunities.sql",
+    "0023_ax_work_orders.sql",
+    "0024_chatgpt_submissions.sql",
+    "0025_ax_task_deliveries.sql",
+    "0026_ax_run_checkpoints.sql",
+    "0027_ax_wake_admissions.sql",
+    "0028_ax_tick_runs.sql",
+    "0029_ax_supervisor.sql",
+    "0030_ax_mission_graph.sql",
+    "0031_ax_provider_executions.sql",
+    "0032_ax_artifacts.sql",
+    "0033_ax_scheduler_fencing.sql",
+    "0034_ax_acceptance_claims.sql",
+    "0035_ax_tick_run_capabilities.sql",
+    "0036_ax_scheduler_overrun_ack_nonces.sql",
+    "0037_ax_scheduler_overrun_ack_claims.sql",
+    "0038_ax_scheduler_overrun_ack_confirmations.sql"
+  ],
+  "checks": [
+    {
+      "name": "fresh table habitat_command_tasks",
+      "ok": true,
+      "detail": null
+    },
+    {
+      "name": "fresh table habitat_ax_memory",
+      "ok": true,
+      "detail": null
+    },
+    {
+      "name": "fresh table habitat_ax_notifications",
+      "ok": true,
+      "detail": null
+    },
+    {
+      "name": "fresh table habitat_ax_objectives",
+      "ok": true,
+      "detail": null
+    },
+    {
+      "name": "fresh table habitat_ax_incidents",
+      "ok": true,
+      "detail": null
+    },
+    {
+      "name": "fresh table habitat_ax_security_events",
+      "ok": true,
+      "detail": null
+    },
+    {
+      "name": "fresh table habitat_ax_scheduler",
+      "ok": true,
+      "detail": null
+    },
+    {
+      "name": "fresh table habitat_ax_messages",
+      "ok": true,
+      "detail": null
+    },
+    {
+      "name": "fresh table habitat_ax_cost_ledger",
+      "ok": true,
+      "detail": null
+    },
+    {
+      "name": "fresh table habitat_ax_capabilities",
+      "ok": true,
+      "detail": null
+    },
+    {
+      "name": "fresh table habitat_ax_access_requests",
+      "ok": true,
+      "detail": null
+    },
+    {
+      "name": "fresh table habitat_ax_suppliers",
+      "ok": true,
+      "detail": null
+    },
+    {
+      "name": "fresh table habitat_ax_supplier_offers",
+      "ok": true,
+      "detail": null
+    },
+    {
+      "name": "fresh table habitat_ax_channel_rules",
+      "ok": true,
+      "detail": null
+    },
+    {
+      "name": "fresh table habitat_ax_revenue_events",
+      "ok": true,
+      "detail": null
+    },
+    {
+      "name": "fresh table habitat_ax_payouts",
+      "ok": true,
+      "detail": null
+    },
+    {
+      "name": "fresh table habitat_ax_treasury_accounts",
+      "ok": true,
+      "detail": null
+    },
+    {
+      "name": "fresh table habitat_ax_approval_nonces",
+      "ok": true,
+      "detail": null
+    },
+    {
+      "name": "fresh table habitat_ax_workforce_workers",
+      "ok": true,
+      "detail": null
+    },
+    {
+      "name": "fresh table habitat_ax_workforce_leases",
+      "ok": true,
+      "detail": null
+    },
+    {
+      "name": "fresh table habitat_ax_workforce_executions",
+      "ok": true,
+      "detail": null
+    },
+    {
+      "name": "fresh table habitat_ax_workforce_recovery",
+      "ok": true,
+      "detail": null
+    },
+    {
+      "name": "fresh table habitat_ax_workforce_credentials",
+      "ok": true,
+      "detail": null
+    },
+    {
+      "name": "fresh table habitat_ax_workforce_auth_nonces",
+      "ok": true,
+      "detail": null
+    },
+    {
+      "name": "fresh table habitat_ax_workforce_operations",
+      "ok": true,
+      "detail": null
+    },
+    {
+      "name": "fresh table habitat_ax_workforce_reassignments",
+      "ok": true,
+      "detail": null
+    },
+    {
+      "name": "fresh table habitat_ax_browser_sessions",
+      "ok": true,
+      "detail": null
+    },
+    {
+      "name": "fresh table habitat_ax_browser_actions",
+      "ok": true,
+      "detail": null
+    },
+    {
+      "name": "fresh table habitat_ax_browser_captures",
+      "ok": true,
+      "detail": null
+    },
+    {
+      "name": "fresh table habitat_ax_acceptance_claims",
+      "ok": true,
+      "detail": null
+    },
+    {
+      "name": "fresh table habitat_ax_tick_run_capabilities",
+      "ok": true,
+      "detail": null
+    },
+    {
+      "name": "fresh table habitat_ax_consults",
+      "ok": true,
+      "detail": null
+    },
+    {
+      "name": "fresh table habitat_ax_work_sessions",
+      "ok": true,
+      "detail": null
+    },
+    {
+      "name": "fresh table habitat_ax_session_checkpoints",
+      "ok": true,
+      "detail": null
+    },
+    {
+      "name": "fresh table habitat_ax_session_decisions",
+      "ok": true,
+      "detail": null
+    },
+    {
+      "name": "fresh table habitat_ax_session_facts",
+      "ok": true,
+      "detail": null
+    },
+    {
+      "name": "fresh table habitat_ax_supervisor_incidents",
+      "ok": true,
+      "detail": null
+    },
+    {
+      "name": "fresh table habitat_ax_control_flags",
+      "ok": true,
+      "detail": null
+    },
+    {
+      "name": "fresh table habitat_ax_provider_executions",
+      "ok": true,
+      "detail": null
+    },
+    {
+      "name": "fresh table habitat_ax_artifact_objects",
+      "ok": true,
+      "detail": null
+    },
+    {
+      "name": "fresh table habitat_ax_artifact_chunks",
+      "ok": true,
+      "detail": null
+    },
+    {
+      "name": "fresh table habitat_ax_artifact_manifests",
+      "ok": true,
+      "detail": null
+    },
+    {
+      "name": "fresh table habitat_ax_artifact_verifications",
+      "ok": true,
+      "detail": null
+    },
+    {
+      "name": "fresh table habitat_ax_scheduler_overrun_ack_nonces",
+      "ok": true,
+      "detail": null
+    },
+    {
+      "name": "fresh table habitat_ax_scheduler_overrun_ack_claims",
+      "ok": true,
+      "detail": null
+    },
+    {
+      "name": "fresh table habitat_ax_scheduler_overrun_ack_confirmations",
+      "ok": true,
+      "detail": null
+    },
+    {
+      "name": "fresh index habitat_ax_objectives_status",
+      "ok": true,
+      "detail": null
+    },
+    {
+      "name": "fresh index habitat_ax_incidents_fingerprint",
+      "ok": true,
+      "detail": null
+    },
+    {
+      "name": "fresh index habitat_ax_security_events_seq",
+      "ok": true,
+      "detail": null
+    },
+    {
+      "name": "fresh index habitat_ax_security_events_category",
+      "ok": true,
+      "detail": null
+    },
+    {
+      "name": "fresh index habitat_ax_messages_correlation",
+      "ok": true,
+      "detail": null
+    },
+    {
+      "name": "fresh index habitat_ax_messages_status_updated",
+      "ok": true,
+      "detail": null
+    },
+    {
+      "name": "fresh index habitat_ax_cost_ledger_updated_at",
+      "ok": true,
+      "detail": null
+    },
+    {
+      "name": "fresh index habitat_ax_approval_nonces_mission",
+      "ok": true,
+      "detail": null
+    },
+    {
+      "name": "fresh index habitat_ax_approval_nonces_approval",
+      "ok": true,
+      "detail": null
+    },
+    {
+      "name": "fresh index habitat_ax_approval_nonces_expiry",
+      "ok": true,
+      "detail": null
+    },
+    {
+      "name": "fresh index habitat_ax_workforce_leases_active_task",
+      "ok": true,
+      "detail": null
+    },
+    {
+      "name": "fresh index habitat_ax_workforce_leases_worker",
+      "ok": true,
+      "detail": null
+    },
+    {
+      "name": "fresh index habitat_ax_workforce_leases_expiry",
+      "ok": true,
+      "detail": null
+    },
+    {
+      "name": "fresh index habitat_ax_workforce_leases_mission",
+      "ok": true,
+      "detail": null
+    },
+    {
+      "name": "fresh index habitat_ax_workforce_executions_task",
+      "ok": true,
+      "detail": null
+    },
+    {
+      "name": "fresh index habitat_ax_workforce_executions_state",
+      "ok": true,
+      "detail": null
+    },
+    {
+      "name": "fresh index habitat_ax_workforce_workers_state",
+      "ok": true,
+      "detail": null
+    },
+    {
+      "name": "fresh index habitat_ax_workforce_recovery_mission",
+      "ok": true,
+      "detail": null
+    },
+    {
+      "name": "fresh index habitat_ax_workforce_recovery_kind",
+      "ok": true,
+      "detail": null
+    },
+    {
+      "name": "fresh index habitat_ax_workforce_credentials_worker",
+      "ok": true,
+      "detail": null
+    },
+    {
+      "name": "fresh index habitat_ax_workforce_credentials_expiry",
+      "ok": true,
+      "detail": null
+    },
+    {
+      "name": "fresh index habitat_ax_workforce_auth_nonces_expiry",
+      "ok": true,
+      "detail": null
+    },
+    {
+      "name": "fresh index habitat_ax_workforce_operations_state",
+      "ok": true,
+      "detail": null
+    },
+    {
+      "name": "fresh index habitat_ax_workforce_operations_reference",
+      "ok": true,
+      "detail": null
+    },
+    {
+      "name": "fresh index habitat_ax_workforce_reassignments_mission",
+      "ok": true,
+      "detail": null
+    },
+    {
+      "name": "fresh index habitat_ax_capabilities_kind",
+      "ok": true,
+      "detail": null
+    },
+    {
+      "name": "fresh index habitat_ax_capabilities_state",
+      "ok": true,
+      "detail": null
+    },
+    {
+      "name": "fresh index habitat_ax_access_requests_status",
+      "ok": true,
+      "detail": null
+    },
+    {
+      "name": "fresh index habitat_ax_access_requests_fingerprint",
+      "ok": true,
+      "detail": null
+    },
+    {
+      "name": "fresh index habitat_ax_suppliers_layer",
+      "ok": true,
+      "detail": null
+    },
+    {
+      "name": "fresh index habitat_ax_channel_rules_channel",
+      "ok": true,
+      "detail": null
+    },
+    {
+      "name": "fresh index habitat_ax_revenue_events_state",
+      "ok": true,
+      "detail": null
+    },
+    {
+      "name": "fresh index habitat_ax_payouts_state",
+      "ok": true,
+      "detail": null
+    },
+    {
+      "name": "fresh index habitat_ax_browser_sessions_client",
+      "ok": true,
+      "detail": null
+    },
+    {
+      "name": "fresh index habitat_ax_browser_sessions_state",
+      "ok": true,
+      "detail": null
+    },
+    {
+      "name": "fresh index habitat_ax_browser_actions_session",
+      "ok": true,
+      "detail": null
+    },
+    {
+      "name": "fresh index habitat_ax_browser_actions_decision",
+      "ok": true,
+      "detail": null
+    },
+    {
+      "name": "fresh index habitat_ax_browser_captures_session",
+      "ok": true,
+      "detail": null
+    },
+    {
+      "name": "fresh index habitat_ax_provider_executions_provider_state",
+      "ok": true,
+      "detail": null
+    },
+    {
+      "name": "fresh index habitat_ax_provider_executions_task",
+      "ok": true,
+      "detail": null
+    },
+    {
+      "name": "fresh index habitat_ax_artifact_objects_created",
+      "ok": true,
+      "detail": null
+    },
+    {
+      "name": "fresh index habitat_ax_artifact_manifests_created",
+      "ok": true,
+      "detail": null
+    },
+    {
+      "name": "fresh index habitat_ax_artifact_verifications_state",
+      "ok": true,
+      "detail": null
+    },
+    {
+      "name": "fresh index habitat_ax_tick_run_capabilities_updated",
+      "ok": true,
+      "detail": null
+    },
+    {
+      "name": "fresh index habitat_ax_scheduler_overrun_ack_ack_key",
+      "ok": true,
+      "detail": null
+    },
+    {
+      "name": "fresh index habitat_ax_scheduler_overrun_ack_previous_run",
+      "ok": true,
+      "detail": null
+    },
+    {
+      "name": "fresh index habitat_ax_scheduler_overrun_ack_expires",
+      "ok": true,
+      "detail": null
+    },
+    {
+      "name": "fresh index habitat_ax_scheduler_overrun_ack_claims_token",
+      "ok": true,
+      "detail": null
+    },
+    {
+      "name": "fresh index habitat_ax_scheduler_overrun_ack_claims_previous_run",
+      "ok": true,
+      "detail": null
+    },
+    {
+      "name": "fresh index habitat_ax_scheduler_overrun_ack_claims_claimed_at",
+      "ok": true,
+      "detail": null
+    },
+    {
+      "name": "fresh index habitat_ax_scheduler_overrun_ack_confirmations_confirmed_at",
+      "ok": true,
+      "detail": null
+    },
+    {
+      "name": "repeated migrations are idempotent",
+      "ok": true,
+      "detail": null
+    },
+    {
+      "name": "re-running migrations preserves artifact objects and verdicts",
+      "ok": true,
+      "detail": null
+    },
+    {
+      "name": "re-running migrations preserves scheduler state",
+      "ok": true,
+      "detail": null
+    },
+    {
+      "name": "re-running migrations preserves security events",
+      "ok": true,
+      "detail": null
+    },
+    {
+      "name": "security sequence is unique",
+      "ok": true,
+      "detail": null
+    },
+    {
+      "name": "upgrade preserves existing task data",
+      "ok": true,
+      "detail": null
+    },
+    {
+      "name": "upgrade adds security events table",
+      "ok": true,
+      "detail": null
+    },
+    {
+      "name": "upgrade adds scheduler table",
+      "ok": true,
+      "detail": null
+    },
+    {
+      "name": "upgrade adds the Ax-NEXUS message table",
+      "ok": true,
+      "detail": null
+    },
+    {
+      "name": "P1 upgrade preserves the cost ledger",
+      "ok": true,
+      "detail": null
+    },
+    {
+      "name": "P1 upgrade adds the capability registry",
+      "ok": true,
+      "detail": null
+    },
+    {
+      "name": "P1 upgrade adds the approval ledger",
+      "ok": true,
+      "detail": null
+    },
+    {
+      "name": "P1 upgrade adds treasury reporting tables",
+      "ok": true,
+      "detail": null
+    },
+    {
+      "name": "financial approvals do not need a capability id",
+      "ok": true,
+      "detail": null
+    }
+  ],
+  "summary": {
+    "checks": 111,
+    "passed": 111,
+    "failed": 0,
+    "environment": "node:sqlite in-memory (D1-compatible SQL only; not D1 itself)"
+  }
+}

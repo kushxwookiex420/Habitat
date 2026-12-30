@@ -1,0 +1,65 @@
+name: Habitat Live Smoke Test
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - "visual-qa.mjs"
+      - "product-demo-renderer.mjs"
+      - "tiktok-oauth.mjs"
+      - "d1-secret-vault.mjs"
+      - "tests/tiktok-oauth.test.mjs"
+      - "server.mjs"
+      - "package.json"
+      - "scripts/refresh-droppilot-catalog.mjs"
+      - ".github/workflows/habitat-live-smoke.yml"
+
+permissions:
+  contents: read
+
+jobs:
+  smoke:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - name: Verify deployed backend and renderer
+        shell: bash
+        run: |
+          set -euo pipefail
+          BASE="https://habitat-1-szzd.onrender.com"
+          # TikTok app-review prerequisite: verify the external-facing site and
+          # its legal/support pages are reachable, not just the OAuth endpoints.
+          for path in / /features /workflow /demo /terms /privacy /support; do
+            code="$(curl --silent --show-error --connect-timeout 10 --max-time 30 -o /tmp/public-page.html -w '%{http_code}' "$BASE$path" || true)"
+            if [[ "$code" != "200" || ! -s /tmp/public-page.html ]]; then
+              echo "FAIL public page $path HTTP ${code:-network_error}"
+              exit 1
+            fi
+            echo "PASS public page $path HTTP $code"
+          done
+          wait_json() {
+            local path="$1"
+            local output="/tmp/response.json"
+            local code=""
+            for attempt in $(seq 1 18); do
+              code="$(curl --silent --show-error --max-time 20 -o "$output" -w '%{http_code}' "$BASE$path" || true)"
+              if [[ "$code" == "200" ]]; then
+                echo "PASS $path HTTP $code"
+                cat "$output"
+                echo
+                return 0
+              fi
+              echo "WAIT $path attempt=$attempt http=${code:-network_error}"
+              sleep 10
+            done
+            echo "FAIL $path final HTTP ${code:-network_error}"
+            cat "$output" 2>/dev/null || true
+            return 1
+          }
+          wait_json "/health"
+          wait_json "/product-demo/render/status"
+          wait_json "/content/publisher/status"
+          wait_json "/auth/tiktok/status"
+          curl --silent --show-error --max-time 20 "$BASE/auth/tiktok/status" | jq -e '.ok == true and has("configured") and has("connected") and has("tokenStorage")' >/dev/null
+          echo "PASS /auth/tiktok/status returned safe connection diagnostics"

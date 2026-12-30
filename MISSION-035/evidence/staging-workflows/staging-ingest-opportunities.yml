@@ -1,0 +1,92 @@
+name: Staging opportunity ingest (manual)
+
+# Writes a researched batch into the NON-PRODUCTION opportunity pipeline through the same service the
+# HTTP routes use, so evidence rules, economics arithmetic and dedupe all apply. It is idempotent:
+# every record carries a dedupe key, so re-running the same file creates nothing new.
+#
+# No schedule, no deploy, no outbound contact. Triggering by push to the request file exists because
+# workflow_dispatch needs the workflow registered on the default branch, and this file lives on
+# staging/integration.
+on:
+  workflow_dispatch:
+    inputs:
+      confirm:
+        description: "Type run to execute this staging workflow"
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: staging-opportunity-ingest
+  cancel-in-progress: false
+
+jobs:
+  ingest:
+    if: github.actor == github.repository_owner
+    name: Ingest research batch into staging D1
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Require owner confirmation
+        shell: bash
+        env:
+          CONFIRM: ${{ inputs.confirm || '' }}
+        run: |
+          set -euo pipefail
+          if [ "${CONFIRM}" != "run" ]; then
+            echo "::error::confirmation must be exactly 'run'; nothing was sent"
+            exit 1
+          fi
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Refuse anything that is not the staging database
+        env:
+          STAGING_D1_DATABASE_ID: ${{ vars.HABITAT_STAGING_D1_DATABASE_ID }}
+          PRODUCTION_D1_DATABASE_ID: ${{ vars.HABITAT_D1_DATABASE_ID }}
+        run: |
+          set -euo pipefail
+          staging="$(printf '%s' "${STAGING_D1_DATABASE_ID}" | tr -d '[:space:]')"
+          production="$(printf '%s' "${PRODUCTION_D1_DATABASE_ID}" | tr -d '[:space:]')"
+          if [ -z "${staging}" ] || [ -z "${production}" ]; then
+            echo "::error::a database id variable is empty; refusing to write"
+            exit 1
+          fi
+          if [ "${staging}" = "${production}" ]; then
+            echo "::error::target equals production; nothing was written"
+            exit 1
+          fi
+          if [ -f ".github/staging-ingest.request" ] && [ "$(tr -d '[:space:]' < .github/staging-ingest.request)" != "nonprod" ]; then
+            echo "::error::the request file must contain exactly nonprod"
+            exit 1
+          fi
+          echo "target is non-production"
+
+      - name: Ingest the batch
+        env:
+          CLOUDFLARE_ACCOUNT_ID: ${{ vars.CLOUDFLARE_ACCOUNT_ID }}
+          HABITAT_D1_API_TOKEN: ${{ secrets.HABITAT_D1_API_TOKEN }}
+          STAGING_D1_DATABASE_ID: ${{ vars.HABITAT_STAGING_D1_DATABASE_ID }}
+          PRODUCTION_D1_DATABASE_ID: ${{ vars.HABITAT_D1_DATABASE_ID }}
+        run: |
+          set -euo pipefail
+          export STAGING_D1_DATABASE_ID="$(printf '%s' "${STAGING_D1_DATABASE_ID}" | tr -d '[:space:]')"
+          export PRODUCTION_D1_DATABASE_ID="$(printf '%s' "${PRODUCTION_D1_DATABASE_ID}" | tr -d '[:space:]')"
+          : > /tmp/ingest.json
+          for batch in data/staging-research-batch-*.json; do
+            echo "-- $batch"
+            node scripts/staging-ingest-opportunities.mjs "$batch" | tee -a /tmp/ingest.json
+            echo >> /tmp/ingest.json
+          done
+          {
+            echo "## Opportunity ingest: PASS"
+            echo ""
+            echo '```json'
+            cat /tmp/ingest.json
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
