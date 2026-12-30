@@ -2,7 +2,7 @@
   "schemaVersion": 1,
   "mission": "MISSION-036 Mission 035 evidence close-out",
   "recordedAt": "2026-12-30T00:35:00Z",
-  "purpose": "Live GitHub and git state captured before Mission 036 documentation edits. Mission 036 then adds one documentation-only commit to each PR branch; current heads after that commit are on GitHub and in the PR bodies.",
+  "purpose": "Live GitHub and git state captured before Mission 036 documentation edits. Mission 036 then made two documentation-only commits on each PR branch (an evidence-addition commit and a follow-up snapshot-removal commit; exact SHAs and counts are in PR-REVIEW-AND-HANDOFF.md and VERIFICATION-LOG.md). Actual final heads after those commits were on GitHub and in the PR bodies.",
   "refs": {
     "main": "96fb035759d842e1963b3cefd9bda745c8e4c1dc",
     "staging/integration": "6b0cb1381497967180a2d252f67a37586b9ddfb7",
