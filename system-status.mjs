@@ -311,6 +311,7 @@ export function buildSystemStatus({
   routes = {},
   execution = null,
   workforce = null,
+  workforceV1 = null,
   identity = null,
   missions = null,
   gateway = null,
@@ -445,7 +446,7 @@ export function buildSystemStatus({
       // Five words that are routinely conflated are reported as five separate facts: configured
       // (binding present), initialized (hydrated from the store), enabled (the operator's flag),
       // running (the scheduler used it since boot) and verified (a result was independently verified).
-      workforce: summarizeWorkforce(workforce),
+      workforce: summarizeWorkforce(workforce, workforceV1),
       // Identity and intelligence are reported separately: a provider is not who Ax is.
       identity: summarizeIdentity(identity),
       missions: summarizeMissions(missions),
@@ -649,6 +650,23 @@ export function formatSystemStatus(status) {
       ", running=" + (workforce.running ? "yes" : "no") +
       ", verified=" + (workforce.verified ? "yes" : "no")
     );
+    const leases = workforce.leases;
+    if (leases) {
+      lines.push(
+        "Workforce leases: attached=" + (leases.attached ? "yes" : "no") +
+        ", ready=" + (leases.ready === null ? "unknown" : leases.ready ? "yes" : "no") +
+        ", enforced=" + (leases.enforced ? "yes" : "no")
+      );
+      const liveness = leases.liveness;
+      if (liveness) {
+        lines.push(
+          "Workforce heartbeat: timerRunning=" + (liveness.timerRunning ? "yes" : "no") +
+          ", beats=" + liveness.beats +
+          ", lastBeatAt=" + (liveness.lastBeatAt || "never") +
+          ", lastError=" + (liveness.lastError || "none")
+        );
+      }
+    }
   }
   lines.push(
     "Workers: " + (counts.registered || 0) + " registered / " +
