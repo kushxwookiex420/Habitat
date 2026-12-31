@@ -33,7 +33,7 @@ export function summarizeWorkforce(input, leases = null) {
   if (!input || typeof input !== "object") {
     return {
       state: "not_configured",
-      flag: "HABITAT_WORKFORCE_ENABLED",
+      flag: null,
       enabled: false,
       configured: false,
       initialized: false,
