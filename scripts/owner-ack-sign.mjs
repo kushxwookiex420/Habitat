@@ -5,7 +5,7 @@
  * This is a local CLI, never a server endpoint. It reads a scheduler status JSON document, builds
  * the exact acknowledgement statement with the shared pure helper, signs it with the owner's existing
  * HMAC key (same environment variables as the server verifier), and prints only the public POST body
- * for `POST /ax/command/scheduler/tick`:
+ * for `POST /ax/command/scheduler/overrun/acknowledge`:
  *
  *   node scripts/owner-ack-sign.mjs --status status.json --device-id android-... [--out body.json]
  *
@@ -209,7 +209,7 @@ export function runOwnerAckSign({
   writeStderr(
     "Signed overrun acknowledgement for run " + facts.previousRunId + " (" + facts.durationMs + "ms > " +
     facts.maxTickDurationMs + "ms), device " + args.deviceId + ", expires " + expiresAt + ".\n" +
-    "POST the JSON body to /ax/command/scheduler/tick with the paired owner device headers. No nonce was consumed.\n"
+    "POST the JSON body to /ax/command/scheduler/overrun/acknowledge with the paired owner device headers. No nonce was consumed.\n"
   );
   return { ok: true, exitCode: 0, code: null, body, expiresAt };
 }
