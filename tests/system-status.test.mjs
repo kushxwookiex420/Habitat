@@ -29,7 +29,7 @@ const registry = new Map([
 
 const missingExecution = { configured: false, reason: "disabled_by_config" };
 
-function statusFor({ tasks = [], env = {}, execution = missingExecution, deviceBridge = {}, devicePresence = {}, workforceV1 = null } = {}) {
+function statusFor({ tasks = [], env = {}, execution = missingExecution, deviceBridge = {}, devicePresence = {}, workforce = null, workforceV1 = null } = {}) {
   return buildSystemStatus({
     env,
     now: NOW,
@@ -41,6 +41,7 @@ function statusFor({ tasks = [], env = {}, execution = missingExecution, deviceB
     tasks,
     deviceBridge: { durable: true, axTokenConfigured: true, perDeviceTokens: true, nexus: execution, ...deviceBridge },
     devicePresence,
+    workforce,
     storage: { taskRepositoryReady: true, contentJobRepositoryReady: true, dispatchLeaseReady: true, secretVaultReady: true },
     providers: { groq: true, gemini: true, openrouter: true, cerebras: false, cloudflare: false },
     routes: { chat: true, deviceCommands: true, axCommand: true, nexusRuntime: execution.configured === true },
@@ -367,6 +368,7 @@ test("workforce lease heartbeat liveness is exposed as redacted runtime evidence
 
 test("phone status report prints workforce lease heartbeat evidence", () => {
   const status = statusFor({
+    workforce: { flag: "HABITAT_WORKFORCE_ENABLED", state: "initialized" },
     workforceV1: {
       attached: true, ready: true, enforced: true,
       liveness: { timerRunning: true, intervalMs: 30000, beats: 2, lastBeatAt: "2026-12-30T22:15:00.000Z", lastError: null }
