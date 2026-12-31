@@ -86,6 +86,8 @@ test("M441-CLI-01 signs a valid overrun status from stdin and the body verifies"
   assert.equal(result.expiresAt, new Date(FIXED_NOW + ACK_TTL_MS).toISOString());
   assert.match(stderr, /Signed overrun acknowledgement for run tick_previous_overrun \(90000ms > 60000ms\), device owner-phone/);
   assert.match(stderr, /No nonce was consumed/);
+  assert.match(stderr, /POST the JSON body to \/ax\/command\/scheduler\/overrun\/acknowledge/);
+  assert.doesNotMatch(stderr, /POST the JSON body to \/ax\/command\/scheduler\/tick/);
   assert.equal(stdout.includes(TEST_OWNER_ATTESTATION_KEY), false, "stdout never contains the key");
   assert.equal(stderr.includes(TEST_OWNER_ATTESTATION_KEY), false, "stderr never contains the key");
   assert.equal(JSON.stringify(result).includes(TEST_OWNER_ATTESTATION_KEY), false, "result never contains the key");
