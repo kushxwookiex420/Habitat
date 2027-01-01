@@ -1,0 +1,122 @@
+{
+  "mission": "AX-NEXUS-MISSION-048",
+  "capturedAt": "2027-01-01T20:53:49.757Z",
+  "safety": {
+    "externalActionsExecuted": 0,
+    "storeEdits": 0,
+    "publishes": 0,
+    "purchases": 0,
+    "customerContacts": 0,
+    "spendUsd": 0
+  },
+  "sources": {
+    "catalogUrl": "https://2tanuk-yx.myshopify.com/products.json",
+    "catalogFetchedAt": "2027-01-01T20:53:49.743Z",
+    "incomeCycleId": "cyc_d2ac13f5760d991c1069799e",
+    "incomeCycleGeneratedAt": "2027-01-01T20:53:49.757Z",
+    "manifestGeneratedAt": "2026-10-21T01:38:55.078Z",
+    "manifestAgeHours": 1747.25,
+    "enrichmentProducts": 0,
+    "refreshWorkflowRun": 53197395873,
+    "refreshWorkflowResult": "success_but_skipped_missing_shopify_secrets",
+    "storefrontRootHttp": 200,
+    "seatGapPageHttp": 200,
+    "petCoverPageHttp": 200,
+    "contactPageHttp": 200,
+    "refundPolicyPageHttp": 404,
+    "hotoProductPageHttp": 404
+  },
+  "catalog": {
+    "productCount": 198,
+    "variantCount": 1159,
+    "availability": { "all": 180, "partial": 8, "none": 10 },
+    "priceRange": { "min": 5.4, "median": 25.99, "max": 1624.0 },
+    "manifestComparison": {
+      "matchedLiveCount": 154,
+      "newLiveCount": 44,
+      "delistedFromLiveCount": 18,
+      "minPriceChangeCount": 0
+    }
+  },
+  "economics": {
+    "verifiedEconomicsEligibleCount": 0,
+    "bookkeepingCandidateCount": 154,
+    "label": "UNVERIFIED_ESTIMATE_NOT_REVENUE",
+    "minimumNetProfitPerOrder": 5,
+    "minimumNetMarginPercent": 20,
+    "verifiedSupplierQuotes": 0,
+    "marginClaimed": false
+  },
+  "candidates": [
+    {
+      "rank": 1,
+      "title": "Car Waterproof Back Seat Pet Cover Protector Mat Safe Travel Accessories For Cat Dog Pet Carrier Car Front Rear Seat Mat Cushion",
+      "handle": "car-waterproof-back-seat-pet-cover-protector-mat-safe-travel-accessories-for-cat-dog-pet-carrier-car-front-rear-seat-mat-cushion",
+      "price": 86.12,
+      "liveVariantAvailable": "1/1",
+      "manifestInventory": 10055,
+      "manifestUnitCostUnverified": 51.67,
+      "bookkeepingSpreadUnverified": 34.45,
+      "bookkeepingSpreadPercent": 40.0,
+      "researchPriorityScore": 66.11,
+      "images": 6,
+      "vendor": "Sell My Stuff",
+      "verifiedSupplierEconomics": "missing",
+      "decision": "RESEARCH_REQUIRED"
+    },
+    {
+      "rank": 2,
+      "title": "Universal Car Seat Gap Organizer with Storage Pocket",
+      "handle": "car-organizer-storage-car-seat-slit-gap-pocket-multifunctional-driver-seat-catcher-cup-holder-car-accessories-pu-leather-car-seat-gap-organizer-universal-fit-storage-pockets-adjust-set-car-seat-crevice-storage-box-helps-reduce-distracted-driving",
+      "price": 21.99,
+      "liveVariantAvailable": "4/4",
+      "manifestInventory": 123943,
+      "manifestUnitCostRangeUnverified": [12.6, 13.2],
+      "bookkeepingSpreadRangeUnverified": [8.79, 9.39],
+      "images": 10,
+      "vendor": "Stevvex",
+      "priorRenderedVideo": {
+        "verifiedOn": "2026-11-24",
+        "bytes": 892530,
+        "durationSeconds": 12,
+        "picture": "1080x1920 H.264",
+        "sha256": "e3891bc0f0e9974600b83fd39c173a0cab5898199135966e081e325fd9ff3ebf",
+        "visualQa": "VISUAL_PASS",
+        "publishStatus": "not_published"
+      },
+      "verifiedSupplierEconomics": "missing",
+      "decision": "RESEARCH_REQUIRED"
+    },
+    {
+      "rank": 3,
+      "title": "Compact Car Vacuum Cleaner",
+      "handle": "mini-car-vacuum-cleaner-powerful-cleaning-machine-car-accessories-home-auto-robot-wireless-cleaner-home-appliance-strong-suction",
+      "price": 28.48,
+      "liveVariantAvailable": "0/1",
+      "manifestInventory": 10585,
+      "manifestUnitCostUnverified": 17.09,
+      "verifiedSupplierEconomics": "missing",
+      "decision": "DO_NOT_PROMOTE_SOLD_OUT"
+    },
+    {
+      "rank": 4,
+      "title": "HOTO AutoCare Air Duster & Vacuum",
+      "handle": "hoto-autocare-air-duster-vacuum",
+      "priceInStaleManifest": 79.99,
+      "liveCatalogPresent": false,
+      "productPageHttp": 404,
+      "manifestUnitCostUnverified": 67.99,
+      "existingCampaignFile": "marketing/dropilot-first-product-campaign.md",
+      "verifiedSupplierEconomics": "missing",
+      "decision": "CAMPAIGN_BLOCKED_PRODUCT_NOT_LIVE"
+    }
+  ],
+  "pendingOwnerApprovals": 7,
+  "preparedWorkloadsNotDispatched": 4,
+  "firstZeroSpendExperiment": {
+    "candidateHandle": "car-organizer-storage-car-seat-slit-gap-pocket-multifunctional-driver-seat-catcher-cup-holder-car-accessories-pu-leather-car-seat-gap-organizer-universal-fit-storage-pockets-adjust-set-car-seat-crevice-storage-box-helps-reduce-distracted-driving",
+    "channel": "organic owner-posted short video; no ad spend; no Habitat publish",
+    "prerequisite": "verified live supplier quote and margin gate pass, listing cleanup, approved creative, observed metrics",
+    "spendUsd": 0
+  }
+}
