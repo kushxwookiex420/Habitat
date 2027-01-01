@@ -20,7 +20,7 @@ Scheduler acknowledgement preflight: **READY FOR OWNER ACKNOWLEDGEMENT APPROVAL*
 | Deployed staging commit | `82ffdd416b981aed7ec32039e1de113415dbdb95` |
 | Render service | `habitat-staging-e3ie` (`srv-dc2gddek1f9s73fu1gi0`), free plan, Oregon, branch `staging/integration`, `autoDeploy: no` |
 | Live deployment | `dep-dcrv7ess728c73e415k0`, trigger `manual`, started `2027-01-01T18:43:07Z`, finished `2027-01-01T18:44:39Z` |
-| PR #367 | open **draft**, head `a0244719c53ab6597784c5a4f6c896da440e2156`, base `82ffdd416b981aed7ec32039e1de113415dbdb95`, 5 commits, 8 files, mergeable `clean`, 0 reviews, 0 comments, checks **3/3 success** |
+| PR #367 | open **ready for review** (marked ready 2027-01-01T21:05Z, unmerged), head `a0244719c53ab6597784c5a4f6c896da440e2156`, base `82ffdd416b981aed7ec32039e1de113415dbdb95`, 5 commits, 8 files, mergeable `clean`, 0 reviews, 0 comments, checks **3/3 success** |
 | PR #366 | open draft, head `b368ea585139a6ecf1c96dc4714b2beb00c0ee45`; superseded by PR #367; do not merge alone |
 | PR #365 | open draft, head `8e5c1695031e9fba6fdfabbd0775e732a2fc4d76`; superseded; do not merge alone |
 | Repair branch | `mission/ax-finish-line-047`, code commit `87ff7975be9913fb4e0f4794ddfc8e232eccf8f1`, records commit `a0244719c53ab6597784c5a4f6c896da440e2156` |
@@ -51,7 +51,7 @@ The repair addresses the Mission 047 finding that `deviceCommandBridge.cockpitOb
 - Local verification at `a0244719`: focused tests `30/30 pass`, `node --check` on `server.mjs`,
   `device-command-bridge.mjs` and `ax-autonomy-status.mjs` passed. Full suite passed at code commit
   `87ff7975` (3,423/3,423); the later commit `a0244719` changes only the three canonical record files.
-- Unchanged: the PR is still a draft, unmerged. Merge and deploy require separate owner approval.
+- The PR is marked ready for review (not draft) and remains unmerged. Merge and deploy require separate owner approval.
 
 Residual observation (non-blocking, outside this PR's public-route acceptance): `cockpitProvider()` still
 passes a static `cockpit: { healthy: true }` entry into its own authenticated cockpit payload's
