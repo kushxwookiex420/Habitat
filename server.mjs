@@ -2260,8 +2260,11 @@ app.get("/system/autonomy", async (_req, res) => {
     const status = await collectSystemStatus();
     const missionArtifacts = status?.components?.missions?.artifactStorage || status?.missions?.artifactStorage || null;
     const artifactObservations = artifactObservationsFromProviderStatus(providerRuntime.status(), missionArtifacts);
+    const cockpitObservation = typeof deviceCommandBridge.cockpitObservation === "function"
+      ? await deviceCommandBridge.cockpitObservation()
+      : {};
     res.setHeader("cache-control", "no-store");
-    return res.json(autonomyFromSystemStatus(status, artifactObservations));
+    return res.json(autonomyFromSystemStatus(status, { ...artifactObservations, cockpit: cockpitObservation }));
   } catch (error) {
     console.error("SYSTEM_AUTONOMY_FAILED", String(error?.message || error));
     return res.status(503).json({

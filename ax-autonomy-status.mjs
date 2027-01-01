@@ -558,6 +558,46 @@ export function artifactObservationsFromProviderStatus(provider = {}, missionArt
 }
 
 /**
+ * Cockpit observation from the real cockpit composition probe.
+ *
+ * The public //system/autonomy route must report what the cockpit actually did, not assume it.
+ * An ok payload is healthy; a mounted but failed composition is FAILED; an unmounted route is not
+ * observed. No payload data beyond the route, version and timestamp is copied into the model.
+ */
+export function cockpitObservationFromProbe(probe = null) {
+  const value = objectOrNull(probe);
+  if (!value) return {};
+  if (value.mounted === false) {
+    return {
+      configured: false,
+      mounted: false,
+      reason: value.code || "cockpit_not_mounted",
+      evidence: { route: "/ax/command/cockpit", mounted: false }
+    };
+  }
+  if (value.ok !== true || value.observed !== true) {
+    return {
+      configured: true,
+      mounted: true,
+      failed: true,
+      reason: value.code || "cockpit_unavailable",
+      evidence: { route: "/ax/command/cockpit" }
+    };
+  }
+  return {
+    configured: true,
+    mounted: true,
+    running: true,
+    healthy: true,
+    evidence: {
+      route: "/ax/command/cockpit",
+      generatedAt: value.generatedAt || null,
+      version: value.version ?? null
+    }
+  };
+}
+
+/**
  * Build the model directly from a system status payload. Kept as a convenience so the server cannot
  * accidentally pass raw component objects where staged observations are required.
  */

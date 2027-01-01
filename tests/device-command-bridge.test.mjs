@@ -116,6 +116,25 @@ test("command bridge mounts the workforce mission provider on the HTTP mission r
   assert.equal(run.body.run.status, "completed");
 });
 
+test("the bridge exposes the real cockpit observation instead of leaving it UNKNOWN", async () => {
+  const app = makeApp();
+  const bridge = registerDeviceCommandBridge(app, {
+    env: { HABITAT_AX_COMMAND_TOKEN: "command-secret" },
+    repository: memoryRepository(),
+    controls: {
+      snapshot: async () => ({ ok: true, state: "running", limits: {} }),
+      events: async () => ({ events: [] })
+    }
+  });
+  await bridge.initialize();
+  const observed = await bridge.cockpitObservation();
+  assert.equal(observed.configured, true);
+  assert.equal(observed.mounted, true);
+  assert.equal(observed.healthy, true);
+  assert.equal(observed.evidence.route, "/ax/command/cockpit");
+  assert.equal(typeof observed.evidence.generatedAt, "string");
+});
+
 test("bootstrap pairing is short-lived, single-use, and never exposes an Ax token", async () => {
   const app = makeApp();
   const repository = memoryRepository();

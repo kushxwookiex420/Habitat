@@ -47,7 +47,7 @@ import { createExecutionControls, executionRefusal } from "./ax-execution-contro
 import { createQueryControlRepository } from "./ax-control-repository.mjs";
 import { createBoundedScheduler, createQuerySchedulerStore } from "./ax-bounded-scheduler.mjs";
 import { buildCockpitPayload } from "./ax-cockpit.mjs";
-import { artifactObservationsFromProviderStatus, autonomyFromSystemStatus } from "./ax-autonomy-status.mjs";
+import { artifactObservationsFromProviderStatus, autonomyFromSystemStatus, cockpitObservationFromProbe } from "./ax-autonomy-status.mjs";
 import { detectExceptions } from "./ax-exceptions.mjs";
 import { buildReadiness } from "./ax-readiness.mjs";
 import { createAcceptanceMode } from "./ax-acceptance-mode.mjs";
@@ -597,6 +597,26 @@ export function registerDeviceCommandBridge(app, {
           }
         : null
     });
+  }
+
+  /**
+   * Observe the mounted cockpit route by composing the same payload it serves.
+   * No secrets are copied: only the ok result, version and timestamp become evidence.
+   */
+  async function cockpitObservation() {
+    if (!controls) return cockpitObservationFromProbe({ mounted: false, code: "cockpit_not_mounted" });
+    try {
+      const payload = await cockpitProvider();
+      return cockpitObservationFromProbe({
+        ok: payload?.ok === true,
+        observed: true,
+        generatedAt: payload?.generatedAt || null,
+        version: payload?.version ?? null
+      });
+    } catch (error) {
+      log.warn?.("COCKPIT_OBSERVATION_FAILED " + String(error?.message || error).slice(0, 120));
+      return cockpitObservationFromProbe({ ok: false, observed: false, code: "cockpit_load_failed" });
+    }
   }
 
   /** Latest durable tick, or null. A missing table is unknown, never an empty healthy history. */
@@ -1993,6 +2013,7 @@ export function registerDeviceCommandBridge(app, {
     commandDiagnostics() {
       return diagnosticsRef();
     },
+    cockpitObservation,
     status() {
       return {
         ready,
