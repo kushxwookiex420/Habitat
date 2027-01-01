@@ -7,7 +7,7 @@ import { P1_TABLES } from "../scripts/migration-rollback-check.mjs";
 import { PRODUCTION_D1_DATABASE_ID } from "../staging-guard.mjs";
 
 const ACCOUNT = "e43f2644d05e76ecbcf537d67480d607";
-const STAGING = "baaa7965-c723-4d42-831c-a9530762f726";
+const STAGING = "0fdf1ac9-65a3-4e83-8042-f3fa52282068";
 const PRODUCTION = PRODUCTION_D1_DATABASE_ID;
 const TOKEN = "admission-runner-secret-never-print";
 const GUIDE = "0000001a-00000000-0000-0000-0000-000000000000";

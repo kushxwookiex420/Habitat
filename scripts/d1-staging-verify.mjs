@@ -18,7 +18,9 @@
 import { readFileSync, existsSync, readdirSync } from "node:fs";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
-import { P1_TABLES } from "./migration-rollback-check.mjs";
+import { P1_TABLES } from "./schema-contract.mjs";
+export { P1_TABLES };
+import { validatePinnedStagingIdentity } from "../staging-identity.mjs";
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const ACCOUNT_ID = /^[0-9a-f]{32}$/i;
@@ -79,6 +81,25 @@ export async function runD1StagingVerification({
   }
   if (databaseId.toLowerCase() === productionId.toLowerCase()) {
     return fail("staging_is_production", "The target database id equals the production database id. Nothing was sent.");
+  }
+  const pinned = validatePinnedStagingIdentity({
+    accountId,
+    stagingId: databaseId,
+    productionId,
+    token,
+    requireToken: false
+  });
+  if (!pinned.ok) {
+    if (pinned.code === "account_id_not_pinned") {
+      return fail("account_id_not_pinned", "CLOUDFLARE_ACCOUNT_ID does not match the pinned staging account; nothing was sent.");
+    }
+    if (pinned.code === "production_id_not_pinned") {
+      return fail("production_id_not_pinned", "PRODUCTION_D1_DATABASE_ID does not match the pinned production guard; nothing was sent.");
+    }
+    if (pinned.code === "staging_id_not_pinned") {
+      return fail("staging_id_not_pinned", "STAGING_D1_DATABASE_ID does not match the independently pinned staging database id; nothing was sent.");
+    }
+    return fail(pinned.code, "Configured staging identity was refused before any request.");
   }
 
   const endpoint = "https://api.cloudflare.com/client/v4/accounts/" + accountId + "/d1/database/" + databaseId + "/query";

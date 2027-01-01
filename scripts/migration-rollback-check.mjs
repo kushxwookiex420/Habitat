@@ -3,6 +3,126 @@ import { readFile, readdir } from "node:fs/promises";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
+import {
+  P1_TABLES,
+  SUPERVISOR_TABLES,
+  SUPERVISOR_INDEXES,
+  PROVIDER_EXECUTION_TABLES,
+  PROVIDER_EXECUTION_INDEXES,
+  ARTIFACT_TABLES,
+  ARTIFACT_INDEXES,
+  SCHEDULER_LOCK_TABLES,
+  WORKFORCE_TABLES,
+  WORKFORCE_INDEXES,
+  WORKFORCE_V1_TABLES,
+  WORKFORCE_V1_INDEXES,
+  WORKFORCE_IDENTITY_TABLES,
+  WORKFORCE_IDENTITY_INDEXES,
+  APPROVAL_NONCE_TABLES,
+  APPROVAL_NONCE_INDEXES,
+  MCP_TABLES,
+  MCP_INDEXES,
+  RATE_LIMIT_TABLES,
+  HEARTBEAT_TABLES,
+  HEARTBEAT_INDEXES,
+  GATEWAY_TABLES,
+  GATEWAY_INDEXES,
+  MISSION_TABLES,
+  MISSION_INDEXES,
+  BROWSER_TABLES,
+  BROWSER_INDEXES,
+  COCKPIT_TABLES,
+  COCKPIT_INDEXES,
+  OPPORTUNITY_TABLES,
+  OPPORTUNITY_INDEXES,
+  WORK_ORDER_TABLES,
+  WORK_ORDER_INDEXES,
+  CHECKPOINT_TABLES,
+  CHECKPOINT_INDEXES,
+  TICK_RUN_TABLES,
+  TICK_RUN_INDEXES,
+  MISSION_GRAPH_TABLES,
+  MISSION_GRAPH_INDEXES,
+  ADMISSION_TABLES,
+  ADMISSION_INDEXES,
+  CHATGPT_TABLES,
+  CHATGPT_INDEXES,
+  ACCEPTANCE_CLAIM_TABLES,
+  ACCEPTANCE_CLAIM_INDEXES,
+  TASK_DELIVERY_TABLES,
+  TASK_DELIVERY_INDEXES,
+  CAPABILITY_EVIDENCE_TABLES,
+  CAPABILITY_EVIDENCE_INDEXES,
+  SCHEDULER_ACK_TABLES,
+  SCHEDULER_ACK_INDEXES,
+  SCHEDULER_ACK_CLAIM_TABLES,
+  SCHEDULER_ACK_CLAIM_INDEXES,
+  SCHEDULER_ACK_CONFIRMATION_TABLES,
+  SCHEDULER_ACK_CONFIRMATION_INDEXES,
+  SCHEDULER_FINDING_TABLES,
+  SCHEDULER_FINDING_INDEXES
+} from "./schema-contract.mjs";
+
+export {
+  P1_TABLES,
+  SUPERVISOR_TABLES,
+  SUPERVISOR_INDEXES,
+  PROVIDER_EXECUTION_TABLES,
+  PROVIDER_EXECUTION_INDEXES,
+  ARTIFACT_TABLES,
+  ARTIFACT_INDEXES,
+  SCHEDULER_LOCK_TABLES,
+  WORKFORCE_TABLES,
+  WORKFORCE_INDEXES,
+  WORKFORCE_V1_TABLES,
+  WORKFORCE_V1_INDEXES,
+  WORKFORCE_IDENTITY_TABLES,
+  WORKFORCE_IDENTITY_INDEXES,
+  APPROVAL_NONCE_TABLES,
+  APPROVAL_NONCE_INDEXES,
+  MCP_TABLES,
+  MCP_INDEXES,
+  RATE_LIMIT_TABLES,
+  HEARTBEAT_TABLES,
+  HEARTBEAT_INDEXES,
+  GATEWAY_TABLES,
+  GATEWAY_INDEXES,
+  MISSION_TABLES,
+  MISSION_INDEXES,
+  BROWSER_TABLES,
+  BROWSER_INDEXES,
+  COCKPIT_TABLES,
+  COCKPIT_INDEXES,
+  OPPORTUNITY_TABLES,
+  OPPORTUNITY_INDEXES,
+  WORK_ORDER_TABLES,
+  WORK_ORDER_INDEXES,
+  CHECKPOINT_TABLES,
+  CHECKPOINT_INDEXES,
+  TICK_RUN_TABLES,
+  TICK_RUN_INDEXES,
+  MISSION_GRAPH_TABLES,
+  MISSION_GRAPH_INDEXES,
+  ADMISSION_TABLES,
+  ADMISSION_INDEXES,
+  CHATGPT_TABLES,
+  CHATGPT_INDEXES,
+  ACCEPTANCE_CLAIM_TABLES,
+  ACCEPTANCE_CLAIM_INDEXES,
+  TASK_DELIVERY_TABLES,
+  TASK_DELIVERY_INDEXES,
+  CAPABILITY_EVIDENCE_TABLES,
+  CAPABILITY_EVIDENCE_INDEXES,
+  SCHEDULER_ACK_TABLES,
+  SCHEDULER_ACK_INDEXES,
+  SCHEDULER_ACK_CLAIM_TABLES,
+  SCHEDULER_ACK_CLAIM_INDEXES,
+  SCHEDULER_ACK_CONFIRMATION_TABLES,
+  SCHEDULER_ACK_CONFIRMATION_INDEXES,
+  SCHEDULER_FINDING_TABLES,
+  SCHEDULER_FINDING_INDEXES
+};
+
 /**
  * Rollback evidence for the P1 migrations.
  *
@@ -22,49 +142,19 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 const MIGRATIONS_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "migrations");
 
 /** Reverse order of creation: 0009's tables first, then 0008's. */
-export const P1_TABLES = Object.freeze([
-  "habitat_ax_treasury_accounts",
-  "habitat_ax_payouts",
-  "habitat_ax_revenue_events",
-  "habitat_ax_channel_rules",
-  "habitat_ax_supplier_offers",
-  "habitat_ax_suppliers",
-  "habitat_ax_access_requests",
-  "habitat_ax_capabilities"
-]);
 
 /**
  * 0029 is the supervisor's group. It is included in rollbackStatements() because the pre-0008
  * comparison must account for every object a later migration created: an object left behind is
  * reported as `extra`, which is exactly how this group was caught.
  */
-export const SUPERVISOR_TABLES = Object.freeze([
-  "habitat_ax_recovery_decisions",
-  "habitat_ax_operational_events",
-  "habitat_ax_supervisor_cycles",
-  "habitat_ax_supervisor_state"
-]);
 
-export const SUPERVISOR_INDEXES = Object.freeze([
-  "habitat_ax_recovery_decisions_task",
-  "habitat_ax_operational_events_kind",
-  "habitat_ax_operational_events_task",
-  "habitat_ax_operational_events_at",
-  "habitat_ax_supervisor_cycles_started"
-]);
 
 /**
  * 0031 is the provider execution ledger. It is the newest group, so its rollback runs before the
  * pre-0008 comparison, which must otherwise report the table and its indexes as `extra`.
  */
-export const PROVIDER_EXECUTION_TABLES = Object.freeze([
-  "habitat_ax_provider_executions"
-]);
 
-export const PROVIDER_EXECUTION_INDEXES = Object.freeze([
-  "habitat_ax_provider_executions_provider_state",
-  "habitat_ax_provider_executions_task"
-]);
 
 export function providerExecutionRollbackStatements() {
   return [
@@ -77,24 +167,12 @@ export function providerExecutionRollbackStatements() {
  * 0032 is additive durable artifact storage. It is removed after 0031 in the rollback harness so the
  * pre-0008 schema comparison does not treat its tables or indexes as unexpected.
  */
-export const ARTIFACT_TABLES = Object.freeze([
-  "habitat_ax_artifact_objects",
-  "habitat_ax_artifact_chunks",
-  "habitat_ax_artifact_manifests",
-  "habitat_ax_artifact_verifications"
-]);
 
-export const ARTIFACT_INDEXES = Object.freeze([
-  "habitat_ax_artifact_objects_created",
-  "habitat_ax_artifact_manifests_created",
-  "habitat_ax_artifact_verifications_state"
-]);
 
 /**
  * 0033 is the scheduler's additive ownership table. It is not part of P1, so it is removed before the
  * pre-0008 comparison and must come back when the later migrations are replayed.
  */
-export const SCHEDULER_LOCK_TABLES = Object.freeze(["habitat_ax_scheduler_locks"]);
 
 export function schedulerLockRollbackStatements() {
   return SCHEDULER_LOCK_TABLES.map(name => "DROP TABLE IF EXISTS " + name);
@@ -115,40 +193,9 @@ export function rollbackStatements() {
  * 0010 is a later, independent group. It gets its own rollback statements so this harness can still
  * prove the stronger pre-0008 claim without pretending the workforce tables are part of P1.
  */
-export const WORKFORCE_TABLES = Object.freeze([
-  "habitat_ax_worker_audit",
-  "habitat_ax_worker_results",
-  "habitat_ax_worker_assignments",
-  "habitat_ax_workers",
-  "habitat_ax_worker_adapters"
-]);
 
-export const WORKFORCE_INDEXES = Object.freeze([
-  "habitat_ax_worker_audit_action",
-  "habitat_ax_worker_results_task",
-  "habitat_ax_worker_assignments_agent",
-  "habitat_ax_worker_assignments_active_task",
-  "habitat_ax_workers_specialty"
-]);
 
-export const WORKFORCE_V1_TABLES = Object.freeze([
-  "habitat_ax_workforce_recovery",
-  "habitat_ax_workforce_executions",
-  "habitat_ax_workforce_leases",
-  "habitat_ax_workforce_workers"
-]);
 
-export const WORKFORCE_V1_INDEXES = Object.freeze([
-  "habitat_ax_workforce_recovery_kind",
-  "habitat_ax_workforce_recovery_mission",
-  "habitat_ax_workforce_executions_state",
-  "habitat_ax_workforce_executions_task",
-  "habitat_ax_workforce_leases_mission",
-  "habitat_ax_workforce_leases_expiry",
-  "habitat_ax_workforce_leases_worker",
-  "habitat_ax_workforce_leases_active_task",
-  "habitat_ax_workforce_workers_state"
-]);
 
 export function workforceV1RollbackStatements() {
   return [
@@ -161,21 +208,7 @@ export function workforceV1RollbackStatements() {
  * 0019 is additive over 0018, so its rollback runs first. Dropping it revokes every worker credential and
  * loses the nonce, operation and reassignment ledgers; the export requirement is the same as for 0018.
  */
-export const WORKFORCE_IDENTITY_TABLES = Object.freeze([
-  "habitat_ax_workforce_reassignments",
-  "habitat_ax_workforce_operations",
-  "habitat_ax_workforce_auth_nonces",
-  "habitat_ax_workforce_credentials"
-]);
 
-export const WORKFORCE_IDENTITY_INDEXES = Object.freeze([
-  "habitat_ax_workforce_reassignments_mission",
-  "habitat_ax_workforce_operations_reference",
-  "habitat_ax_workforce_operations_state",
-  "habitat_ax_workforce_auth_nonces_expiry",
-  "habitat_ax_workforce_credentials_expiry",
-  "habitat_ax_workforce_credentials_worker"
-]);
 
 export function workforceIdentityRollbackStatements() {
   return [
@@ -184,13 +217,7 @@ export function workforceIdentityRollbackStatements() {
   ];
 }
 
-export const APPROVAL_NONCE_TABLES = Object.freeze(["habitat_ax_approval_nonces"]);
 
-export const APPROVAL_NONCE_INDEXES = Object.freeze([
-  "habitat_ax_approval_nonces_mission",
-  "habitat_ax_approval_nonces_approval",
-  "habitat_ax_approval_nonces_expiry"
-]);
 
 export function approvalNonceRollbackStatements() {
   return [
@@ -199,9 +226,7 @@ export function approvalNonceRollbackStatements() {
   ];
 }
 
-export const MCP_TABLES = Object.freeze(["habitat_ax_mcp_delivery_leases", "habitat_ax_mcp_deliveries", "habitat_ax_mcp_events", "habitat_ax_mcp_verifications", "habitat_ax_mcp_subscriptions"]);
 
-export const MCP_INDEXES = Object.freeze(["habitat_ax_mcp_delivery_leases_expiry", "habitat_ax_mcp_deliveries_due", "habitat_ax_mcp_deliveries_identity", "habitat_ax_mcp_events_name_seq", "habitat_ax_mcp_events_event_id", "habitat_ax_mcp_subscriptions_identity"]);
 
 export function mcpRollbackStatements() {
   return [
@@ -210,15 +235,12 @@ export function mcpRollbackStatements() {
   ];
 }
 
-export const RATE_LIMIT_TABLES = Object.freeze(["habitat_ax_gateway_rate_limits"]);
 
 export function rateLimitRollbackStatements() {
   return RATE_LIMIT_TABLES.map(name => "DROP TABLE IF EXISTS " + name);
 }
 
-export const HEARTBEAT_TABLES = Object.freeze(["habitat_ax_heartbeat_deliveries", "habitat_ax_heartbeat_events", "habitat_ax_heartbeat_state"]);
 
-export const HEARTBEAT_INDEXES = Object.freeze(["habitat_ax_heartbeat_events_pending", "habitat_ax_heartbeat_events_dedupe"]);
 
 export function heartbeatRollbackStatements() {
   return [
@@ -227,9 +249,7 @@ export function heartbeatRollbackStatements() {
   ];
 }
 
-export const GATEWAY_TABLES = Object.freeze(["habitat_ax_gateway_audit", "habitat_ax_gateway_nonces", "habitat_ax_gateway_clients"]);
 
-export const GATEWAY_INDEXES = Object.freeze(["habitat_ax_gateway_clients_token"]);
 
 export function gatewayRollbackStatements() {
   return [
@@ -238,9 +258,7 @@ export function gatewayRollbackStatements() {
   ];
 }
 
-export const MISSION_TABLES = Object.freeze(["habitat_ax_mission_events", "habitat_ax_missions"]);
 
-export const MISSION_INDEXES = Object.freeze(["habitat_ax_mission_events_mission", "habitat_ax_missions_status"]);
 
 export function missionRollbackStatements() {
   return [
@@ -278,19 +296,7 @@ function tables(db) {
  * 0020 is an independent, additive group: rolling it back only removes browser sessions, the action log
  * and stored captures. It never touches gateway, workforce or mission tables.
  */
-export const BROWSER_TABLES = Object.freeze([
-  "habitat_ax_browser_captures",
-  "habitat_ax_browser_actions",
-  "habitat_ax_browser_sessions"
-]);
 
-export const BROWSER_INDEXES = Object.freeze([
-  "habitat_ax_browser_captures_session",
-  "habitat_ax_browser_actions_decision",
-  "habitat_ax_browser_actions_session",
-  "habitat_ax_browser_sessions_state",
-  "habitat_ax_browser_sessions_client"
-]);
 
 export function browserRollbackStatements() {
   return [
@@ -304,25 +310,7 @@ export function browserRollbackStatements() {
  * append-only history, supervision incidents and control flags. No gateway, browser or mission table
  * is touched, and the emergency-stop flag is lost with it (a stopped system cannot rely on rollback).
  */
-export const COCKPIT_TABLES = Object.freeze([
-  "habitat_ax_session_facts",
-  "habitat_ax_session_decisions",
-  "habitat_ax_session_checkpoints",
-  "habitat_ax_work_sessions",
-  "habitat_ax_supervisor_incidents",
-  "habitat_ax_control_flags",
-  "habitat_ax_consults"
-]);
 
-export const COCKPIT_INDEXES = Object.freeze([
-  "habitat_ax_consults_client",
-  "habitat_ax_consults_status",
-  "habitat_ax_session_checkpoints_session",
-  "habitat_ax_session_decisions_session",
-  "habitat_ax_session_facts_session",
-  "habitat_ax_supervisor_incidents_status",
-  "habitat_ax_supervisor_incidents_severity"
-]);
 
 export function cockpitRollbackStatements() {
   return [
@@ -336,28 +324,13 @@ export function cockpitRollbackStatements() {
  * append-only status history. No cockpit, browser, gateway or mission table is touched, and no
  * opportunity was ever a source of truth for money or a customer relationship.
  */
-export const OPPORTUNITY_TABLES = Object.freeze([
-  "habitat_ax_opportunity_events",
-  "habitat_ax_opportunities"
-]);
 
-export const OPPORTUNITY_INDEXES = Object.freeze([
-  "habitat_ax_opportunities_status",
-  "habitat_ax_opportunities_kind",
-  "habitat_ax_opportunity_events_opportunity"
-]);
 
 /**
  * 0023 adds engineering work orders. Rolling it back discards the assignment and verification history with the
  * orders, so the same export-first rule applies as for every other group.
  */
-export const WORK_ORDER_TABLES = Object.freeze(["habitat_ax_work_order_events", "habitat_ax_work_orders"]);
 
-export const WORK_ORDER_INDEXES = Object.freeze([
-  "habitat_ax_work_order_events_order",
-  "habitat_ax_work_orders_status",
-  "habitat_ax_work_orders_worker"
-]);
 
 export function workOrderRollbackStatements() {
   return [
@@ -372,8 +345,6 @@ export function workOrderRollbackStatements() {
  */
 
 /** 0026 durable run checkpoints: additive, dropped last in the 0025+ group. */
-export const CHECKPOINT_TABLES = Object.freeze(["habitat_ax_run_checkpoints"]);
-export const CHECKPOINT_INDEXES = Object.freeze(["habitat_ax_run_checkpoints_thread"]);
 export function checkpointRollbackStatements() {
   return [
     ...CHECKPOINT_INDEXES.map(name => "DROP INDEX IF EXISTS " + name),
@@ -382,10 +353,6 @@ export function checkpointRollbackStatements() {
 }
 
 /** 0028 durable tick runs: additive, diagnostics only. */
-export const TICK_RUN_TABLES = Object.freeze(["habitat_ax_tick_runs"]);
-export const TICK_RUN_INDEXES = Object.freeze([
-  "habitat_ax_tick_runs_lane_started", "habitat_ax_tick_runs_lane_outcome_started"
-]);
 export function tickRunRollbackStatements() {
   return [
     ...TICK_RUN_INDEXES.map(name => "DROP INDEX IF EXISTS " + name),
@@ -397,8 +364,6 @@ export function tickRunRollbackStatements() {
  * 0030 mission graph: sibling tables only. Every row references 0011's habitat_ax_missions(id), so the
  * rollback must drop the graph before the mission aggregate it points at.
  */
-export const MISSION_GRAPH_TABLES = Object.freeze(["habitat_ax_mission_graph_tasks", "habitat_ax_mission_graphs"]);
-export const MISSION_GRAPH_INDEXES = Object.freeze(["habitat_ax_mission_graph_tasks_state"]);
 export function missionGraphRollbackStatements() {
   return [
     ...MISSION_GRAPH_INDEXES.map(name => "DROP INDEX IF EXISTS " + name),
@@ -407,11 +372,6 @@ export function missionGraphRollbackStatements() {
 }
 
 /** 0027 durable wake admissions: additive, and the partial unique claim index drops with it. */
-export const ADMISSION_TABLES = Object.freeze(["habitat_ax_wake_admissions"]);
-export const ADMISSION_INDEXES = Object.freeze([
-  "habitat_ax_wake_admissions_agent", "habitat_ax_wake_admissions_task",
-  "habitat_ax_wake_admissions_one_claim"
-]);
 export function admissionRollbackStatements() {
   return [
     ...ADMISSION_INDEXES.map(name => "DROP INDEX IF EXISTS " + name),
@@ -419,12 +379,6 @@ export function admissionRollbackStatements() {
   ];
 }
 
-export const CHATGPT_TABLES = Object.freeze(["habitat_ax_chatgpt_submissions"]);
-export const CHATGPT_INDEXES = Object.freeze(["habitat_ax_chatgpt_submissions_mission"]);
-export const ACCEPTANCE_CLAIM_TABLES = Object.freeze(["habitat_ax_acceptance_claims"]);
-export const ACCEPTANCE_CLAIM_INDEXES = Object.freeze(["habitat_ax_acceptance_claims_mission"]);
-export const TASK_DELIVERY_TABLES = Object.freeze(["habitat_ax_task_deliveries"]);
-export const TASK_DELIVERY_INDEXES = Object.freeze(["habitat_ax_task_deliveries_due", "habitat_ax_task_deliveries_mission"]);
 export function taskDeliveryRollbackStatements() {
   return [
     ...TASK_DELIVERY_INDEXES.map(name => "DROP INDEX IF EXISTS " + name),
@@ -440,8 +394,6 @@ export function chatgptRollbackStatements() {
 }
 
 /** 0035 tick capability evidence: additive, dropped before the pre-0008 comparison. */
-export const CAPABILITY_EVIDENCE_TABLES = Object.freeze(["habitat_ax_tick_run_capabilities"]);
-export const CAPABILITY_EVIDENCE_INDEXES = Object.freeze(["habitat_ax_tick_run_capabilities_updated"]);
 export function capabilityEvidenceRollbackStatements() {
   return [
     ...CAPABILITY_EVIDENCE_INDEXES.map(name => "DROP INDEX IF EXISTS " + name),
@@ -450,12 +402,6 @@ export function capabilityEvidenceRollbackStatements() {
 }
 
 /** 0036 scheduler overrun acknowledgement nonce registry: additive, no FK to tick runs. */
-export const SCHEDULER_ACK_TABLES = Object.freeze(["habitat_ax_scheduler_overrun_ack_nonces"]);
-export const SCHEDULER_ACK_INDEXES = Object.freeze([
-  "habitat_ax_scheduler_overrun_ack_ack_key",
-  "habitat_ax_scheduler_overrun_ack_previous_run",
-  "habitat_ax_scheduler_overrun_ack_expires"
-]);
 export function schedulerAckRollbackStatements() {
   return [
     ...SCHEDULER_ACK_INDEXES.map(name => "DROP INDEX IF EXISTS " + name),
@@ -464,12 +410,6 @@ export function schedulerAckRollbackStatements() {
 }
 
 /** 0037 scheduler overrun acknowledgement claims: additive, removed before the 0036 nonce table. */
-export const SCHEDULER_ACK_CLAIM_TABLES = Object.freeze(["habitat_ax_scheduler_overrun_ack_claims"]);
-export const SCHEDULER_ACK_CLAIM_INDEXES = Object.freeze([
-  "habitat_ax_scheduler_overrun_ack_claims_token",
-  "habitat_ax_scheduler_overrun_ack_claims_previous_run",
-  "habitat_ax_scheduler_overrun_ack_claims_claimed_at"
-]);
 export function schedulerAckClaimRollbackStatements() {
   return [
     ...SCHEDULER_ACK_CLAIM_INDEXES.map(name => "DROP INDEX IF EXISTS " + name),
@@ -478,14 +418,18 @@ export function schedulerAckClaimRollbackStatements() {
 }
 
 /** 0038 scheduler overrun acknowledgement confirmation gate: additive, removed before 0037/0036. */
-export const SCHEDULER_ACK_CONFIRMATION_TABLES = Object.freeze(["habitat_ax_scheduler_overrun_ack_confirmations"]);
-export const SCHEDULER_ACK_CONFIRMATION_INDEXES = Object.freeze([
-  "habitat_ax_scheduler_overrun_ack_confirmations_confirmed_at"
-]);
 export function schedulerAckConfirmationRollbackStatements() {
   return [
     ...SCHEDULER_ACK_CONFIRMATION_INDEXES.map(name => "DROP INDEX IF EXISTS " + name),
     ...SCHEDULER_ACK_CONFIRMATION_TABLES.map(name => "DROP TABLE IF EXISTS " + name)
+  ];
+}
+
+/** 0039 scheduler finding evidence: additive, dropped before the pre-0008 comparison. */
+export function schedulerFindingRollbackStatements() {
+  return [
+    ...SCHEDULER_FINDING_INDEXES.map(name => "DROP INDEX IF EXISTS " + name),
+    ...SCHEDULER_FINDING_TABLES.map(name => "DROP TABLE IF EXISTS " + name)
   ];
 }
 
@@ -561,6 +505,9 @@ export async function runRollbackChecks() {
     check("0038 creates the acknowledgement confirmation table and its index",
       SCHEDULER_ACK_CONFIRMATION_TABLES.every(name => tables(db).includes(name)) &&
       SCHEDULER_ACK_CONFIRMATION_INDEXES.every(name => objects(db).includes("index:" + name)));
+    check("0039 creates the scheduler finding evidence table and its index",
+      SCHEDULER_FINDING_TABLES.every(name => tables(db).includes(name)) &&
+      SCHEDULER_FINDING_INDEXES.every(name => objects(db).includes("index:" + name)));
     check("0030 creates the mission graph tables and index", MISSION_GRAPH_TABLES.every(name => tables(db).includes(name)) && MISSION_GRAPH_INDEXES.every(name => objects(db).includes("index:" + name)));
     check("0024 creates every ChatGPT submission table", CHATGPT_TABLES.every(name => tables(db).includes(name)) && CHATGPT_INDEXES.every(name => objects(db).includes("index:" + name)));
     // 0018 stands alone: a database that stops there still has a working lease layer.
@@ -617,6 +564,14 @@ export async function runRollbackChecks() {
     // 0038 confirmations reference 0036 nonce rows logically, and 0037 claims are gated by 0038
     // confirmations, so confirmation rolls back first, then claims, then nonces; all are additive
     // and independent of tick-run retention, so rolling them back leaves the run ledger intact.
+    // 0039 finding evidence is additive and independent of the scheduler record and tick ledger.
+    for (const statement of schedulerFindingRollbackStatements()) db.exec(statement);
+    check("0039 rollback removes the scheduler finding evidence table and its index",
+      SCHEDULER_FINDING_TABLES.every(name => !tables(db).includes(name)) &&
+      SCHEDULER_FINDING_INDEXES.every(name => objects(db).every(item => item !== "index:" + name)));
+    check("0039 rollback leaves the acknowledgement tables and tick ledger intact",
+      SCHEDULER_ACK_TABLES.every(name => tables(db).includes(name)) &&
+      TICK_RUN_TABLES.every(name => tables(db).includes(name)));
     for (const statement of schedulerAckConfirmationRollbackStatements()) db.exec(statement);
     check("0038 rollback removes the acknowledgement confirmation table and its index",
       SCHEDULER_ACK_CONFIRMATION_TABLES.every(name => !tables(db).includes(name)) &&
@@ -742,6 +697,9 @@ export async function runRollbackChecks() {
     check("acknowledgement confirmation table can be recreated after rollback",
       SCHEDULER_ACK_CONFIRMATION_TABLES.every(name => tables(db).includes(name)) &&
       SCHEDULER_ACK_CONFIRMATION_INDEXES.every(name => objects(db).includes("index:" + name)));
+    check("scheduler finding evidence table can be recreated after rollback",
+      SCHEDULER_FINDING_TABLES.every(name => tables(db).includes(name)) &&
+      SCHEDULER_FINDING_INDEXES.every(name => objects(db).includes("index:" + name)));
     check("heartbeat tables can be recreated after rollback", HEARTBEAT_TABLES.every(name => tables(db).includes(name)));
     check("rate-limit table can be recreated after rollback", RATE_LIMIT_TABLES.every(name => tables(db).includes(name)));
     check("MCP events tables can be recreated after rollback", MCP_TABLES.every(name => tables(db).includes(name)));

@@ -1,0 +1,118 @@
+name: Staging migration 0039 scheduler evidence (owner dispatch)
+
+# Manual dispatch only. This workflow is fixed to exactly 0039_ax_scheduler_findings.sql.
+# It cannot apply any earlier, later or different migration. It has no push, schedule,
+# pull_request or request-file trigger: a commit cannot reach the database.
+#
+# Only the repository owner may dispatch it from staging/integration with the exact
+# confirmation phrase. The target must match the independently pinned staging identity
+# and differ from the pinned production guard before any D1 request. The migration script
+# performs read-only schema preflight and verifies a D1 Time Travel restore point first.
+# This workflow is an approval-gated mechanism; adding it does not apply the migration.
+
+on:
+  workflow_dispatch:
+    inputs:
+      confirm:
+        description: "Type apply-staging-migration-0039 to apply only migration 0039 to staging"
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: habitat-staging-d1-operations
+  cancel-in-progress: false
+
+jobs:
+  migrate:
+    if: github.ref == 'refs/heads/staging/integration'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Require owner, exact phrase, exact 0039 scope and pinned non-production target
+        env:
+          CONFIRM: ${{ inputs.confirm }}
+          ACTOR: ${{ github.actor }}
+          OWNER: ${{ github.repository_owner }}
+          TARGET: ${{ vars.HABITAT_STAGING_D1_DATABASE_ID }}
+          PRODUCTION: ${{ vars.HABITAT_D1_DATABASE_ID }}
+          ACCOUNT: ${{ vars.CLOUDFLARE_ACCOUNT_ID }}
+          SCOPE_FROM: "0039"
+          SCOPE_EXPECT: "0039_ax_scheduler_findings.sql"
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ "${ACTOR,,}" != "${OWNER,,}" ]; then
+            echo "::error::only the repository owner may apply staging migrations"
+            exit 1
+          fi
+          if [ "${CONFIRM:-}" != "apply-staging-migration-0039" ]; then
+            echo "::error::confirmation phrase must be exactly apply-staging-migration-0039; nothing was sent"
+            exit 1
+          fi
+          SCOPE_EXPECT_FIXED="0039_ax_scheduler_findings.sql"
+          if [ "${SCOPE_FROM}" != "0039" ] || [ "${SCOPE_EXPECT}" != "${SCOPE_EXPECT_FIXED}" ]; then
+            echo "::error::this workflow is fixed to ${SCOPE_EXPECT_FIXED}; nothing was sent"
+            exit 1
+          fi
+          uuid_re='^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$'
+          account_re='^[0-9a-fA-F]{32}$'
+          if [ -z "${PRODUCTION:-}" ] || ! [[ "${PRODUCTION}" =~ $uuid_re ]]; then
+            echo "::error::repository variable HABITAT_D1_DATABASE_ID must be a D1 UUID; production cannot be excluded"
+            exit 1
+          fi
+          if [ -z "${TARGET:-}" ] || ! [[ "${TARGET}" =~ $uuid_re ]]; then
+            echo "::error::HABITAT_STAGING_D1_DATABASE_ID must be a D1 UUID; nothing was sent"
+            exit 1
+          fi
+          if [ -z "${ACCOUNT:-}" ] || ! [[ "${ACCOUNT}" =~ $account_re ]]; then
+            echo "::error::CLOUDFLARE_ACCOUNT_ID must be the 32-character account id; nothing was sent"
+            exit 1
+          fi
+          if [ "${TARGET,,}" = "${PRODUCTION,,}" ]; then
+            echo "::error::staging target equals production; nothing was sent"
+            exit 1
+          fi
+          pinned_staging="0fdf1ac9-65a3-4e83-8042-f3fa52282068"
+          pinned_production="3a906029-bc64-4e2a-b648-163e34a2d502"
+          pinned_account="e43f2644d05e76ecbcf537d67480d607"
+          if [ "${TARGET,,}" != "$pinned_staging" ]; then
+            echo "::error::staging target does not match the independently pinned staging database; nothing was sent"
+            exit 1
+          fi
+          if [ "${PRODUCTION,,}" != "$pinned_production" ]; then
+            echo "::error::production guard does not match the independently pinned production database; nothing was sent"
+            exit 1
+          fi
+          if [ "${ACCOUNT,,}" != "$pinned_account" ]; then
+            echo "::error::Cloudflare account does not match the independently pinned staging account; nothing was sent"
+            exit 1
+          fi
+          echo "guard ok: owner dispatch, exact phrase, 0039-only scope and pinned staging identity verified"
+
+      - name: Read-only preflight, bookmark, apply exactly 0039 and verify
+        env:
+          CLOUDFLARE_ACCOUNT_ID: ${{ vars.CLOUDFLARE_ACCOUNT_ID }}
+          HABITAT_D1_API_TOKEN: ${{ secrets.HABITAT_D1_API_TOKEN }}
+          STAGING_D1_DATABASE_ID: ${{ vars.HABITAT_STAGING_D1_DATABASE_ID }}
+          PRODUCTION_D1_DATABASE_ID: ${{ vars.HABITAT_D1_DATABASE_ID }}
+          STAGING_MIGRATE_FROM: "0039"
+          STAGING_MIGRATE_EXPECT: "0039_ax_scheduler_findings.sql"
+        run: node scripts/staging-migrate.mjs > staging-migration-0039-evidence.json
+
+      - name: Upload sanitized migration evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: staging-migration-0039-evidence
+          path: staging-migration-0039-evidence.json
+          if-no-files-found: warn
+          retention-days: 30

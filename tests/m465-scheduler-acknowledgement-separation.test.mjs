@@ -55,9 +55,9 @@ import {
 } from "./helpers/m441-ack-fixture.mjs";
 
 const MIGRATION_0037 = "0037_ax_scheduler_overrun_ack_claims.sql";
-const ACCOUNT = "a".repeat(32);
-const STAGING = "11111111-1111-4111-8111-111111111111";
-const PRODUCTION = "22222222-2222-4222-8222-222222222222";
+const ACCOUNT = "e43f2644d05e76ecbcf537d67480d607";
+const STAGING = "0fdf1ac9-65a3-4e83-8042-f3fa52282068";
+const PRODUCTION = "3a906029-bc64-4e2a-b648-163e34a2d502";
 const TOKEN = "m465-fake-d1-token-not-a-credential";
 
 function rowCount(db, table) {

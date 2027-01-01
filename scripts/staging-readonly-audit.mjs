@@ -14,37 +14,32 @@
 
 import { writeFile } from "node:fs/promises";
 import { pathToFileURL } from "node:url";
+import {
+  sanitizeFindingKind,
+  sanitizeFindingSeverity,
+  sanitizeFindingTimestamp,
+  sanitizeFindingTitle,
+  sanitizeSchedulerEvidenceStatus,
+  sanitizeTickId
+} from "../ax-scheduler-findings.mjs";
+import {
+  STAGING_CLOUDFLARE_ACCOUNT_ID,
+  STAGING_D1_DATABASE_ID,
+  PRODUCTION_D1_DATABASE_ID,
+  isPinnedProductionDatabaseId,
+  isPinnedStagingAccountId,
+  isPinnedStagingDatabaseId
+} from "../staging-identity.mjs";
+import { AUDIT_CRITICAL_TABLES, AUDIT_OPTIONAL_TABLES } from "./schema-contract.mjs";
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const ACCOUNT_ID = /^[0-9a-f]{32}$/i;
-const ISO = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z$/;
 
-/** Tables whose absence changes the safety verdict. */
-export const CRITICAL_TABLES = Object.freeze([
-  "habitat_ax_control_flags",
-  "habitat_ax_scheduler",
-  "habitat_ax_supervisor_state",
-  "habitat_ax_workforce_leases",
-  "habitat_ax_workforce_executions",
-  "habitat_ax_workforce_workers",
-  "habitat_ax_task_deliveries",
-  "habitat_ax_missions"
-]);
+/** Tables whose absence changes the safety verdict. Defined once in scripts/schema-contract.mjs. */
+export const CRITICAL_TABLES = AUDIT_CRITICAL_TABLES;
 
 /** Optional tables: absence is reported, but it is expected before their migration is applied. */
-export const OPTIONAL_TABLES = Object.freeze([
-  "habitat_ax_tick_runs",
-  "habitat_ax_tick_run_authorization",
-  "habitat_ax_artifact_objects",
-  "habitat_ax_artifact_chunks",
-  "habitat_ax_artifact_manifests",
-  "habitat_ax_artifact_verifications",
-  "habitat_ax_provider_executions",
-  "habitat_ax_operational_events",
-  "habitat_ax_recovery_decisions",
-  "habitat_ax_worker_assignments",
-  "habitat_ax_objectives"
-]);
+export const OPTIONAL_TABLES = AUDIT_OPTIONAL_TABLES;
 
 const INSPECTED_TABLES = Object.freeze([...CRITICAL_TABLES, ...OPTIONAL_TABLES]);
 
@@ -56,6 +51,9 @@ export const READ_ONLY_SQL = Object.freeze({
   schema: "SELECT name, type FROM sqlite_master WHERE type IN ('table', 'index') AND name LIKE 'habitat%' ORDER BY type, name",
   control: "SELECT key, value_json, updated_at, updated_by FROM habitat_ax_control_flags ORDER BY key LIMIT 10",
   scheduler: "SELECT id, record_json, revision, lease_expires_at, updated_at FROM habitat_ax_scheduler WHERE id = 'primary' LIMIT 1",
+  schedulerFindingsSummary: "SELECT severity, COUNT(*) AS n FROM habitat_ax_scheduler_findings GROUP BY severity ORDER BY severity",
+  schedulerFindingsRecent: "SELECT tick_id, seq, kind, severity, title, recorded_at FROM habitat_ax_scheduler_findings ORDER BY recorded_at DESC, tick_id DESC, seq DESC LIMIT 50",
+  schedulerEvidenceStatus: "SELECT state, code, tick_id, recorded_at, updated_at, consecutive_failures FROM habitat_ax_scheduler_evidence_status WHERE id = 'primary' LIMIT 1",
   tickRuns: "SELECT run_id, lane, started_at, finished_at, outcome, stage, code, tasks_claimed, tasks_completed, tasks_failed FROM habitat_ax_tick_runs ORDER BY started_at DESC LIMIT 10",
   tickAuthorization: "SELECT run_id, execution_class, trigger, started_at FROM habitat_ax_tick_run_authorization ORDER BY started_at DESC LIMIT 10",
   supervisorState: "SELECT id, autonomy_level, updated_at, updated_by FROM habitat_ax_supervisor_state ORDER BY id LIMIT 5",
@@ -112,8 +110,7 @@ function text(value, max = 60) {
 }
 
 function iso(value) {
-  const clean = text(value, 40);
-  return clean && ISO.test(clean) ? clean : null;
+  return sanitizeFindingTimestamp(value);
 }
 
 function integer(value) {
@@ -268,6 +265,88 @@ export async function collectAudit({ query, identity = {}, now = () => new Date(
     else if (scheduler.enabled === true) findings.push({ code: "recurrence_enabled", severity: "critical", blocking: true });
   }
 
+  // ---------------------------------------------------------------- scheduler finding evidence
+  // Individual findings were not stored before migration 0039; the scheduler record keeps only a
+  // summary. A missing table therefore means UNKNOWN, not zero, and history cannot be reconstructed.
+  let schedulerEvidenceStatus = {
+    available: false,
+    state: "unknown",
+    present: null,
+    code: null,
+    tickId: null,
+    recordedAt: null,
+    updatedAt: null,
+    consecutiveFailures: null,
+    detail: "The evidence-persistence status table is absent or unreadable; state is UNKNOWN."
+  };
+  if (present("habitat_ax_scheduler_evidence_status")) {
+    const statusResult = await run("schedulerEvidenceStatus");
+    if (statusResult.ok) {
+      const row = statusResult.rows[0] || null;
+      const sanitized = row ? sanitizeSchedulerEvidenceStatus(row) : null;
+      schedulerEvidenceStatus = {
+        available: true,
+        state: sanitized ? sanitized.state : "none",
+        present: Boolean(sanitized),
+        code: sanitized?.code ?? null,
+        tickId: sanitized?.tickId ?? null,
+        recordedAt: sanitized?.recordedAt ?? null,
+        updatedAt: sanitized?.updatedAt ?? null,
+        consecutiveFailures: sanitized?.consecutiveFailures ?? null,
+        detail: sanitized
+          ? "Latest scheduler evidence persistence status (sanitized; durable after migration 0039)."
+          : "No evidence persistence attempt has been recorded yet."
+      };
+    } else {
+      schedulerEvidenceStatus.detail = "The evidence persistence status table could not be read; state is UNKNOWN.";
+    }
+  }
+  let schedulerFindings = {
+    available: false,
+    state: "unknown",
+    tablePresent: present("habitat_ax_scheduler_findings"),
+    counts: [],
+    total: null,
+    recent: [],
+    status: schedulerEvidenceStatus,
+    historyComplete: false,
+    historicalReconstruction: "not_possible",
+    detail: "The finding-evidence table is absent or unreadable; scheduler finding history is UNKNOWN. Findings from ticks before migration 0039 were never stored individually and cannot be reconstructed."
+  };
+  if (present("habitat_ax_scheduler_findings")) {
+    const summary = await run("schedulerFindingsSummary");
+    const recent = await run("schedulerFindingsRecent");
+    if (summary.ok && recent.ok) {
+      const severityCounts = summary.rows.map(row => ({
+        severity: sanitizeFindingSeverity(row.severity),
+        n: integer(row.n) ?? 0
+      }));
+      const recentRows = recent.rows.slice(0, 50).map(row => ({
+        tickId: sanitizeTickId(row.tick_id) || "invalid_tick",
+        seq: integer(row.seq),
+        kind: sanitizeFindingKind(row.kind),
+        severity: sanitizeFindingSeverity(row.severity),
+        title: sanitizeFindingTitle(row.title),
+        recordedAt: iso(row.recorded_at)
+      }));
+      schedulerFindings = {
+        available: true,
+        state: "available",
+        tablePresent: true,
+        counts: severityCounts,
+        total: severityCounts.reduce((sum, item) => sum + item.n, 0),
+        recent: recentRows,
+        status: schedulerEvidenceStatus,
+        historyComplete: false,
+        historicalReconstruction: "not_possible",
+        detail: "Rows shown are only the durable findings recorded after migration 0039. Earlier ticks left only a summary in the scheduler record and cannot be reconstructed."
+      };
+    } else {
+      schedulerFindings.detail = "The finding-evidence table could not be read; scheduler finding history is UNKNOWN.";
+      schedulerFindings.status = schedulerEvidenceStatus;
+    }
+  }
+
   const tickRuns = present("habitat_ax_tick_runs") ? await run("tickRuns") : { ok: false, rows: [] };
   const tickAuthorization = present("habitat_ax_tick_run_authorization") ? await run("tickAuthorization") : { ok: false, rows: [] };
 
@@ -344,7 +423,9 @@ export async function collectAudit({ query, identity = {}, now = () => new Date(
       accountSuffix: text(identity.accountSuffix, 8),
       databaseSuffix: text(identity.databaseSuffix, 8),
       stagingDiffersFromProduction: identity.stagingDiffersFromProduction === true,
-      databaseIdMatchesConfiguredStaging: identity.databaseIdMatchesConfiguredStaging !== false
+      databaseIdMatchesPinnedStaging: identity.databaseIdMatchesPinnedStaging === true,
+      accountIdMatchesPinnedStaging: identity.accountIdMatchesPinnedStaging === true,
+      stagingIdentityPinned: identity.stagingIdentityPinned === true
     },
     schema: {
       tableCount: tables.length,
@@ -355,6 +436,7 @@ export async function collectAudit({ query, identity = {}, now = () => new Date(
     },
     control,
     scheduler,
+    schedulerFindings,
     tickRuns: { available: tickRuns.ok, runs: tickRuns.rows.map(row => ({
       runId: text(row.run_id, 48), lane: text(row.lane, 24), startedAt: iso(row.started_at), finishedAt: iso(row.finished_at),
       outcome: text(row.outcome, 24), stage: text(row.stage, 24), code: text(row.code, 40),
@@ -445,6 +527,8 @@ export function renderMarkdown(report) {
   out.push(line("Account suffix", report.identity.accountSuffix));
   out.push(line("Database suffix", report.identity.databaseSuffix));
   out.push(line("Staging differs from production", report.identity.stagingDiffersFromProduction));
+  out.push(line("Staging database matches pinned identity", report.identity.databaseIdMatchesPinnedStaging));
+  out.push(line("Staging account matches pinned identity", report.identity.accountIdMatchesPinnedStaging));
   out.push("");
   out.push("## Control plane");
   out.push(line("State", report.control.state || "unreadable"));
@@ -453,6 +537,19 @@ export function renderMarkdown(report) {
   out.push(line("Scheduler revision", report.scheduler.revision));
   out.push(line("Supervisor autonomy level", report.supervisor.level));
   out.push(line("Supervisor can mutate leases", report.supervisor.canMutateLeases));
+  out.push("");
+  out.push("## Scheduler finding evidence");
+  out.push(line("Finding evidence state", report.schedulerFindings?.state || "unknown"));
+  out.push(line("Stored findings total", report.schedulerFindings?.available ? report.schedulerFindings.total : "unknown"));
+  out.push(line("Findings by severity", (report.schedulerFindings?.counts || []).map(item => item.severity + "=" + item.n).join(", ") || "unknown"));
+  out.push(line("Historical reconstruction", "not possible for ticks before evidence storage"));
+  out.push(line("Last evidence persistence state", report.schedulerFindings?.status?.state || "unknown"));
+  out.push(line("Last evidence persistence code", report.schedulerFindings?.status?.code));
+  out.push(line("Last evidence persistence tick", report.schedulerFindings?.status?.tickId));
+  out.push(line("Consecutive evidence failures", report.schedulerFindings?.status?.consecutiveFailures));
+  for (const finding of (report.schedulerFindings?.recent || [])) {
+    out.push("- " + (finding.recordedAt || "unknown time") + " " + (finding.tickId || "unknown tick") + " " + (finding.kind || "unknown") + " (" + (finding.severity || "warning") + "): " + (finding.title || ""));
+  }
   out.push("");
   out.push("## Execution");
   out.push(line("Lease states", stateCounts(report.leases.counts)));
@@ -494,12 +591,37 @@ export function validateAuditGate({ confirm, actor, ref, stagingId, productionId
   if (!production) return { ok: false, code: "production_id_missing" };
   if (!UUID.test(production)) return { ok: false, code: "production_id_malformed" };
   if (staging.toLowerCase() === production.toLowerCase()) return { ok: false, code: "staging_equals_production" };
-  if (!ACCOUNT_ID.test(String(accountId ?? "").trim())) return { ok: false, code: "account_id_missing" };
+  if (!isPinnedProductionDatabaseId(production)) return { ok: false, code: "production_id_not_pinned" };
+  if (!isPinnedStagingDatabaseId(staging)) return { ok: false, code: "staging_id_not_pinned" };
+  const account = String(accountId ?? "").trim();
+  if (!account) return { ok: false, code: "account_id_missing" };
+  if (!ACCOUNT_ID.test(account)) return { ok: false, code: "account_id_malformed" };
+  if (!isPinnedStagingAccountId(account)) return { ok: false, code: "account_id_not_pinned" };
   if (!String(token ?? "").trim()) return { ok: false, code: "token_missing" };
   return { ok: true };
 }
 
 /** Identity gate shared by the CLI and the tests. Values are compared, never printed. */
+/** Sanitized identity evidence computed against the independently pinned staging identity. */
+export function auditIdentityEvidence({ accountId, stagingId, productionId } = {}) {
+  const account = String(accountId ?? "").trim();
+  const staging = String(stagingId ?? "").trim();
+  const production = String(productionId ?? "").trim();
+  const stagingPinned = isPinnedStagingDatabaseId(staging);
+  const accountPinned = isPinnedStagingAccountId(account);
+  const productionPinned = isPinnedProductionDatabaseId(production);
+  return {
+    accountSuffix: account.slice(-6),
+    databaseSuffix: staging.slice(-6),
+    stagingDiffersFromProduction: Boolean(staging && production) && staging.toLowerCase() !== production.toLowerCase(),
+    // Compared with the independently pinned identity, never with another env variable.
+    databaseIdMatchesPinnedStaging: stagingPinned,
+    accountIdMatchesPinnedStaging: accountPinned,
+    productionGuardMatchesPinned: productionPinned,
+    stagingIdentityPinned: stagingPinned && accountPinned && productionPinned && staging.toLowerCase() !== production.toLowerCase()
+  };
+}
+
 export function validateIdentity({ accountId, stagingId, productionId, token } = {}) {
   if (!accountId) return { ok: false, code: "account_id_missing" };
   if (!ACCOUNT_ID.test(String(accountId))) return { ok: false, code: "account_id_malformed" };
@@ -508,6 +630,10 @@ export function validateIdentity({ accountId, stagingId, productionId, token } =
   if (!productionId) return { ok: false, code: "production_id_missing" };
   if (!UUID.test(String(productionId))) return { ok: false, code: "production_id_malformed" };
   if (String(stagingId).toLowerCase() === String(productionId).toLowerCase()) return { ok: false, code: "staging_equals_production" };
+  // Independent pin: configured values must match the established staging identity, never just each other.
+  if (!isPinnedProductionDatabaseId(productionId)) return { ok: false, code: "production_id_not_pinned" };
+  if (!isPinnedStagingDatabaseId(stagingId)) return { ok: false, code: "staging_id_not_pinned" };
+  if (!isPinnedStagingAccountId(accountId)) return { ok: false, code: "account_id_not_pinned" };
   if (!token) return { ok: false, code: "token_missing" };
   return { ok: true };
 }
@@ -538,14 +664,11 @@ if (invokedDirectly) {
     token: String(env.HABITAT_D1_API_TOKEN).trim()
   });
   try {
+    const productionId = String(env.PRODUCTION_D1_DATABASE_ID || env.HABITAT_D1_DATABASE_ID).trim();
+    const accountId = String(env.CLOUDFLARE_ACCOUNT_ID).trim();
     const report = await collectAudit({
       query,
-      identity: {
-        accountSuffix: String(env.CLOUDFLARE_ACCOUNT_ID).trim().slice(-6),
-        databaseSuffix: stagingId.slice(-6),
-        stagingDiffersFromProduction: true,
-        databaseIdMatchesConfiguredStaging: true
-      }
+      identity: auditIdentityEvidence({ accountId, stagingId, productionId })
     });
     await writeFile(jsonPath, JSON.stringify(report, null, 2) + "\n", "utf8");
     await writeFile(markdownPath, renderMarkdown(report), "utf8");

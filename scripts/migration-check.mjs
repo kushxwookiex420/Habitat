@@ -2,6 +2,7 @@ import { DatabaseSync } from "node:sqlite";
 import { readFile, readdir } from "node:fs/promises";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
+import { MIGRATION_CHECK_TABLES, MIGRATION_CHECK_INDEXES } from "./schema-contract.mjs";
 
 /**
  * Local migration validation against SQLite.
@@ -47,109 +48,10 @@ export async function runMigrationChecks() {
     await applyAll(fresh, files);
     const freshTables = tables(fresh);
     const freshIndexes = indexes(fresh);
-    for (const name of [
-      "habitat_command_tasks",
-      "habitat_ax_memory",
-      "habitat_ax_notifications",
-      "habitat_ax_objectives",
-      "habitat_ax_incidents",
-      "habitat_ax_security_events",
-      "habitat_ax_scheduler",
-      "habitat_ax_messages",
-      "habitat_ax_cost_ledger",
-      "habitat_ax_capabilities",
-      "habitat_ax_access_requests",
-      "habitat_ax_suppliers",
-      "habitat_ax_supplier_offers",
-      "habitat_ax_channel_rules",
-      "habitat_ax_revenue_events",
-      "habitat_ax_payouts",
-      "habitat_ax_treasury_accounts",
-      "habitat_ax_approval_nonces",
-      "habitat_ax_workforce_workers",
-      "habitat_ax_workforce_leases",
-      "habitat_ax_workforce_executions",
-      "habitat_ax_workforce_recovery",
-      "habitat_ax_workforce_credentials",
-      "habitat_ax_workforce_auth_nonces",
-      "habitat_ax_workforce_operations",
-      "habitat_ax_workforce_reassignments",
-      "habitat_ax_browser_sessions",
-      "habitat_ax_browser_actions",
-      "habitat_ax_browser_captures",
-      "habitat_ax_acceptance_claims",
-      "habitat_ax_tick_run_capabilities",
-      "habitat_ax_consults",
-      "habitat_ax_work_sessions",
-      "habitat_ax_session_checkpoints",
-      "habitat_ax_session_decisions",
-      "habitat_ax_session_facts",
-      "habitat_ax_supervisor_incidents",
-      "habitat_ax_control_flags",
-      "habitat_ax_provider_executions",
-      "habitat_ax_artifact_objects",
-      "habitat_ax_artifact_chunks",
-      "habitat_ax_artifact_manifests",
-      "habitat_ax_artifact_verifications",
-      "habitat_ax_scheduler_overrun_ack_nonces",
-      "habitat_ax_scheduler_overrun_ack_claims",
-      "habitat_ax_scheduler_overrun_ack_confirmations"
-    ]) {
+    for (const name of MIGRATION_CHECK_TABLES) {
       check("fresh table " + name, freshTables.includes(name));
     }
-    for (const name of [
-      "habitat_ax_objectives_status",
-      "habitat_ax_incidents_fingerprint",
-      "habitat_ax_security_events_seq",
-      "habitat_ax_security_events_category",
-      "habitat_ax_messages_correlation",
-      "habitat_ax_messages_status_updated",
-      "habitat_ax_cost_ledger_updated_at",
-      "habitat_ax_approval_nonces_mission",
-      "habitat_ax_approval_nonces_approval",
-      "habitat_ax_approval_nonces_expiry",
-      "habitat_ax_workforce_leases_active_task",
-      "habitat_ax_workforce_leases_worker",
-      "habitat_ax_workforce_leases_expiry",
-      "habitat_ax_workforce_leases_mission",
-      "habitat_ax_workforce_executions_task",
-      "habitat_ax_workforce_executions_state",
-      "habitat_ax_workforce_workers_state",
-      "habitat_ax_workforce_recovery_mission",
-      "habitat_ax_workforce_recovery_kind",
-      "habitat_ax_workforce_credentials_worker",
-      "habitat_ax_workforce_credentials_expiry",
-      "habitat_ax_workforce_auth_nonces_expiry",
-      "habitat_ax_workforce_operations_state",
-      "habitat_ax_workforce_operations_reference",
-      "habitat_ax_workforce_reassignments_mission",
-      "habitat_ax_capabilities_kind",
-      "habitat_ax_capabilities_state",
-      "habitat_ax_access_requests_status",
-      "habitat_ax_access_requests_fingerprint",
-      "habitat_ax_suppliers_layer",
-      "habitat_ax_channel_rules_channel",
-      "habitat_ax_revenue_events_state",
-      "habitat_ax_payouts_state",
-      "habitat_ax_browser_sessions_client",
-      "habitat_ax_browser_sessions_state",
-      "habitat_ax_browser_actions_session",
-      "habitat_ax_browser_actions_decision",
-      "habitat_ax_browser_captures_session",
-      "habitat_ax_provider_executions_provider_state",
-      "habitat_ax_provider_executions_task",
-      "habitat_ax_artifact_objects_created",
-      "habitat_ax_artifact_manifests_created",
-      "habitat_ax_artifact_verifications_state",
-      "habitat_ax_tick_run_capabilities_updated",
-      "habitat_ax_scheduler_overrun_ack_ack_key",
-      "habitat_ax_scheduler_overrun_ack_previous_run",
-      "habitat_ax_scheduler_overrun_ack_expires",
-      "habitat_ax_scheduler_overrun_ack_claims_token",
-      "habitat_ax_scheduler_overrun_ack_claims_previous_run",
-      "habitat_ax_scheduler_overrun_ack_claims_claimed_at",
-      "habitat_ax_scheduler_overrun_ack_confirmations_confirmed_at"
-    ]) {
+    for (const name of MIGRATION_CHECK_INDEXES) {
       check("fresh index " + name, freshIndexes.includes(name));
     }
     // Repeated execution must be a no-op, not an error.
@@ -189,6 +91,10 @@ export async function runMigrationChecks() {
       .run("probe/artifact", Buffer.from("probe").toString("base64"));
     fresh.prepare("INSERT INTO habitat_ax_artifact_verifications (task_id, artifact_id, state, verifier_id, checks_json, created_at, updated_at) VALUES (?, ?, 'verified', ?, '[]', ?, ?)")
       .run("probe-task", "a".repeat(64), "verifier:probe", new Date().toISOString(), new Date().toISOString());
+    fresh.prepare("INSERT INTO habitat_ax_scheduler_findings (id, tick_id, seq, kind, severity, title, recorded_at) VALUES (?, ?, ?, ?, ?, ?, ?)")
+      .run("sf_probe", "tick_probe", 0, "probe.finding", "warning", "Probe finding", new Date().toISOString());
+    fresh.prepare("INSERT INTO habitat_ax_scheduler_evidence_status (id, state, code, tick_id, recorded_at, updated_at, consecutive_failures) VALUES ('primary', 'failed', 'finding_readback_mismatch', 'tick_probe', ?, ?, 1)")
+      .run(new Date().toISOString(), new Date().toISOString());
     await applyAll(fresh, files);
     check("re-running migrations preserves artifact objects and verdicts",
       fresh.prepare("SELECT COUNT(*) AS n FROM habitat_ax_artifact_objects").get().n === 1 &&
@@ -198,6 +104,10 @@ export async function runMigrationChecks() {
     const schedulerRow = fresh.prepare("SELECT record_json FROM habitat_ax_scheduler WHERE id = 'primary'").get();
     const eventRow = fresh.prepare("SELECT record_json FROM habitat_ax_security_events WHERE id = 'sec_test'").get();
     check("re-running migrations preserves scheduler state", schedulerRow?.record_json?.includes("tickCount"));
+    check("re-running migrations preserves scheduler finding evidence",
+      fresh.prepare("SELECT COUNT(*) AS n FROM habitat_ax_scheduler_findings WHERE id = 'sf_probe'").get().n === 1);
+    check("re-running migrations preserves evidence persistence status",
+      fresh.prepare("SELECT state, code FROM habitat_ax_scheduler_evidence_status WHERE id = 'primary'").get()?.code === "finding_readback_mismatch");
     check("re-running migrations preserves security events", eventRow?.record_json?.includes("sec_test"));
     check("security sequence is unique", uniqueIndexHolds(fresh));
   } finally {

@@ -19,9 +19,9 @@ const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const KEY_OLD = "m443-test-old-owner-key-0123456789-abcdef";
 const KEY_NEW = "m443-test-new-owner-key-0123456789-abcdef";
 const FIXED_NOW = Date.parse("2026-12-27T12:00:00.000Z");
-const STAGING = "11111111-1111-4111-8111-111111111111";
-const PRODUCTION = "22222222-2222-4222-8222-222222222222";
-const ACCOUNT = "a".repeat(32);
+const STAGING = "0fdf1ac9-65a3-4e83-8042-f3fa52282068";
+const PRODUCTION = "3a906029-bc64-4e2a-b648-163e34a2d502";
+const ACCOUNT = "e43f2644d05e76ecbcf537d67480d607";
 const TOKEN = "m443-fake-d1-token-not-a-credential";
 const RUN_ID = "tick_previous_overrun";
 

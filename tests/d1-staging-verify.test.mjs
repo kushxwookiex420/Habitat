@@ -4,7 +4,7 @@ import { runD1StagingVerification, migrationFiles } from "../scripts/d1-staging-
 import { P1_TABLES } from "../scripts/migration-rollback-check.mjs";
 
 const ACCOUNT = "e43f2644d05e76ecbcf537d67480d607";
-const STAGING = "baaa7965-c723-4d42-831c-a9530762f726";
+const STAGING = "0fdf1ac9-65a3-4e83-8042-f3fa52282068";
 const PRODUCTION = "3a906029-bc64-4e2a-b648-163e34a2d502";
 const TOKEN = "d1-secret-token-value-do-not-print";
 

@@ -45,6 +45,7 @@ jobs:
           OWNER: ${{ github.repository_owner }}
           TARGET: ${{ vars.HABITAT_STAGING_D1_DATABASE_ID }}
           PRODUCTION: ${{ vars.HABITAT_D1_DATABASE_ID }}
+          ACCOUNT: ${{ vars.CLOUDFLARE_ACCOUNT_ID }}
           SCOPE_FROM: "0034"
           SCOPE_EXPECT: "0034_ax_acceptance_claims.sql,0035_ax_tick_run_capabilities.sql"
         shell: bash
@@ -80,7 +81,23 @@ jobs:
             echo "::error::staging target is missing or equals production; nothing was sent"
             exit 1
           fi
-          echo "guard ok: owner dispatch, exact phrase, 0034 and 0035 scope, staging differs from production"
+          # Independent pin: configured values must match the established staging identity.
+          pinned_staging="0fdf1ac9-65a3-4e83-8042-f3fa52282068"
+          pinned_production="3a906029-bc64-4e2a-b648-163e34a2d502"
+          pinned_account="e43f2644d05e76ecbcf537d67480d607"
+          if [ "${TARGET,,}" != "$pinned_staging" ]; then
+            echo "::error::HABITAT_STAGING_D1_DATABASE_ID does not match the pinned staging database id; nothing was sent"
+            exit 1
+          fi
+          if [ "${PRODUCTION,,}" != "$pinned_production" ]; then
+            echo "::error::HABITAT_D1_DATABASE_ID does not match the pinned production guard; nothing was sent"
+            exit 1
+          fi
+          if [ "${ACCOUNT,,}" != "$pinned_account" ]; then
+            echo "::error::CLOUDFLARE_ACCOUNT_ID does not match the pinned staging account; nothing was sent"
+            exit 1
+          fi
+          echo "guard ok: owner dispatch, exact phrase, 0034 and 0035 scope, pinned staging identity verified"
 
       - name: Bookmark, migrate 0034 and 0035 and verify
         env:

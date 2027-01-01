@@ -206,19 +206,29 @@ export const NEXUS_EXPIRED_SQL =
   "OR (json_extract(record_json, '$.leaseUntil') IS NULL AND updated_at < ?)) LIMIT 10";
 
 /** Real D1 HTTP query for claims, lease recovery and heartbeats. Same database as the repo. */
-export function createD1Query({ accountId, databaseId, apiToken, fetchImpl = fetch } = {}) {
+export function createD1Query({ accountId, databaseId, apiToken, fetchImpl = fetch, timeoutMs = 15_000 } = {}) {
   if (![accountId, databaseId, apiToken].every(value => String(value || "").trim())) {
     throw new Error("Nexus runtime D1 access requires Cloudflare D1 credentials.");
   }
-  // Same builder as the task repository: one database id, one endpoint, by construction.
   const endpoint = d1DatabaseEndpoint({ accountId, databaseId });
-  return async function query(sql, params = []) {
-    const response = await fetchImpl(endpoint, {
-      method: "POST",
-      headers: { Authorization: "Bearer " + apiToken, "Content-Type": "application/json" },
-      body: JSON.stringify({ sql, params }),
-      signal: AbortSignal.timeout(15_000)
-    });
+  return async function query(sql, params = [], options = {}) {
+    const caller = options?.signal;
+    const abort = () => Object.assign(new Error("D1 query aborted."), { code: "d1_query_aborted" });
+    if (caller?.aborted) throw abort();
+    const timeout = AbortSignal.timeout(Math.max(1, Math.min(timeoutMs, Number(options?.timeoutMs) || timeoutMs)));
+    const signal = caller ? AbortSignal.any([timeout, caller]) : timeout;
+    let response;
+    try {
+      response = await fetchImpl(endpoint, {
+        method: "POST",
+        headers: { Authorization: "Bearer " + apiToken, "Content-Type": "application/json" },
+        body: JSON.stringify({ sql, params }),
+        signal
+      });
+    } catch (error) {
+      if (caller?.aborted || signal.aborted) throw abort();
+      throw error;
+    }
     let payload = {};
     try { payload = await response.json(); } catch {}
     if (!response.ok || payload?.success !== true) {
@@ -228,18 +238,11 @@ export function createD1Query({ accountId, databaseId, apiToken, fetchImpl = fet
   };
 }
 
-/**
- * Row-shaped D1 query for repositories written against plain rows.
- *
- * `createD1Query` returns the raw HTTP `result` array (`[{ results: [...] }]`). Task and scheduler
- * repositories intentionally consume that shape, but gateway/MCP/heartbeat/mission repositories expect
- * `rows[0]` to be a row. Flattening here keeps both contracts correct; a failed statement still throws in
- * `createD1Query` before this wrapper sees it.
- */
-export function createD1RowQuery({ accountId, databaseId, apiToken, fetchImpl = fetch } = {}) {
-  const query = createD1Query({ accountId, databaseId, apiToken, fetchImpl });
-  return async function rowQuery(sql, params = []) {
-    const result = await query(sql, params);
+/** Row-shaped D1 query: flattens `[{ results: [...] }]` to rows; failed statements still throw. */
+export function createD1RowQuery({ accountId, databaseId, apiToken, fetchImpl = fetch, timeoutMs = 15_000 } = {}) {
+  const query = createD1Query({ accountId, databaseId, apiToken, fetchImpl, timeoutMs });
+  return async function rowQuery(sql, params = [], options = {}) {
+    const result = await query(sql, params, options);
     if (!Array.isArray(result)) return [];
     return result.flatMap(item => Array.isArray(item?.results) ? item.results : []);
   };

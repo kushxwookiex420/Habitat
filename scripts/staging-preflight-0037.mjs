@@ -17,6 +17,7 @@
  */
 
 import crypto from "node:crypto";
+import { validatePinnedStagingIdentity } from "../staging-identity.mjs";
 import { pathToFileURL } from "node:url";
 import { createStrictD1RowQuery } from "../d1-strict-row-query.mjs";
 
@@ -176,6 +177,8 @@ function configuration(env = {}) {
   if (!UUID.test(databaseId)) return { ok: false, code: "malformed_database_id", error: "STAGING_D1_DATABASE_ID must be a D1 UUID." };
   if (!UUID.test(productionId)) return { ok: false, code: "production_id_unavailable", error: "PRODUCTION_D1_DATABASE_ID must be a D1 UUID; refusing without an isolation guard." };
   if (databaseId.toLowerCase() === productionId.toLowerCase()) return { ok: false, code: "staging_is_production", error: "The target database equals production. Nothing was sent." };
+  const pinned = validatePinnedStagingIdentity({ accountId, stagingId: databaseId, productionId, token: apiToken });
+  if (!pinned.ok) return { ok: false, code: pinned.code, error: "Configured staging identity refused (" + pinned.code + "); nothing was sent." };
   return { ok: true, accountId, databaseId, productionId, apiToken };
 }
 
