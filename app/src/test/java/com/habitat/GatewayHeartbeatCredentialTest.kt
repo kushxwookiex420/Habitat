@@ -65,7 +65,9 @@ class GatewayHeartbeatCredentialTest {
         assertFalse(packed.contains("axg_"))
         assertEquals(plaintext, GatewayHeartbeatCredential.decrypt(key, packed))
 
-        val tampered = packed.dropLast(1) + if (packed.last() == 'A') 'B' else 'A'
+        val middle = packed.length / 2
+        val replacement = if (packed[middle] == 'A') 'B' else 'A'
+        val tampered = packed.substring(0, middle) + replacement + packed.substring(middle + 1)
         assertNull(GatewayHeartbeatCredential.decrypt(key, tampered))
         assertNull(GatewayHeartbeatCredential.decrypt(aesKey(), packed))
         assertNull(GatewayHeartbeatCredential.decrypt(key, null))
