@@ -107,6 +107,23 @@ test("a stale scheduler is reported DEGRADED with the age that proves it", () =>
   assert.equal(verdict.evidence.missedTicks, 144);
 });
 
+test("a stale or offline paired device is DEGRADED, not verified", () => {
+  const stale = baseStatus();
+  stale.components.device = { state: "stale", recentlySeen: false, lastSeenAgeSeconds: 1574 };
+  const staleVerdict = classifyCapability("device_bridge", snapshot(stale));
+  assert.equal(staleVerdict.status, STATUS.DEGRADED);
+  assert.equal(staleVerdict.blocker, "paired_device_is_stale");
+  assert.equal(staleVerdict.evidence.ageSeconds, 1574);
+
+  const offline = baseStatus();
+  offline.components.device = { state: "paired_offline", recentlySeen: false, lastSeenAgeSeconds: 900 };
+  assert.equal(classifyCapability("device_bridge", snapshot(offline)).status, STATUS.DEGRADED);
+
+  const notSeen = baseStatus();
+  notSeen.components.device = { state: "online", recentlySeen: false, ageSeconds: 60 };
+  assert.equal(classifyCapability("device_bridge", snapshot(notSeen)).status, STATUS.DEGRADED);
+});
+
 test("a production-labelled service never passes as staging", () => {
   const status = baseStatus();
   status.components.environment = { name: "production", marked: false, databaseGuardActive: false };
@@ -197,6 +214,19 @@ test("a saved snapshot keeps /health and offline replay uses the same artifact e
   } finally {
     process.chdir(cwd);
   }
+});
+
+test("offline snapshot and report paths may be absolute", async () => {
+  const status = baseStatus();
+  const saved = JSON.parse(JSON.stringify({ ...liveSnapshot({ origin: "https://" + STAGING_HOST, status }), capturedAt: "2026-12-10T00:00:00.000Z" }));
+  const dir = await mkdtemp(path.join(tmpdir(), "habitat-offline-abs-"));
+  const snapshotPath = path.join(dir, "snapshot.json");
+  const outPath = path.join(dir, "nested", "report.json");
+  await writeFile(snapshotPath, JSON.stringify(saved));
+  assert.equal(await main(["--offline", snapshotPath, "--out", outPath]), 0);
+  const written = JSON.parse(await readFile(outPath, "utf8"));
+  assert.equal(written.staging.reachable, true);
+  assert.equal(written.capabilities.length, CAPABILITY_IDS.length);
 });
 
 test("the report carries the required fields and never contains the credential", () => {

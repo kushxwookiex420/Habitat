@@ -42,12 +42,19 @@ export function parseArgs(args = []) {
   return { ok: unknown.length === 0, live: args.includes("--live"), unknown };
 }
 
-export function classifyFinishLine({ stages = [], liveReport = null, liveRequested = false } = {}) {
+export function classifyFinishLine({ stages = [], liveReport = null, liveRequested = false, liveStage = null, startedAt = null, expectedCommit = null } = {}) {
   const failed = stages.filter(stage => stage.ok !== true);
   const sourceReady = failed.length === 0 && stages.length === SOURCE_STAGES.length;
   const liveCounts = liveReport?.summary || null;
-  const liveCapabilityCount = Array.isArray(liveReport?.capabilities) ? liveReport.capabilities.length : 0;
-  const liveVerified = Boolean(liveRequested && liveCounts && liveCapabilityCount > 0 &&
+  const liveCapabilities = Array.isArray(liveReport?.capabilities) ? liveReport.capabilities : [];
+  const liveCapabilityCount = liveCapabilities.length;
+  const liveStageOk = liveRequested && liveStage?.ok === true;
+  const reportFresh = Boolean(liveReport && typeof liveReport === "object" &&
+    (!startedAt || (Number.isFinite(Date.parse(liveReport.at)) && Date.parse(liveReport.at) >= Date.parse(startedAt))));
+  const reportCommitMatches = !expectedCommit || liveReport?.expectedCommit === expectedCommit;
+  const deploymentMatches = liveReport?.staging?.reachable === true && liveReport?.staging?.deploymentMatchesExpected === true;
+  const allCapabilitiesVerified = liveCapabilityCount > 0 && liveCapabilities.every(capability => capability?.status === "VERIFIED_STAGING");
+  const liveVerified = Boolean(liveStageOk && reportFresh && reportCommitMatches && deploymentMatches && allCapabilitiesVerified && liveCounts &&
     Number(liveCounts.VERIFIED_STAGING || 0) === liveCapabilityCount &&
     Number(liveCounts.BLOCKED || 0) === 0 &&
     Number(liveCounts.DEGRADED || 0) === 0 &&
@@ -77,6 +84,17 @@ function safeEnv({ live = false } = {}) {
   return env;
 }
 
+/** Remove bearer values and any configured secret value from a bounded diagnostic. */
+export function scrubDiagnostic(output = "", env = {}) {
+  let text = String(output || "").replace(/(bearer\s+)[^\s]+/ig, "$1[REDACTED]");
+  for (const [key, value] of Object.entries(env)) {
+    if (!SECRET_KEYS.includes(key) && !/TOKEN|SECRET|PASSWORD|API_KEY|PRIVATE_KEY|CREDENTIAL/i.test(key)) continue;
+    const secret = String(value || "").trim();
+    if (secret.length >= 8) text = text.split(secret).join("[REDACTED]");
+  }
+  return text;
+}
+
 function execute(stage, env) {
   const result = spawnSync(stage.command, stage.args, {
     cwd: ROOT, encoding: "utf8", timeout: stage.timeout,
@@ -89,8 +107,13 @@ function execute(stage, env) {
     timedOut: result.error?.code === "ETIMEDOUT",
     durationMs: stage.durationMs || null,
     // Keep a bounded, credential-scrubbed diagnostic tail only.
-    diagnostic: output.slice(-1200).replace(/(bearer\s+)[^\s]+/ig, "$1[REDACTED]")
+    diagnostic: scrubDiagnostic(output, env).slice(-1200)
   };
+}
+
+function headCommit() {
+  const git = spawnSync("git", ["rev-parse", "HEAD"], { cwd: ROOT, encoding: "utf8" });
+  return git.status === 0 ? git.stdout.trim() : null;
 }
 
 async function readLiveReport() {
@@ -123,18 +146,22 @@ export async function main(args = process.argv.slice(2)) {
 
   let liveReport = null;
   let liveStage = null;
+  const expectedCommit = headCommit();
   if (parsed.live && results.every(result => result.ok)) {
     process.stdout.write("RUN  live-staging-read-only ... ");
+    const liveArgs = ["scripts/live-staging-acceptance.mjs"];
+    if (expectedCommit) liveArgs.push("--expected-commit", expectedCommit);
     const result = execute({
       id: "live-staging-read-only",
       command: process.execPath,
-      args: ["scripts/live-staging-acceptance.mjs"],
+      args: liveArgs,
       timeout: 300_000
     }, safeEnv({ live: true }));
     result.durationMs = null;
     liveStage = result;
     console.log(result.ok ? "READ COMPLETE" : "BLOCKED (" + result.exitCode + ")");
-    liveReport = await readLiveReport();
+    // A failed live read must never reuse a report left by an earlier, successful run.
+    liveReport = result.ok ? await readLiveReport() : null;
   } else if (parsed.live) {
     liveStage = { id: "live-staging-read-only", ok: false, skipped: true, reason: "source gate failed" };
   }
@@ -142,20 +169,27 @@ export async function main(args = process.argv.slice(2)) {
   const verdict = classifyFinishLine({
     stages: results,
     liveReport,
-    liveRequested: parsed.live
+    liveRequested: parsed.live,
+    liveStage,
+    startedAt,
+    expectedCommit
   });
   const report = {
     schemaVersion: 1,
     mission: "NEXUS_FINISH_LINE",
     startedAt,
     finishedAt: new Date().toISOString(),
-    commit: (() => {
-      const git = spawnSync("git", ["rev-parse", "HEAD"], { cwd: ROOT, encoding: "utf8" });
-      return git.status === 0 ? git.stdout.trim() : null;
-    })(),
+    commit: expectedCommit,
+    expectedCommit,
     mode: parsed.live ? "source_and_read_only_staging" : "source_only",
     stages: results,
     liveStage,
+    liveStaging: {
+      deployedCommit: liveReport?.staging?.commit || null,
+      matchesExpected: liveReport?.staging?.deploymentMatchesExpected ?? null,
+      reachable: liveReport?.staging?.reachable ?? null,
+      reportAt: liveReport?.at || null
+    },
     liveSummary: liveReport?.summary || null,
     liveBlockers: liveReport?.blockers || null,
     verdict,

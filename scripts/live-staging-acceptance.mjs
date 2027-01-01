@@ -374,11 +374,20 @@ export function classifyCapability(id, { status, scheduler, schedulerAuth, healt
     case "device_bridge": {
       const device = component(status, "device");
       if (!device) return { status: STATUS.MISSING, evidence: null, blocker: "device_component_absent" };
-      const busy = device.state && !String(device.state).includes("offline");
+      const deviceState = String(device.state || "").toLowerCase();
+      const inactiveStates = new Set(["", "offline", "stale", "paired_offline", "unpaired", "disconnected", "unknown"]);
+      const current = device.recentlySeen === true && !inactiveStates.has(deviceState);
       return {
-        status: busy ? STATUS.STAGING : STATUS.DEGRADED,
-        evidence: { state: device.state, recentlySeen: device.recentlySeen ?? null, ageSeconds: device.ageSeconds ?? null },
-        blocker: busy ? null : "paired_device_is_offline"
+        status: current ? STATUS.STAGING : STATUS.DEGRADED,
+        evidence: {
+          state: device.state ?? null,
+          recentlySeen: device.recentlySeen ?? null,
+          ageSeconds: device.ageSeconds ?? device.lastSeenAgeSeconds ?? null
+        },
+        blocker: current ? null
+          : deviceState === "stale" ? "paired_device_is_stale"
+            : deviceState === "unpaired" ? "no_paired_device"
+              : "paired_device_is_offline"
       };
     }
 
@@ -536,7 +545,7 @@ function parseArgs(argv) {
 
 async function readJson(file) {
   try {
-    return JSON.parse(await readFile(path.join(process.cwd(), file), "utf8"));
+    return JSON.parse(await readFile(path.resolve(process.cwd(), file), "utf8"));
   } catch {
     return null;
   }
@@ -616,7 +625,7 @@ export async function main(argv = process.argv.slice(2), env = process.env) {
     packageReport: await readJson(PACKAGE_PATH)
   });
 
-  const outPath = path.join(process.cwd(), args.out);
+  const outPath = path.resolve(process.cwd(), args.out);
   await mkdir(path.dirname(outPath), { recursive: true });
   await writeFile(outPath, JSON.stringify(report, null, 2) + "\n", "utf8");
 
