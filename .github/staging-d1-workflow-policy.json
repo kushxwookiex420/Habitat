@@ -120,6 +120,7 @@
     {"path":".github/workflows/staging-gateway-read-verify.yml","classification":"staging-d1","scope":"staging"},
     {"path":".github/workflows/staging-ingest-opportunities.yml","classification":"staging-d1","scope":"staging"},
     {"path":".github/workflows/staging-migrate-0036.yml","classification":"staging-d1","scope":"staging"},
+    {"path":".github/workflows/staging-migrate-0039.yml","classification":"staging-d1","scope":"staging"},
     {"path":".github/workflows/staging-migrate-0044.yml","classification":"staging-d1","scope":"staging"},
     {"path":".github/workflows/staging-migrate.yml","classification":"staging-d1","scope":"staging"},
     {"path":".github/workflows/staging-one-task-acceptance.yml","classification":"staging-d1","scope":"staging"},
