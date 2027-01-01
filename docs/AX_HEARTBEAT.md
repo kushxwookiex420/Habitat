@@ -77,6 +77,9 @@ file, excluded from backup, and never displayed, logged, returned by the server,
 phone registers only the client ID, SHA-256 hash, fixed label `chatgpt-heartbeat-readonly`, and fixed
 scope `status:read` through paired-device-authenticated `POST /device/gateway-client`; the staging-only
 route pins staging identity, refuses production, stores only the hash, and returns metadata only.
+Ownership is bound to the authenticated paired-device identity (derived client ID from device identity
+and token hash), so another paired device cannot claim, replay idempotent success, revoke, or replace
+this client; fixed label and sole scope stay unchanged.
 
 Heartbeat polling sends only `Authorization: Bearer <gateway token>`, enforces the staging host, uses
 bounded timeouts/retries, parses safe fields only, never logs raw bodies/tokens, never acknowledges

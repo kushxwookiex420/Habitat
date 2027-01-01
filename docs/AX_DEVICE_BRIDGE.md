@@ -72,8 +72,11 @@ both credential files are explicitly excluded. Keystore/encryption/decryption fa
 never erase or replace the paired-device credential.
 
 Registration uses the existing paired-device authentication and sends only client ID, SHA-256 token
-hash, fixed label `chatgpt-heartbeat-readonly`, and fixed scope `status:read`. The staging-only server
-route verifies the staging identity pin before any write, refuses production, rejects arbitrary
+hash, fixed label `chatgpt-heartbeat-readonly`, and fixed scope `status:read`. Ownership is bound to
+the authenticated paired-device identity: the client ID is derived from that identity and the token
+hash, registration and revocation verify the derived owner, and another paired device cannot claim
+the fixed label, replay idempotent success, revoke, or replace the owner's client. The staging-only
+server route verifies the staging identity pin before any write, refuses production, rejects arbitrary
 labels/scopes/malformed values, stores only the hash, is idempotent/conflict-safe, returns metadata
 only, and audits without recording the secret or hash. It does not weaken existing gateway auth.
 
