@@ -18,9 +18,11 @@ class GatewayHeartbeatCredentialTest {
         return generator.generateKey()
     }
 
+    private val testDeviceId = "android-m055-test"
+
     @Test
     fun generatedCredentialMatchesGatewayResolveClientTokenShapeAndHash() {
-        val credential = GatewayHeartbeatCredential.generate(SecureRandom())
+        val credential = GatewayHeartbeatCredential.generate(testDeviceId, SecureRandom())
         assertTrue(GatewayHeartbeatCredential.isValidClientId(credential.clientId))
         assertTrue(GatewayHeartbeatCredential.isValidTokenHash(credential.tokenHash))
         assertEquals(64, credential.tokenHash.length)
@@ -35,17 +37,27 @@ class GatewayHeartbeatCredentialTest {
         assertEquals(credential.clientId, parsed!!.clientId)
         assertEquals(credential.tokenHash, parsed.tokenHash)
         assertEquals(credential.token, parsed.token)
+        assertTrue(GatewayHeartbeatCredential.belongsToDevice(credential, testDeviceId))
+        assertFalse(GatewayHeartbeatCredential.belongsToDevice(credential, "android-m055-test-b"))
         // Known SHA-256 vector: matches Node gateway hashToken("abc") over the secret segment.
         assertEquals("ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
             GatewayHeartbeatCredential.tokenHash("abc"))
+        // Same ownership-derivation vector as ax-heartbeat-client-identity.test.mjs / Node.
+        assertEquals("gw-d1b9fb632b8e",
+            GatewayHeartbeatCredential.clientIdForDevice(testDeviceId, GatewayHeartbeatCredential.tokenHash("abc")))
     }
 
     @Test
-    fun generatedTokensAreUniqueAndMalformedTokensAreRefused() {
-        val first = GatewayHeartbeatCredential.generate(SecureRandom())
-        val second = GatewayHeartbeatCredential.generate(SecureRandom())
+    fun generatedTokensAreUniquePerSecretAndBoundToTheOwningDevice() {
+        val first = GatewayHeartbeatCredential.generate(testDeviceId, SecureRandom())
+        val second = GatewayHeartbeatCredential.generate(testDeviceId, SecureRandom())
+        val otherDevice = GatewayHeartbeatCredential.generate("android-m055-test-b", SecureRandom())
         assertNotEquals(first.clientId, second.clientId)
         assertNotEquals(first.token, second.token)
+        assertNotEquals(first.clientId, otherDevice.clientId)
+        assertTrue(GatewayHeartbeatCredential.belongsToDevice(first, testDeviceId))
+        assertFalse(GatewayHeartbeatCredential.belongsToDevice(first, "android-m055-test-b"))
+        assertFalse(GatewayHeartbeatCredential.belongsToDevice(otherDevice, testDeviceId))
         assertNull(GatewayHeartbeatCredential.parseToken(null))
         assertNull(GatewayHeartbeatCredential.parseToken(""))
         assertNull(GatewayHeartbeatCredential.parseToken("axg_not-a-client_" + "x".repeat(32)))
@@ -57,7 +69,7 @@ class GatewayHeartbeatCredentialTest {
     @Test
     fun aesGcmRoundTripTamperAndWrongKeyFailClosed() {
         val key = aesKey()
-        val plaintext = GatewayHeartbeatCredential.generate(SecureRandom()).token
+        val plaintext = GatewayHeartbeatCredential.generate(testDeviceId, SecureRandom()).token
         val encrypted = GatewayHeartbeatCredential.encrypt(key, plaintext)
         assertNotNull(encrypted)
         val packed = encrypted!!
@@ -76,7 +88,7 @@ class GatewayHeartbeatCredentialTest {
 
     @Test
     fun credentialToStringNeverRevealsTheTokenOrHash() {
-        val credential = GatewayHeartbeatCredential.generate(SecureRandom())
+        val credential = GatewayHeartbeatCredential.generate(testDeviceId, SecureRandom())
         val rendered = credential.toString()
         assertFalse(rendered.contains(credential.token))
         assertFalse(rendered.contains(credential.tokenHash))

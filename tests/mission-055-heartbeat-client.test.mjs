@@ -22,9 +22,15 @@ import {
 import {
   HEARTBEAT_READ_CLIENT_LABEL,
   HEARTBEAT_READ_CLIENT_SCOPE,
+  registerHeartbeatClient,
+  revokeHeartbeatClient,
   validateHeartbeatRegistration,
   validateHeartbeatStagingTarget
 } from "../ax-mobile-heartbeat-client.mjs";
+import {
+  heartbeatClientIdForDevice,
+  heartbeatClientOwnedByDevice
+} from "../ax-heartbeat-client-identity.mjs";
 
 const STAGING_ENV = Object.freeze({
   HABITAT_ENVIRONMENT: "staging",
@@ -34,16 +40,20 @@ const STAGING_ENV = Object.freeze({
   HABITAT_AX_BRIDGE_TOKEN: "ax-secret-m055-test"
 });
 const quiet = { log() {}, warn() {}, error() {} };
+const TEST_DEVICE_ID = "android-m055-test";
+const TEST_DEVICE_B_ID = "android-m055-test-b";
 
 function sha256(value) {
   return createHash("sha256").update(String(value), "utf8").digest("hex");
 }
 
-function phoneCredential() {
-  const clientId = "gw-" + randomBytes(6).toString("hex");
+function phoneCredential(deviceId = TEST_DEVICE_ID) {
   const secret = randomBytes(24).toString("base64url");
+  const tokenHash = sha256(secret);
+  const clientId = heartbeatClientIdForDevice({ deviceId, tokenHash });
+  assert.equal(GATEWAY_CLIENT_ID_PATTERN.test(clientId), true);
   const token = "axg_" + clientId + "_" + secret;
-  return { clientId, secret, token, tokenHash: sha256(secret) };
+  return { clientId, secret, token, tokenHash };
 }
 
 function registrationBody(credential, overrides = {}) {
@@ -142,9 +152,12 @@ function sqliteQuery(db) {
 
 async function setup({ env = STAGING_ENV, gatewayRepository = null } = {}) {
   const store = memoryDeviceRepository();
-  const deviceId = "android-m055-test";
+  const deviceId = TEST_DEVICE_ID;
   const deviceToken = "phone-token-" + randomBytes(32).toString("base64url");
+  const deviceBId = TEST_DEVICE_B_ID;
+  const deviceBToken = "phone-token-b-" + randomBytes(32).toString("base64url");
   await store.registerDevice({ deviceId, tokenHash: sha256(deviceToken), createdAt: "2026-12-01T00:00:00.000Z" });
+  await store.registerDevice({ deviceId: deviceBId, tokenHash: sha256(deviceBToken), createdAt: "2026-12-01T00:00:00.000Z" });
   let db = null;
   let repo = gatewayRepository;
   if (!repo) {
@@ -167,6 +180,8 @@ async function setup({ env = STAGING_ENV, gatewayRepository = null } = {}) {
     repo,
     deviceId,
     deviceToken,
+    deviceBId,
+    deviceBToken,
     query: db ? sqliteQuery(db) : async () => { throw new Error("no test database"); },
     close() { try { db?.close(); } catch { /* already closed */ } }
   };
@@ -334,8 +349,8 @@ test("registration refuses scope escalation, arbitrary labels, unknown fields an
   assert.equal((await h.query("SELECT COUNT(*) AS n FROM habitat_ax_gateway_clients"))[0].n, 0);
   assert.equal((await h.repo.listAudit({ limit: 20 })).length, 0);
 
-  assert.equal(validateHeartbeatRegistration(registrationBody(credential)).ok, true);
-  assert.equal(validateHeartbeatRegistration(registrationBody(credential, { scopes: ["status:read", "missions:write"] })).code, "scope_not_permitted");
+  assert.equal(validateHeartbeatRegistration(registrationBody(credential), { ownerDeviceId: h.deviceId }).ok, true);
+  assert.equal(validateHeartbeatRegistration(registrationBody(credential, { scopes: ["status:read", "missions:write"] }), { ownerDeviceId: h.deviceId }).code, "scope_not_permitted");
 });
 
 test("duplicate and conflicting clients are refused, and a revoked fixed-label client can be replaced", async t => {
@@ -350,10 +365,12 @@ test("duplicate and conflicting clients are refused, and a revoked fixed-label c
   const labelConflict = await postRegistration(h, registrationBody(conflicting));
   assert.equal(labelConflict.statusCode, 409);
   assert.equal(labelConflict.body.code, "gateway_client_conflict");
-  const idConflict = await postRegistration(h, registrationBody({ ...first, tokenHash: conflicting.tokenHash }));
-  assert.equal(idConflict.statusCode, 409);
-  const hashConflict = await postRegistration(h, registrationBody({ ...conflicting, clientId: "gw-" + "a".repeat(12), tokenHash: first.tokenHash }));
-  assert.equal(hashConflict.statusCode, 409);
+  const idMismatch = await postRegistration(h, registrationBody({ ...first, tokenHash: conflicting.tokenHash }));
+  assert.equal(idMismatch.statusCode, 403);
+  assert.equal(idMismatch.body.code, "client_identity_mismatch");
+  const hashMismatch = await postRegistration(h, registrationBody({ ...conflicting, clientId: "gw-" + "a".repeat(12), tokenHash: first.tokenHash }));
+  assert.equal(hashMismatch.statusCode, 403);
+  assert.equal(hashMismatch.body.code, "client_identity_mismatch");
   assert.equal((await h.query("SELECT COUNT(*) AS n FROM habitat_ax_gateway_clients"))[0].n, 1);
 
   const revoked = await postRevoke(h, { label: HEARTBEAT_READ_CLIENT_LABEL });
@@ -392,6 +409,191 @@ test("duplicate and conflicting clients are refused, and a revoked fixed-label c
   const revokedRetry = await postRegistration(h, registrationBody(first));
   assert.equal(revokedRetry.statusCode, 409);
   assert.equal(revokedRetry.body.code, "gateway_client_revoked");
+});
+
+test("paired-device ownership isolates registration, idempotency, replacement and revocation", async t => {
+  const h = await setup();
+  t.after(() => h.close());
+  const credentialA = phoneCredential(h.deviceId);
+  const credentialB = phoneCredential(h.deviceBId);
+  assert.notEqual(credentialA.clientId, credentialB.clientId);
+  assert.equal(heartbeatClientIdForDevice({
+    deviceId: "android-m055-test",
+    tokenHash: "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+  }), "gw-d1b9fb632b8e");
+
+  const registeredA = await postRegistration(h, registrationBody(credentialA));
+  assert.equal(registeredA.statusCode, 201);
+  assert.equal(registeredA.body.client.id, credentialA.clientId);
+  const storedA = await h.repo.getClient(credentialA.clientId);
+  assert.equal(heartbeatClientOwnedByDevice(storedA, h.deviceId), true);
+  assert.equal(heartbeatClientOwnedByDevice(storedA, h.deviceBId), false);
+
+  // Device B cannot claim the fixed label with its own credential.
+  const claimB = await postRegistration(h, registrationBody(credentialB), {
+    deviceId: h.deviceBId,
+    token: h.deviceBToken
+  });
+  assert.equal(claimB.statusCode, 409);
+  assert.equal(claimB.body.code, "gateway_client_conflict");
+  assert.equal(claimB.body.created, undefined);
+
+  // Device B cannot receive idempotent success by replaying Device A's client id and hash.
+  const replayB = await postRegistration(h, registrationBody(credentialA), {
+    deviceId: h.deviceBId,
+    token: h.deviceBToken
+  });
+  assert.equal(replayB.statusCode, 403);
+  assert.equal(replayB.body.code, "client_identity_mismatch");
+  assert.equal(JSON.stringify(replayB.body).includes(credentialA.tokenHash), false);
+
+  // Device B cannot reuse Device A's hash under an id derived from Device B.
+  const craftedB = {
+    clientId: heartbeatClientIdForDevice({ deviceId: h.deviceBId, tokenHash: credentialA.tokenHash }),
+    tokenHash: credentialA.tokenHash
+  };
+  const craftedClaimB = await postRegistration(h, registrationBody(craftedB), {
+    deviceId: h.deviceBId,
+    token: h.deviceBToken
+  });
+  assert.equal(craftedClaimB.statusCode, 409);
+  assert.equal(craftedClaimB.body.code, "gateway_client_conflict");
+  assert.equal((await h.query("SELECT COUNT(*) AS n FROM habitat_ax_gateway_clients"))[0].n, 1);
+
+  // Device B cannot revoke Device A's client, with its own identity or a spoofed body id.
+  const revokeB = await postRevoke(h, { label: HEARTBEAT_READ_CLIENT_LABEL }, {
+    deviceId: h.deviceBId,
+    token: h.deviceBToken
+  });
+  assert.equal(revokeB.statusCode, 403);
+  assert.equal(revokeB.body.code, "heartbeat_client_not_owned");
+  const spoofedRevokeB = await invoke(h.app, "POST /device/gateway-client/revoke", {
+    headers: { authorization: "Bearer " + h.deviceBToken },
+    body: { deviceId: h.deviceId, label: HEARTBEAT_READ_CLIENT_LABEL }
+  });
+  assert.equal(spoofedRevokeB.statusCode, 401);
+  assert.equal((await h.repo.getClient(credentialA.clientId)).revokedAt, null);
+  assert.equal((await resolveClientToken({ repository: h.repo, authorization: "Bearer " + credentialA.token, scope: "status:read" })).ok, true);
+
+  // Device A can revoke its own client.
+  const revokeA = await postRevoke(h, { label: HEARTBEAT_READ_CLIENT_LABEL });
+  assert.equal(revokeA.statusCode, 200);
+  assert.equal(revokeA.body.revoked, true);
+  assert.equal((await resolveClientToken({ repository: h.repo, authorization: "Bearer " + credentialA.token, scope: "status:read" })).code, "gateway_client_revoked");
+
+  // Device B cannot replace Device A's revoked fixed-label client or get already-revoked success.
+  const replaceB = await postRegistration(h, registrationBody(credentialB), {
+    deviceId: h.deviceBId,
+    token: h.deviceBToken
+  });
+  assert.equal(replaceB.statusCode, 409);
+  assert.equal(replaceB.body.code, "gateway_client_conflict");
+  const revokeAfterB = await postRevoke(h, { label: HEARTBEAT_READ_CLIENT_LABEL }, {
+    deviceId: h.deviceBId,
+    token: h.deviceBToken
+  });
+  assert.equal(revokeAfterB.statusCode, 403);
+  assert.equal(revokeAfterB.body.alreadyRevoked, undefined);
+  assert.equal((await h.repo.getClient(credentialB.clientId)), null);
+
+  // Device A can replace its own revoked client; retries are idempotent.
+  const credentialA2 = phoneCredential(h.deviceId);
+  assert.notEqual(credentialA2.clientId, credentialA.clientId);
+  const replacedA = await postRegistration(h, registrationBody(credentialA2));
+  assert.equal(replacedA.statusCode, 201);
+  assert.equal(replacedA.body.created, true);
+  const retriedA2 = await postRegistration(h, registrationBody(credentialA2));
+  assert.equal(retriedA2.statusCode, 200);
+  assert.equal(retriedA2.body.idempotent, true);
+  const activeRows = await h.query("SELECT * FROM habitat_ax_gateway_clients WHERE revoked_at IS NULL");
+  assert.equal(activeRows.length, 1);
+  assert.equal(activeRows[0].id, credentialA2.clientId);
+
+  // The repository itself refuses wrong-owner registration and revocation.
+  const repoWrongRegister = await h.repo.registerFixedClient({
+    id: credentialB.clientId,
+    label: HEARTBEAT_READ_CLIENT_LABEL,
+    tokenHash: credentialB.tokenHash,
+    scopes: [HEARTBEAT_READ_CLIENT_SCOPE],
+    ownerDeviceId: h.deviceBId
+  });
+  assert.equal(repoWrongRegister.ok, false);
+  assert.equal(repoWrongRegister.code, "owner_conflict");
+  const repoWrongRevoke = await h.repo.revokeClient(credentialA2.clientId, {
+    reason: "wrong owner test",
+    ownerDeviceId: h.deviceBId
+  });
+  assert.equal(repoWrongRevoke.ok, false);
+  assert.equal(repoWrongRevoke.code, "not_owner");
+  assert.equal((await h.repo.getClient(credentialA2.clientId)).revokedAt, null);
+  const repoAdminRevoke = await h.repo.revokeClient(credentialA2.clientId, { reason: "admin test" });
+  assert.equal(repoAdminRevoke.ok, true);
+});
+
+test("missing or invalid paired-device identity fails closed before any write", async t => {
+  const h = await setup();
+  t.after(() => h.close());
+  const credential = phoneCredential(h.deviceId);
+  const directMissing = await registerHeartbeatClient({ gatewayRepository: h.repo, body: registrationBody(credential) });
+  assert.equal(directMissing.ok, false);
+  assert.equal(directMissing.status, 401);
+  assert.equal(directMissing.code, "device_identity_required");
+  const directInvalid = await registerHeartbeatClient({
+    gatewayRepository: h.repo,
+    body: registrationBody(credential),
+    ownerDeviceId: "bad device id!"
+  });
+  assert.equal(directInvalid.ok, false);
+  assert.equal(directInvalid.status, 400);
+  assert.equal(directInvalid.code, "invalid_device_identity");
+  const directMismatch = await registerHeartbeatClient({
+    gatewayRepository: h.repo,
+    body: { ...registrationBody(credential), deviceId: h.deviceBId },
+    ownerDeviceId: h.deviceId
+  });
+  assert.equal(directMismatch.ok, false);
+  assert.equal(directMismatch.status, 403);
+  assert.equal(directMismatch.code, "device_identity_mismatch");
+  const directMissingRevoke = await revokeHeartbeatClient({
+    gatewayRepository: h.repo,
+    body: { label: HEARTBEAT_READ_CLIENT_LABEL }
+  });
+  assert.equal(directMissingRevoke.ok, false);
+  assert.equal(directMissingRevoke.status, 401);
+  assert.equal(directMissingRevoke.code, "device_identity_required");
+
+  const missingRoute = await postRegistration(h, registrationBody(credential), { token: null });
+  assert.equal(missingRoute.statusCode, 401);
+  const invalidRoute = await invoke(h.app, "POST /device/gateway-client", {
+    headers: { authorization: "Bearer " + h.deviceToken },
+    body: { deviceId: "bad device id!", ...registrationBody(credential) }
+  });
+  assert.equal(invalidRoute.statusCode, 401);
+  const mismatchRoute = await postRegistration(h, registrationBody(credential), {
+    deviceId: h.deviceBId,
+    token: h.deviceToken
+  });
+  assert.equal(mismatchRoute.statusCode, 401);
+  assert.equal((await h.query("SELECT COUNT(*) AS n FROM habitat_ax_gateway_clients"))[0].n, 0);
+  assert.equal((await h.repo.listAudit({ limit: 20 })).length, 0);
+
+  // Cross-device refusals never leak token or hash in responses, logs or audit records.
+  const valid = await postRegistration(h, registrationBody(credential));
+  assert.equal(valid.statusCode, 201);
+  const credentialB = phoneCredential(h.deviceBId);
+  const { result: refused, text } = await captureConsole(async () => {
+    const claim = await postRegistration(h, registrationBody(credentialB), { deviceId: h.deviceBId, token: h.deviceBToken });
+    const replay = await postRegistration(h, registrationBody(credential), { deviceId: h.deviceBId, token: h.deviceBToken });
+    const revoke = await postRevoke(h, { label: HEARTBEAT_READ_CLIENT_LABEL }, { deviceId: h.deviceBId, token: h.deviceBToken });
+    return [claim, replay, revoke];
+  });
+  assert.deepEqual(refused.map(response => response.statusCode), [409, 403, 403]);
+  const audit = JSON.stringify(await h.repo.listAudit({ limit: 50 }));
+  for (const secret of [credential.token, credential.secret, credential.tokenHash, credentialB.token, credentialB.secret, credentialB.tokenHash]) {
+    assert.equal(text.includes(secret), false);
+    assert.equal(JSON.stringify(refused).includes(secret), false);
+    assert.equal(audit.includes(secret), false);
+  }
 });
 
 test("production and non-pinned identities are refused before any device or gateway write", async () => {

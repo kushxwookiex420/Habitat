@@ -1,4 +1,5 @@
 import { createD1RowQuery } from "./nexus-runtime.mjs";
+import { heartbeatClientIdForDevice, heartbeatClientOwnedByDevice } from "./ax-heartbeat-client-identity.mjs";
 
 /**
  * Gateway storage: integration identities, single-use nonces and an append-only audit.
@@ -98,12 +99,15 @@ export function createGatewayRepository({ query, now = () => new Date().toISOStr
      * The conditional insert runs as one statement, so two callers cannot both create an active client
      * with the same label, id or token hash. Returns a token-free stored row.
      */
-    async registerFixedClient({ id, label, tokenHash, scopes } = {}) {
+    async registerFixedClient({ id, label, tokenHash, scopes, ownerDeviceId } = {}) {
       const wantedScopes = Array.isArray(scopes) ? scopes.map(scope => String(scope)) : [];
       const sameScopes = row => Array.isArray(row.scopes) && row.scopes.length === wantedScopes.length &&
         row.scopes.every((scope, index) => scope === wantedScopes[index]);
+      const expectedId = heartbeatClientIdForDevice({ deviceId: ownerDeviceId, tokenHash });
+      if (!expectedId || expectedId !== id) return { ok: false, code: "owner_conflict" };
       const existingId = await this.getClient(id);
       if (existingId) {
+        if (!heartbeatClientOwnedByDevice(existingId, ownerDeviceId)) return { ok: false, code: "owner_conflict" };
         if (existingId.revokedAt) return { ok: false, code: "client_revoked" };
         if (existingId.label === label && existingId.tokenHash === tokenHash && sameScopes(existingId)) {
           return { ok: true, created: false, idempotent: true, client: existingId };
@@ -111,7 +115,13 @@ export function createGatewayRepository({ query, now = () => new Date().toISOStr
         return { ok: false, code: "client_conflict" };
       }
       const activeLabel = await this.getClientByLabel(label, { activeOnly: true });
-      if (activeLabel) return { ok: false, code: "label_conflict" };
+      if (activeLabel) {
+        return { ok: false, code: heartbeatClientOwnedByDevice(activeLabel, ownerDeviceId) ? "client_conflict" : "owner_conflict" };
+      }
+      const latestLabel = await this.getClientByLabel(label);
+      if (latestLabel && !heartbeatClientOwnedByDevice(latestLabel, ownerDeviceId)) {
+        return { ok: false, code: "owner_conflict" };
+      }
       const hashOwner = await this.getClientByTokenHash(tokenHash);
       if (hashOwner) return { ok: false, code: "hash_conflict" };
       let inserted = [];
@@ -128,6 +138,7 @@ export function createGatewayRepository({ query, now = () => new Date().toISOStr
         inserted = [];
       }
       const stored = await this.getClient(id);
+      if (stored && !heartbeatClientOwnedByDevice(stored, ownerDeviceId)) return { ok: false, code: "owner_conflict" };
       if (stored && stored.label === label && stored.tokenHash === tokenHash && sameScopes(stored) && !stored.revokedAt) {
         const created = (inserted || []).length > 0;
         return { ok: true, created, idempotent: !created, client: stored };
@@ -135,7 +146,7 @@ export function createGatewayRepository({ query, now = () => new Date().toISOStr
       if (stored?.revokedAt) return { ok: false, code: "client_revoked" };
       if (stored) return { ok: false, code: "client_conflict" };
       const racedLabel = await this.getClientByLabel(label, { activeOnly: true });
-      if (racedLabel) return { ok: false, code: "label_conflict" };
+      if (racedLabel) return { ok: false, code: heartbeatClientOwnedByDevice(racedLabel, ownerDeviceId) ? "label_conflict" : "owner_conflict" };
       const racedHash = await this.getClientByTokenHash(tokenHash);
       if (racedHash) return { ok: false, code: "hash_conflict" };
       return { ok: false, code: "client_conflict" };
@@ -146,7 +157,12 @@ export function createGatewayRepository({ query, now = () => new Date().toISOStr
       return (rows || []).map(parseClient);
     },
 
-    async revokeClient(id, { at = now(), reason = null } = {}) {
+    async revokeClient(id, { at = now(), reason = null, ownerDeviceId = null } = {}) {
+      if (ownerDeviceId !== null && ownerDeviceId !== undefined) {
+        const client = await this.getClient(id);
+        if (!client) return { ok: false, code: "client_not_found_or_already_revoked" };
+        if (!heartbeatClientOwnedByDevice(client, ownerDeviceId)) return { ok: false, code: "not_owner" };
+      }
       const rows = await query(
         "UPDATE habitat_ax_gateway_clients SET revoked_at = ? WHERE id = ? AND revoked_at IS NULL RETURNING id",
         [at, String(id)]

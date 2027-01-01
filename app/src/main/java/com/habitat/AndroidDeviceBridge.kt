@@ -518,13 +518,16 @@ class AndroidDeviceBridge(
         if (existing != null) {
             val parsed = GatewayHeartbeatCredential.parseToken(existing)
                 ?: return HeartbeatActionResult(false, "Stored heartbeat credential format is invalid; replace or disconnect heartbeat.")
+            if (!GatewayHeartbeatCredential.belongsToDevice(parsed, deviceId)) {
+                return HeartbeatActionResult(false, "Stored heartbeat credential does not belong to this phone; replace or disconnect heartbeat.")
+            }
             credential = parsed
         } else {
             if (gatewayPrefs.contains(GATEWAY_TOKEN_KEY)) {
                 setGatewayState("keystore_failed")
                 return HeartbeatActionResult(false, "Stored heartbeat credential failed Keystore validation; no heartbeat started.")
             }
-            val generated = GatewayHeartbeatCredential.generate()
+            val generated = GatewayHeartbeatCredential.generate(deviceId)
             if (!storeGatewayToken(generated.token)) {
                 return HeartbeatActionResult(false, "Android Keystore could not save heartbeat credential; no connection started.")
             }

@@ -1,4 +1,9 @@
 import { GATEWAY_SCOPES, validGatewayClientCredential } from "./ax-gateway.mjs";
+import {
+  heartbeatClientIdForDevice,
+  heartbeatClientOwnedByDevice,
+  isValidHeartbeatOwnerDeviceId
+} from "./ax-heartbeat-client-identity.mjs";
 import { PRODUCTION_D1_DATABASE_ID, declaredEnvironment } from "./staging-guard.mjs";
 import {
   isPinnedProductionDatabaseId,
@@ -32,6 +37,25 @@ function sameStringArray(left, right) {
     left.every((value, index) => value === right[index]);
 }
 
+function validationStatus(code) {
+  if (code === "device_identity_required") return 401;
+  if (code === "invalid_device_identity") return 400;
+  if (code === "device_identity_mismatch" || code === "client_identity_mismatch") return 403;
+  return 400;
+}
+
+function validateOwnerDeviceId(ownerDeviceId) {
+  const owner = String(ownerDeviceId ?? "").trim();
+  if (!owner) return { ok: false, code: "device_identity_required" };
+  if (!isValidHeartbeatOwnerDeviceId(owner)) return { ok: false, code: "invalid_device_identity" };
+  return { ok: true, ownerDeviceId: owner };
+}
+
+function bodyDeviceMatchesOwner(body, ownerDeviceId) {
+  if (body.deviceId === undefined || body.deviceId === null) return true;
+  return String(body.deviceId).trim() === ownerDeviceId;
+}
+
 /** Refuse any target that is not the independently pinned staging account and D1 database. */
 export function validateHeartbeatStagingTarget(env = process.env) {
   const accountId = String(env?.CLOUDFLARE_ACCOUNT_ID ?? "").trim();
@@ -56,9 +80,12 @@ export function validateHeartbeatStagingTarget(env = process.env) {
  * Validate the exact registration payload. Only the fixed label and sole `status:read` scope are
  * accepted, and the credential shape uses the same gateway constants as `resolveClientToken`.
  */
-export function validateHeartbeatRegistration(body) {
+export function validateHeartbeatRegistration(body, { ownerDeviceId } = {}) {
+  const owner = validateOwnerDeviceId(ownerDeviceId);
+  if (!owner.ok) return owner;
   if (!isPlainObject(body)) return { ok: false, code: "invalid_request" };
   if (Object.keys(body).some(key => !REGISTRATION_FIELDS.has(key))) return { ok: false, code: "unexpected_field" };
+  if (!bodyDeviceMatchesOwner(body, owner.ownerDeviceId)) return { ok: false, code: "device_identity_mismatch" };
   if (!validGatewayClientCredential({ clientId: body.clientId, tokenHash: body.tokenHash })) {
     const clientShape = typeof body.clientId === "string" && /^gw-[0-9a-f]{12}$/.test(body.clientId);
     const hashShape = typeof body.tokenHash === "string" && /^[0-9a-f]{64}$/.test(body.tokenHash);
@@ -71,8 +98,11 @@ export function validateHeartbeatRegistration(body) {
     return { ok: false, code: "scope_not_permitted" };
   }
   if (!GATEWAY_SCOPES.includes(HEARTBEAT_READ_CLIENT_SCOPE)) return { ok: false, code: "scope_not_permitted" };
+  const derivedClientId = heartbeatClientIdForDevice({ deviceId: owner.ownerDeviceId, tokenHash: body.tokenHash });
+  if (!derivedClientId || body.clientId !== derivedClientId) return { ok: false, code: "client_identity_mismatch" };
   return {
     ok: true,
+    ownerDeviceId: owner.ownerDeviceId,
     clientId: body.clientId,
     tokenHash: body.tokenHash,
     label: HEARTBEAT_READ_CLIENT_LABEL,
@@ -80,11 +110,14 @@ export function validateHeartbeatRegistration(body) {
   };
 }
 
-export function validateHeartbeatRevoke(body) {
+export function validateHeartbeatRevoke(body, { ownerDeviceId } = {}) {
+  const owner = validateOwnerDeviceId(ownerDeviceId);
+  if (!owner.ok) return owner;
   if (!isPlainObject(body)) return { ok: false, code: "invalid_request" };
   if (Object.keys(body).some(key => !REVOKE_FIELDS.has(key))) return { ok: false, code: "unexpected_field" };
+  if (!bodyDeviceMatchesOwner(body, owner.ownerDeviceId)) return { ok: false, code: "device_identity_mismatch" };
   if (body.label !== HEARTBEAT_READ_CLIENT_LABEL) return { ok: false, code: "label_not_permitted" };
-  return { ok: true, label: HEARTBEAT_READ_CLIENT_LABEL };
+  return { ok: true, ownerDeviceId: owner.ownerDeviceId, label: HEARTBEAT_READ_CLIENT_LABEL };
 }
 
 /** Metadata only: never include a token, token hash, or any field derived from the secret. */
@@ -101,10 +134,10 @@ export function publicHeartbeatClientMetadata(client) {
   };
 }
 
-export async function registerHeartbeatClient({ gatewayRepository, body } = {}) {
-  const validation = validateHeartbeatRegistration(body);
+export async function registerHeartbeatClient({ gatewayRepository, body, ownerDeviceId } = {}) {
+  const validation = validateHeartbeatRegistration(body, { ownerDeviceId });
   if (!validation.ok) {
-    return { ok: false, status: 400, code: validation.code, error: "Invalid heartbeat client registration." };
+    return { ok: false, status: validationStatus(validation.code), code: validation.code, error: "Invalid heartbeat client registration." };
   }
   if (!gatewayRepository || typeof gatewayRepository.registerFixedClient !== "function" ||
       typeof gatewayRepository.appendAudit !== "function") {
@@ -116,7 +149,8 @@ export async function registerHeartbeatClient({ gatewayRepository, body } = {}) 
       id: validation.clientId,
       label: validation.label,
       tokenHash: validation.tokenHash,
-      scopes: validation.scopes
+      scopes: validation.scopes,
+      ownerDeviceId: validation.ownerDeviceId
     });
   } catch {
     // Do not log an exception message: a storage error must not risk echoing input or a hash.
@@ -152,10 +186,10 @@ export async function registerHeartbeatClient({ gatewayRepository, body } = {}) 
   };
 }
 
-export async function revokeHeartbeatClient({ gatewayRepository, body } = {}) {
-  const validation = validateHeartbeatRevoke(body);
+export async function revokeHeartbeatClient({ gatewayRepository, body, ownerDeviceId } = {}) {
+  const validation = validateHeartbeatRevoke(body, { ownerDeviceId });
   if (!validation.ok) {
-    return { ok: false, status: 400, code: validation.code, error: "Invalid heartbeat client revocation." };
+    return { ok: false, status: validationStatus(validation.code), code: validation.code, error: "Invalid heartbeat client revocation." };
   }
   if (!gatewayRepository || typeof gatewayRepository.getClientByLabel !== "function" ||
       typeof gatewayRepository.revokeClient !== "function") {
@@ -163,27 +197,37 @@ export async function revokeHeartbeatClient({ gatewayRepository, body } = {}) {
   }
   let client = null;
   try {
-    client = await gatewayRepository.getClientByLabel(validation.label);
+    client = await gatewayRepository.getClientByLabel(validation.label, { activeOnly: true });
+    if (!client) client = await gatewayRepository.getClientByLabel(validation.label);
   } catch {
     return { ok: false, status: 503, code: "gateway_revocation_unavailable", error: "Heartbeat client revocation is temporarily unavailable." };
   }
   if (!client) {
     return { ok: true, status: 200, revoked: false, alreadyRevoked: false, absent: true, client: null };
   }
+  if (!heartbeatClientOwnedByDevice(client, validation.ownerDeviceId)) {
+    return { ok: false, status: 403, code: "heartbeat_client_not_owned", error: "This paired device does not own the heartbeat client." };
+  }
   if (client.revokedAt) {
     return { ok: true, status: 200, revoked: false, alreadyRevoked: true, absent: false, client: publicHeartbeatClientMetadata(client) };
   }
   let result;
   try {
-    result = await gatewayRepository.revokeClient(client.id, { reason: "owner_replace_or_revoke" });
+    result = await gatewayRepository.revokeClient(client.id, {
+      reason: "owner_replace_or_revoke",
+      ownerDeviceId: validation.ownerDeviceId
+    });
   } catch {
     return { ok: false, status: 503, code: "gateway_revocation_unavailable", error: "Heartbeat client revocation is temporarily unavailable." };
+  }
+  if (result?.code === "not_owner") {
+    return { ok: false, status: 403, code: "heartbeat_client_not_owned", error: "This paired device does not own the heartbeat client." };
   }
   if (!result || result.ok !== true) {
     // A concurrent revoke makes the second call idempotent instead of an error.
     try {
       const reread = typeof gatewayRepository.getClient === "function" ? await gatewayRepository.getClient(client.id) : null;
-      if (reread?.revokedAt) {
+      if (reread?.revokedAt && heartbeatClientOwnedByDevice(reread, validation.ownerDeviceId)) {
         return { ok: true, status: 200, revoked: false, alreadyRevoked: true, absent: false, client: publicHeartbeatClientMetadata(reread) };
       }
     } catch { /* fall through to the bounded conflict */ }

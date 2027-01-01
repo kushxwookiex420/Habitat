@@ -951,10 +951,11 @@ export function registerDeviceCommandBridge(app, {
     }
   });
 
-  // Mission 055: staging-only, paired-device-authenticated registration of the phone-owned
+  // Mission 055/056: staging-only, paired-device-authenticated registration of the phone-owned
   // heartbeat client. Runs the pinned-identity and gateway-readiness checks before any device or
-  // gateway write; scope, label and credential format are fixed server-side. The response is
-  // metadata only and no application log contains the token, hash or request body.
+  // gateway write; scope, label and credential format are fixed server-side, and ownership is
+  // bound to the authenticated `req.habitatDeviceId`. The response is metadata only and no
+  // application log contains the token, hash or request body.
   function requireStagingGatewayRegistration(_req, res, next) {
     const target = validateHeartbeatStagingTarget(env);
     if (!target.ok) {
@@ -976,7 +977,7 @@ export function registerDeviceCommandBridge(app, {
 
   app.post("/device/gateway-client", requireStagingGatewayRegistration, requireStore, requireDevice, async (req, res) => {
     try {
-      const result = await registerHeartbeatClient({ gatewayRepository, body: req.body });
+      const result = await registerHeartbeatClient({ gatewayRepository, body: req.body, ownerDeviceId: req.habitatDeviceId });
       if (!result.ok) return res.status(result.status).json({ ok: false, code: result.code, error: result.error });
       return res.status(result.status).json({
         ok: true,
@@ -992,7 +993,7 @@ export function registerDeviceCommandBridge(app, {
 
   app.post("/device/gateway-client/revoke", requireStagingGatewayRegistration, requireStore, requireDevice, async (req, res) => {
     try {
-      const result = await revokeHeartbeatClient({ gatewayRepository, body: req.body });
+      const result = await revokeHeartbeatClient({ gatewayRepository, body: req.body, ownerDeviceId: req.habitatDeviceId });
       if (!result.ok) return res.status(result.status).json({ ok: false, code: result.code, error: result.error });
       return res.json({
         ok: true,

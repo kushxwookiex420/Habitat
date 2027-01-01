@@ -20,9 +20,11 @@ object GatewayHeartbeatCredential {
     const val SCOPE = "status:read"
     const val STAGING_HOST = "habitat-staging-e3ie.onrender.com"
     const val TOKEN_PREFIX = "axg_"
+    const val CLIENT_ID_DOMAIN = "habitat-heartbeat-client-v1"
     const val GCM_IV_BYTES = 12
     const val GCM_TAG_BITS = 128
     private val CLIENT_ID_PATTERN = Regex("^gw-[0-9a-f]{12}$")
+    private val OWNER_DEVICE_ID_PATTERN = Regex("^[A-Za-z0-9._:-]{1,128}$")
     private val SECRET_PATTERN = Regex("^[A-Za-z0-9_-]{32}$")
     private val TOKEN_HASH_PATTERN = Regex("^[0-9a-f]{64}$")
     private val TOKEN_PATTERN = Regex("^axg_(gw-[0-9a-f]{12})_([A-Za-z0-9_-]{32})$")
@@ -38,16 +40,31 @@ object GatewayHeartbeatCredential {
             "GatewayHeartbeatCredential(clientId=$clientId, token=[redacted], tokenHash=[redacted])"
     }
 
-    fun generate(random: SecureRandom = SecureRandom()): Credential {
-        val idBytes = ByteArray(6)
-        random.nextBytes(idBytes)
-        val clientId = "gw-" + toHex(idBytes)
+    fun generate(deviceId: String, random: SecureRandom = SecureRandom()): Credential {
+        require(isValidOwnerDeviceId(deviceId)) { "invalid device identity" }
         val secretBytes = ByteArray(24)
         random.nextBytes(secretBytes)
         val secret = Base64.getUrlEncoder().withoutPadding().encodeToString(secretBytes)
+        val hash = tokenHash(secret)
+        val clientId = clientIdForDevice(deviceId, hash)
         val token = TOKEN_PREFIX + clientId + "_" + secret
-        return Credential(clientId, token, tokenHash(secret))
+        return Credential(clientId, token, hash)
     }
+
+    fun isValidOwnerDeviceId(value: String?): Boolean =
+        OWNER_DEVICE_ID_PATTERN.matches(value.orEmpty())
+
+    /** Same derivation as ax-heartbeat-client-identity.mjs; binds the client id to the owning phone. */
+    fun clientIdForDevice(deviceId: String, tokenHash: String): String {
+        require(isValidOwnerDeviceId(deviceId)) { "invalid device identity" }
+        require(isValidTokenHash(tokenHash)) { "invalid token hash" }
+        val digest = MessageDigest.getInstance("SHA-256")
+            .digest((CLIENT_ID_DOMAIN + "\u0000" + deviceId + "\u0000" + tokenHash).toByteArray(Charsets.UTF_8))
+        return "gw-" + toHex(digest).substring(0, 12)
+    }
+
+    fun belongsToDevice(credential: Credential, deviceId: String): Boolean =
+        isValidOwnerDeviceId(deviceId) && credential.clientId == clientIdForDevice(deviceId, credential.tokenHash)
 
     fun tokenHash(secret: String): String {
         val digest = MessageDigest.getInstance("SHA-256").digest(secret.toByteArray(Charsets.UTF_8))

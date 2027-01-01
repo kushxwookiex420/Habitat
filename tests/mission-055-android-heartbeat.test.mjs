@@ -25,6 +25,11 @@ test("Mission 055 Android client uses only the fixed status:read label/scope and
   assert.equal(bridge.includes('put("tokenHash", credential.tokenHash)'), true);
   assert.equal(bridge.includes('put("label", GatewayHeartbeatCredential.LABEL)'), true);
   assert.equal(bridge.includes('JSONArray().put(GatewayHeartbeatCredential.SCOPE)'), true);
+  assert.equal(bridge.includes("GatewayHeartbeatCredential.generate(deviceId)"), true);
+  assert.equal(bridge.includes("GatewayHeartbeatCredential.belongsToDevice(parsed, deviceId)"), true);
+  assert.equal(credential.includes("CLIENT_ID_DOMAIN = \"habitat-heartbeat-client-v1\""), true);
+  assert.equal(credential.includes("fun clientIdForDevice(deviceId: String, tokenHash: String): String"), true);
+  assert.equal(credential.includes("fun belongsToDevice(credential: Credential, deviceId: String): Boolean"), true);
   const registrationBodyBlock = slice(bridge, "val body = JSONObject()\n            .put(\"clientId\"", "var connection: HttpURLConnection? = null");
   assert.equal(registrationBodyBlock.includes('put("clientId"'), true);
   assert.equal(registrationBodyBlock.includes('put("tokenHash"'), true);
