@@ -40,7 +40,8 @@ const PRESENT = [
   "habitat_ax_provider_executions",
   "habitat_ax_operational_events",
   "habitat_ax_recovery_decisions",
-  "habitat_ax_objectives"
+  "habitat_ax_objectives",
+  "habitat_ax_scheduler_findings"
 ];
 
 const SENSITIVE = "CUSTOMER-SECRET-MESSAGE";
@@ -54,6 +55,11 @@ const FIXTURES = {
     note: LEAK_CANARY
   }), updated_at: "2026-12-08T21:00:00.000Z", updated_by: "owner" }],
   scheduler: [{ id: "primary", record_json: JSON.stringify({ enabled: false, intervalMs: 300000, consecutiveFailures: 0, lastRunAt: "2026-12-08T20:00:00.000Z", privateNote: LEAK_CANARY }), revision: 4, lease_expires_at: null, updated_at: "2026-12-08T20:00:00.000Z" }],
+  schedulerFindingsSummary: [{ severity: "high", n: 2 }, { severity: "warning", n: 3 }],
+  schedulerFindingsRecent: [
+    { tick_id: "tick_mtparebc1w", seq: 0, kind: "objective.stuck", severity: "high", title: "Objective has not advanced", recorded_at: "2026-12-10T00:22:25.588Z", body: SENSITIVE, payload: LEAK_CANARY },
+    { tick_id: "tick_mtparebc1w", seq: 1, kind: "approval.expired", severity: "warning", title: "Token sk-FINDINGCANARY123456 sent to leak@example.com token=abc123", recorded_at: "2026-12-10T00:22:25.588Z" }
+  ],
   tickRuns: [{ run_id: "tick_1", lane: "nexus_tick", started_at: "2026-12-08T20:00:00.000Z", finished_at: "2026-12-08T20:00:02.000Z", outcome: "ok", stage: "complete", code: null, tasks_claimed: 0, tasks_completed: 0, tasks_failed: 0 }],
   tickAuthorization: [],
   supervisorState: [{ id: "global", autonomy_level: 0, updated_at: "2026-12-08T19:00:00.000Z", updated_by: "owner" }],
@@ -218,7 +224,7 @@ test("12. the report never includes message contents, rows or secret values", as
   });
   const json = JSON.stringify(report);
   const markdown = renderMarkdown(report);
-  for (const canary of [TOKEN, SENSITIVE, LEAK_CANARY, "directive", "last_error", "result_json", "value_json", "record_json"]) {
+  for (const canary of [TOKEN, SENSITIVE, LEAK_CANARY, "FINDINGCANARY123456", "leak@example.com", "abc123", "directive", "last_error", "result_json", "value_json", "record_json", "payload"]) {
     assert.equal(json.includes(canary), false, "JSON leaked " + canary);
     assert.equal(markdown.includes(canary), false, "Markdown leaked " + canary);
   }
@@ -263,6 +269,89 @@ test("an unreadable control plane blocks instead of reporting healthy", async ()
   assert.equal(report.control.available, false);
   assert.ok(report.findings.some(item => item.code === "control_unreadable" && item.blocking === true));
   assert.equal(report.ok, false);
+});
+
+// ------------------------------------------------------------------ scheduler finding evidence diagnostics
+
+test("missing finding-evidence table is reported UNKNOWN and history is never reconstructed", async () => {
+  const partial = PRESENT.filter(name => name !== "habitat_ax_scheduler_findings");
+  const { query } = fakeQuery({ schema: partial.map(name => ({ name, type: "table" })) });
+  const report = await collectAudit({ query, identity: { stagingDiffersFromProduction: true } });
+  assert.equal(report.schema.optionalTables.habitat_ax_scheduler_findings, false);
+  assert.ok(report.findings.some(item => item.code === "optional_table_missing" && item.detail === "habitat_ax_scheduler_findings"));
+  assert.equal(report.schedulerFindings.available, false);
+  assert.equal(report.schedulerFindings.state, "unknown");
+  assert.equal(report.schedulerFindings.tablePresent, false);
+  assert.equal(report.schedulerFindings.total, null, "missing table is unknown, not zero");
+  assert.deepEqual(report.schedulerFindings.recent, []);
+  assert.equal(report.schedulerFindings.historicalReconstruction, "not_possible");
+  const markdown = renderMarkdown(report);
+  assert.match(markdown, /Finding evidence state:\*\* unknown/);
+  assert.match(markdown, /Historical reconstruction:\*\* not possible/);
+});
+
+test("finding evidence output is bounded, sanitized and never claims historical reconstruction", async () => {
+  const many = Array.from({ length: 80 }, (_, index) => ({
+    tick_id: "tick_many", seq: index, kind: "objective.stuck", severity: "high", title: "Finding " + index,
+    recorded_at: "2026-12-10T00:22:25.588Z", message: SENSITIVE, rawError: LEAK_CANARY
+  }));
+  const { query } = fakeQuery({ overrides: { schedulerFindingsRecent: many } });
+  const report = await collectAudit({ query, identity: { accountSuffix: "abcdef", databaseSuffix: "123456", stagingDiffersFromProduction: true } });
+  assert.equal(report.schedulerFindings.available, true);
+  assert.equal(report.schedulerFindings.state, "available");
+  assert.equal(report.schedulerFindings.recent.length, 50, "the report bounds the recent finding list");
+  assert.equal(report.schedulerFindings.historyComplete, false);
+  assert.equal(report.schedulerFindings.historicalReconstruction, "not_possible");
+  assert.deepEqual(report.schedulerFindings.counts, [{ severity: "high", n: 2 }, { severity: "warning", n: 3 }]);
+  assert.equal(report.schedulerFindings.total, 5);
+  const json = JSON.stringify(report);
+  const markdown = renderMarkdown(report);
+  for (const secret of [TOKEN, SENSITIVE, LEAK_CANARY, "FINDINGCANARY123456", "leak@example.com", "abc123", "payload", "body"]) {
+    assert.equal(json.includes(secret), false, "JSON leaked " + secret);
+    assert.equal(markdown.includes(secret), false, "Markdown leaked " + secret);
+  }
+  assert.match(report.schedulerFindings.detail, /cannot be reconstructed/);
+  assert.equal(READ_ONLY_SQL.schedulerFindingsRecent.includes("LIMIT 50"), true);
+});
+
+test("finding evidence diagnostics normalize unknown kinds and invalid tick ids", async () => {
+  const rows = [{
+    tick_id: "tick_customer.alice.smith", seq: 0, kind: "customer_alice_smith", severity: "warning",
+    title: "customer Alice Smith token=abc123", recorded_at: "2026-12-31T12:00:00.4111111111111111Z"
+  }];
+  const { query } = fakeQuery({ overrides: { schedulerFindingsRecent: rows } });
+  const report = await collectAudit({ query, identity: { stagingDiffersFromProduction: true } });
+  assert.equal(report.schedulerFindings.recent.length, 1);
+  assert.equal(report.schedulerFindings.recent[0].kind, "unknown.finding");
+  assert.equal(report.schedulerFindings.recent[0].tickId, "invalid_tick");
+  assert.equal(report.schedulerFindings.recent[0].title, "Scheduler finding");
+  assert.equal(report.schedulerFindings.recent[0].recordedAt, "2026-12-31T12:00:00.411Z");
+  const observed = JSON.stringify(report) + renderMarkdown(report);
+  assert.equal(observed.includes("4111111111111111"), false, "overlong timestamp digits are not echoed");
+  for (const canary of ["Alice", "customer_alice_smith", "tick_customer", "abc123"]) {
+    assert.equal(observed.includes(canary), false, "diagnostics leaked " + canary);
+  }
+});
+
+test("exact identity validation refuses production and malformed identifiers", () => {
+  assert.equal(validateIdentity({ accountId: ACCOUNT, stagingId: STAGING_ID, productionId: PRODUCTION_ID, token: TOKEN }).ok, true);
+  assert.equal(validateIdentity({ accountId: ACCOUNT, stagingId: PRODUCTION_ID, productionId: PRODUCTION_ID, token: TOKEN }).code, "staging_equals_production");
+  assert.equal(validateIdentity({ accountId: ACCOUNT, stagingId: "not-a-uuid", productionId: PRODUCTION_ID, token: TOKEN }).code, "staging_id_malformed");
+  assert.equal(validateIdentity({ accountId: "short", stagingId: STAGING_ID, productionId: PRODUCTION_ID, token: TOKEN }).code, "account_id_malformed");
+});
+
+test("diagnostics contain no scheduler tick invocation or execution path", async () => {
+  const source = await readFile(new URL("../scripts/staging-readonly-audit.mjs", import.meta.url), "utf8");
+  const workflow = await readFile(new URL("../.github/workflows/staging-readonly-audit.yml", import.meta.url), "utf8");
+  for (const forbidden of [/createSchedulerService/, /scheduler\/tick/, /nexus-tick/, /runTick/, /validateClaimedAcknowledgement/, /scheduler\.tick\s*\(/]) {
+    assert.doesNotMatch(source, forbidden, "script must not contain " + forbidden);
+    assert.doesNotMatch(workflow, forbidden, "workflow must not contain " + forbidden);
+  }
+  assert.equal(Object.values(READ_ONLY_SQL).every(sql => assertReadOnlySql(sql).ok), true);
+  for (const sql of Object.values(READ_ONLY_SQL)) {
+    assert.match(sql, /^SELECT\s/);
+    assert.equal(/\b(INSERT|UPDATE|DELETE|REPLACE|CREATE|ALTER|DROP)\b/i.test(sql), false);
+  }
 });
 
 // ------------------------------------------------------------------ workflow static safety

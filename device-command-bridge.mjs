@@ -41,6 +41,7 @@ import { createSecurityEventService } from "./ax-security-events.mjs";
 import { createD1AxSecurityEventRepository } from "./ax-security-event-repository.mjs";
 import { createSchedulerService } from "./ax-scheduler.mjs";
 import { createD1SchedulerRepository } from "./ax-scheduler-repository.mjs";
+import { createD1SchedulerFindingRepository } from "./ax-scheduler-findings.mjs";
 import { createQueryTickRuns } from "./ax-tick-run-repository.mjs";
 import { createExecutionControls, executionRefusal } from "./ax-execution-controls.mjs";
 import { createQueryControlRepository } from "./ax-control-repository.mjs";
@@ -200,6 +201,7 @@ export function registerDeviceCommandBridge(app, {
   incidentRepository = null,
   securityRepository = null,
   schedulerRepository = null,
+  schedulerFindingRepository = null,
   // The durable tick-run ledger (migration 0028). Read-only here: the web process inspects the last
   // recorded tick, it never writes one. Absence makes recovery report `unavailable`, not silence.
   tickRunRepository = null,
@@ -324,6 +326,15 @@ export function registerDeviceCommandBridge(app, {
     apiToken: env.HABITAT_D1_API_TOKEN,
     fetchImpl
   }) : null);
+  // Durable per-finding evidence (migration 0039). The repository only probes and writes the
+  // dedicated table; it never runs DDL. When the migration is absent the scheduler reports
+  // `schema_missing` in its finding evidence and the tick outcome is unchanged.
+  const schedulerFindingStore = schedulerFindingRepository || (hasD1 ? createD1SchedulerFindingRepository({
+    accountId: env.CLOUDFLARE_ACCOUNT_ID,
+    databaseId: env.HABITAT_D1_DATABASE_ID,
+    apiToken: env.HABITAT_D1_API_TOKEN,
+    fetchImpl
+  }) : null);
   // The Ax <-> NEXUS message channel. Only read-only adapters are allowed through it, and the
   // channel never executes anything itself: the scheduler's autonomy pass does, under a lease.
   const messageStore = messageRepository || (hasD1 ? createD1AxMessageRepository({
@@ -349,6 +360,7 @@ export function registerDeviceCommandBridge(app, {
     if (schedulerRef) return schedulerRef;
     schedulerRef = createSchedulerService({
       ticks: schedulerStore,
+      findingStore: schedulerFindingStore,
       controls,
       recovery: resolveRecovery(),
       objectives,

@@ -14,10 +14,16 @@
 
 import { writeFile } from "node:fs/promises";
 import { pathToFileURL } from "node:url";
+import {
+  sanitizeFindingKind,
+  sanitizeFindingSeverity,
+  sanitizeFindingTimestamp,
+  sanitizeFindingTitle,
+  sanitizeTickId
+} from "../ax-scheduler-findings.mjs";
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const ACCOUNT_ID = /^[0-9a-f]{32}$/i;
-const ISO = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z$/;
 
 /** Tables whose absence changes the safety verdict. */
 export const CRITICAL_TABLES = Object.freeze([
@@ -43,7 +49,8 @@ export const OPTIONAL_TABLES = Object.freeze([
   "habitat_ax_operational_events",
   "habitat_ax_recovery_decisions",
   "habitat_ax_worker_assignments",
-  "habitat_ax_objectives"
+  "habitat_ax_objectives",
+  "habitat_ax_scheduler_findings"
 ]);
 
 const INSPECTED_TABLES = Object.freeze([...CRITICAL_TABLES, ...OPTIONAL_TABLES]);
@@ -56,6 +63,8 @@ export const READ_ONLY_SQL = Object.freeze({
   schema: "SELECT name, type FROM sqlite_master WHERE type IN ('table', 'index') AND name LIKE 'habitat%' ORDER BY type, name",
   control: "SELECT key, value_json, updated_at, updated_by FROM habitat_ax_control_flags ORDER BY key LIMIT 10",
   scheduler: "SELECT id, record_json, revision, lease_expires_at, updated_at FROM habitat_ax_scheduler WHERE id = 'primary' LIMIT 1",
+  schedulerFindingsSummary: "SELECT severity, COUNT(*) AS n FROM habitat_ax_scheduler_findings GROUP BY severity ORDER BY severity",
+  schedulerFindingsRecent: "SELECT tick_id, seq, kind, severity, title, recorded_at FROM habitat_ax_scheduler_findings ORDER BY recorded_at DESC, tick_id DESC, seq DESC LIMIT 50",
   tickRuns: "SELECT run_id, lane, started_at, finished_at, outcome, stage, code, tasks_claimed, tasks_completed, tasks_failed FROM habitat_ax_tick_runs ORDER BY started_at DESC LIMIT 10",
   tickAuthorization: "SELECT run_id, execution_class, trigger, started_at FROM habitat_ax_tick_run_authorization ORDER BY started_at DESC LIMIT 10",
   supervisorState: "SELECT id, autonomy_level, updated_at, updated_by FROM habitat_ax_supervisor_state ORDER BY id LIMIT 5",
@@ -112,8 +121,7 @@ function text(value, max = 60) {
 }
 
 function iso(value) {
-  const clean = text(value, 40);
-  return clean && ISO.test(clean) ? clean : null;
+  return sanitizeFindingTimestamp(value);
 }
 
 function integer(value) {
@@ -268,6 +276,52 @@ export async function collectAudit({ query, identity = {}, now = () => new Date(
     else if (scheduler.enabled === true) findings.push({ code: "recurrence_enabled", severity: "critical", blocking: true });
   }
 
+  // ---------------------------------------------------------------- scheduler finding evidence
+  // Individual findings were not stored before migration 0039; the scheduler record keeps only a
+  // summary. A missing table therefore means UNKNOWN, not zero, and history cannot be reconstructed.
+  let schedulerFindings = {
+    available: false,
+    state: "unknown",
+    tablePresent: present("habitat_ax_scheduler_findings"),
+    counts: [],
+    total: null,
+    recent: [],
+    historyComplete: false,
+    historicalReconstruction: "not_possible",
+    detail: "The finding-evidence table is absent or unreadable; scheduler finding history is UNKNOWN. Findings from ticks before migration 0039 were never stored individually and cannot be reconstructed."
+  };
+  if (present("habitat_ax_scheduler_findings")) {
+    const summary = await run("schedulerFindingsSummary");
+    const recent = await run("schedulerFindingsRecent");
+    if (summary.ok && recent.ok) {
+      const severityCounts = summary.rows.map(row => ({
+        severity: sanitizeFindingSeverity(row.severity),
+        n: integer(row.n) ?? 0
+      }));
+      const recentRows = recent.rows.slice(0, 50).map(row => ({
+        tickId: sanitizeTickId(row.tick_id) || "invalid_tick",
+        seq: integer(row.seq),
+        kind: sanitizeFindingKind(row.kind),
+        severity: sanitizeFindingSeverity(row.severity),
+        title: sanitizeFindingTitle(row.title),
+        recordedAt: iso(row.recorded_at)
+      }));
+      schedulerFindings = {
+        available: true,
+        state: "available",
+        tablePresent: true,
+        counts: severityCounts,
+        total: severityCounts.reduce((sum, item) => sum + item.n, 0),
+        recent: recentRows,
+        historyComplete: false,
+        historicalReconstruction: "not_possible",
+        detail: "Rows shown are only the durable findings recorded after migration 0039. Earlier ticks left only a summary in the scheduler record and cannot be reconstructed."
+      };
+    } else {
+      schedulerFindings.detail = "The finding-evidence table could not be read; scheduler finding history is UNKNOWN.";
+    }
+  }
+
   const tickRuns = present("habitat_ax_tick_runs") ? await run("tickRuns") : { ok: false, rows: [] };
   const tickAuthorization = present("habitat_ax_tick_run_authorization") ? await run("tickAuthorization") : { ok: false, rows: [] };
 
@@ -355,6 +409,7 @@ export async function collectAudit({ query, identity = {}, now = () => new Date(
     },
     control,
     scheduler,
+    schedulerFindings,
     tickRuns: { available: tickRuns.ok, runs: tickRuns.rows.map(row => ({
       runId: text(row.run_id, 48), lane: text(row.lane, 24), startedAt: iso(row.started_at), finishedAt: iso(row.finished_at),
       outcome: text(row.outcome, 24), stage: text(row.stage, 24), code: text(row.code, 40),
@@ -454,6 +509,15 @@ export function renderMarkdown(report) {
   out.push(line("Supervisor autonomy level", report.supervisor.level));
   out.push(line("Supervisor can mutate leases", report.supervisor.canMutateLeases));
   out.push("");
+  out.push("## Scheduler finding evidence");
+  out.push(line("Finding evidence state", report.schedulerFindings?.state || "unknown"));
+  out.push(line("Stored findings total", report.schedulerFindings?.available ? report.schedulerFindings.total : "unknown"));
+  out.push(line("Findings by severity", (report.schedulerFindings?.counts || []).map(item => item.severity + "=" + item.n).join(", ") || "unknown"));
+  out.push(line("Historical reconstruction", "not possible for ticks before evidence storage"));
+  for (const finding of (report.schedulerFindings?.recent || [])) {
+    out.push("- " + (finding.recordedAt || "unknown time") + " " + (finding.tickId || "unknown tick") + " " + (finding.kind || "unknown") + " (" + (finding.severity || "warning") + "): " + (finding.title || ""));
+  }
+  out.push("");
   out.push("## Execution");
   out.push(line("Lease states", stateCounts(report.leases.counts)));
   out.push(line("Active leases", report.leases.activeCount));
@@ -538,13 +602,15 @@ if (invokedDirectly) {
     token: String(env.HABITAT_D1_API_TOKEN).trim()
   });
   try {
+    const configuredStagingId = String(env.STAGING_D1_DATABASE_ID || env.HABITAT_STAGING_D1_DATABASE_ID).trim();
+    const productionId = String(env.PRODUCTION_D1_DATABASE_ID || env.HABITAT_D1_DATABASE_ID).trim();
     const report = await collectAudit({
       query,
       identity: {
         accountSuffix: String(env.CLOUDFLARE_ACCOUNT_ID).trim().slice(-6),
         databaseSuffix: stagingId.slice(-6),
-        stagingDiffersFromProduction: true,
-        databaseIdMatchesConfiguredStaging: true
+        stagingDiffersFromProduction: stagingId.toLowerCase() !== productionId.toLowerCase(),
+        databaseIdMatchesConfiguredStaging: stagingId === configuredStagingId
       }
     });
     await writeFile(jsonPath, JSON.stringify(report, null, 2) + "\n", "utf8");

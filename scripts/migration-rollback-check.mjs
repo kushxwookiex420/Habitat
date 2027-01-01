@@ -489,6 +489,16 @@ export function schedulerAckConfirmationRollbackStatements() {
   ];
 }
 
+/** 0039 scheduler finding evidence: additive, dropped before the pre-0008 comparison. */
+export const SCHEDULER_FINDING_TABLES = Object.freeze(["habitat_ax_scheduler_findings"]);
+export const SCHEDULER_FINDING_INDEXES = Object.freeze(["habitat_ax_scheduler_findings_recorded"]);
+export function schedulerFindingRollbackStatements() {
+  return [
+    ...SCHEDULER_FINDING_INDEXES.map(name => "DROP INDEX IF EXISTS " + name),
+    ...SCHEDULER_FINDING_TABLES.map(name => "DROP TABLE IF EXISTS " + name)
+  ];
+}
+
 /** 0034 cross-client commit claim: additive, dropped in the 0030+ group. */
 export function acceptanceClaimRollbackStatements() {
   return [
@@ -561,6 +571,9 @@ export async function runRollbackChecks() {
     check("0038 creates the acknowledgement confirmation table and its index",
       SCHEDULER_ACK_CONFIRMATION_TABLES.every(name => tables(db).includes(name)) &&
       SCHEDULER_ACK_CONFIRMATION_INDEXES.every(name => objects(db).includes("index:" + name)));
+    check("0039 creates the scheduler finding evidence table and its index",
+      SCHEDULER_FINDING_TABLES.every(name => tables(db).includes(name)) &&
+      SCHEDULER_FINDING_INDEXES.every(name => objects(db).includes("index:" + name)));
     check("0030 creates the mission graph tables and index", MISSION_GRAPH_TABLES.every(name => tables(db).includes(name)) && MISSION_GRAPH_INDEXES.every(name => objects(db).includes("index:" + name)));
     check("0024 creates every ChatGPT submission table", CHATGPT_TABLES.every(name => tables(db).includes(name)) && CHATGPT_INDEXES.every(name => objects(db).includes("index:" + name)));
     // 0018 stands alone: a database that stops there still has a working lease layer.
@@ -617,6 +630,14 @@ export async function runRollbackChecks() {
     // 0038 confirmations reference 0036 nonce rows logically, and 0037 claims are gated by 0038
     // confirmations, so confirmation rolls back first, then claims, then nonces; all are additive
     // and independent of tick-run retention, so rolling them back leaves the run ledger intact.
+    // 0039 finding evidence is additive and independent of the scheduler record and tick ledger.
+    for (const statement of schedulerFindingRollbackStatements()) db.exec(statement);
+    check("0039 rollback removes the scheduler finding evidence table and its index",
+      SCHEDULER_FINDING_TABLES.every(name => !tables(db).includes(name)) &&
+      SCHEDULER_FINDING_INDEXES.every(name => objects(db).every(item => item !== "index:" + name)));
+    check("0039 rollback leaves the acknowledgement tables and tick ledger intact",
+      SCHEDULER_ACK_TABLES.every(name => tables(db).includes(name)) &&
+      TICK_RUN_TABLES.every(name => tables(db).includes(name)));
     for (const statement of schedulerAckConfirmationRollbackStatements()) db.exec(statement);
     check("0038 rollback removes the acknowledgement confirmation table and its index",
       SCHEDULER_ACK_CONFIRMATION_TABLES.every(name => !tables(db).includes(name)) &&
@@ -742,6 +763,9 @@ export async function runRollbackChecks() {
     check("acknowledgement confirmation table can be recreated after rollback",
       SCHEDULER_ACK_CONFIRMATION_TABLES.every(name => tables(db).includes(name)) &&
       SCHEDULER_ACK_CONFIRMATION_INDEXES.every(name => objects(db).includes("index:" + name)));
+    check("scheduler finding evidence table can be recreated after rollback",
+      SCHEDULER_FINDING_TABLES.every(name => tables(db).includes(name)) &&
+      SCHEDULER_FINDING_INDEXES.every(name => objects(db).includes("index:" + name)));
     check("heartbeat tables can be recreated after rollback", HEARTBEAT_TABLES.every(name => tables(db).includes(name)));
     check("rate-limit table can be recreated after rollback", RATE_LIMIT_TABLES.every(name => tables(db).includes(name)));
     check("MCP events tables can be recreated after rollback", MCP_TABLES.every(name => tables(db).includes(name)));

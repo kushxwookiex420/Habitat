@@ -93,7 +93,8 @@ export async function runMigrationChecks() {
       "habitat_ax_artifact_verifications",
       "habitat_ax_scheduler_overrun_ack_nonces",
       "habitat_ax_scheduler_overrun_ack_claims",
-      "habitat_ax_scheduler_overrun_ack_confirmations"
+      "habitat_ax_scheduler_overrun_ack_confirmations",
+      "habitat_ax_scheduler_findings"
     ]) {
       check("fresh table " + name, freshTables.includes(name));
     }
@@ -148,7 +149,8 @@ export async function runMigrationChecks() {
       "habitat_ax_scheduler_overrun_ack_claims_token",
       "habitat_ax_scheduler_overrun_ack_claims_previous_run",
       "habitat_ax_scheduler_overrun_ack_claims_claimed_at",
-      "habitat_ax_scheduler_overrun_ack_confirmations_confirmed_at"
+      "habitat_ax_scheduler_overrun_ack_confirmations_confirmed_at",
+      "habitat_ax_scheduler_findings_recorded"
     ]) {
       check("fresh index " + name, freshIndexes.includes(name));
     }
@@ -189,6 +191,8 @@ export async function runMigrationChecks() {
       .run("probe/artifact", Buffer.from("probe").toString("base64"));
     fresh.prepare("INSERT INTO habitat_ax_artifact_verifications (task_id, artifact_id, state, verifier_id, checks_json, created_at, updated_at) VALUES (?, ?, 'verified', ?, '[]', ?, ?)")
       .run("probe-task", "a".repeat(64), "verifier:probe", new Date().toISOString(), new Date().toISOString());
+    fresh.prepare("INSERT INTO habitat_ax_scheduler_findings (id, tick_id, seq, kind, severity, title, recorded_at) VALUES (?, ?, ?, ?, ?, ?, ?)")
+      .run("sf_probe", "tick_probe", 0, "probe.finding", "warning", "Probe finding", new Date().toISOString());
     await applyAll(fresh, files);
     check("re-running migrations preserves artifact objects and verdicts",
       fresh.prepare("SELECT COUNT(*) AS n FROM habitat_ax_artifact_objects").get().n === 1 &&
@@ -198,6 +202,8 @@ export async function runMigrationChecks() {
     const schedulerRow = fresh.prepare("SELECT record_json FROM habitat_ax_scheduler WHERE id = 'primary'").get();
     const eventRow = fresh.prepare("SELECT record_json FROM habitat_ax_security_events WHERE id = 'sec_test'").get();
     check("re-running migrations preserves scheduler state", schedulerRow?.record_json?.includes("tickCount"));
+    check("re-running migrations preserves scheduler finding evidence",
+      fresh.prepare("SELECT COUNT(*) AS n FROM habitat_ax_scheduler_findings WHERE id = 'sf_probe'").get().n === 1);
     check("re-running migrations preserves security events", eventRow?.record_json?.includes("sec_test"));
     check("security sequence is unique", uniqueIndexHolds(fresh));
   } finally {

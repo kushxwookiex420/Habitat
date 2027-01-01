@@ -13,6 +13,32 @@ import { executionRefusal } from "./ax-execution-controls.mjs";
  * actions.
  */
 
+// Evidence persistence runs inside the tick's lease; it gets a small bounded slice of the tick
+// budget so a slow evidence store can never hold the tick past its deadline.
+export const SCHEDULER_FINDING_EVIDENCE_BUDGET_MS = 2_000;
+
+function boundedEvidenceCall(fn, budgetMs, signal) {
+  if (signal?.aborted) return Promise.resolve({ timedOut: true });
+  return new Promise(resolve => {
+    let settled = false;
+    let timer = null;
+    let onAbort = null;
+    const finish = (value) => {
+      if (settled) return;
+      settled = true;
+      if (timer) clearTimeout(timer);
+      if (onAbort && typeof signal?.removeEventListener === "function") signal.removeEventListener("abort", onAbort);
+      resolve(value);
+    };
+    timer = setTimeout(() => finish({ timedOut: true }), Math.max(1, budgetMs));
+    if (signal && typeof signal.addEventListener === "function") {
+      onAbort = () => finish({ timedOut: true });
+      signal.addEventListener("abort", onAbort, { once: true });
+    }
+    Promise.resolve().then(fn).then(value => finish({ timedOut: false, value }), error => finish({ timedOut: false, error }));
+  });
+}
+
 export const SCHEDULER_LIMITS = Object.freeze({
   leaseMs: 90_000,
   tickIntervalMs: 60_000,
@@ -41,6 +67,10 @@ export function createSchedulerService({
   objectives = null,
   runs = null,
   notifications = null,
+  // Optional durable finding-evidence store. When present, sanitized per-finding evidence is written
+  // and read back for each tick. A store failure is reported in `findingEvidence`; it never changes
+  // the tick outcome, lease, completion or failure handling.
+  findingStore = null,
   // Mission 14: one bounded autonomy pass per tick. It is a callback, not a second scheduler: the
   // lease above still decides who runs, and the callback owns its own idempotency.
   autonomy = null,
@@ -78,6 +108,61 @@ export function createSchedulerService({
       : typeof notifications?.record === "function"
         ? notifications.record.bind(notifications)
         : null;
+
+  // Persist individual finding evidence without changing tick execution behavior. `persistedCount`
+  // counts only rows confirmed by the store's read-back; `allPersisted` is true only when every
+  // attempted finding was read back exactly. Errors are reported as codes, never thrown.
+  async function persistFindingEvidence(tickId, collected, recordedAt, { stopped = false, remainingMs = null, signal = null } = {}) {
+    const requested = Array.isArray(collected) ? collected.length : 0;
+    const attemptedInput = Math.min(requested, SCHEDULER_LIMITS.maxFindings);
+    const base = { configured: false, tickId, recordedAt, attempted: 0, persistedCount: 0, verifiedCount: 0, allPersisted: false, omitted: requested - attemptedInput, code: "finding_store_not_configured", retention: null };
+    if (!findingStore || typeof findingStore.recordTick !== "function") return base;
+    if (stopped) return { ...base, configured: true, code: "finding_store_skipped" };
+    const available = remainingMs === null || remainingMs === undefined
+      ? SCHEDULER_FINDING_EVIDENCE_BUDGET_MS
+      : Math.max(0, Math.min(SCHEDULER_FINDING_EVIDENCE_BUDGET_MS, Number(remainingMs) || 0));
+    if (available < 25) return { ...base, configured: true, code: "finding_store_skipped_deadline" };
+    const startedAt = nowMs();
+    try {
+      const first = await boundedEvidenceCall(() => findingStore.recordTick({
+        tickId,
+        findings: (Array.isArray(collected) ? collected : []).slice(0, SCHEDULER_LIMITS.maxFindings),
+        recordedAt
+      }), available, signal);
+      if (first.timedOut) return { ...base, configured: true, code: "finding_evidence_timeout" };
+      if (first.error) return { ...base, configured: true, code: "finding_evidence_unavailable" };
+      const outcome = first.value;
+      const attempted = Math.max(0, Number(outcome?.attempted || 0));
+      const verifiedCount = Math.max(0, Math.min(attempted, Number(outcome?.verifiedCount || 0)));
+      const allPersisted = outcome?.ok === true && outcome?.allPersisted === true;
+      let retention = null;
+      if (allPersisted && attempted > 0 && typeof findingStore.prune === "function") {
+        const remaining = available - Math.max(0, nowMs() - startedAt);
+        if (remaining >= 25) {
+          const prunedCall = await boundedEvidenceCall(() => findingStore.prune({ at: recordedAt }), remaining, signal);
+          retention = prunedCall.timedOut
+            ? { ok: false, code: "finding_retention_timeout" }
+            : prunedCall.error
+              ? { ok: false, code: "finding_retention_failed" }
+              : { ok: prunedCall.value?.ok === true, code: prunedCall.value?.ok === true ? null : (prunedCall.value?.code || "finding_retention_failed") };
+        }
+      }
+      return {
+        configured: true,
+        tickId,
+        recordedAt,
+        attempted,
+        persistedCount: verifiedCount,
+        verifiedCount,
+        allPersisted,
+        omitted: requested - attemptedInput + Math.max(0, attemptedInput - attempted),
+        code: outcome?.ok === true ? null : (outcome?.code || "finding_evidence_unverified"),
+        retention
+      };
+    } catch {
+      return { ...base, configured: true, code: "finding_evidence_unavailable" };
+    }
+  }
 
   function unavailable() {
     return { ok: false, code: "scheduler_not_configured", error: "The scheduler is not mounted on this service." };
@@ -521,6 +606,15 @@ export function createSchedulerService({
         findings.length ? findings.length + " finding(s), " + high.length + " high" : "no findings",
         stopped ? "stopped:" + stopped : null
       ].filter(Boolean).join("; ");
+      const evidenceSkipped = Boolean(stopped) || Boolean(signal?.aborted) || (hasDeadline && nowMs() >= deadline);
+      const findingEvidence = await persistFindingEvidence(tickId, findings, now(), {
+        stopped: evidenceSkipped,
+        remainingMs: hasDeadline ? Math.max(0, deadline - nowMs()) : null,
+        signal
+      });
+      if (findingEvidence.configured && !findingEvidence.allPersisted && findingEvidence.code) {
+        log.error?.("AX_SCHEDULER_FINDING_EVIDENCE_FAILED", clean(findingEvidence.code, 80));
+      }
       const completion = await ticks.complete({ tickId, status, detail, nowIso: now() });
       if (!completion?.ok) {
         return {
@@ -532,7 +626,8 @@ export function createSchedulerService({
           workMayHaveRun: true,
           status,
           detail: "Scheduler work ran, but its durable completion record could not be confirmed.",
-          findings: findings.slice(0, SCHEDULER_LIMITS.maxFindings)
+          findings: findings.slice(0, SCHEDULER_LIMITS.maxFindings),
+          findingEvidence
         };
       }
       return {
@@ -546,6 +641,7 @@ export function createSchedulerService({
         status,
         detail,
         findings: findings.slice(0, SCHEDULER_LIMITS.maxFindings),
+        findingEvidence,
         deadLetters,
         recovery: recoveryResult ? {
           recorded: Array.isArray(recoveryResult.recorded) ? recoveryResult.recorded.length : 0,
@@ -574,6 +670,15 @@ export function createSchedulerService({
         failureRecordCode = "failure_record_write_failed";
         log.error?.("AX_SCHEDULER_FAIL_RECORD_FAILED", clean(recordError?.message, 160));
       }
+      const evidenceSkipped = Boolean(stopped) || Boolean(signal?.aborted) || (hasDeadline && nowMs() >= deadline);
+      const findingEvidence = await persistFindingEvidence(tickId, findings, now(), {
+        stopped: evidenceSkipped,
+        remainingMs: hasDeadline ? Math.max(0, deadline - nowMs()) : null,
+        signal
+      });
+      if (findingEvidence.configured && !findingEvidence.allPersisted && findingEvidence.code) {
+        log.error?.("AX_SCHEDULER_FINDING_EVIDENCE_FAILED", clean(findingEvidence.code, 80));
+      }
       return {
         ok: false,
         code: "tick_failed",
@@ -581,7 +686,8 @@ export function createSchedulerService({
         error: "The scheduler tick failed before it could finish.",
         failureRecordPersisted,
         failureRecordCode,
-        findings
+        findings,
+        findingEvidence
       };
     }
   }
