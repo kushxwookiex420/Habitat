@@ -13,7 +13,10 @@ test("mission 048: one bounded execution context is cancelled at every safe boun
     cwd: ROOT,
     encoding: "utf8",
     maxBuffer: 16 * 1024 * 1024,
-    timeout: 180_000
+    // The acceptance script builds several file-backed SQLite mission environments (about 80-95 s
+    // on a fast host). The full suite runs this concurrently with other SQLite-heavy tests, so the
+    // child needs headroom without changing any assertion or the bounded script itself.
+    timeout: 360_000
   });
   const report = JSON.parse(readFileSync(REPORT, "utf8"));
   assert.equal(report.failed, 0, JSON.stringify(report.checks.filter((check) => !check.ok)));
