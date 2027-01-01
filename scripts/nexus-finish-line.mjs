@@ -89,7 +89,7 @@ function execute(stage, env) {
     timedOut: result.error?.code === "ETIMEDOUT",
     durationMs: stage.durationMs || null,
     // Keep a bounded, credential-scrubbed diagnostic tail only.
-    diagnostic: output.slice(-1200).replace(/(bearer\s+)[^\\s]+/ig, "$1[REDACTED]")
+    diagnostic: output.slice(-1200).replace(/(bearer\s+)[^\s]+/ig, "$1[REDACTED]")
   };
 }
 
