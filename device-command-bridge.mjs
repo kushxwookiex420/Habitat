@@ -62,6 +62,12 @@ import { createD1AxMessageRepository } from "./d1-ax-message-repository.mjs";
 import { createMessageChannel } from "./ax-message-channel.mjs";
 import { autonomousPolicy, dispatchObjective } from "./ax-objective-dispatch.mjs";
 import { createAxNetworkService } from "./ax-network-service.mjs";
+import { gatewayEnabled } from "./ax-gateway.mjs";
+import {
+  registerHeartbeatClient,
+  revokeHeartbeatClient,
+  validateHeartbeatStagingTarget
+} from "./ax-mobile-heartbeat-client.mjs";
 
 // The command contract lives in device-commands.mjs so the allowlist, the payload validation and
 // the Android agent cannot drift apart. Sensitive input commands require explicit owner approval.
@@ -191,6 +197,9 @@ export function registerDeviceCommandBridge(app, {
   // derived from the same env object, so /ax/command and the Nexus worker can only ever address
   // one database: the D1 id named by HABITAT_D1_DATABASE_ID.
   taskRepository = null,
+  // Mission 055: the existing staging gateway repository, injected by server.mjs. Tests inject an
+  // isolated SQLite-backed repository; the route refuses any non-staging or production target first.
+  gatewayRepository = null,
   query = null,
   adapters = null,
   // Optional injection for tests/embedders. In a deployment both are derived from the same D1
@@ -939,6 +948,62 @@ export function registerDeviceCommandBridge(app, {
     } catch (error) {
       console.error("DEVICE_HEARTBEAT_FAILED", String(error?.message || error));
       return res.status(500).json({ ok: false, error: "Unable to record device status." });
+    }
+  });
+
+  // Mission 055: staging-only, paired-device-authenticated registration of the phone-owned
+  // heartbeat client. Runs the pinned-identity and gateway-readiness checks before any device or
+  // gateway write; scope, label and credential format are fixed server-side. The response is
+  // metadata only and no application log contains the token, hash or request body.
+  function requireStagingGatewayRegistration(_req, res, next) {
+    const target = validateHeartbeatStagingTarget(env);
+    if (!target.ok) {
+      return res.status(403).json({
+        ok: false,
+        code: target.code,
+        error: "Heartbeat client registration is limited to the pinned staging environment."
+      });
+    }
+    if (!gatewayEnabled(env) || !gatewayRepository) {
+      return res.status(503).json({
+        ok: false,
+        code: "gateway_not_configured",
+        error: "The staging gateway is not available."
+      });
+    }
+    next();
+  }
+
+  app.post("/device/gateway-client", requireStagingGatewayRegistration, requireStore, requireDevice, async (req, res) => {
+    try {
+      const result = await registerHeartbeatClient({ gatewayRepository, body: req.body });
+      if (!result.ok) return res.status(result.status).json({ ok: false, code: result.code, error: result.error });
+      return res.status(result.status).json({
+        ok: true,
+        created: result.created,
+        idempotent: result.idempotent,
+        client: result.client
+      });
+    } catch {
+      console.warn("GATEWAY_CLIENT_REGISTRATION_FAILED", "storage_error");
+      return res.status(503).json({ ok: false, code: "gateway_registration_unavailable", error: "Heartbeat client registration is temporarily unavailable." });
+    }
+  });
+
+  app.post("/device/gateway-client/revoke", requireStagingGatewayRegistration, requireStore, requireDevice, async (req, res) => {
+    try {
+      const result = await revokeHeartbeatClient({ gatewayRepository, body: req.body });
+      if (!result.ok) return res.status(result.status).json({ ok: false, code: result.code, error: result.error });
+      return res.json({
+        ok: true,
+        revoked: result.revoked,
+        alreadyRevoked: result.alreadyRevoked,
+        absent: result.absent,
+        client: result.client
+      });
+    } catch {
+      console.warn("GATEWAY_CLIENT_REVOKE_FAILED", "storage_error");
+      return res.status(503).json({ ok: false, code: "gateway_revocation_unavailable", error: "Heartbeat client revocation is temporarily unavailable." });
     }
   });
 

@@ -503,6 +503,8 @@ const deviceCommandBridge = registerDeviceCommandBridge(app, {
   // The same plane the mission engine uses, not a second one built here.
   controls: executionControls,
   providerRuntime,
+  // Mission 055: phone heartbeat registration uses the same staging gateway identity store.
+  gatewayRepository,
   fetchImpl: d1StartupFetch,
   ownerAttestationEnforce: String(process.env.HABITAT_OWNER_ATTESTATION_ENFORCE || "").toLowerCase() === "true",
   // The improvement engine reads the real status report this process assembles, so its findings are

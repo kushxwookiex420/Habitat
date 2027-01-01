@@ -29,6 +29,7 @@ class MainActivity : Activity() {
     private lateinit var brain: BrainAdapter
     private lateinit var deviceBridge: AndroidDeviceBridge
     private var deviceBridgeButton: Button? = null
+    private var gatewayStatus: TextView? = null
     private var pairingDialogOpen = false
     private val voiceCode = 700
     private var lastTaskId: String? = null
@@ -61,6 +62,7 @@ class MainActivity : Activity() {
                     status.contains("temporarily unavailable") || status.contains("rejected") -> "OFF"
                     else -> "AX SET"
                 }
+                gatewayStatus?.text = deviceBridge.gatewayHeartbeatStatusText()
                 if (status.contains("authentication failed") || status.contains("command completed") || status.contains("revoked")) {
                     Toast.makeText(this, status, Toast.LENGTH_SHORT).show()
                 }
@@ -710,11 +712,41 @@ class MainActivity : Activity() {
         panel.addView(code)
         panel.addView(status)
 
+        // Mission 055 owner controls for the separate status:read heartbeat credential. Every state
+        // string is credential-free; no token or hash is ever rendered, persisted in UI state or logged.
+        val heartbeatTitle = TextView(this).apply {
+            text = "Heartbeat (phone-owned, status:read only)"
+            textSize = 14f
+            setTextColor(Color.DKGRAY)
+            setPadding(0, 16, 0, 0)
+        }
+        val heartbeatState = TextView(this).apply {
+            text = deviceBridge.gatewayHeartbeatStatusText()
+            textSize = 12f
+            setTextColor(Color.DKGRAY)
+            setPadding(0, 4, 0, 4)
+        }
+        gatewayStatus = heartbeatState
+        val heartbeatHelp = TextView(this).apply {
+            text = "Disconnect clears only the local heartbeat credential. Server-side revocation is separate: use Replace / revoke. Phone pairing is never changed."
+            textSize = 11f
+            setTextColor(Color.DKGRAY)
+        }
+        val connectHeartbeat = Button(this).apply { text = "Connect heartbeat"; textSize = 13f; isAllCaps = false }
+        val disconnectHeartbeat = Button(this).apply { text = "Disconnect heartbeat (local)"; textSize = 13f; isAllCaps = false }
+        val replaceHeartbeat = Button(this).apply { text = "Replace / revoke heartbeat"; textSize = 13f; isAllCaps = false }
+        panel.addView(heartbeatTitle)
+        panel.addView(heartbeatState)
+        panel.addView(connectHeartbeat)
+        panel.addView(disconnectHeartbeat)
+        panel.addView(replaceHeartbeat)
+        panel.addView(heartbeatHelp)
+
         val dialog = AlertDialog.Builder(this)
             .setTitle("AX • Secure phone pairing")
             .setView(panel)
             .setNegativeButton("Close", null)
-            .setNeutralButton("Disconnect", null)
+            .setNeutralButton("Disconnect phone", null)
             .setPositiveButton("Pair phone", null)
             .create()
 
@@ -790,9 +822,86 @@ class MainActivity : Activity() {
                 }
                 dialog.dismiss()
             }
+
+            connectHeartbeat.setOnClickListener {
+                connectHeartbeat.isEnabled = false
+                heartbeatState.text = "Contacting staging gateway…"
+                deviceBridge.connectHeartbeat { success, reason ->
+                    runOnUiThread {
+                        if (isFinishing || isDestroyed || !dialog.isShowing) return@runOnUiThread
+                        connectHeartbeat.isEnabled = true
+                        heartbeatState.text = deviceBridge.gatewayHeartbeatStatusText()
+                        Toast.makeText(this, if (success) "Heartbeat connected (status:read)." else reason.take(180), Toast.LENGTH_LONG).show()
+                        if (success) {
+                            // Keep the heartbeat loop in the foreground service when the app leaves the screen.
+                            HabitatBridgeService.start(this)
+                            DeviceBridgeScheduler.schedule(this)
+                        }
+                    }
+                }
+            }
+
+            disconnectHeartbeat.setOnClickListener {
+                val cleared = deviceBridge.disconnectHeartbeat()
+                heartbeatState.text = deviceBridge.gatewayHeartbeatStatusText()
+                Toast.makeText(
+                    this,
+                    if (cleared) "Heartbeat disconnected locally. Server revocation is separate; use Replace / revoke before discarding access."
+                    else "Local heartbeat cleanup failed closed; heartbeat polling stopped. Phone pairing is unchanged.",
+                    Toast.LENGTH_LONG
+                ).show()
+            }
+
+            replaceHeartbeat.setOnClickListener {
+                val options = AlertDialog.Builder(this)
+                    .setTitle("Heartbeat credential")
+                    .setMessage("Replace revokes the fixed server client and registers a new phone-generated credential. Revoke & disconnect revokes it on the server and clears only the local heartbeat credential. Phone pairing is unchanged.")
+                    .setPositiveButton("Replace") { _, _ ->
+                        connectHeartbeat.isEnabled = false
+                        disconnectHeartbeat.isEnabled = false
+                        replaceHeartbeat.isEnabled = false
+                        heartbeatState.text = "Revoking old credential and registering a new one…"
+                        deviceBridge.replaceHeartbeatCredential { success, reason ->
+                            runOnUiThread {
+                                if (isFinishing || isDestroyed || !dialog.isShowing) return@runOnUiThread
+                                connectHeartbeat.isEnabled = true
+                                disconnectHeartbeat.isEnabled = true
+                                replaceHeartbeat.isEnabled = true
+                                heartbeatState.text = deviceBridge.gatewayHeartbeatStatusText()
+                                Toast.makeText(this, if (success) "Heartbeat credential replaced and connected (status:read)." else reason.take(180), Toast.LENGTH_LONG).show()
+                                if (success) {
+                                    HabitatBridgeService.start(this)
+                                    DeviceBridgeScheduler.schedule(this)
+                                }
+                            }
+                        }
+                    }
+                    .setNeutralButton("Revoke & disconnect") { _, _ ->
+                        connectHeartbeat.isEnabled = false
+                        disconnectHeartbeat.isEnabled = false
+                        replaceHeartbeat.isEnabled = false
+                        heartbeatState.text = "Revoking heartbeat credential on the server…"
+                        deviceBridge.revokeHeartbeatCredential { success, reason ->
+                            runOnUiThread {
+                                if (isFinishing || isDestroyed || !dialog.isShowing) return@runOnUiThread
+                                connectHeartbeat.isEnabled = true
+                                disconnectHeartbeat.isEnabled = true
+                                replaceHeartbeat.isEnabled = true
+                                heartbeatState.text = deviceBridge.gatewayHeartbeatStatusText()
+                                Toast.makeText(this, if (success) "Heartbeat credential revoked and heartbeat disconnected. Phone pairing is unchanged." else reason.take(180), Toast.LENGTH_LONG).show()
+                            }
+                        }
+                    }
+                    .setNegativeButton("Cancel", null)
+                    .create()
+                options.show()
+            }
         }
         pairingDialogOpen = true
-        dialog.setOnDismissListener { pairingDialogOpen = false }
+        dialog.setOnDismissListener {
+            pairingDialogOpen = false
+            gatewayStatus = null
+        }
         dialog.show()
     }
 

@@ -79,6 +79,68 @@ export function createGatewayRepository({ query, now = () => new Date().toISOStr
       return parseClient(rows?.[0]);
     },
 
+    async getClientByLabel(label, { activeOnly = false } = {}) {
+      const sql = activeOnly
+        ? "SELECT * FROM habitat_ax_gateway_clients WHERE label = ? AND revoked_at IS NULL ORDER BY created_at DESC LIMIT 1"
+        : "SELECT * FROM habitat_ax_gateway_clients WHERE label = ? ORDER BY created_at DESC LIMIT 1";
+      const rows = await query(sql, [String(label)]);
+      return parseClient(rows?.[0]);
+    },
+
+    async getClientByTokenHash(tokenHash) {
+      const rows = await query("SELECT * FROM habitat_ax_gateway_clients WHERE token_hash = ?", [String(tokenHash)]);
+      return parseClient(rows?.[0]);
+    },
+
+    /**
+     * Mission 055: atomic, idempotent registration for the one phone-owned fixed-label client.
+     * Only an active row reserves the label; a revoked row keeps its audit history and can be replaced.
+     * The conditional insert runs as one statement, so two callers cannot both create an active client
+     * with the same label, id or token hash. Returns a token-free stored row.
+     */
+    async registerFixedClient({ id, label, tokenHash, scopes } = {}) {
+      const wantedScopes = Array.isArray(scopes) ? scopes.map(scope => String(scope)) : [];
+      const sameScopes = row => Array.isArray(row.scopes) && row.scopes.length === wantedScopes.length &&
+        row.scopes.every((scope, index) => scope === wantedScopes[index]);
+      const existingId = await this.getClient(id);
+      if (existingId) {
+        if (existingId.revokedAt) return { ok: false, code: "client_revoked" };
+        if (existingId.label === label && existingId.tokenHash === tokenHash && sameScopes(existingId)) {
+          return { ok: true, created: false, idempotent: true, client: existingId };
+        }
+        return { ok: false, code: "client_conflict" };
+      }
+      const activeLabel = await this.getClientByLabel(label, { activeOnly: true });
+      if (activeLabel) return { ok: false, code: "label_conflict" };
+      const hashOwner = await this.getClientByTokenHash(tokenHash);
+      if (hashOwner) return { ok: false, code: "hash_conflict" };
+      let inserted = [];
+      try {
+        inserted = await query(
+          "INSERT INTO habitat_ax_gateway_clients (id, label, token_hash, scopes, created_at, expires_at, revoked_at, last_used_at) " +
+          "SELECT ?, ?, ?, ?, ?, NULL, NULL, NULL " +
+          "WHERE NOT EXISTS (SELECT 1 FROM habitat_ax_gateway_clients WHERE id = ? OR (label = ? AND revoked_at IS NULL) OR token_hash = ?) " +
+          "RETURNING id",
+          [id, label, tokenHash, wantedScopes.join(" "), now(), id, label, tokenHash]
+        );
+      } catch (error) {
+        if (!/unique|constraint/i.test(String(error?.message || error))) throw error;
+        inserted = [];
+      }
+      const stored = await this.getClient(id);
+      if (stored && stored.label === label && stored.tokenHash === tokenHash && sameScopes(stored) && !stored.revokedAt) {
+        const created = (inserted || []).length > 0;
+        return { ok: true, created, idempotent: !created, client: stored };
+      }
+      if (stored?.revokedAt) return { ok: false, code: "client_revoked" };
+      if (stored) return { ok: false, code: "client_conflict" };
+      const racedLabel = await this.getClientByLabel(label, { activeOnly: true });
+      if (racedLabel) return { ok: false, code: "label_conflict" };
+      const racedHash = await this.getClientByTokenHash(tokenHash);
+      if (racedHash) return { ok: false, code: "hash_conflict" };
+      return { ok: false, code: "client_conflict" };
+    },
+
     async listClients() {
       const rows = await query("SELECT * FROM habitat_ax_gateway_clients ORDER BY created_at ASC");
       return (rows || []).map(parseClient);

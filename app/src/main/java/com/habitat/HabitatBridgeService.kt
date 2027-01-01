@@ -68,6 +68,9 @@ class HabitatBridgeService : Service() {
             stopSelf()
             return START_NOT_STICKY
         }
+        // start() is idempotent for the device poll and starts the separate gateway heartbeat
+        // executor when the owner has connected it, even when this service was already running.
+        bridge?.start()
         return START_STICKY
     }
 

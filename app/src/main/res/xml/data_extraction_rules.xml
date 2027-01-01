@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<data-extraction-rules>
+    <cloud-backup disableIfNoEncryptionCapabilities="true">
+        <exclude domain="sharedpref" path="habitat_ax_gateway_bridge.xml" />
+        <exclude domain="sharedpref" path="habitat_ax_device_bridge.xml" />
+    </cloud-backup>
+    <device-transfer>
+        <exclude domain="sharedpref" path="habitat_ax_gateway_bridge.xml" />
+        <exclude domain="sharedpref" path="habitat_ax_device_bridge.xml" />
+    </device-transfer>
+</data-extraction-rules>

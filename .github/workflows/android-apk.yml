@@ -43,6 +43,9 @@ jobs:
         with:
           gradle-version: "8.10.2"
 
+      - name: Run Android unit tests for heartbeat credential and policy
+        run: gradle :app:testDebugUnitTest --no-daemon --console=plain
+
       - name: Build debug APK against staging only
         env:
           HABITAT_STAGING_BASE_URL: https://habitat-staging-e3ie.onrender.com
