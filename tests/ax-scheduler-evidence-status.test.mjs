@@ -293,11 +293,15 @@ test("createD1Query aborts a timed-out or externally aborted request and refuses
   const hangingFetch = async (url, options) => {
     signals.push(options.signal);
     return await new Promise((resolve, reject) => {
+      // AbortSignal.timeout() deliberately does not keep Node's event loop alive. A real
+      // fetch owns socket handles while pending; this mock must model that liveness explicitly.
+      const keepAlive = setInterval(() => {}, 1000);
       options.signal.addEventListener("abort", () => {
+        clearInterval(keepAlive);
         const error = new Error("aborted");
         error.name = "AbortError";
         reject(error);
-      });
+      }, { once: true });
     });
   };
   const client = createD1Query({
