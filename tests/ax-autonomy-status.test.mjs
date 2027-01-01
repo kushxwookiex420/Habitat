@@ -8,6 +8,7 @@ import {
   REQUIRED_FOR_AUTONOMY,
   artifactObservationsFromProviderStatus,
   autonomyFromSystemStatus,
+  cockpitObservationFromProbe,
   evaluateAutonomyStatus,
   evaluateSubsystem,
   observationsFromSystemStatus
@@ -367,6 +368,93 @@ test("artifact observations distinguish a missing schema from a ready store", ()
   assert.equal(evaluateSubsystem("artifact_store", ready.artifactStore).state, "HEALTHY");
   assert.equal(evaluateSubsystem("artifact_verifier", ready.artifactVerifier).state, "HEALTHY");
   assert.equal(JSON.stringify(ready).includes("token"), false);
+});
+
+test("cockpit observation distinguishes an observed payload, a failed load and an unmounted route", () => {
+  assert.equal(evaluateSubsystem("cockpit", cockpitObservationFromProbe(null)).state, "UNKNOWN");
+  assert.equal(evaluateSubsystem("cockpit", cockpitObservationFromProbe({ mounted: false, code: "cockpit_not_mounted" })).state, "UNKNOWN");
+  const failed = evaluateSubsystem("cockpit", cockpitObservationFromProbe({ ok: false, observed: false, code: "cockpit_load_failed" }));
+  assert.equal(failed.state, "FAILED");
+  assert.equal(failed.reason, "cockpit_load_failed");
+  const observed = cockpitObservationFromProbe({
+    ok: true, observed: true, generatedAt: NOW, version: 1, secret: "must-not-be-copied"
+  });
+  const healthyCockpit = evaluateSubsystem("cockpit", observed);
+  assert.equal(healthyCockpit.state, "HEALTHY");
+  assert.equal(healthyCockpit.operational, true);
+  assert.deepEqual(observed.evidence, { route: "/ax/command/cockpit", generatedAt: NOW, version: 1 });
+  assert.equal(JSON.stringify(observed).includes("must-not-be-copied"), false);
+});
+
+test("the public autonomy route passes the observed cockpit state into the model", async () => {
+  const { readFile } = await import("node:fs/promises");
+  const source = await readFile(new URL("../server.mjs", import.meta.url), "utf8");
+  const start = source.indexOf('app.get("/system/autonomy"');
+  const end = source.indexOf("app.get(", start + 10);
+  const route = source.slice(start, end === -1 ? undefined : end);
+  assert.ok(start >= 0, "the public autonomy route exists");
+  assert.match(route, /deviceCommandBridge\.cockpitObservation/);
+  assert.match(route, /cockpit:\s*cockpitObservation/);
+});
+
+test("the real public autonomy route reports an unavailable cockpit as UNKNOWN", async (t) => {
+  const { spawn } = await import("node:child_process");
+  const net = (await import("node:net")).default;
+  const path = (await import("node:path")).default;
+  const { fileURLToPath } = await import("node:url");
+  const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+  const port = await new Promise((resolve, reject) => {
+    const probe = net.createServer();
+    probe.on("error", reject);
+    probe.listen(0, "127.0.0.1", () => {
+      const value = probe.address().port;
+      probe.close(() => resolve(value));
+    });
+  });
+  const bridgeToken = "route-test-bridge-token-not-a-credential";
+  const env = {
+    PATH: process.env.PATH,
+    NODE_ENV: "test",
+    PORT: String(port),
+    NEXUS_RUNTIME_ENABLED: "false",
+    HABITAT_AX_BRIDGE_TOKEN: bridgeToken,
+    HABITAT_AX_COMMAND_TOKEN: "route-test-command-token-not-a-credential",
+    HABITAT_CONTENT_API_TOKEN: "route-test-content-token-not-a-credential",
+    HABITAT_AUTONOMOUS_SCHEDULER_TOKEN: "route-test-scheduler-token-not-a-credential",
+    HABITAT_OPERATOR_TOKEN: "route-test-operator-token-not-a-credential",
+    HABITAT_OWNER_DEVICE_IDS: "owner-1"
+  };
+  const child = spawn(process.execPath, ["server.mjs"], { cwd: root, env, stdio: "ignore" });
+  t.after(() => { if (child.exitCode === null) child.kill("SIGKILL"); });
+  const base = "http://127.0.0.1:" + port;
+  const deadline = Date.now() + 60_000;
+  let ready = false;
+  while (Date.now() < deadline) {
+    try {
+      const health = await fetch(base + "/health");
+      if (health.ok) { ready = true; break; }
+    } catch {
+      // server is still starting
+    }
+    if (child.exitCode !== null) break;
+    await new Promise(resolve => setTimeout(resolve, 200));
+  }
+  assert.equal(ready, true, "the real server did not answer /health");
+  const response = await fetch(base + "/system/autonomy");
+  assert.equal(response.status, 200);
+  const text = await response.text();
+  assert.equal(text.includes(bridgeToken), false, "the public route never exposes a credential");
+  const body = JSON.parse(text);
+  const cockpit = body.subsystems.find(item => item.id === "cockpit");
+  assert.equal(cockpit.state, "UNKNOWN");
+  assert.equal(cockpit.reason, "cockpit_not_mounted");
+  assert.equal(cockpit.operational, false);
+  assert.equal(body.operational, false);
+  child.kill("SIGTERM");
+  await new Promise(resolve => {
+    child.once("exit", resolve);
+    setTimeout(resolve, 3000).unref?.();
+  });
 });
 
 test("the status payload never copies credentials", () => {
