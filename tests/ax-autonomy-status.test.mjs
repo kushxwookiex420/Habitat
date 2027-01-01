@@ -8,6 +8,7 @@ import {
   REQUIRED_FOR_AUTONOMY,
   artifactObservationsFromProviderStatus,
   autonomyFromSystemStatus,
+  cockpitObservationFromProbe,
   evaluateAutonomyStatus,
   evaluateSubsystem,
   observationsFromSystemStatus
@@ -367,6 +368,33 @@ test("artifact observations distinguish a missing schema from a ready store", ()
   assert.equal(evaluateSubsystem("artifact_store", ready.artifactStore).state, "HEALTHY");
   assert.equal(evaluateSubsystem("artifact_verifier", ready.artifactVerifier).state, "HEALTHY");
   assert.equal(JSON.stringify(ready).includes("token"), false);
+});
+
+test("cockpit observation distinguishes an observed payload, a failed load and an unmounted route", () => {
+  assert.equal(evaluateSubsystem("cockpit", cockpitObservationFromProbe(null)).state, "UNKNOWN");
+  assert.equal(evaluateSubsystem("cockpit", cockpitObservationFromProbe({ mounted: false, code: "cockpit_not_mounted" })).state, "UNKNOWN");
+  const failed = evaluateSubsystem("cockpit", cockpitObservationFromProbe({ ok: false, observed: false, code: "cockpit_load_failed" }));
+  assert.equal(failed.state, "FAILED");
+  assert.equal(failed.reason, "cockpit_load_failed");
+  const observed = cockpitObservationFromProbe({
+    ok: true, observed: true, generatedAt: NOW, version: 1, secret: "must-not-be-copied"
+  });
+  const healthyCockpit = evaluateSubsystem("cockpit", observed);
+  assert.equal(healthyCockpit.state, "HEALTHY");
+  assert.equal(healthyCockpit.operational, true);
+  assert.deepEqual(observed.evidence, { route: "/ax/command/cockpit", generatedAt: NOW, version: 1 });
+  assert.equal(JSON.stringify(observed).includes("must-not-be-copied"), false);
+});
+
+test("the public autonomy route passes the observed cockpit state into the model", async () => {
+  const { readFile } = await import("node:fs/promises");
+  const source = await readFile(new URL("../server.mjs", import.meta.url), "utf8");
+  const start = source.indexOf('app.get("/system/autonomy"');
+  const end = source.indexOf("app.get(", start + 10);
+  const route = source.slice(start, end === -1 ? undefined : end);
+  assert.ok(start >= 0, "the public autonomy route exists");
+  assert.match(route, /deviceCommandBridge\.cockpitObservation/);
+  assert.match(route, /cockpit:\s*cockpitObservation/);
 });
 
 test("the status payload never copies credentials", () => {
