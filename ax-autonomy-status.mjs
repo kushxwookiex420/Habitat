@@ -560,7 +560,7 @@ export function artifactObservationsFromProviderStatus(provider = {}, missionArt
 /**
  * Cockpit observation from the real cockpit composition probe.
  *
- * The public //system/autonomy route must report what the cockpit actually did, not assume it.
+ * The public /system/autonomy route must report what the cockpit actually did, not assume it.
  * An ok payload is healthy; a mounted but failed composition is FAILED; an unmounted route is not
  * observed. No payload data beyond the route, version and timestamp is copied into the model.
  */

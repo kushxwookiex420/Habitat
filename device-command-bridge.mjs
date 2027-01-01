@@ -607,9 +607,12 @@ export function registerDeviceCommandBridge(app, {
     if (!controls) return cockpitObservationFromProbe({ mounted: false, code: "cockpit_not_mounted" });
     try {
       const payload = await cockpitProvider();
+      const controlsObserved = typeof payload?.controls?.state === "string" && payload.controls.state.length > 0;
+      const observedOk = payload?.ok === true && controlsObserved;
       return cockpitObservationFromProbe({
-        ok: payload?.ok === true,
+        ok: observedOk,
         observed: true,
+        code: observedOk || payload?.ok !== true ? undefined : "cockpit_controls_unavailable",
         generatedAt: payload?.generatedAt || null,
         version: payload?.version ?? null
       });

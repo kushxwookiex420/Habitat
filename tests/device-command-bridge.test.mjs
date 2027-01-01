@@ -2,6 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { registerDeviceCommandBridge } from "../device-command-bridge.mjs";
+import { evaluateSubsystem } from "../ax-autonomy-status.mjs";
 
 function responseRecorder() {
   return {
@@ -133,6 +134,38 @@ test("the bridge exposes the real cockpit observation instead of leaving it UNKN
   assert.equal(observed.healthy, true);
   assert.equal(observed.evidence.route, "/ax/command/cockpit");
   assert.equal(typeof observed.evidence.generatedAt, "string");
+});
+
+test("the bridge reports a failed cockpit probe when the control snapshot is unavailable", async () => {
+  const bridge = registerDeviceCommandBridge(makeApp(), {
+    env: { HABITAT_AX_COMMAND_TOKEN: "command-secret" },
+    repository: memoryRepository(),
+    controls: {
+      snapshot: async () => { throw new Error("control store unavailable"); },
+      events: async () => ({ events: [] })
+    }
+  });
+  await bridge.initialize();
+  const observed = await bridge.cockpitObservation();
+  assert.equal(observed.configured, true);
+  assert.equal(observed.mounted, true);
+  assert.equal(observed.failed, true);
+  assert.equal(observed.healthy, undefined);
+  assert.equal(observed.reason, "cockpit_controls_unavailable");
+  assert.equal(evaluateSubsystem("cockpit", observed).state, "FAILED");
+});
+
+test("the bridge reports an unmounted cockpit when controls are absent", async () => {
+  const bridge = registerDeviceCommandBridge(makeApp(), {
+    env: { HABITAT_AX_COMMAND_TOKEN: "command-secret" },
+    repository: memoryRepository()
+  });
+  await bridge.initialize();
+  const observed = await bridge.cockpitObservation();
+  assert.equal(observed.configured, false);
+  assert.equal(observed.mounted, false);
+  assert.equal(observed.reason, "cockpit_not_mounted");
+  assert.equal(evaluateSubsystem("cockpit", observed).state, "UNKNOWN");
 });
 
 test("bootstrap pairing is short-lived, single-use, and never exposes an Ax token", async () => {

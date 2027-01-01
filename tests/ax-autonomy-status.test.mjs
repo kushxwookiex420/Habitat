@@ -397,6 +397,66 @@ test("the public autonomy route passes the observed cockpit state into the model
   assert.match(route, /cockpit:\s*cockpitObservation/);
 });
 
+test("the real public autonomy route reports an unavailable cockpit as UNKNOWN", async (t) => {
+  const { spawn } = await import("node:child_process");
+  const net = (await import("node:net")).default;
+  const path = (await import("node:path")).default;
+  const { fileURLToPath } = await import("node:url");
+  const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+  const port = await new Promise((resolve, reject) => {
+    const probe = net.createServer();
+    probe.on("error", reject);
+    probe.listen(0, "127.0.0.1", () => {
+      const value = probe.address().port;
+      probe.close(() => resolve(value));
+    });
+  });
+  const bridgeToken = "route-test-bridge-token-not-a-credential";
+  const env = {
+    PATH: process.env.PATH,
+    NODE_ENV: "test",
+    PORT: String(port),
+    NEXUS_RUNTIME_ENABLED: "false",
+    HABITAT_AX_BRIDGE_TOKEN: bridgeToken,
+    HABITAT_AX_COMMAND_TOKEN: "route-test-command-token-not-a-credential",
+    HABITAT_CONTENT_API_TOKEN: "route-test-content-token-not-a-credential",
+    HABITAT_AUTONOMOUS_SCHEDULER_TOKEN: "route-test-scheduler-token-not-a-credential",
+    HABITAT_OPERATOR_TOKEN: "route-test-operator-token-not-a-credential",
+    HABITAT_OWNER_DEVICE_IDS: "owner-1"
+  };
+  const child = spawn(process.execPath, ["server.mjs"], { cwd: root, env, stdio: "ignore" });
+  t.after(() => { if (child.exitCode === null) child.kill("SIGKILL"); });
+  const base = "http://127.0.0.1:" + port;
+  const deadline = Date.now() + 60_000;
+  let ready = false;
+  while (Date.now() < deadline) {
+    try {
+      const health = await fetch(base + "/health");
+      if (health.ok) { ready = true; break; }
+    } catch {
+      // server is still starting
+    }
+    if (child.exitCode !== null) break;
+    await new Promise(resolve => setTimeout(resolve, 200));
+  }
+  assert.equal(ready, true, "the real server did not answer /health");
+  const response = await fetch(base + "/system/autonomy");
+  assert.equal(response.status, 200);
+  const text = await response.text();
+  assert.equal(text.includes(bridgeToken), false, "the public route never exposes a credential");
+  const body = JSON.parse(text);
+  const cockpit = body.subsystems.find(item => item.id === "cockpit");
+  assert.equal(cockpit.state, "UNKNOWN");
+  assert.equal(cockpit.reason, "cockpit_not_mounted");
+  assert.equal(cockpit.operational, false);
+  assert.equal(body.operational, false);
+  child.kill("SIGTERM");
+  await new Promise(resolve => {
+    child.once("exit", resolve);
+    setTimeout(resolve, 3000).unref?.();
+  });
+});
+
 test("the status payload never copies credentials", () => {
   const status = {
     ok: true,
