@@ -46,11 +46,13 @@ export function classifyFinishLine({ stages = [], liveReport = null, liveRequest
   const failed = stages.filter(stage => stage.ok !== true);
   const sourceReady = failed.length === 0 && stages.length === SOURCE_STAGES.length;
   const liveCounts = liveReport?.summary || null;
-  const liveVerified = Boolean(liveRequested && liveCounts &&
-    Number(liveCounts.VERIFIED_STAGING || 0) > 0 &&
+  const liveCapabilityCount = Array.isArray(liveReport?.capabilities) ? liveReport.capabilities.length : 0;
+  const liveVerified = Boolean(liveRequested && liveCounts && liveCapabilityCount > 0 &&
+    Number(liveCounts.VERIFIED_STAGING || 0) === liveCapabilityCount &&
     Number(liveCounts.BLOCKED || 0) === 0 &&
     Number(liveCounts.DEGRADED || 0) === 0 &&
-    Number(liveCounts.NOT_IMPLEMENTED || 0) === 0);
+    Number(liveCounts.NOT_IMPLEMENTED || 0) === 0 &&
+    Number(liveCounts.VERIFIED_SIMULATED || 0) === 0);
   return {
     source: sourceReady ? "PASS" : "FAIL",
     live: !liveRequested ? "NOT_RUN" : liveVerified ? "PASS" : "NOT_READY",
