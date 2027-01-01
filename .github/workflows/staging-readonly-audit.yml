@@ -60,9 +60,16 @@ jobs:
           [[ "$production" =~ $uuid_re ]] || refuse "the production database id is malformed; refusing"
           [[ "${staging,,}" != "${production,,}" ]] || refuse "the staging database id equals production; refusing"
           [[ "$account" =~ ^[0-9a-fA-F]{32}$ ]] || refuse "CLOUDFLARE_ACCOUNT_ID is missing or malformed; refusing"
+          # Independent pin: configured values must match the established staging identity, not just each other.
+          pinned_staging="0fdf1ac9-65a3-4e83-8042-f3fa52282068"
+          pinned_production="3a906029-bc64-4e2a-b648-163e34a2d502"
+          pinned_account="e43f2644d05e76ecbcf537d67480d607"
+          [[ "${staging,,}" == "$pinned_staging" ]] || refuse "HABITAT_STAGING_D1_DATABASE_ID does not match the pinned staging database id; refusing"
+          [[ "${production,,}" == "$pinned_production" ]] || refuse "HABITAT_D1_DATABASE_ID does not match the pinned production guard; refusing"
+          [[ "${account,,}" == "$pinned_account" ]] || refuse "CLOUDFLARE_ACCOUNT_ID does not match the pinned staging account; refusing"
           [[ -n "${HABITAT_D1_API_TOKEN:-}" ]] || refuse "HABITAT_D1_API_TOKEN is not available; refusing"
 
-          echo "gate passed: owner dispatch, exact phrase, staging ref, staging id differs from production"
+          echo "gate passed: owner dispatch, exact phrase, staging ref, pinned staging identity verified"
 
       - name: Collect the sanitized read-only report
         shell: bash

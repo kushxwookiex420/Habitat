@@ -11,9 +11,9 @@ import {
   runStaging0036Preflight
 } from "../scripts/staging-preflight-0036.mjs";
 
-const ACCOUNT = "a".repeat(32);
-const STAGING = "11111111-1111-4111-8111-111111111111";
-const PRODUCTION = "22222222-2222-4222-8222-222222222222";
+const ACCOUNT = "e43f2644d05e76ecbcf537d67480d607";
+const STAGING = "0fdf1ac9-65a3-4e83-8042-f3fa52282068";
+const PRODUCTION = "3a906029-bc64-4e2a-b648-163e34a2d502";
 const TOKEN = "m449-fake-d1-token-not-a-credential";
 
 // Observed live staging Habitat objects from the verified M447 read-only preflight.

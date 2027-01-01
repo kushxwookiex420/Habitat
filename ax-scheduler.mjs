@@ -17,8 +17,18 @@ import { executionRefusal } from "./ax-execution-controls.mjs";
 // budget so a slow evidence store can never hold the tick past its deadline.
 export const SCHEDULER_FINDING_EVIDENCE_BUDGET_MS = 2_000;
 
+/**
+ * Run one evidence-store call under a time budget and an internal AbortController. On timeout or
+ * parent abort the controller aborts the in-flight store call (the D1 fetch rejects) and the
+ * caller resolves immediately; a late completion is ignored. Cancellation is client-side only:
+ * the D1 HTTP API has no server-side cancel, so an accepted statement may still finish.
+ */
 function boundedEvidenceCall(fn, budgetMs, signal) {
-  if (signal?.aborted) return Promise.resolve({ timedOut: true });
+  const controller = new AbortController();
+  if (signal?.aborted) {
+    controller.abort();
+    return Promise.resolve({ timedOut: true, aborted: true });
+  }
   return new Promise(resolve => {
     let settled = false;
     let timer = null;
@@ -30,12 +40,19 @@ function boundedEvidenceCall(fn, budgetMs, signal) {
       if (onAbort && typeof signal?.removeEventListener === "function") signal.removeEventListener("abort", onAbort);
       resolve(value);
     };
-    timer = setTimeout(() => finish({ timedOut: true }), Math.max(1, budgetMs));
+    const stop = () => {
+      if (!controller.signal.aborted) controller.abort();
+      finish({ timedOut: true, aborted: true });
+    };
+    timer = setTimeout(stop, Math.max(1, budgetMs));
     if (signal && typeof signal.addEventListener === "function") {
-      onAbort = () => finish({ timedOut: true });
+      onAbort = stop;
       signal.addEventListener("abort", onAbort, { once: true });
     }
-    Promise.resolve().then(fn).then(value => finish({ timedOut: false, value }), error => finish({ timedOut: false, error }));
+    Promise.resolve()
+      .then(() => fn(controller.signal))
+      .then(value => finish({ timedOut: false, value, aborted: controller.signal.aborted }),
+        error => finish({ timedOut: false, error, aborted: controller.signal.aborted }));
   });
 }
 
@@ -112,10 +129,44 @@ export function createSchedulerService({
   // Persist individual finding evidence without changing tick execution behavior. `persistedCount`
   // counts only rows confirmed by the store's read-back; `allPersisted` is true only when every
   // attempted finding was read back exactly. Errors are reported as codes, never thrown.
+  // Persist the durable evidence-persistence status without ever changing tick behavior. Skipped
+  // when the tick is stopping/aborted or has no budget left; a timed-out store cannot also record
+  // status within the same bounded slice, which is reported honestly as `status.attempted: false`.
+  async function persistEvidenceStatus({ ok, code, tickId, recordedAt, remainingMs, stopped, signal }) {
+    const statusBase = { attempted: false, ok: false, code: "evidence_status_skipped", state: ok ? "ok" : "failed" };
+    if (!findingStore || typeof findingStore.recordStatus !== "function") return null;
+    if (stopped || signal?.aborted) return statusBase;
+    const available = remainingMs === null || remainingMs === undefined
+      ? SCHEDULER_FINDING_EVIDENCE_BUDGET_MS
+      : Math.max(0, Math.min(SCHEDULER_FINDING_EVIDENCE_BUDGET_MS, Number(remainingMs) || 0));
+    if (available < 25) return { ...statusBase, code: "evidence_status_skipped_deadline" };
+    try {
+      const call = await boundedEvidenceCall(storeSignal => findingStore.recordStatus({
+        ok: ok === true,
+        code: ok === true ? null : (code || "unknown_code"),
+        tickId,
+        recordedAt,
+        signal: storeSignal
+      }), available, signal);
+      if (call.timedOut) return { attempted: true, ok: false, code: "evidence_status_timeout", state: ok ? "ok" : "failed" };
+      if (call.error) return { attempted: true, ok: false, code: "evidence_status_failed", state: ok ? "ok" : "failed" };
+      const value = call.value;
+      return {
+        attempted: true,
+        ok: value?.ok === true,
+        code: value?.ok === true ? null : (value?.code || "evidence_status_failed"),
+        state: ok ? "ok" : "failed",
+        consecutiveFailures: Number.isInteger(value?.consecutiveFailures) ? value.consecutiveFailures : null
+      };
+    } catch {
+      return { attempted: true, ok: false, code: "evidence_status_failed", state: ok ? "ok" : "failed" };
+    }
+  }
+
   async function persistFindingEvidence(tickId, collected, recordedAt, { stopped = false, remainingMs = null, signal = null } = {}) {
     const requested = Array.isArray(collected) ? collected.length : 0;
     const attemptedInput = Math.min(requested, SCHEDULER_LIMITS.maxFindings);
-    const base = { configured: false, tickId, recordedAt, attempted: 0, persistedCount: 0, verifiedCount: 0, allPersisted: false, omitted: requested - attemptedInput, code: "finding_store_not_configured", retention: null };
+    const base = { configured: false, tickId, recordedAt, attempted: 0, persistedCount: 0, verifiedCount: 0, allPersisted: false, omitted: requested - attemptedInput, code: "finding_store_not_configured", retention: null, status: null };
     if (!findingStore || typeof findingStore.recordTick !== "function") return base;
     if (stopped) return { ...base, configured: true, code: "finding_store_skipped" };
     const available = remainingMs === null || remainingMs === undefined
@@ -123,45 +174,64 @@ export function createSchedulerService({
       : Math.max(0, Math.min(SCHEDULER_FINDING_EVIDENCE_BUDGET_MS, Number(remainingMs) || 0));
     if (available < 25) return { ...base, configured: true, code: "finding_store_skipped_deadline" };
     const startedAt = nowMs();
+    const remainingBudget = () => Math.max(0, available - Math.max(0, nowMs() - startedAt));
+    let outcomeBase;
     try {
-      const first = await boundedEvidenceCall(() => findingStore.recordTick({
+      const first = await boundedEvidenceCall(storeSignal => findingStore.recordTick({
         tickId,
         findings: (Array.isArray(collected) ? collected : []).slice(0, SCHEDULER_LIMITS.maxFindings),
-        recordedAt
-      }), available, signal);
-      if (first.timedOut) return { ...base, configured: true, code: "finding_evidence_timeout" };
-      if (first.error) return { ...base, configured: true, code: "finding_evidence_unavailable" };
-      const outcome = first.value;
-      const attempted = Math.max(0, Number(outcome?.attempted || 0));
-      const verifiedCount = Math.max(0, Math.min(attempted, Number(outcome?.verifiedCount || 0)));
-      const allPersisted = outcome?.ok === true && outcome?.allPersisted === true;
-      let retention = null;
-      if (allPersisted && attempted > 0 && typeof findingStore.prune === "function") {
-        const remaining = available - Math.max(0, nowMs() - startedAt);
-        if (remaining >= 25) {
-          const prunedCall = await boundedEvidenceCall(() => findingStore.prune({ at: recordedAt }), remaining, signal);
-          retention = prunedCall.timedOut
-            ? { ok: false, code: "finding_retention_timeout" }
-            : prunedCall.error
-              ? { ok: false, code: "finding_retention_failed" }
-              : { ok: prunedCall.value?.ok === true, code: prunedCall.value?.ok === true ? null : (prunedCall.value?.code || "finding_retention_failed") };
-        }
-      }
-      return {
-        configured: true,
-        tickId,
         recordedAt,
-        attempted,
-        persistedCount: verifiedCount,
-        verifiedCount,
-        allPersisted,
-        omitted: requested - attemptedInput + Math.max(0, attemptedInput - attempted),
-        code: outcome?.ok === true ? null : (outcome?.code || "finding_evidence_unverified"),
-        retention
-      };
+        signal: storeSignal
+      }), available, signal);
+      if (first.timedOut) {
+        outcomeBase = { ...base, configured: true, code: "finding_evidence_timeout" };
+      } else if (first.error) {
+        outcomeBase = { ...base, configured: true, code: "finding_evidence_unavailable" };
+      } else {
+        const outcome = first.value;
+        const attempted = Math.max(0, Number(outcome?.attempted || 0));
+        const verifiedCount = Math.max(0, Math.min(attempted, Number(outcome?.verifiedCount || 0)));
+        const allPersisted = outcome?.ok === true && outcome?.allPersisted === true;
+        let retention = null;
+        if (allPersisted && attempted > 0 && typeof findingStore.prune === "function") {
+          const remaining = remainingBudget();
+          if (remaining >= 25) {
+            const prunedCall = await boundedEvidenceCall(storeSignal => findingStore.prune({ at: recordedAt, signal: storeSignal }), remaining, signal);
+            retention = prunedCall.timedOut
+              ? { ok: false, code: "finding_retention_timeout" }
+              : prunedCall.error
+                ? { ok: false, code: "finding_retention_failed" }
+                : { ok: prunedCall.value?.ok === true, code: prunedCall.value?.ok === true ? null : (prunedCall.value?.code || "finding_retention_failed") };
+          }
+        }
+        outcomeBase = {
+          configured: true,
+          tickId,
+          recordedAt,
+          attempted,
+          persistedCount: verifiedCount,
+          verifiedCount,
+          allPersisted,
+          omitted: requested - attemptedInput + Math.max(0, attemptedInput - attempted),
+          code: outcome?.ok === true ? null : (outcome?.code || "finding_evidence_unverified"),
+          retention
+        };
+      }
     } catch {
-      return { ...base, configured: true, code: "finding_evidence_unavailable" };
+      outcomeBase = { ...base, configured: true, code: "finding_evidence_unavailable" };
     }
+    const retentionFailed = outcomeBase.allPersisted === true && outcomeBase.retention !== null && outcomeBase.retention.ok !== true;
+    const statusOk = outcomeBase.allPersisted === true && !retentionFailed;
+    const status = await persistEvidenceStatus({
+      ok: statusOk,
+      code: statusOk ? null : (retentionFailed ? (outcomeBase.retention.code || "finding_retention_failed") : outcomeBase.code),
+      tickId,
+      recordedAt,
+      remainingMs: remainingBudget(),
+      stopped,
+      signal
+    });
+    return { ...outcomeBase, status };
   }
 
   function unavailable() {

@@ -15,238 +15,29 @@ import crypto from "node:crypto";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
 import { migrationFiles, runD1StagingVerification } from "./d1-staging-verify.mjs";
+import {
+  STAGING_EXPECTED_TABLES,
+  STAGING_EXPECTED_INDEXES,
+  STAGING_REQUIRED_PREMIGRATION_TABLES,
+  STAGING_REQUIRED_PREMIGRATION_INDEXES,
+  STAGING_MIGRATION_CREATES,
+  STAGING_MIGRATION_REQUIRES,
+  STAGING_EXACT_SCOPES
+} from "./schema-contract.mjs";
+import { validatePinnedStagingIdentity } from "../staging-identity.mjs";
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const ACCOUNT_ID = /^[0-9a-f]{32}$/i;
 export const FROM_MIGRATION = "0010";
-export const EXPECTED_TABLES = Object.freeze([
-  "habitat_ax_worker_adapters", "habitat_ax_workers", "habitat_ax_worker_assignments",
-  "habitat_ax_worker_results", "habitat_ax_worker_audit", "habitat_ax_missions",
-  "habitat_ax_mission_events", "habitat_ax_gateway_clients", "habitat_ax_gateway_nonces",
-  "habitat_ax_gateway_audit", "habitat_ax_heartbeat_state", "habitat_ax_heartbeat_events",
-  "habitat_ax_heartbeat_deliveries", "habitat_ax_gateway_rate_limits", "habitat_ax_mcp_subscriptions",
-  "habitat_ax_mcp_verifications",   "habitat_ax_mcp_events", "habitat_ax_mcp_deliveries",
-  "habitat_ax_mcp_delivery_leases",
-  // 0020 Ax Browser
-  "habitat_ax_browser_sessions", "habitat_ax_browser_actions", "habitat_ax_browser_captures",
-  // 0021 Ax cockpit
-  "habitat_ax_consults", "habitat_ax_work_sessions", "habitat_ax_session_checkpoints",
-  "habitat_ax_session_decisions", "habitat_ax_session_facts", "habitat_ax_supervisor_incidents",
-  "habitat_ax_control_flags",
-  // 0024 ChatGPT submission reservations
-  "habitat_ax_chatgpt_submissions",
-  // 0034 cross-client commit acceptance claim
-  "habitat_ax_acceptance_claims",
-  // 0035 per-run capability evidence
-  "habitat_ax_tick_run_capabilities",
-  // 0025 GitHub task delivery ledger
-  "habitat_ax_task_deliveries",
-  // 0026 durable run checkpoints
-  "habitat_ax_run_checkpoints",
-  // 0027 durable wake admissions
-  "habitat_ax_wake_admissions",
-  // 0028 durable tick runs
-  "habitat_ax_tick_runs",
-  // 0031 durable provider execution records
-  "habitat_ax_provider_executions",
-  // 0032 durable artifacts and verification records
-  "habitat_ax_artifact_objects", "habitat_ax_artifact_chunks", "habitat_ax_artifact_manifests",
-  "habitat_ax_artifact_verifications",
-  // 0036 single-use scheduler overrun acknowledgement nonces
-  "habitat_ax_scheduler_overrun_ack_nonces",
-  // 0037 single-claim tracking for scheduler overrun acknowledgements
-  "habitat_ax_scheduler_overrun_ack_claims",
-  // 0038 durable confirmation gate for scheduler overrun acknowledgements
-  "habitat_ax_scheduler_overrun_ack_confirmations",
-  // 0039 durable scheduler finding evidence
-  "habitat_ax_scheduler_findings"
-]);
-export const EXPECTED_INDEXES = Object.freeze([
-  "habitat_ax_workers_specialty", "habitat_ax_worker_assignments_active_task",
-  "habitat_ax_worker_assignments_agent", "habitat_ax_worker_results_task",
-  "habitat_ax_worker_audit_action", "habitat_ax_missions_status",
-  "habitat_ax_mission_events_mission", "habitat_ax_gateway_clients_token",
-  "habitat_ax_heartbeat_events_dedupe", "habitat_ax_heartbeat_events_pending",
-  "habitat_ax_mcp_subscriptions_identity", "habitat_ax_mcp_events_event_id",
-  "habitat_ax_mcp_events_name_seq", "habitat_ax_mcp_deliveries_identity",
-  "habitat_ax_mcp_deliveries_due", "habitat_ax_mcp_delivery_leases_expiry",
-  "habitat_ax_browser_sessions_client", "habitat_ax_browser_sessions_state",
-  "habitat_ax_browser_actions_session", "habitat_ax_browser_actions_decision",
-  "habitat_ax_browser_captures_session",
-  "habitat_ax_consults_client", "habitat_ax_consults_status",
-  "habitat_ax_session_checkpoints_session", "habitat_ax_session_decisions_session",
-  "habitat_ax_session_facts_session", "habitat_ax_supervisor_incidents_status",
-  "habitat_ax_supervisor_incidents_severity",
-  "habitat_ax_chatgpt_submissions_mission",
-  "habitat_ax_acceptance_claims_mission",
-  "habitat_ax_tick_run_capabilities_updated",
-  "habitat_ax_task_deliveries_due", "habitat_ax_task_deliveries_mission",
-  "habitat_ax_run_checkpoints_thread",
-  "habitat_ax_wake_admissions_agent", "habitat_ax_wake_admissions_task",
-  "habitat_ax_wake_admissions_one_claim",
-  "habitat_ax_tick_runs_lane_started", "habitat_ax_tick_runs_lane_outcome_started",
-  "habitat_ax_provider_executions_provider_state", "habitat_ax_provider_executions_task",
-  "habitat_ax_artifact_objects_created", "habitat_ax_artifact_manifests_created",
-  "habitat_ax_artifact_verifications_state",
-  "habitat_ax_scheduler_overrun_ack_ack_key",
-  "habitat_ax_scheduler_overrun_ack_previous_run",
-  "habitat_ax_scheduler_overrun_ack_expires",
-  "habitat_ax_scheduler_overrun_ack_claims_token",
-  "habitat_ax_scheduler_overrun_ack_claims_previous_run",
-  "habitat_ax_scheduler_overrun_ack_claims_claimed_at",
-  "habitat_ax_scheduler_overrun_ack_confirmations_confirmed_at",
-  "habitat_ax_scheduler_findings_recorded"
-]);
-
-// The runner's postcondition requires the complete pre-existing AX schema plus the P1
-// finance tables. Verify every one before any write, excluding only the objects the chain's own
-// migrations create (0024/0025/0028/0034/0035/0036) — a table this run is about to create cannot
-// also be a prerequisite of the run. In particular the 0035 evidence and 0036 nonce tables and
-// their indexes are not required before those migrations are applied.
-export const REQUIRED_PREMIGRATION_TABLES = Object.freeze(
-  EXPECTED_TABLES.filter((name) => ![
-    "habitat_ax_chatgpt_submissions",
-    "habitat_ax_acceptance_claims",
-    "habitat_ax_task_deliveries",
-    "habitat_ax_tick_runs",
-    "habitat_ax_tick_run_capabilities",
-    "habitat_ax_scheduler_overrun_ack_nonces",
-    "habitat_ax_scheduler_overrun_ack_claims",
-    "habitat_ax_scheduler_overrun_ack_confirmations",
-    "habitat_ax_scheduler_findings"
-  ].includes(name))
-);
-export const REQUIRED_PREMIGRATION_INDEXES = Object.freeze(
-  EXPECTED_INDEXES.filter((name) => name !== "habitat_ax_chatgpt_submissions_mission" && name !== "habitat_ax_acceptance_claims_mission" && name !== "habitat_ax_tick_run_capabilities_updated" && name !== "habitat_ax_scheduler_findings_recorded" && !name.startsWith("habitat_ax_task_deliveries_") && !name.startsWith("habitat_ax_tick_runs_") && !name.startsWith("habitat_ax_scheduler_overrun_ack_"))
-);
-
-// Migrations 0022, 0023 and 0024 form a dependency chain. A run scoped to 0024 skips the
-// earlier files, so every object those files create must be proven to exist first. Resolution is
-// transitive: the prerequisites of a migration are the union of what all earlier chain
-// migrations create, and never include what the selected migration itself creates.
-export const MIGRATION_CREATES = Object.freeze({
-  "0022_ax_opportunities.sql": Object.freeze({
-    tables: Object.freeze(["habitat_ax_opportunities","habitat_ax_opportunity_events"]),
-    indexes: Object.freeze(["habitat_ax_opportunities_status","habitat_ax_opportunities_kind","habitat_ax_opportunity_events_opportunity"])
-  }),
-  "0023_ax_work_orders.sql": Object.freeze({
-    tables: Object.freeze(["habitat_ax_work_orders","habitat_ax_work_order_events"]),
-    indexes: Object.freeze(["habitat_ax_work_orders_status","habitat_ax_work_orders_worker","habitat_ax_work_order_events_order"])
-  }),
-  "0024_chatgpt_submissions.sql": Object.freeze({
-    tables: Object.freeze(["habitat_ax_chatgpt_submissions"]),
-    indexes: Object.freeze(["habitat_ax_chatgpt_submissions_mission"])
-  }),
-  "0034_ax_acceptance_claims.sql": Object.freeze({
-    tables: Object.freeze(["habitat_ax_acceptance_claims"]),
-    indexes: Object.freeze(["habitat_ax_acceptance_claims_mission"])
-  }),
-  "0035_ax_tick_run_capabilities.sql": Object.freeze({
-    tables: Object.freeze(["habitat_ax_tick_run_capabilities"]),
-    indexes: Object.freeze(["habitat_ax_tick_run_capabilities_updated"])
-  }),
-  "0025_ax_task_deliveries.sql": Object.freeze({
-    tables: Object.freeze(["habitat_ax_task_deliveries"]),
-    indexes: Object.freeze(["habitat_ax_task_deliveries_due","habitat_ax_task_deliveries_mission"])
-  }),
-  "0026_ax_run_checkpoints.sql": Object.freeze({
-    tables: Object.freeze(["habitat_ax_run_checkpoints"]),
-    indexes: Object.freeze(["habitat_ax_run_checkpoints_thread"])
-  }),
-  "0027_ax_wake_admissions.sql": Object.freeze({
-    tables: Object.freeze(["habitat_ax_wake_admissions"]),
-    indexes: Object.freeze([
-      "habitat_ax_wake_admissions_agent",
-      "habitat_ax_wake_admissions_task",
-      "habitat_ax_wake_admissions_one_claim"
-    ])
-  }),
-  "0028_ax_tick_runs.sql": Object.freeze({
-    tables: Object.freeze(["habitat_ax_tick_runs"]),
-    indexes: Object.freeze(["habitat_ax_tick_runs_lane_started", "habitat_ax_tick_runs_lane_outcome_started"])
-  }),
-  "0030_ax_mission_graph.sql": Object.freeze({
-    tables: Object.freeze(["habitat_ax_mission_graphs", "habitat_ax_mission_graph_tasks"]),
-    indexes: Object.freeze(["habitat_ax_mission_graph_tasks_state"])
-  }),
-  "0031_ax_provider_executions.sql": Object.freeze({
-    tables: Object.freeze(["habitat_ax_provider_executions"]),
-    indexes: Object.freeze([
-      "habitat_ax_provider_executions_provider_state",
-      "habitat_ax_provider_executions_task"
-    ])
-  }),
-  "0032_ax_artifacts.sql": Object.freeze({
-    tables: Object.freeze([
-      "habitat_ax_artifact_objects",
-      "habitat_ax_artifact_chunks",
-      "habitat_ax_artifact_manifests",
-      "habitat_ax_artifact_verifications"
-    ]),
-    indexes: Object.freeze([
-      "habitat_ax_artifact_objects_created",
-      "habitat_ax_artifact_manifests_created",
-      "habitat_ax_artifact_verifications_state"
-    ])
-  }),
-  "0033_ax_scheduler_fencing.sql": Object.freeze({
-    tables: Object.freeze(["habitat_ax_scheduler_locks"]),
-    indexes: Object.freeze([])
-  }),
-  "0036_ax_scheduler_overrun_ack_nonces.sql": Object.freeze({
-    tables: Object.freeze(["habitat_ax_scheduler_overrun_ack_nonces"]),
-    indexes: Object.freeze([
-      "habitat_ax_scheduler_overrun_ack_ack_key",
-      "habitat_ax_scheduler_overrun_ack_previous_run",
-      "habitat_ax_scheduler_overrun_ack_expires"
-    ])
-  }),
-  "0037_ax_scheduler_overrun_ack_claims.sql": Object.freeze({
-    tables: Object.freeze(["habitat_ax_scheduler_overrun_ack_claims"]),
-    indexes: Object.freeze([
-      "habitat_ax_scheduler_overrun_ack_claims_token",
-      "habitat_ax_scheduler_overrun_ack_claims_previous_run",
-      "habitat_ax_scheduler_overrun_ack_claims_claimed_at"
-    ])
-  }),
-  "0038_ax_scheduler_overrun_ack_confirmations.sql": Object.freeze({
-    tables: Object.freeze(["habitat_ax_scheduler_overrun_ack_confirmations"]),
-    indexes: Object.freeze(["habitat_ax_scheduler_overrun_ack_confirmations_confirmed_at"])
-  }),
-  "0039_ax_scheduler_findings.sql": Object.freeze({
-    tables: Object.freeze(["habitat_ax_scheduler_findings"]),
-    indexes: Object.freeze(["habitat_ax_scheduler_findings_recorded"])
-  })
-});
-// Additive migrations outside the 0022–0028 chain declare their direct prerequisites here. 0035
-// stores one evidence row per 0028 run, so the parent tick-run table must already exist. The table
-// and index 0035 creates are deliberately absent: a migration is never its own prerequisite.
-export const MIGRATION_REQUIRES = Object.freeze({
-  "0035_ax_tick_run_capabilities.sql": Object.freeze({
-    tables: Object.freeze(["habitat_ax_tick_runs"]),
-    indexes: Object.freeze([])
-  }),
-  "0037_ax_scheduler_overrun_ack_claims.sql": Object.freeze({
-    tables: Object.freeze(["habitat_ax_scheduler_overrun_ack_nonces"]),
-    indexes: Object.freeze([])
-  }),
-  "0038_ax_scheduler_overrun_ack_confirmations.sql": Object.freeze({
-    tables: Object.freeze(["habitat_ax_scheduler_overrun_ack_nonces", "habitat_ax_scheduler_overrun_ack_claims"]),
-    indexes: Object.freeze([])
-  })
-});
-
-// Exact-scope approvals are fixed to the files each owner gate was written for. Adding a new
-// migration never broadens an older approval; 0037 and 0038 each have their own gate and exact
-// scope.
-export const EXACT_SCOPES = Object.freeze({
-  "0034": Object.freeze(["0034_ax_acceptance_claims.sql", "0035_ax_tick_run_capabilities.sql", "0036_ax_scheduler_overrun_ack_nonces.sql"]),
-  "0035": Object.freeze(["0035_ax_tick_run_capabilities.sql", "0036_ax_scheduler_overrun_ack_nonces.sql"]),
-  "0036": Object.freeze(["0036_ax_scheduler_overrun_ack_nonces.sql"]),
-  "0037": Object.freeze(["0037_ax_scheduler_overrun_ack_claims.sql"]),
-  "0038": Object.freeze(["0038_ax_scheduler_overrun_ack_confirmations.sql"]),
-  "0039": Object.freeze(["0039_ax_scheduler_findings.sql"])
-});
+// Schema expectations are centralized in scripts/schema-contract.mjs so verification
+// harnesses cannot silently disagree. These aliases keep existing imports stable.
+export const EXPECTED_TABLES = STAGING_EXPECTED_TABLES;
+export const EXPECTED_INDEXES = STAGING_EXPECTED_INDEXES;
+export const REQUIRED_PREMIGRATION_TABLES = STAGING_REQUIRED_PREMIGRATION_TABLES;
+export const REQUIRED_PREMIGRATION_INDEXES = STAGING_REQUIRED_PREMIGRATION_INDEXES;
+export const MIGRATION_CREATES = STAGING_MIGRATION_CREATES;
+export const MIGRATION_REQUIRES = STAGING_MIGRATION_REQUIRES;
+export const EXACT_SCOPES = STAGING_EXACT_SCOPES;
 
 // 0022's own prerequisites (the 0021 cockpit objects) are part of the global pre-migration list,
 // so the chain only has to add what the migrations between the scope start and 0024 create.
@@ -313,8 +104,31 @@ function validate(env) {
   if (!accountId || !token || !databaseId) return { ok: false, code: "missing_configuration", error: "CLOUDFLARE_ACCOUNT_ID, a D1 API token and STAGING_D1_DATABASE_ID are required." };
   if (!ACCOUNT_ID.test(accountId)) return { ok: false, code: "malformed_account_id", error: "CLOUDFLARE_ACCOUNT_ID must be the 32-character account id." };
   if (!UUID.test(databaseId)) return { ok: false, code: "malformed_database_id", error: "The target database id must be a D1 UUID." };
-  if (!UUID.test(productionId)) return { ok: false, code: "production_id_unavailable", error: "PRODUCTION_D1_DATABASE_ID must be a D1 UUID; refusing without an isolation guard." };
-  if (databaseId.toLowerCase() === productionId.toLowerCase()) return { ok: false, code: "staging_is_production", error: "The target equals production. Nothing was sent." };
+  const pinned = validatePinnedStagingIdentity({
+    accountId,
+    stagingId: databaseId,
+    productionId,
+    token,
+    requireToken: false
+  });
+  if (!pinned.ok) {
+    if (pinned.code === "production_id_missing" || pinned.code === "production_id_malformed") {
+      return { ok: false, code: "production_id_unavailable", error: "PRODUCTION_D1_DATABASE_ID must be the pinned production guard UUID; refusing without a verifiable isolation guard." };
+    }
+    if (pinned.code === "staging_is_production") {
+      return { ok: false, code: "staging_is_production", error: "The target equals production. Nothing was sent." };
+    }
+    if (pinned.code === "account_id_not_pinned") {
+      return { ok: false, code: "account_id_not_pinned", error: "CLOUDFLARE_ACCOUNT_ID does not match the pinned staging account; nothing was sent." };
+    }
+    if (pinned.code === "production_id_not_pinned") {
+      return { ok: false, code: "production_id_not_pinned", error: "PRODUCTION_D1_DATABASE_ID does not match the pinned production guard; nothing was sent." };
+    }
+    if (pinned.code === "staging_id_not_pinned") {
+      return { ok: false, code: "staging_id_not_pinned", error: "STAGING_D1_DATABASE_ID does not match the independently pinned staging database id; nothing was sent." };
+    }
+    return { ok: false, code: pinned.code, error: "Configured staging identity was refused before any request." };
+  }
   return { ok: true, accountId, token, databaseId, productionId };
 }
 

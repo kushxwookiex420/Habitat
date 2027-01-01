@@ -371,6 +371,9 @@ test("the workflow has one manual trigger, owner-only gates and no write capabil
   assert.doesNotMatch(workflow, /wrangler/i);
   assert.doesNotMatch(workflow, /d1\s+execute/i);
   assert.doesNotMatch(workflow, /echo\s+\$\{?HABITAT_D1_API_TOKEN/);
-  assert.doesNotMatch(workflow, /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/i, "no database id is hardcoded");
+  assert.match(workflow, /pinned_staging="0fdf1ac9-65a3-4e83-8042-f3fa52282068"/, "the staging identity is independently pinned");
+  assert.match(workflow, /pinned_production="3a906029-bc64-4e2a-b648-163e34a2d502"/);
+  assert.match(workflow, /pinned_account="e43f2644d05e76ecbcf537d67480d607"/);
+  assert.match(workflow, /does not match the pinned staging database id/);
   assert.match(workflow, /node scripts\/staging-readonly-audit\.mjs/);
 });

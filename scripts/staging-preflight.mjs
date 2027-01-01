@@ -18,6 +18,7 @@
 import { readFileSync, existsSync, readdirSync } from "node:fs";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
+import { validatePinnedStagingIdentity } from "../staging-identity.mjs";
 
 // D1 database ids are UUIDs. A guard against "staging is production" is worthless if one id is a
 // truncated string that can never match, so a malformed id blocks instead of silently passing.
@@ -176,6 +177,22 @@ export async function runStagingPreflight({ env = process.env, rootDir = process
     { blocking: true, code: isolated || !stagingId || !productionId ? null : "staging_is_production" }
   ));
 
+  const pinnedIdentity = validatePinnedStagingIdentity({
+    accountId: value("CLOUDFLARE_ACCOUNT_ID"),
+    stagingId,
+    productionId,
+    token,
+    requireToken: false
+  });
+  checks.push(check(
+    "database_identity_pinned",
+    pinnedIdentity.ok,
+    pinnedIdentity.ok
+      ? "staging, production and account match the independently pinned staging identity"
+      : "configured identity refused: " + pinnedIdentity.code,
+    { blocking: true, code: pinnedIdentity.ok ? null : pinnedIdentity.code }
+  ));
+
   const confirmed = value("STAGING_D1_CONFIRM").toLowerCase() === "provision";
   checks.push(check(
     "provision_confirmation",
@@ -191,7 +208,7 @@ export async function runStagingPreflight({ env = process.env, rootDir = process
   // one endpoint alone reports a valid CI token as revoked, so both are tried and either active
   // answer passes. This stays read-only: GET, no body, the token only in a header.
   let tokenVerification = { attempted: false, ok: false, status: null };
-  if (token) {
+  if (token && pinnedIdentity.ok) {
     tokenVerification.attempted = true;
     tokenVerification.source = tokenSource;
 
