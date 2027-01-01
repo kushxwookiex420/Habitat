@@ -1,0 +1,432 @@
+{
+  "at": "2027-01-01T20:53:27.805Z",
+  "command": "node scripts/live-staging-acceptance.mjs",
+  "gitSha": null,
+  "expectedCommit": "82ffdd416b981aed7ec32039e1de113415dbdb95",
+  "staging": {
+    "url": "https://habitat-staging-e3ie.onrender.com",
+    "reachable": true,
+    "commit": "82ffdd416b981aed7ec32039e1de113415dbdb95",
+    "version": "0.5.0",
+    "environment": {
+      "name": "staging",
+      "marked": true,
+      "databaseGuardActive": true,
+      "productionDatabaseRefused": false,
+      "detail": "Marked staging; the production database is refused by this process."
+    },
+    "generatedAt": "2027-01-01T20:53:27.877Z",
+    "deploymentMatchesExpected": true
+  },
+  "database": {
+    "classification": "nonproduction_staging",
+    "adapter": "cloudflare-d1",
+    "durable": true
+  },
+  "migrations": {
+    "0031": {
+      "verified": true,
+      "migration": "0031_ax_provider_executions",
+      "table": "habitat_ax_provider_executions",
+      "missing": []
+    },
+    "0032": {
+      "durable": "initialized",
+      "schema": {
+        "verified": true,
+        "migration": "0032_ax_artifacts",
+        "table": "habitat_ax_artifact_objects",
+        "missing": []
+      },
+      "maxBytes": 262144,
+      "counts": {
+        "objects": 1,
+        "manifests": 1,
+        "verifications": 1,
+        "verified": 1,
+        "rejected": 0
+      },
+      "ready": true
+    }
+  },
+  "evidence": {
+    "durableWriteRead": {
+      "state": "ready",
+      "adapter": "cloudflare-d1",
+      "durable": true,
+      "taskRepositoryReady": true
+    },
+    "schedulerExecution": {
+      "fresh": false,
+      "state": "failed",
+      "serviceState": "failed",
+      "lastRunAt": "2026-12-10T00:22:52.222Z",
+      "ageMs": 1974635655,
+      "missedTicks": 6581,
+      "tickCount": null,
+      "failures": 1
+    },
+    "missionExecution": {
+      "byStatus": {
+        "approval_required": 1,
+        "blocked": 1,
+        "completed": 6,
+        "failed": 3,
+        "planned": 1
+      },
+      "completed": 6
+    },
+    "independentVerification": {
+      "verified": 10
+    },
+    "restartRecovery": {
+      "state": "degraded",
+      "fresh": false,
+      "lastRunAt": "2026-12-10T00:22:52.222Z",
+      "lastOutcome": "interrupted",
+      "counters": {
+        "tasksClaimed": 0,
+        "tasksCompleted": 0,
+        "tasksFailed": 0,
+        "checkpointsSaved": 0,
+        "checkpointsFailed": 0,
+        "handoffsReconciled": 0,
+        "admissionsSwept": 0
+      }
+    },
+    "failureRetry": {
+      "schedulerFailures": 1,
+      "failedResults": 0
+    },
+    "notifications": {
+      "schedulerRoute": "not_attempted"
+    }
+  },
+  "production": {
+    "touched": false,
+    "requestsToProductionHosts": 0,
+    "note": "This command refuses every non-staging host before a request is built."
+  },
+  "simulated": null,
+  "packageReport": null,
+  "capabilities": [
+    {
+      "id": "staging_identity",
+      "label": "Staging identity and production-database guard",
+      "status": "VERIFIED_STAGING",
+      "evidence": {
+        "environment": "staging",
+        "marked": true,
+        "databaseGuardActive": true
+      },
+      "blocker": null
+    },
+    {
+      "id": "deployment_commit",
+      "label": "Deployed commit is reported",
+      "status": "VERIFIED_STAGING",
+      "evidence": {
+        "commit": "82ffdd416b981aed7ec32039e1de113415dbdb95",
+        "version": "0.5.0",
+        "uptimeSeconds": 269
+      },
+      "blocker": null
+    },
+    {
+      "id": "durable_task_store",
+      "label": "Durable D1 task store",
+      "status": "VERIFIED_STAGING",
+      "evidence": {
+        "state": "ready",
+        "adapter": "cloudflare-d1",
+        "durable": true,
+        "taskRepositoryReady": true
+      },
+      "blocker": null
+    },
+    {
+      "id": "migration_0031",
+      "label": "Migration 0031 provider executions",
+      "status": "VERIFIED_STAGING",
+      "evidence": {
+        "migration": "0031_ax_provider_executions",
+        "verified": true,
+        "missing": []
+      },
+      "blocker": null
+    },
+    {
+      "id": "migration_0032_artifacts",
+      "label": "Migration 0032 durable artifacts",
+      "status": "VERIFIED_STAGING",
+      "evidence": {
+        "durable": "initialized",
+        "schema": {
+          "verified": true,
+          "migration": "0032_ax_artifacts",
+          "table": "habitat_ax_artifact_objects",
+          "missing": []
+        },
+        "maxBytes": 262144,
+        "counts": {
+          "objects": 1,
+          "manifests": 1,
+          "verifications": 1,
+          "verified": 1,
+          "rejected": 0
+        }
+      },
+      "blocker": null
+    },
+    {
+      "id": "scheduler_readable",
+      "label": "AX scheduler contract readable",
+      "status": "VERIFIED_STAGING",
+      "evidence": {
+        "configured": true,
+        "enabled": true,
+        "tickIntervalMs": 300000
+      },
+      "blocker": null
+    },
+    {
+      "id": "scheduler_freshness",
+      "label": "Scheduler tick is current",
+      "status": "DEGRADED",
+      "evidence": {
+        "fresh": false,
+        "state": "failed",
+        "serviceState": "failed",
+        "lastRunAt": "2026-12-10T00:22:52.222Z",
+        "ageMs": 1974635655,
+        "missedTicks": 6581,
+        "tickCount": null,
+        "failures": 1
+      },
+      "blocker": "scheduler_tick_is_stale"
+    },
+    {
+      "id": "scheduler_executor_gate",
+      "label": "Executor gate state",
+      "status": "VERIFIED_STAGING",
+      "evidence": {
+        "executorEnabled": true,
+        "detail": "The executor is mounted and can claim queued command tasks."
+      },
+      "blocker": null
+    },
+    {
+      "id": "mission_queue",
+      "label": "Durable mission queue",
+      "status": "VERIFIED_STAGING",
+      "evidence": {
+        "enabled": true,
+        "initialized": true,
+        "counts": {
+          "total": 12,
+          "byStatus": {
+            "approval_required": 1,
+            "blocked": 1,
+            "completed": 6,
+            "failed": 3,
+            "planned": 1
+          }
+        },
+        "migration": {
+          "version": "0011_ax_missions",
+          "ready": true,
+          "appliedByRuntime": false
+        }
+      },
+      "blocker": null
+    },
+    {
+      "id": "mission_execution",
+      "label": "Mission reached completion",
+      "status": "VERIFIED_STAGING",
+      "evidence": {
+        "byStatus": {
+          "approval_required": 1,
+          "blocked": 1,
+          "completed": 6,
+          "failed": 3,
+          "planned": 1
+        },
+        "completed": 6
+      },
+      "blocker": null
+    },
+    {
+      "id": "workforce",
+      "label": "Workforce initialized",
+      "status": "VERIFIED_STAGING",
+      "evidence": {
+        "initialized": true,
+        "counts": {
+          "agents": 9,
+          "assignments": 15,
+          "active": 3,
+          "results": 23,
+          "verified": 10,
+          "approvalRequired": 10
+        },
+        "migration": {
+          "version": "0010_ax_workforce",
+          "ready": true,
+          "missing": [],
+          "appliedByRuntime": false
+        }
+      },
+      "blocker": null
+    },
+    {
+      "id": "independent_verification",
+      "label": "Independent verification result",
+      "status": "VERIFIED_STAGING",
+      "evidence": {
+        "verified": 10
+      },
+      "blocker": null
+    },
+    {
+      "id": "restart_recovery",
+      "label": "Restart/recovery run",
+      "status": "DEGRADED",
+      "evidence": {
+        "state": "degraded",
+        "fresh": false,
+        "lastRunAt": "2026-12-10T00:22:52.222Z",
+        "lastOutcome": "interrupted",
+        "counters": {
+          "tasksClaimed": 0,
+          "tasksCompleted": 0,
+          "tasksFailed": 0,
+          "checkpointsSaved": 0,
+          "checkpointsFailed": 0,
+          "handoffsReconciled": 0,
+          "admissionsSwept": 0
+        }
+      },
+      "blocker": "recovery_run_is_stale"
+    },
+    {
+      "id": "failure_retry",
+      "label": "Failure and retry path exercised",
+      "status": "VERIFIED_STAGING",
+      "evidence": {
+        "schedulerFailures": 1,
+        "failedResults": 0
+      },
+      "blocker": null
+    },
+    {
+      "id": "owner_notifications",
+      "label": "Owner exception notifications",
+      "status": "BLOCKED",
+      "evidence": {
+        "schedulerRoute": "not_attempted"
+      },
+      "blocker": "no_staging_credential_available",
+      "ownerAction": "Set HABITAT_AX_COMMAND_TOKEN for the staging service in the runner environment."
+    },
+    {
+      "id": "provider_adapters",
+      "label": "Provider adapters configured",
+      "status": "BLOCKED",
+      "evidence": {
+        "providers": 0,
+        "executionEnabled": false,
+        "verifier": {
+          "mode": "durable-artifacts",
+          "verifierId": "verifier:durable-artifacts",
+          "ready": true,
+          "durable": true
+        },
+        "gate": {
+          "flag": "HABITAT_PROVIDER_EXECUTION_ENABLED",
+          "enabled": false,
+          "defaulted": true
+        }
+      },
+      "blocker": "no_provider_configured",
+      "ownerAction": "Configure a free provider adapter and approve its execution gate when the owner is ready."
+    },
+    {
+      "id": "device_bridge",
+      "label": "Device bridge availability",
+      "status": "DEGRADED",
+      "evidence": {
+        "state": "paired_offline",
+        "recentlySeen": false,
+        "ageSeconds": 7152
+      },
+      "blocker": "paired_device_is_offline"
+    },
+    {
+      "id": "status_redaction",
+      "label": "Status redaction assertion",
+      "status": "VERIFIED_STAGING",
+      "evidence": {
+        "secretsExposed": false
+      },
+      "blocker": null
+    },
+    {
+      "id": "production_isolation",
+      "label": "Production isolation",
+      "status": "VERIFIED_STAGING",
+      "evidence": {
+        "productionHostsContacted": 0,
+        "refusedTargets": [
+          "habitat-1-szzd.onrender.com",
+          "habitat-1.onrender.com"
+        ]
+      },
+      "blocker": null
+    }
+  ],
+  "summary": {
+    "VERIFIED_STAGING": 14,
+    "VERIFIED_SIMULATED": 0,
+    "DEGRADED": 3,
+    "BLOCKED": 2,
+    "NOT_IMPLEMENTED": 0
+  },
+  "blockers": [
+    {
+      "id": "scheduler_freshness",
+      "status": "DEGRADED",
+      "blocker": "scheduler_tick_is_stale"
+    },
+    {
+      "id": "restart_recovery",
+      "status": "DEGRADED",
+      "blocker": "recovery_run_is_stale"
+    },
+    {
+      "id": "owner_notifications",
+      "status": "BLOCKED",
+      "blocker": "no_staging_credential_available"
+    },
+    {
+      "id": "provider_adapters",
+      "status": "BLOCKED",
+      "blocker": "no_provider_configured"
+    },
+    {
+      "id": "device_bridge",
+      "status": "DEGRADED",
+      "blocker": "paired_device_is_offline"
+    }
+  ],
+  "ownerActions": [
+    {
+      "id": "owner_notifications",
+      "action": "Set HABITAT_AX_COMMAND_TOKEN for the staging service in the runner environment."
+    },
+    {
+      "id": "provider_adapters",
+      "action": "Configure a free provider adapter and approve its execution gate when the owner is ready."
+    }
+  ]
+}
