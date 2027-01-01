@@ -13,6 +13,7 @@ import {
   validGatewayClientCredential
 } from "../ax-gateway.mjs";
 import { registerDeviceCommandBridge } from "../device-command-bridge.mjs";
+import { policyFor } from "../ax-route-policy.mjs";
 import {
   PRODUCTION_D1_DATABASE_ID,
   STAGING_CLOUDFLARE_ACCOUNT_ID,
@@ -201,6 +202,14 @@ async function captureConsole(run) {
     console.error = original.error;
   }
 }
+
+test("the new paired-device routes are classified in the authorization route policy", () => {
+  for (const path of ["/device/gateway-client", "/device/gateway-client/revoke"]) {
+    const policy = policyFor("POST", path);
+    assert.equal(policy.level, "authenticated", path);
+    assert.match(policy.reason, /paired device token/i);
+  }
+});
 
 test("phone-generated credential registers hash-only, is idempotent, and passes resolveClientToken with only status:read", async t => {
   const h = await setup();

@@ -144,6 +144,8 @@ export const ROUTE_POLICIES = Object.freeze([
   { method: "*", pattern: "/device/commands/**", level: "authenticated", reason: "paired device token" },
   { method: "POST", pattern: "/device/screenshots", level: "authenticated", reason: "paired device token" },
   { method: "POST", pattern: "/device/heartbeat", level: "authenticated", reason: "paired device token" },
+  { method: "POST", pattern: "/device/gateway-client", level: "authenticated", reason: "paired device token; staging-only hash-only heartbeat client registration" },
+  { method: "POST", pattern: "/device/gateway-client/revoke", level: "authenticated", reason: "paired device token; owner-controlled heartbeat client revocation" },
   { method: "*", pattern: "/device/command/**", level: "authenticated", reason: "owner device proof in the handler", ownerProof: "handler" },
   { method: "GET", pattern: "/nexus/runtime", level: "authenticated", reason: "Ax bridge token" },
   { method: "*", pattern: "/ax/device/**", level: "authenticated", reason: "Ax bridge token" },
