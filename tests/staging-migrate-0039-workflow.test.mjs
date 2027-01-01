@@ -22,7 +22,7 @@ test("0039 dispatch is pinned to one migration and the independent staging ident
   assert.match(workflow, /0fdf1ac9-65a3-4e83-8042-f3fa52282068/);
   assert.match(workflow, /3a906029-bc64-4e2a-b648-163e34a2d502/);
   assert.match(workflow, /e43f2644d05e76ecbcf537d67480d607/);
-  assert.match(workflow, /TARGET.*PRODUCTION/);
+  assert.ok(workflow.includes(`if [ "${"${TARGET,,}"}" = "${"${PRODUCTION,,}"}" ]; then`));
   assert.match(workflow, /nothing was sent/);
   assert.equal((workflow.match(/STAGING_MIGRATE_EXPECT:/g) || []).length, 1);
   assert.equal((workflow.match(/STAGING_MIGRATE_FROM:/g) || []).length, 1);
