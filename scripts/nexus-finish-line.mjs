@@ -66,7 +66,9 @@ export function classifyFinishLine({ stages = [], liveReport = null, liveRequest
 
 function safeEnv({ live = false } = {}) {
   const env = { ...process.env, NO_COLOR: "1", NEXUS_RUNTIME_ENABLED: "false" };
-  for (const key of SECRET_KEYS) delete env[key];
+  for (const key of Object.keys(env)) {
+    if (SECRET_KEYS.includes(key) || /TOKEN|SECRET|PASSWORD|API_KEY|PRIVATE_KEY|CREDENTIAL/i.test(key)) delete env[key];
+  }
   // The live acceptance reader may use only this read credential. It is never logged or
   // copied into evidence; no write-capable Cloudflare credential is forwarded.
   if (live && process.env.HABITAT_AX_COMMAND_TOKEN) {
@@ -155,6 +157,7 @@ export async function main(args = process.argv.slice(2)) {
     stages: results,
     liveStage,
     liveSummary: liveReport?.summary || null,
+    liveBlockers: liveReport?.blockers || null,
     verdict,
     safety: {
       productionRequests: 0,
@@ -185,7 +188,7 @@ export async function main(args = process.argv.slice(2)) {
   console.log("Source gates: " + verdict.source + " · Live staging: " + verdict.live);
   console.log("Report: " + REPORT_PATH);
   console.log("No deployment, migration, scheduler operation, recovery, mission submission, provider activation or spend was performed.");
-  return verdict.source === "PASS" ? 0 : 1;
+  return verdict.source === "PASS" && (!parsed.live || verdict.liveVerified) ? 0 : 1;
 }
 
 if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
