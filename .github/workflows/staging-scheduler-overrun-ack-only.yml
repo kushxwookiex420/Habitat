@@ -1,0 +1,128 @@
+name: Staging scheduler overrun acknowledgement (owner-only, no tick)
+
+# This workflow performs exactly one owner acknowledgement against the pinned staging
+# deployment. It deliberately does NOT call /scheduler/tick, queue a mission, deploy,
+# enable the scheduler, or enable Nexus.
+on:
+  workflow_dispatch:
+    inputs:
+      confirm:
+        description: "Type acknowledge to persist the owner acknowledgement only"
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: habitat-staging-d1-operations
+  cancel-in-progress: false
+
+jobs:
+  acknowledge:
+    name: Owner acknowledgement only (staging)
+    if: github.actor == github.repository_owner
+    runs-on: ubuntu-latest
+    timeout-minutes: 6
+    steps:
+      - name: Require the owner-pinned expected staging commit
+        env:
+          EXPECTED_STAGING_COMMIT: ${{ vars.HABITAT_EXPECTED_STAGING_COMMIT }}
+        run: |
+          set -euo pipefail
+          if ! printf '%s' "${EXPECTED_STAGING_COMMIT:-}" | grep -Eq '^[0-9a-f]{40}$'; then
+            echo "::error::HABITAT_EXPECTED_STAGING_COMMIT must be a full 40-character lowercase commit SHA; nothing was sent"
+            exit 1
+          fi
+          echo "Expected staging commit: ${EXPECTED_STAGING_COMMIT}"
+
+      - name: Checkout the exact deployed staging signer
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ vars.HABITAT_EXPECTED_STAGING_COMMIT }}
+          path: staging-source
+
+      - name: Verify owner intent, staging identity and non-production D1
+        env:
+          INPUT_CONFIRM: ${{ inputs.confirm || '' }}
+          HABITAT_BASE_URL: ${{ vars.HABITAT_BASE_URL }}
+          EXPECTED_STAGING_COMMIT: ${{ vars.HABITAT_EXPECTED_STAGING_COMMIT }}
+          HABITAT_AX_COMMAND_TOKEN: ${{ secrets.HABITAT_AX_COMMAND_TOKEN }}
+          CF_ACCOUNT: ${{ vars.CLOUDFLARE_ACCOUNT_ID }}
+          CF_TOKEN: ${{ secrets.HABITAT_D1_API_TOKEN }}
+          STAGING_DB: ${{ vars.HABITAT_STAGING_D1_DATABASE_ID }}
+          PROD_DB: ${{ vars.HABITAT_D1_DATABASE_ID }}
+        run: |
+          set -euo pipefail
+          [ "${INPUT_CONFIRM}" = "acknowledge" ] || { echo "::error::Type acknowledge exactly; nothing was sent"; exit 1; }
+          base="${HABITAT_BASE_URL%/}"
+          [ "${base}" = "https://habitat-staging-e3ie.onrender.com" ] || { echo "::error::Target is not the approved staging service"; exit 1; }
+          printf '%s' "${EXPECTED_STAGING_COMMIT:-}" | grep -Eq '^[0-9a-f]{40}$' || { echo "::error::Expected staging commit is not a pinned 40-character commit SHA"; exit 1; }
+          [ -n "${HABITAT_AX_COMMAND_TOKEN:-}" ] || { echo "::error::Authenticated staging identity token is missing"; exit 1; }
+          [ -n "${CF_ACCOUNT:-}" ] && [ -n "${CF_TOKEN:-}" ] || { echo "::error::Cloudflare D1 read credentials are missing"; exit 1; }
+          db="$(printf '%s' "${STAGING_DB:-}" | tr -d '[:space:]')"
+          prod="$(printf '%s' "${PROD_DB:-}" | tr -d '[:space:]')"
+          [ -n "${db}" ] && [ "${db}" != "${prod}" ] || { echo "::error::Staging D1 identity is missing or equals production"; exit 1; }
+
+          dir="$(mktemp -d)"
+          trap 'rm -rf "${dir}"' EXIT
+          code="$(curl -sS --max-time 90 -o "${dir}/system-status.json" -w '%{http_code}' "${base}/system/status" -H "Authorization: Bearer ${HABITAT_AX_COMMAND_TOKEN}")"
+          [ "${code}" = "200" ] || { echo "::error::Authenticated staging identity returned HTTP ${code}"; exit 1; }
+          jq -e --arg expected "${EXPECTED_STAGING_COMMIT}" '
+            .commit == $expected and
+            .components.environment.name == "staging" and
+            .components.environment.marked == true and
+            .components.environment.databaseGuardActive == true and
+            .components.environment.productionDatabaseRefused == false
+          ' "${dir}/system-status.json" >/dev/null || { echo "::error::Live staging identity or production guard mismatch"; exit 1; }
+
+          sql="SELECT updated_at AS scheduler_row_at, revision FROM habitat_ax_scheduler WHERE id = 'primary' LIMIT 1"
+          payload="$(jq -n --arg s "${sql}" '{sql:$s}')"
+          d1="$(curl -sS --max-time 60 -X POST "https://api.cloudflare.com/client/v4/accounts/${CF_ACCOUNT}/d1/database/${db}/query" -H "Authorization: Bearer ${CF_TOKEN}" -H "Content-Type: application/json" --data "${payload}")"
+          printf '%s' "${d1}" | jq -e '.success == true and .result[0].results[0].revision != null and .result[0].results[0].scheduler_row_at != null' >/dev/null || { echo "::error::Staging D1 scheduler row was not verified"; exit 1; }
+          echo "Staging identity, production guard and non-production D1 row verified."
+
+      - name: Sign and persist acknowledgement only (never tick)
+        env:
+          HABITAT_BASE_URL: ${{ vars.HABITAT_BASE_URL }}
+          AX_SCHEDULER_TOKEN: ${{ secrets.AX_SCHEDULER_TOKEN }}
+          HABITAT_AX_BRIDGE_TOKEN: ${{ secrets.HABITAT_AX_BRIDGE_TOKEN }}
+          HABITAT_OWNER_DEVICE_ID: ${{ vars.HABITAT_OWNER_DEVICE_ID }}
+          HABITAT_OWNER_DEVICE_TOKEN: ${{ secrets.HABITAT_OWNER_DEVICE_TOKEN }}
+          HABITAT_OWNER_ATTESTATION_KEY: ${{ secrets.HABITAT_OWNER_ATTESTATION_KEY }}
+          HABITAT_OWNER_ATTESTATION_KEYS: ${{ secrets.HABITAT_OWNER_ATTESTATION_KEYS }}
+          HABITAT_OWNER_ATTESTATION_REVOKED: ${{ vars.HABITAT_OWNER_ATTESTATION_REVOKED }}
+        run: |
+          set -euo pipefail
+          base="${HABITAT_BASE_URL%/}"
+          [ "${base}" = "https://habitat-staging-e3ie.onrender.com" ] || { echo "::error::Target is not the approved staging service"; exit 1; }
+          [ -n "${HABITAT_OWNER_DEVICE_ID:-}" ] && [ -n "${HABITAT_OWNER_DEVICE_TOKEN:-}" ] || { echo "::error::Owner device ID/token missing; no acknowledgement sent"; exit 1; }
+          [ -n "${HABITAT_OWNER_ATTESTATION_KEY:-}" ] || [ -n "${HABITAT_OWNER_ATTESTATION_KEYS:-}" ] || { echo "::error::Owner attestation key missing; no acknowledgement sent"; exit 1; }
+          [ -n "${AX_SCHEDULER_TOKEN:-}" ] || [ -n "${HABITAT_AX_BRIDGE_TOKEN:-}" ] || { echo "::error::Scheduler or bridge token missing; command token cannot approve"; exit 1; }
+          if [ -z "${AX_SCHEDULER_TOKEN:-}" ]; then
+            auth=(-H "Authorization: Bearer ${HABITAT_AX_BRIDGE_TOKEN}")
+          else
+            auth=(-H "X-Scheduler-Token: ${AX_SCHEDULER_TOKEN}")
+          fi
+
+          dir="$(mktemp -d)"
+          trap 'rm -rf "${dir}"' EXIT
+          status_code="$(curl -sS --max-time 120 -o "${dir}/scheduler-status.json" -w '%{http_code}' "${base}/ax/command/scheduler/status" "${auth[@]}")"
+          [ "${status_code}" = "200" ] || { echo "::error::Scheduler status returned HTTP ${status_code}; no acknowledgement signed"; exit 1; }
+          jq -e '.ok == true and .lastRun.runId != null and .lastRun.startedAt != null and .lastRun.finishedAt != null and .maxTickDurationMs > 0 and .overrunBlocked == true and .acknowledgementRequired == true' "${dir}/scheduler-status.json" >/dev/null || { echo "::error::Current scheduler status does not prove an acknowledgement-required overrun"; exit 1; }
+          run_id="$(jq -r '.lastRun.runId' "${dir}/scheduler-status.json")"
+
+          if ! node staging-source/scripts/owner-ack-sign.mjs --status "${dir}/scheduler-status.json" --device-id "${HABITAT_OWNER_DEVICE_ID}" > "${dir}/ack-body.json"; then
+            echo "::error::Owner signing refused; no acknowledgement sent"
+            exit 1
+          fi
+          jq -e '.acknowledgeOverrun == true and (.attestation.mac | type == "string")' "${dir}/ack-body.json" >/dev/null || { echo "::error::Signed acknowledgement body malformed"; exit 1; }
+
+          code="$(curl -sS --max-time 120 -o "${dir}/ack-response.json" -w '%{http_code}' -X POST "${base}/ax/command/scheduler/overrun/acknowledge" "${auth[@]}" -H "x-owner-device-id: ${HABITAT_OWNER_DEVICE_ID}" -H "x-owner-device-token: ${HABITAT_OWNER_DEVICE_TOKEN}" -H "Content-Type: application/json" --data-binary @"${dir}/ack-body.json")"
+          if [ "${code}" != "200" ] || ! jq -e --arg run_id "${run_id}" '.ok == true and .acknowledged == true and .confirmed == true and .ran == false and .previousRunId == $run_id' "${dir}/ack-response.json" >/dev/null 2>&1; then
+            echo "::error::Acknowledgement-only endpoint did not confirm the exact run; no tick was sent"
+            jq '{ok, acknowledged, confirmed, ran, code, previousRunId}' "${dir}/ack-response.json" 2>/dev/null || true
+            exit 1
+          fi
+          jq '{ok, acknowledged, confirmed, ran, code, previousRunId, acknowledgedAt}' "${dir}/ack-response.json"
+          echo "Acknowledgement confirmed for ${run_id}. No scheduler tick or mission execution was requested."
