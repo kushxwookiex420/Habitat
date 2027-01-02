@@ -25,7 +25,7 @@ import { classifyFailure, nextRetry } from "./ax-recovery-engine.mjs";
 
 export const SELF_HEALING_VERSION = 1;
 
-export const HEALTH_STATES = Object.freeze(["HEALTHY", "DEGRADED", "FAILED", "UNKNOWN"]);
+export const HEALTH_STATES = Object.freeze(["HEALTHY", "DEGRADED", "FAILED", "UNKNOWN", "NOT_CONFIGURED"]);
 
 export const DIAGNOSIS_CLASSES = Object.freeze([
   "transient",
@@ -172,6 +172,16 @@ const APPROVAL_DEFAULTS = Object.freeze({
     risk: "medium",
     permission: "owner_approval",
     estimatedCostUsd: 0
+  },
+  notify_owner: {
+    description: "Ask the owner to review the specific incident evidence; no automatic repair is available for this subsystem.",
+    postcondition: "The owner reviews the evidence and records the next action for this incident.",
+    timeoutMs: 60_000,
+    maxAttempts: 1,
+    containment: "No automatic repair. The incident stays open with its evidence and failed attempts visible.",
+    risk: "medium",
+    permission: "owner_approval",
+    estimatedCostUsd: 0
   }
 });
 
@@ -284,7 +294,7 @@ export function classifyDiagnosis({
     ? Number(occurrences)
     : Number(incident?.occurrences || 0);
   const hasFailure = failure && typeof failure === "object" && (failure.code || failure.message || failure.error || failure.httpStatus);
-  const isObserved = observed !== false && state !== "UNKNOWN" && (hasFailure || Boolean(incident) || state === "FAILED" || state === "DEGRADED");
+  const isObserved = observed !== false && state !== "UNKNOWN" && state !== "NOT_CONFIGURED" && (hasFailure || Boolean(incident) || state === "FAILED" || state === "DEGRADED");
   const evidence = {
     refs,
     observed: Boolean(isObserved),
@@ -507,7 +517,8 @@ export function createSelfHealingService({
         healthy: filtered.filter(item => item.state === "HEALTHY").length,
         degraded: filtered.filter(item => item.state === "DEGRADED").length,
         failed: filtered.filter(item => item.state === "FAILED").length,
-        unknown: filtered.filter(item => item.state === "UNKNOWN").length
+        unknown: filtered.filter(item => item.state === "UNKNOWN").length,
+        notConfigured: filtered.filter(item => item.state === "NOT_CONFIGURED").length
       }
     };
   }
@@ -533,9 +544,11 @@ export function createSelfHealingService({
       durationMs: null,
       evidenceRefs: [],
       operation: null,
+      source: null,
       failureCode: null,
       diagnosisCategory: null
     };
+    const source = clean(input.source, 160) || null;
     const explicitState = clean(input.state, 30);
     const hasState = explicitState !== null || typeof input.healthy === "boolean";
     const observed = input.observed !== false && hasState && explicitState !== "UNKNOWN" && input.skipped !== true;
@@ -572,11 +585,30 @@ export function createSelfHealingService({
         durationMs: 0,
         evidenceRefs: refs,
         operation: clean(input.operation, 120) || null,
+        source,
         failureCode: null,
         diagnosisCategory: null
       };
       observations.set(subsystem, health);
       return { ok: true, state: "HEALTHY", incident: null, diagnosis: null, health: { ...health, evidenceRefs: [...health.evidenceRefs] } };
+    }
+
+    if (state === "NOT_CONFIGURED") {
+      const health = {
+        ...previous,
+        state: "NOT_CONFIGURED",
+        lastObservedAt: at,
+        consecutiveFailures: 0,
+        failureStartedAt: null,
+        durationMs: 0,
+        evidenceRefs: refs.length ? refs : previous.evidenceRefs,
+        operation: clean(input.operation, 120) || null,
+        source,
+        failureCode: null,
+        diagnosisCategory: null
+      };
+      observations.set(subsystem, health);
+      return { ok: true, state: "NOT_CONFIGURED", incident: null, diagnosis: null, health: { ...health, evidenceRefs: [...health.evidenceRefs] } };
     }
 
     if (state === "UNKNOWN") {
@@ -585,7 +617,8 @@ export function createSelfHealingService({
         state: "UNKNOWN",
         lastObservedAt: at,
         evidenceRefs: refs.length ? refs : previous.evidenceRefs,
-        operation: clean(input.operation, 120) || previous.operation || null
+        operation: clean(input.operation, 120) || previous.operation || null,
+        source: source || previous.source || null
       };
       observations.set(subsystem, health);
       return { ok: true, state: "UNKNOWN", incident: null, diagnosis: null, health: { ...health, evidenceRefs: [...health.evidenceRefs] } };
@@ -638,6 +671,7 @@ export function createSelfHealingService({
       durationMs: Number.isFinite(startMs) ? Math.max(0, ms - startMs) : null,
       evidenceRefs: normalizeRefs([...previous.evidenceRefs, ...refs]),
       operation: clean(input.operation, 120) || null,
+      source,
       failureCode: clean(failure.code, 80) || null,
       diagnosisCategory: diagnosis.category
     };
@@ -686,13 +720,12 @@ export function createSelfHealingService({
     if (diagnosis.subsystem === "recovery" && /duration_exceeded|interrupted|failed|degraded/.test(kind + " " + code + " " + detail)) {
       return "run_one_shot_recovery_tick";
     }
-    if (diagnosis.category === "transient" || diagnosis.category === "dependency" || diagnosis.category === "persistent") {
+    // Only the D1 dependency recheck is a real autonomous runtime handler. Every other subsystem
+    // gets an explicit owner-review proposal; this service does not guess a repair it cannot prove.
+    if (diagnosis.subsystem === "database" && ["transient", "dependency", "persistent", "configuration", "authorization"].includes(diagnosis.category)) {
       return "recheck_dependency";
     }
-    if (diagnosis.category === "configuration" || diagnosis.category === "authorization") {
-      return "recheck_dependency";
-    }
-    return "recheck_dependency";
+    return "notify_owner";
   }
 
   /**

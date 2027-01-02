@@ -1,0 +1,609 @@
+{
+  "evidence": "Mission 073 read-only live diagnosis through the integrated runtime",
+  "generatedAt": "2027-01-02T08:04:13.128Z",
+  "mode": "read-only",
+  "source": {
+    "url": "https://habitat-staging-e3ie.onrender.com/system/status",
+    "commit": "9350a41a2060527e33b8cebe3d1ffc3851aae348",
+    "statusGeneratedAt": "2027-01-02T08:04:13.149Z",
+    "secretsExposed": false
+  },
+  "runtime": {
+    "integrationPoint": "device-command-bridge resolveSelfHealing -> createRuntimeSelfHealing",
+    "statusProvider": "server collectSystemStatus (same collector as /system/status)",
+    "incidentStore": "in-memory incident repository for this read-only local demonstration (no live D1 write)",
+    "auditStore": "in-memory security event repository for this read-only local demonstration",
+    "autoExecute": true,
+    "liveWrites": false,
+    "repairExecuted": false,
+    "repairReason": "All live proposals require owner approval; autonomous recheck_dependency only targets the database subsystem, which is HEALTHY live."
+  },
+  "counts": {
+    "healthy": 7,
+    "degraded": 1,
+    "failed": 1,
+    "unknown": 1,
+    "notConfigured": 1
+  },
+  "observations": [
+    {
+      "subsystem": "api",
+      "source": "/system/status#api",
+      "observedAt": "2027-01-02T08:04:13.149Z",
+      "state": "HEALTHY",
+      "created": false,
+      "reopened": false,
+      "incidentId": null,
+      "diagnosis": null
+    },
+    {
+      "subsystem": "database",
+      "source": "/system/status#storage",
+      "observedAt": "2027-01-02T08:04:13.149Z",
+      "state": "HEALTHY",
+      "created": false,
+      "reopened": false,
+      "incidentId": null,
+      "diagnosis": null
+    },
+    {
+      "subsystem": "scheduler",
+      "source": "/system/status#scheduler",
+      "observedAt": "2027-01-02T08:04:13.149Z",
+      "state": "FAILED",
+      "created": true,
+      "reopened": false,
+      "incidentId": "inc_ab4dc37ad9d3b745544fea56",
+      "diagnosis": {
+        "category": "safety",
+        "observed": true,
+        "reason": "safety_or_approval_boundary"
+      }
+    },
+    {
+      "subsystem": "recovery",
+      "source": "/system/status#recovery",
+      "observedAt": "2027-01-02T08:04:13.149Z",
+      "state": "DEGRADED",
+      "created": true,
+      "reopened": false,
+      "incidentId": "inc_587a2db50f789d4550841f09",
+      "diagnosis": {
+        "category": "persistent",
+        "observed": true,
+        "reason": "repeated_or_bounded_failure"
+      }
+    },
+    {
+      "subsystem": "nexus_worker",
+      "source": "/system/status#workers",
+      "observedAt": "2027-01-02T08:04:13.149Z",
+      "state": "HEALTHY",
+      "created": false,
+      "reopened": false,
+      "incidentId": null,
+      "diagnosis": null
+    },
+    {
+      "subsystem": "missions",
+      "source": "/system/status#missions",
+      "observedAt": "2027-01-02T08:04:13.149Z",
+      "state": "HEALTHY",
+      "created": false,
+      "reopened": false,
+      "incidentId": null,
+      "diagnosis": null
+    },
+    {
+      "subsystem": "task_queue",
+      "source": "/system/status#tasks",
+      "observedAt": "2027-01-02T08:04:13.149Z",
+      "state": "HEALTHY",
+      "created": false,
+      "reopened": false,
+      "incidentId": null,
+      "diagnosis": null
+    },
+    {
+      "subsystem": "workforce",
+      "source": "/system/status#workforce",
+      "observedAt": "2027-01-02T08:04:13.149Z",
+      "state": "HEALTHY",
+      "created": false,
+      "reopened": false,
+      "incidentId": null,
+      "diagnosis": null
+    },
+    {
+      "subsystem": "device_bridge",
+      "source": "/system/status#device",
+      "observedAt": "2027-01-02T08:04:13.149Z",
+      "state": "UNKNOWN",
+      "created": false,
+      "reopened": false,
+      "incidentId": null,
+      "diagnosis": null
+    },
+    {
+      "subsystem": "provider_gateway",
+      "source": "/system/status#providerGateway",
+      "observedAt": "2027-01-02T08:04:13.149Z",
+      "state": "NOT_CONFIGURED",
+      "created": false,
+      "reopened": false,
+      "incidentId": null,
+      "diagnosis": null
+    },
+    {
+      "subsystem": "integration",
+      "source": "/system/status#gateway",
+      "observedAt": "2027-01-02T08:04:13.149Z",
+      "state": "HEALTHY",
+      "created": false,
+      "reopened": false,
+      "incidentId": null,
+      "diagnosis": null
+    }
+  ],
+  "openIncidents": [
+    {
+      "id": "inc_587a2db50f789d4550841f09",
+      "fingerprint": "recovery.duration_exceeded:recovery",
+      "kind": "recovery.duration_exceeded",
+      "severity": "warning",
+      "status": "open",
+      "subject": "recovery",
+      "title": "recovery degraded",
+      "detail": "The last durable recovery run ended interrupted; recovery is not treated as healthy.",
+      "recommendation": null,
+      "safeAction": null,
+      "subsystem": "recovery",
+      "operation": "recovery_tick",
+      "evidenceRefs": [
+        "source:/system/status#recovery",
+        "status:2027-01-02T08:04:13.149Z:observed=recovery",
+        "status:2027-01-02T08:04:13.149Z:recovery.recovery.state=degraded",
+        "status:2027-01-02T08:04:13.149Z:recovery.recovery.lastResult=failed",
+        "status:2027-01-02T08:04:13.149Z:recovery.recovery.lastRun.runId=tick_517e1480-a877-4c6d-bd21-0f45f5c2e489",
+        "status:2027-01-02T08:04:13.149Z:recovery.recovery.lastRun.outcome=interrupted",
+        "status:2027-01-02T08:04:13.149Z:recovery.recovery.lastRun.code=duration_exceeded",
+        "status:2027-01-02T08:04:13.149Z:recovery.recovery.lastRun.finishedAt=2026-12-10T00:22:52.222Z",
+        "status:2027-01-02T08:04:13.149Z:recovery.recovery.mountedCount=0"
+      ],
+      "occurrences": 1,
+      "regressionCount": 0,
+      "firstObservedAt": "2027-01-02T08:04:13.149Z",
+      "openedAt": "2027-01-02T08:04:13.117Z",
+      "lastObservedAt": "2027-01-02T08:04:13.149Z",
+      "createdAt": "2027-01-02T08:04:13.117Z",
+      "updatedAt": "2027-01-02T08:04:13.117Z",
+      "recovery": null,
+      "diagnosis": {
+        "category": "persistent",
+        "subsystem": "recovery",
+        "observed": true,
+        "failedOperation": "recovery_tick",
+        "retryable": false,
+        "reason": "repeated_or_bounded_failure",
+        "evidence": {
+          "refs": [
+            "source:/system/status#recovery",
+            "status:2027-01-02T08:04:13.149Z:observed=recovery",
+            "status:2027-01-02T08:04:13.149Z:recovery.recovery.state=degraded",
+            "status:2027-01-02T08:04:13.149Z:recovery.recovery.lastResult=failed",
+            "status:2027-01-02T08:04:13.149Z:recovery.recovery.lastRun.runId=tick_517e1480-a877-4c6d-bd21-0f45f5c2e489",
+            "status:2027-01-02T08:04:13.149Z:recovery.recovery.lastRun.outcome=interrupted",
+            "status:2027-01-02T08:04:13.149Z:recovery.recovery.lastRun.code=duration_exceeded",
+            "status:2027-01-02T08:04:13.149Z:recovery.recovery.lastRun.finishedAt=2026-12-10T00:22:52.222Z",
+            "status:2027-01-02T08:04:13.149Z:recovery.recovery.mountedCount=0"
+          ],
+          "observed": true,
+          "operation": "recovery_tick",
+          "state": null,
+          "occurrences": 1,
+          "failureCode": "recovery.duration_exceeded",
+          "failureMessage": "The last durable recovery run ended interrupted; recovery is not treated as healthy."
+        }
+      },
+      "proposals": [
+        {
+          "proposalId": "prop_cfa30c5ea56473a986049ed8",
+          "incidentId": "inc_587a2db50f789d4550841f09",
+          "subsystem": "recovery",
+          "createdAt": "2027-01-02T08:04:13.126Z",
+          "diagnosis": {
+            "category": "persistent",
+            "subsystem": "recovery",
+            "observed": true,
+            "failedOperation": "recovery_tick",
+            "retryable": false,
+            "reason": "repeated_or_bounded_failure",
+            "evidence": {
+              "refs": [
+                "source:/system/status#recovery",
+                "status:2027-01-02T08:04:13.149Z:observed=recovery",
+                "status:2027-01-02T08:04:13.149Z:recovery.recovery.state=degraded",
+                "status:2027-01-02T08:04:13.149Z:recovery.recovery.lastResult=failed",
+                "status:2027-01-02T08:04:13.149Z:recovery.recovery.lastRun.runId=tick_517e1480-a877-4c6d-bd21-0f45f5c2e489",
+                "status:2027-01-02T08:04:13.149Z:recovery.recovery.lastRun.outcome=interrupted",
+                "status:2027-01-02T08:04:13.149Z:recovery.recovery.lastRun.code=duration_exceeded",
+                "status:2027-01-02T08:04:13.149Z:recovery.recovery.lastRun.finishedAt=2026-12-10T00:22:52.222Z",
+                "status:2027-01-02T08:04:13.149Z:recovery.recovery.mountedCount=0"
+              ],
+              "observed": true,
+              "operation": "recovery_tick",
+              "state": null,
+              "occurrences": 1,
+              "failureCode": "recovery.duration_exceeded",
+              "failureMessage": "The last durable recovery run ended interrupted; recovery is not treated as healthy."
+            }
+          },
+          "evidence": {
+            "refs": [
+              "source:/system/status#recovery",
+              "status:2027-01-02T08:04:13.149Z:observed=recovery",
+              "status:2027-01-02T08:04:13.149Z:recovery.recovery.state=degraded",
+              "status:2027-01-02T08:04:13.149Z:recovery.recovery.lastResult=failed",
+              "status:2027-01-02T08:04:13.149Z:recovery.recovery.lastRun.runId=tick_517e1480-a877-4c6d-bd21-0f45f5c2e489",
+              "status:2027-01-02T08:04:13.149Z:recovery.recovery.lastRun.outcome=interrupted",
+              "status:2027-01-02T08:04:13.149Z:recovery.recovery.lastRun.code=duration_exceeded",
+              "status:2027-01-02T08:04:13.149Z:recovery.recovery.lastRun.finishedAt=2026-12-10T00:22:52.222Z",
+              "status:2027-01-02T08:04:13.149Z:recovery.recovery.mountedCount=0"
+            ],
+            "observed": true,
+            "operation": "recovery_tick",
+            "failureCode": "recovery.duration_exceeded"
+          },
+          "intendedAction": "run_one_shot_recovery_tick",
+          "action": "run_one_shot_recovery_tick",
+          "description": "Ask the owner to run one bounded one-shot recovery tick from the owner entrypoint.",
+          "risk": "medium",
+          "permission": "owner_approval",
+          "requiredPermission": "owner_approval",
+          "requiresApproval": true,
+          "autonomous": false,
+          "expectedResult": {
+            "postcondition": "A fresh one-shot recovery tick completes ok and records capability evidence.",
+            "description": "A fresh one-shot recovery tick completes ok and records capability evidence."
+          },
+          "postcondition": "A fresh one-shot recovery tick completes ok and records capability evidence.",
+          "timeoutMs": 120000,
+          "maxAttempts": 1,
+          "retryLimit": 1,
+          "containment": "No automatic retry. Only the owner runs the one-shot tick; this service never triggers it.",
+          "rollback": "No automatic retry. Only the owner runs the one-shot tick; this service never triggers it.",
+          "estimatedCostUsd": 0,
+          "status": "proposed"
+        }
+      ],
+      "attempts": []
+    },
+    {
+      "id": "inc_ab4dc37ad9d3b745544fea56",
+      "fingerprint": "scheduler.duration_exceeded:scheduler",
+      "kind": "scheduler.duration_exceeded",
+      "severity": "high",
+      "status": "open",
+      "subject": "scheduler",
+      "title": "scheduler failed",
+      "detail": "The most recent tick exceeded its bound; the next start needs an explicit owner acknowledgement.",
+      "recommendation": null,
+      "safeAction": null,
+      "subsystem": "scheduler",
+      "operation": "bounded_tick",
+      "evidenceRefs": [
+        "source:/system/status#scheduler",
+        "status:2027-01-02T08:04:13.149Z:observed=scheduler",
+        "status:2027-01-02T08:04:13.149Z:scheduler.scheduler.state=failed",
+        "status:2027-01-02T08:04:13.149Z:scheduler.scheduler.code=duration_exceeded",
+        "status:2027-01-02T08:04:13.149Z:scheduler.scheduler.lastTickOutcome=interrupted",
+        "status:2027-01-02T08:04:13.149Z:scheduler.scheduler.lastTickFinishedAt=2026-12-10T00:22:52.222Z",
+        "status:2027-01-02T08:04:13.149Z:scheduler.scheduler.lastRunDurationMs=60658",
+        "status:2027-01-02T08:04:13.149Z:scheduler.scheduler.maxTickDurationMs=60000",
+        "status:2027-01-02T08:04:13.149Z:scheduler.scheduler.missedTicks=6715",
+        "status:2027-01-02T08:04:13.149Z:scheduler.scheduler.overrunBlocked=true",
+        "status:2027-01-02T08:04:13.149Z:scheduler.scheduler.acknowledgementRequired=true",
+        "status:2027-01-02T08:04:13.149Z:scheduler.scheduler.runtimeMounted=true"
+      ],
+      "occurrences": 1,
+      "regressionCount": 0,
+      "firstObservedAt": "2027-01-02T08:04:13.149Z",
+      "openedAt": "2027-01-02T08:04:13.116Z",
+      "lastObservedAt": "2027-01-02T08:04:13.149Z",
+      "createdAt": "2027-01-02T08:04:13.116Z",
+      "updatedAt": "2027-01-02T08:04:13.116Z",
+      "recovery": null,
+      "diagnosis": {
+        "category": "safety",
+        "subsystem": "scheduler",
+        "observed": true,
+        "failedOperation": "bounded_tick",
+        "retryable": false,
+        "reason": "safety_or_approval_boundary",
+        "evidence": {
+          "refs": [
+            "source:/system/status#scheduler",
+            "status:2027-01-02T08:04:13.149Z:observed=scheduler",
+            "status:2027-01-02T08:04:13.149Z:scheduler.scheduler.state=failed",
+            "status:2027-01-02T08:04:13.149Z:scheduler.scheduler.code=duration_exceeded",
+            "status:2027-01-02T08:04:13.149Z:scheduler.scheduler.lastTickOutcome=interrupted",
+            "status:2027-01-02T08:04:13.149Z:scheduler.scheduler.lastTickFinishedAt=2026-12-10T00:22:52.222Z",
+            "status:2027-01-02T08:04:13.149Z:scheduler.scheduler.lastRunDurationMs=60658",
+            "status:2027-01-02T08:04:13.149Z:scheduler.scheduler.maxTickDurationMs=60000",
+            "status:2027-01-02T08:04:13.149Z:scheduler.scheduler.missedTicks=6715",
+            "status:2027-01-02T08:04:13.149Z:scheduler.scheduler.overrunBlocked=true",
+            "status:2027-01-02T08:04:13.149Z:scheduler.scheduler.acknowledgementRequired=true",
+            "status:2027-01-02T08:04:13.149Z:scheduler.scheduler.runtimeMounted=true"
+          ],
+          "observed": true,
+          "operation": "bounded_tick",
+          "state": null,
+          "occurrences": 1,
+          "failureCode": "scheduler.duration_exceeded",
+          "failureMessage": "The most recent tick exceeded its bound; the next start needs an explicit owner acknowledgement."
+        }
+      },
+      "proposals": [
+        {
+          "proposalId": "prop_ca692cebc3efd6314f9cbb72",
+          "incidentId": "inc_ab4dc37ad9d3b745544fea56",
+          "subsystem": "scheduler",
+          "createdAt": "2027-01-02T08:04:13.127Z",
+          "diagnosis": {
+            "category": "safety",
+            "subsystem": "scheduler",
+            "observed": true,
+            "failedOperation": "bounded_tick",
+            "retryable": false,
+            "reason": "safety_or_approval_boundary",
+            "evidence": {
+              "refs": [
+                "source:/system/status#scheduler",
+                "status:2027-01-02T08:04:13.149Z:observed=scheduler",
+                "status:2027-01-02T08:04:13.149Z:scheduler.scheduler.state=failed",
+                "status:2027-01-02T08:04:13.149Z:scheduler.scheduler.code=duration_exceeded",
+                "status:2027-01-02T08:04:13.149Z:scheduler.scheduler.lastTickOutcome=interrupted",
+                "status:2027-01-02T08:04:13.149Z:scheduler.scheduler.lastTickFinishedAt=2026-12-10T00:22:52.222Z",
+                "status:2027-01-02T08:04:13.149Z:scheduler.scheduler.lastRunDurationMs=60658",
+                "status:2027-01-02T08:04:13.149Z:scheduler.scheduler.maxTickDurationMs=60000",
+                "status:2027-01-02T08:04:13.149Z:scheduler.scheduler.missedTicks=6715",
+                "status:2027-01-02T08:04:13.149Z:scheduler.scheduler.overrunBlocked=true",
+                "status:2027-01-02T08:04:13.149Z:scheduler.scheduler.acknowledgementRequired=true",
+                "status:2027-01-02T08:04:13.149Z:scheduler.scheduler.runtimeMounted=true"
+              ],
+              "observed": true,
+              "operation": "bounded_tick",
+              "state": null,
+              "occurrences": 1,
+              "failureCode": "scheduler.duration_exceeded",
+              "failureMessage": "The most recent tick exceeded its bound; the next start needs an explicit owner acknowledgement."
+            }
+          },
+          "evidence": {
+            "refs": [
+              "source:/system/status#scheduler",
+              "status:2027-01-02T08:04:13.149Z:observed=scheduler",
+              "status:2027-01-02T08:04:13.149Z:scheduler.scheduler.state=failed",
+              "status:2027-01-02T08:04:13.149Z:scheduler.scheduler.code=duration_exceeded",
+              "status:2027-01-02T08:04:13.149Z:scheduler.scheduler.lastTickOutcome=interrupted",
+              "status:2027-01-02T08:04:13.149Z:scheduler.scheduler.lastTickFinishedAt=2026-12-10T00:22:52.222Z",
+              "status:2027-01-02T08:04:13.149Z:scheduler.scheduler.lastRunDurationMs=60658",
+              "status:2027-01-02T08:04:13.149Z:scheduler.scheduler.maxTickDurationMs=60000",
+              "status:2027-01-02T08:04:13.149Z:scheduler.scheduler.missedTicks=6715",
+              "status:2027-01-02T08:04:13.149Z:scheduler.scheduler.overrunBlocked=true",
+              "status:2027-01-02T08:04:13.149Z:scheduler.scheduler.acknowledgementRequired=true",
+              "status:2027-01-02T08:04:13.149Z:scheduler.scheduler.runtimeMounted=true"
+            ],
+            "observed": true,
+            "operation": "bounded_tick",
+            "failureCode": "scheduler.duration_exceeded"
+          },
+          "intendedAction": "acknowledge_scheduler_overrun",
+          "action": "acknowledge_scheduler_overrun",
+          "description": "Ask the owner to acknowledge the exact overrun tick and run one bounded tick.",
+          "risk": "medium",
+          "permission": "owner_approval",
+          "requiredPermission": "owner_approval",
+          "requiresApproval": true,
+          "autonomous": false,
+          "expectedResult": {
+            "postcondition": "A fresh bounded tick completes with outcome ok and durable ledger evidence.",
+            "description": "A fresh bounded tick completes with outcome ok and durable ledger evidence."
+          },
+          "postcondition": "A fresh bounded tick completes with outcome ok and durable ledger evidence.",
+          "timeoutMs": 120000,
+          "maxAttempts": 1,
+          "retryLimit": 1,
+          "containment": "No automatic retry. Acknowledgement is single-use and never changes limits or counters.",
+          "rollback": "No automatic retry. Acknowledgement is single-use and never changes limits or counters.",
+          "estimatedCostUsd": 0,
+          "status": "proposed"
+        }
+      ],
+      "attempts": []
+    }
+  ],
+  "proposals": [
+    {
+      "proposalId": "prop_cfa30c5ea56473a986049ed8",
+      "incidentId": "inc_587a2db50f789d4550841f09",
+      "subsystem": "recovery",
+      "createdAt": "2027-01-02T08:04:13.126Z",
+      "diagnosis": {
+        "category": "persistent",
+        "subsystem": "recovery",
+        "observed": true,
+        "failedOperation": "recovery_tick",
+        "retryable": false,
+        "reason": "repeated_or_bounded_failure",
+        "evidence": {
+          "refs": [
+            "source:/system/status#recovery",
+            "status:2027-01-02T08:04:13.149Z:observed=recovery",
+            "status:2027-01-02T08:04:13.149Z:recovery.recovery.state=degraded",
+            "status:2027-01-02T08:04:13.149Z:recovery.recovery.lastResult=failed",
+            "status:2027-01-02T08:04:13.149Z:recovery.recovery.lastRun.runId=tick_517e1480-a877-4c6d-bd21-0f45f5c2e489",
+            "status:2027-01-02T08:04:13.149Z:recovery.recovery.lastRun.outcome=interrupted",
+            "status:2027-01-02T08:04:13.149Z:recovery.recovery.lastRun.code=duration_exceeded",
+            "status:2027-01-02T08:04:13.149Z:recovery.recovery.lastRun.finishedAt=2026-12-10T00:22:52.222Z",
+            "status:2027-01-02T08:04:13.149Z:recovery.recovery.mountedCount=0"
+          ],
+          "observed": true,
+          "operation": "recovery_tick",
+          "state": null,
+          "occurrences": 1,
+          "failureCode": "recovery.duration_exceeded",
+          "failureMessage": "The last durable recovery run ended interrupted; recovery is not treated as healthy."
+        }
+      },
+      "evidence": {
+        "refs": [
+          "source:/system/status#recovery",
+          "status:2027-01-02T08:04:13.149Z:observed=recovery",
+          "status:2027-01-02T08:04:13.149Z:recovery.recovery.state=degraded",
+          "status:2027-01-02T08:04:13.149Z:recovery.recovery.lastResult=failed",
+          "status:2027-01-02T08:04:13.149Z:recovery.recovery.lastRun.runId=tick_517e1480-a877-4c6d-bd21-0f45f5c2e489",
+          "status:2027-01-02T08:04:13.149Z:recovery.recovery.lastRun.outcome=interrupted",
+          "status:2027-01-02T08:04:13.149Z:recovery.recovery.lastRun.code=duration_exceeded",
+          "status:2027-01-02T08:04:13.149Z:recovery.recovery.lastRun.finishedAt=2026-12-10T00:22:52.222Z",
+          "status:2027-01-02T08:04:13.149Z:recovery.recovery.mountedCount=0"
+        ],
+        "observed": true,
+        "operation": "recovery_tick",
+        "failureCode": "recovery.duration_exceeded"
+      },
+      "intendedAction": "run_one_shot_recovery_tick",
+      "action": "run_one_shot_recovery_tick",
+      "description": "Ask the owner to run one bounded one-shot recovery tick from the owner entrypoint.",
+      "risk": "medium",
+      "permission": "owner_approval",
+      "requiredPermission": "owner_approval",
+      "requiresApproval": true,
+      "autonomous": false,
+      "expectedResult": {
+        "postcondition": "A fresh one-shot recovery tick completes ok and records capability evidence.",
+        "description": "A fresh one-shot recovery tick completes ok and records capability evidence."
+      },
+      "postcondition": "A fresh one-shot recovery tick completes ok and records capability evidence.",
+      "timeoutMs": 120000,
+      "maxAttempts": 1,
+      "retryLimit": 1,
+      "containment": "No automatic retry. Only the owner runs the one-shot tick; this service never triggers it.",
+      "rollback": "No automatic retry. Only the owner runs the one-shot tick; this service never triggers it.",
+      "estimatedCostUsd": 0,
+      "status": "proposed"
+    },
+    {
+      "proposalId": "prop_ca692cebc3efd6314f9cbb72",
+      "incidentId": "inc_ab4dc37ad9d3b745544fea56",
+      "subsystem": "scheduler",
+      "createdAt": "2027-01-02T08:04:13.127Z",
+      "diagnosis": {
+        "category": "safety",
+        "subsystem": "scheduler",
+        "observed": true,
+        "failedOperation": "bounded_tick",
+        "retryable": false,
+        "reason": "safety_or_approval_boundary",
+        "evidence": {
+          "refs": [
+            "source:/system/status#scheduler",
+            "status:2027-01-02T08:04:13.149Z:observed=scheduler",
+            "status:2027-01-02T08:04:13.149Z:scheduler.scheduler.state=failed",
+            "status:2027-01-02T08:04:13.149Z:scheduler.scheduler.code=duration_exceeded",
+            "status:2027-01-02T08:04:13.149Z:scheduler.scheduler.lastTickOutcome=interrupted",
+            "status:2027-01-02T08:04:13.149Z:scheduler.scheduler.lastTickFinishedAt=2026-12-10T00:22:52.222Z",
+            "status:2027-01-02T08:04:13.149Z:scheduler.scheduler.lastRunDurationMs=60658",
+            "status:2027-01-02T08:04:13.149Z:scheduler.scheduler.maxTickDurationMs=60000",
+            "status:2027-01-02T08:04:13.149Z:scheduler.scheduler.missedTicks=6715",
+            "status:2027-01-02T08:04:13.149Z:scheduler.scheduler.overrunBlocked=true",
+            "status:2027-01-02T08:04:13.149Z:scheduler.scheduler.acknowledgementRequired=true",
+            "status:2027-01-02T08:04:13.149Z:scheduler.scheduler.runtimeMounted=true"
+          ],
+          "observed": true,
+          "operation": "bounded_tick",
+          "state": null,
+          "occurrences": 1,
+          "failureCode": "scheduler.duration_exceeded",
+          "failureMessage": "The most recent tick exceeded its bound; the next start needs an explicit owner acknowledgement."
+        }
+      },
+      "evidence": {
+        "refs": [
+          "source:/system/status#scheduler",
+          "status:2027-01-02T08:04:13.149Z:observed=scheduler",
+          "status:2027-01-02T08:04:13.149Z:scheduler.scheduler.state=failed",
+          "status:2027-01-02T08:04:13.149Z:scheduler.scheduler.code=duration_exceeded",
+          "status:2027-01-02T08:04:13.149Z:scheduler.scheduler.lastTickOutcome=interrupted",
+          "status:2027-01-02T08:04:13.149Z:scheduler.scheduler.lastTickFinishedAt=2026-12-10T00:22:52.222Z",
+          "status:2027-01-02T08:04:13.149Z:scheduler.scheduler.lastRunDurationMs=60658",
+          "status:2027-01-02T08:04:13.149Z:scheduler.scheduler.maxTickDurationMs=60000",
+          "status:2027-01-02T08:04:13.149Z:scheduler.scheduler.missedTicks=6715",
+          "status:2027-01-02T08:04:13.149Z:scheduler.scheduler.overrunBlocked=true",
+          "status:2027-01-02T08:04:13.149Z:scheduler.scheduler.acknowledgementRequired=true",
+          "status:2027-01-02T08:04:13.149Z:scheduler.scheduler.runtimeMounted=true"
+        ],
+        "observed": true,
+        "operation": "bounded_tick",
+        "failureCode": "scheduler.duration_exceeded"
+      },
+      "intendedAction": "acknowledge_scheduler_overrun",
+      "action": "acknowledge_scheduler_overrun",
+      "description": "Ask the owner to acknowledge the exact overrun tick and run one bounded tick.",
+      "risk": "medium",
+      "permission": "owner_approval",
+      "requiredPermission": "owner_approval",
+      "requiresApproval": true,
+      "autonomous": false,
+      "expectedResult": {
+        "postcondition": "A fresh bounded tick completes with outcome ok and durable ledger evidence.",
+        "description": "A fresh bounded tick completes with outcome ok and durable ledger evidence."
+      },
+      "postcondition": "A fresh bounded tick completes with outcome ok and durable ledger evidence.",
+      "timeoutMs": 120000,
+      "maxAttempts": 1,
+      "retryLimit": 1,
+      "containment": "No automatic retry. Acknowledgement is single-use and never changes limits or counters.",
+      "rollback": "No automatic retry. Acknowledgement is single-use and never changes limits or counters.",
+      "estimatedCostUsd": 0,
+      "status": "proposed"
+    }
+  ],
+  "blockers": [
+    {
+      "code": "owner_approval_required",
+      "incidentId": "inc_587a2db50f789d4550841f09",
+      "proposalId": "prop_cfa30c5ea56473a986049ed8",
+      "action": "run_one_shot_recovery_tick",
+      "message": "Owner approval is required for run_one_shot_recovery_tick. A fresh one-shot recovery tick completes ok and records capability evidence."
+    },
+    {
+      "code": "owner_approval_required",
+      "incidentId": "inc_ab4dc37ad9d3b745544fea56",
+      "proposalId": "prop_ca692cebc3efd6314f9cbb72",
+      "action": "acknowledge_scheduler_overrun",
+      "message": "Owner approval is required for acknowledge_scheduler_overrun. A fresh bounded tick completes with outcome ok and durable ledger evidence."
+    }
+  ],
+  "auditEvents": [
+    {
+      "category": "self_healing.action",
+      "severity": "info",
+      "outcome": "recorded",
+      "summary": "repair.proposed run_one_shot_recovery_tick owner_approval_required",
+      "action": null,
+      "result": null,
+      "code": null
+    },
+    {
+      "category": "self_healing.action",
+      "severity": "info",
+      "outcome": "recorded",
+      "summary": "repair.proposed acknowledge_scheduler_overrun owner_approval_required",
+      "action": null,
+      "result": null,
+      "code": null
+    }
+  ],
+  "liveStagingCapability": "NOT DEPLOYED — live staging still runs commit 9350a41a2060527e33b8cebe3d1ffc3851aae348; these observations were mapped by local Mission 073 source reading the public status endpoint."
+}

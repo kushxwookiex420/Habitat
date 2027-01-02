@@ -9,6 +9,7 @@ import { buildMissionHistory, missionSummary } from "./mission-history.mjs";
 import { memoryInsights } from "./ax-memory-insights.mjs";
 import { auditPairingLifecycle, capabilityManifest, deriveDeviceState, pairingGuidance } from "./ax-device-capabilities.mjs";
 import { AUTH_LEVELS, authLevelOf, authNameOf, markAuth } from "./ax-route-policy.mjs";
+import { createOwnerApproval } from "./ax-self-healing.mjs";
 import {
   ACK_ATTEMPT_AUDIT_EVENT,
   ACK_CONFIRMATION_AUDIT_EVENT,
@@ -272,7 +273,9 @@ export function registerUniversalCommandRoutes(app, {
   networkProvider = null,
   // Mission 040: the autonomous supervisor. Absent, its routes answer 503 rather than inventing a
   // health verdict. It owns no timer and no task store of its own.
-  supervisorProvider = null
+  supervisorProvider = null,
+  // Mission 073: bounded self-healing runtime. Absent, its routes answer 503; no fake state.
+  selfHealingProvider = null
 } = {}) {
   // Two credentials, two permission sets. The bridge token is device-capable and predates this
   // work. The command token may only reach /ax/command, and it can never satisfy an owner action.
@@ -1503,6 +1506,7 @@ export function registerUniversalCommandRoutes(app, {
   const agents = () => resolveService(agentProvider);
   const recoveryService = () => resolveService(recoveryProvider);
   const incidentService = () => resolveService(incidentProvider);
+  const selfHealing = () => resolveService(selfHealingProvider);
   const deviceSnapshot = () => resolveService(deviceStateProvider);
 
   function capabilityUnavailable(res, code, message) {
@@ -1944,11 +1948,61 @@ export function registerUniversalCommandRoutes(app, {
     res.json({ ok: true, ...listed });
   }));
 
-  route.post("/ax/command/recovery/scan", requireAx, serviceGuard(async (_req, res) => {
+  route.post("/ax/command/recovery/scan", requireAx, serviceGuard(async (req, res) => {
     const service = recoveryService();
     if (!service) return capabilityUnavailable(res, "recovery_not_configured", "Self-monitoring is not mounted on this service.");
     const report = await service.scanAndRecord();
-    res.json({ ok: true, report });
+    // Mission 073: the same owner scan also feeds live subsystem observations into the bounded
+    // self-healing engine. It only runs when the runtime mounted it; otherwise the legacy report
+    // is unchanged.
+    const healing = selfHealing();
+    let selfHealingReport = null;
+    if (healing) {
+      try {
+        selfHealingReport = await healing.scan({ autoExecute: req.body?.autoExecute !== false });
+      } catch (error) {
+        selfHealingReport = { ok: false, code: "self_healing_scan_failed", error: "Self-healing scan failed; no repair was claimed." };
+      }
+    }
+    res.json({ ok: true, report, ...(selfHealingReport ? { selfHealing: selfHealingReport } : {}) });
+  }));
+
+  // Mission 073: bounded self-healing through the existing recovery surface and audit trail.
+  route.get("/ax/command/recovery/self-healing", requireAx, serviceGuard(async (_req, res) => {
+    const runtime = selfHealing();
+    if (!runtime) return capabilityUnavailable(res, "self_healing_not_configured", "Self-healing runtime is not mounted on this service.");
+    const view = await runtime.view();
+    res.json(view);
+  }));
+
+  route.post("/ax/command/recovery/self-healing/scan", requireAx, serviceGuard(async (req, res) => {
+    const runtime = selfHealing();
+    if (!runtime) return capabilityUnavailable(res, "self_healing_not_configured", "Self-healing runtime is not mounted on this service.");
+    const outcome = await runtime.scan({ autoExecute: req.body?.autoExecute !== false });
+    if (outcome.ok === false) {
+      return res.status(503).json({ ok: false, code: outcome.code || "self_healing_scan_failed", error: outcome.error || "Self-healing scan could not read real status." });
+    }
+    res.json(outcome);
+  }));
+
+  route.post("/ax/command/recovery/self-healing/proposals/:id/execute", requireAx, serviceGuard(async (req, res) => {
+    const runtime = selfHealing();
+    if (!runtime) return capabilityUnavailable(res, "self_healing_not_configured", "Self-healing runtime is not mounted on this service.");
+    const proposal = runtime.getProposal(req.params.id);
+    if (!proposal) return res.status(404).json({ ok: false, code: "proposal_not_found", error: "No self-healing proposal has that id." });
+    let approval = null;
+    let actor = "ax:" + (req.axRole || "command");
+    // Autonomous low-risk actions can run with the Ax credential. Every other proposal needs the
+    // owner's paired device, and the approval is bound to this exact proposal by the engine.
+    if (proposal.requiresApproval) {
+      const deviceId = await authorizeOwnerAction(req, res, "Self-healing repair approval");
+      if (!deviceId) return undefined;
+      approval = createOwnerApproval(proposal, { approvedBy: "owner:" + deviceId });
+      actor = "owner:" + deviceId;
+    }
+    const outcome = await runtime.executeProposal(proposal.proposalId, { approval, actor });
+    const status = outcome.ok ? 200 : ["owner_approval_required", "action_prohibited", "owner_approval_invalid", "owner_approval_reused", "owner_approval_expired"].includes(outcome.code) ? 403 : outcome.code === "proposal_not_found" ? 404 : 400;
+    res.status(status).json(outcome);
   }));
 
   route.post("/ax/command/recovery/incidents/:id/recover", requireAx, serviceGuard(async (req, res) => {
