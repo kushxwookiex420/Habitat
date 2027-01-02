@@ -1196,7 +1196,12 @@ export function registerDeviceCommandBridge(app, {
         console.warn("OWNER_DEVICE_ROTATION_REFUSED", JSON.stringify({ code }));
         return fail(code === "owner_attestation_not_configured" ? 503 : 403, code, "Owner attestation was refused. No credential was rotated.");
       }
-      if (typeof store.consumeRotationNonce !== "function" || typeof store.rotateDeviceToken !== "function") {
+      if (
+        typeof store.consumeRotationNonce !== "function" ||
+        typeof store.rotateDeviceToken !== "function" ||
+        typeof store.markRotationAudited !== "function" ||
+        typeof store.markRotationAuditFailed !== "function"
+      ) {
         return fail(503, "owner_rotation_unavailable", "Durable owner credential rotation storage is not available.");
       }
       if (!securityEvents || typeof securityEvents.record !== "function") {
@@ -1244,9 +1249,10 @@ export function registerDeviceCommandBridge(app, {
       // The fresh credential exists only here and in the one-time response below.
       const deviceToken = randomBytes(32).toString("base64url");
       const nextTokenHash = digest(deviceToken);
+      const rotatedAt = new Date().toISOString();
       let rotated = null;
       try {
-        rotated = await store.rotateDeviceToken({ deviceId: pathDeviceId, nextTokenHash });
+        rotated = await store.rotateDeviceToken({ deviceId: pathDeviceId, nextTokenHash, rotationId, rotatedAt });
       } catch {
         console.error("OWNER_DEVICE_ROTATION_FAILED", "storage_error");
         return fail(503, "owner_rotation_unavailable", "The credential rotation did not complete. Sign a fresh statement to retry.");
@@ -1255,17 +1261,14 @@ export function registerDeviceCommandBridge(app, {
         if (rotated?.code === "device_not_paired") {
           return fail(404, "device_not_paired", "The paired device was not found or is revoked. No credential was delivered.");
         }
+        if (rotated?.code === "rotation_outcome_not_recorded") {
+          console.error("OWNER_DEVICE_ROTATION_OUTCOME_FAILED", "storage_error");
+          return fail(503, "owner_rotation_unavailable", "The credential rotation did not complete. Sign a fresh statement to retry.");
+        }
         console.warn("OWNER_DEVICE_ROTATION_REFUSED", JSON.stringify({ code: "rotation_conflict" }));
         return fail(409, "rotation_conflict", "Another rotation or revocation changed this device first. No credential was delivered.");
       }
-      const rotatedAt = new Date().toISOString();
-      try {
-        if (typeof store.markRotationComplete === "function") {
-          await store.markRotationComplete({ rotationId, rotatedAt });
-        }
-      } catch {
-        console.warn("OWNER_DEVICE_ROTATION_AUDIT_MARK_FAILED", "storage_error");
-      }
+      let auditRecorded = false;
       try {
         const recorded = await securityEvents.record({
           category: "credential.rotation",
@@ -1283,11 +1286,29 @@ export function registerDeviceCommandBridge(app, {
             stagingOnly: true
           })
         });
-        if (recorded?.ok === false) {
-          console.warn("OWNER_DEVICE_ROTATION_AUDIT_FAILED", String(recorded.code || "audit_failed").slice(0, 80));
+        auditRecorded = recorded?.ok === true;
+        if (!auditRecorded) {
+          console.warn("OWNER_DEVICE_ROTATION_AUDIT_FAILED", String(recorded?.code || "audit_failed").slice(0, 80));
         }
       } catch {
         console.warn("OWNER_DEVICE_ROTATION_AUDIT_FAILED", "audit_failed");
+      }
+      if (!auditRecorded) {
+        try {
+          await store.markRotationAuditFailed({ rotationId });
+        } catch {
+          console.warn("OWNER_DEVICE_ROTATION_AUDIT_MARK_FAILED", "storage_error");
+        }
+        return fail(503, "rotation_audit_incomplete", "The credential replacement could not be fully audited. No credential was delivered; sign a fresh statement to rotate again.");
+      }
+      let finalized = false;
+      try {
+        finalized = await store.markRotationAudited({ rotationId });
+      } catch {
+        console.warn("OWNER_DEVICE_ROTATION_AUDIT_MARK_FAILED", "storage_error");
+      }
+      if (!finalized) {
+        return fail(503, "rotation_audit_incomplete", "The credential replacement could not be fully audited. No credential was delivered; sign a fresh statement to rotate again.");
       }
       return res.status(200).json({
         ok: true,

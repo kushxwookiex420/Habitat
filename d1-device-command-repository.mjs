@@ -21,6 +21,20 @@ export function createD1DeviceCommandRepository({ accountId, databaseId, apiToke
     }
     return payload.result || [];
   }
+  async function batchQuery(statements) {
+    // D1 REST batch form: all statements run in one SQLite transaction and commit together.
+    const response = await fetchImpl(endpoint, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${apiToken}`, "Content-Type": "application/json" },
+      body: JSON.stringify({ batch: statements })
+    });
+    let payload = {};
+    try { payload = await response.json(); } catch {}
+    if (!response.ok || payload?.success !== true || !Array.isArray(payload.result)) {
+      throw new Error(`D1 device-command batch failed with HTTP ${response.status}; verify D1 configuration.`);
+    }
+    return payload.result;
+  }
   function decode(row) {
     try {
       const command = JSON.parse(row.record_json);
@@ -96,37 +110,56 @@ export function createD1DeviceCommandRepository({ accountId, databaseId, apiToke
      */
     async consumeRotationNonce({ rotationId, keyId, nonce, ownerDeviceId, operation, statementHash, issuedAt, expiresAt, consumedAt }) {
       const result = await query(
-        "INSERT INTO habitat_ax_owner_device_rotation_nonces (key_id, nonce, owner_device_id, operation, statement_hash, issued_at, expires_at, consumed_at, rotation_id) " +
-        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(key_id, nonce) DO NOTHING RETURNING rotation_id",
+        "INSERT INTO habitat_ax_owner_device_rotation_nonces (key_id, nonce, owner_device_id, operation, statement_hash, issued_at, expires_at, consumed_at, rotation_id, outcome) " +
+        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'consumed') ON CONFLICT(key_id, nonce) DO NOTHING RETURNING rotation_id",
         [keyId, nonce, ownerDeviceId, operation, statementHash, issuedAt, expiresAt, consumedAt, rotationId]
       );
       return Boolean(result[0]?.results?.length);
     },
     /**
-     * Replace the credential hash for one active paired device without changing its identity.
-     * Reads the current hash internally and updates only when it still matches, so two concurrent
-     * rotations or a concurrent revocation cannot both succeed. The old hash is invalidated by the
-     * same single UPDATE; the method never returns either hash.
+     * Mission 062/063: replace the credential hash for one active paired device without changing
+     * its identity, and atomically move the durable nonce row to rotated_unaudited in the same D1
+     * batch transaction. The device UPDATE only matches the current hash, so two concurrent
+     * rotations or a concurrent revocation cannot both succeed. The nonce outcome UPDATE only
+     * matches when the new hash is present on the same active device, so it cannot mark a failed
+     * replacement as rotated. Neither hash is returned.
      */
-    async rotateDeviceToken({ deviceId, nextTokenHash }) {
+    async rotateDeviceToken({ deviceId, nextTokenHash, rotationId, rotatedAt }) {
       const current = await query(
         "SELECT token_hash FROM habitat_paired_devices WHERE device_id = ? AND revoked_at IS NULL LIMIT 1",
         [deviceId]
       );
       const previousHash = String(current[0]?.results?.[0]?.token_hash || "");
       if (!previousHash) return { ok: false, code: "device_not_paired" };
-      const updated = await query(
-        "UPDATE habitat_paired_devices SET token_hash = ? WHERE device_id = ? AND revoked_at IS NULL AND token_hash = ? RETURNING device_id",
-        [nextTokenHash, deviceId, previousHash]
-      );
-      if (!updated[0]?.results?.length) return { ok: false, code: "rotation_conflict" };
+      const results = await batchQuery([
+        {
+          sql: "UPDATE habitat_paired_devices SET token_hash = ? WHERE device_id = ? AND revoked_at IS NULL AND token_hash = ? RETURNING device_id",
+          params: [nextTokenHash, deviceId, previousHash]
+        },
+        {
+          sql: "UPDATE habitat_ax_owner_device_rotation_nonces SET outcome = 'rotated_unaudited', rotated_at = ? WHERE rotation_id = ? AND outcome = 'consumed' AND EXISTS (SELECT 1 FROM habitat_paired_devices WHERE device_id = ? AND revoked_at IS NULL AND token_hash = ?) RETURNING rotation_id",
+          params: [rotatedAt, rotationId, deviceId, nextTokenHash]
+        }
+      ]);
+      const deviceChanged = Boolean(results[0]?.results?.length);
+      const outcomeChanged = Boolean(results[1]?.results?.length);
+      if (!deviceChanged) return { ok: false, code: "rotation_conflict" };
+      if (!outcomeChanged) return { ok: false, code: "rotation_outcome_not_recorded" };
       return { ok: true };
     },
-    /** Mark the durable rotation audit row complete after the token replacement committed. */
-    async markRotationComplete({ rotationId, rotatedAt }) {
+    /** Mark the rotation fully audited only after the security event was durably recorded. */
+    async markRotationAudited({ rotationId }) {
       const result = await query(
-        "UPDATE habitat_ax_owner_device_rotation_nonces SET rotated_at = ? WHERE rotation_id = ? AND rotated_at IS NULL RETURNING rotation_id",
-        [rotatedAt, rotationId]
+        "UPDATE habitat_ax_owner_device_rotation_nonces SET outcome = 'audited' WHERE rotation_id = ? AND outcome = 'rotated_unaudited' RETURNING rotation_id",
+        [rotationId]
+      );
+      return Boolean(result[0]?.results?.length);
+    },
+    /** Mark a completed token replacement whose durable security event failed. */
+    async markRotationAuditFailed({ rotationId }) {
+      const result = await query(
+        "UPDATE habitat_ax_owner_device_rotation_nonces SET outcome = 'audit_failed' WHERE rotation_id = ? AND outcome = 'rotated_unaudited' RETURNING rotation_id",
+        [rotationId]
       );
       return Boolean(result[0]?.results?.length);
     },

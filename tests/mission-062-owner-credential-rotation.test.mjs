@@ -155,30 +155,43 @@ function memoryDeviceRepository(faults = {}) {
       if (faults.failNonce) throw new Error("simulated_nonce_storage_failure");
       const key = row.keyId + ":" + row.nonce;
       if (rotationNonces.has(key)) return false;
-      rotationNonces.set(key, { ...row, rotatedAt: null });
+      rotationNonces.set(key, { ...row, outcome: "consumed", rotatedAt: null });
       return true;
     },
-    async rotateDeviceToken({ deviceId, nextTokenHash }) {
-      rotationCalls.push({ type: "rotate", deviceId, nextTokenHash });
+    async rotateDeviceToken({ deviceId, nextTokenHash, rotationId, rotatedAt }) {
+      rotationCalls.push({ type: "rotate", deviceId, nextTokenHash, rotationId, rotatedAt });
       if (faults.throwBeforeRotate) throw new Error("simulated_rotate_storage_failure");
       if (faults.failRotateBeforeUpdate) return { ok: false, code: "rotation_conflict" };
       const row = devices.get(deviceId);
       if (!row || row.revoked) return { ok: false, code: "device_not_paired" };
       const snapshot = row.tokenHash;
       if (faults.rotateGate) await faults.rotateGate;
-      if (faults.rotateGate && devices.get(deviceId)?.tokenHash !== snapshot) {
+      if (devices.get(deviceId)?.tokenHash !== snapshot) {
         return { ok: false, code: "rotation_conflict" };
       }
+      const nonceRow = [...rotationNonces.values()].find(item => item.rotationId === rotationId && item.outcome === "consumed");
+      if (!nonceRow) return { ok: false, code: "rotation_conflict" };
+      // Simulated D1 batch: device hash and nonce outcome commit together.
       devices.set(deviceId, { ...row, previousTokenHash: snapshot, tokenHash: nextTokenHash });
+      nonceRow.outcome = "rotated_unaudited";
+      nonceRow.rotatedAt = rotatedAt;
       if (faults.throwAfterRotate) throw new Error("simulated_response_loss_after_update");
       return { ok: true };
     },
-    async markRotationComplete({ rotationId, rotatedAt }) {
-      rotationCalls.push({ type: "mark", rotationId, rotatedAt });
-      if (faults.failMark) throw new Error("simulated_audit_mark_failure");
-      for (const row of rotationNonces.values()) {
-        if (row.rotationId === rotationId) row.rotatedAt = rotatedAt;
-      }
+    async markRotationAudited({ rotationId }) {
+      rotationCalls.push({ type: "audit", rotationId });
+      if (faults.failMarkAudited || faults.failAllMarks) throw new Error("simulated_audit_mark_failure");
+      const row = [...rotationNonces.values()].find(item => item.rotationId === rotationId);
+      if (!row || row.outcome !== "rotated_unaudited") return false;
+      row.outcome = "audited";
+      return true;
+    },
+    async markRotationAuditFailed({ rotationId }) {
+      rotationCalls.push({ type: "audit_failed", rotationId });
+      if (faults.failMarkAuditFailed || faults.failAllMarks) throw new Error("simulated_audit_failure_mark_error");
+      const row = [...rotationNonces.values()].find(item => item.rotationId === rotationId);
+      if (!row || row.outcome !== "rotated_unaudited") return false;
+      row.outcome = "audit_failed";
       return true;
     },
     async enqueue(row) { commands.set(row.id, structuredClone(row)); },
@@ -214,10 +227,10 @@ function seedPairedDevice(repo, deviceId, token, info = { model: "SM-S948U1" }) 
   });
 }
 
-async function setupRotation({ repo = memoryDeviceRepository(), env = stagingEnv(), now = () => Date.now(), ownerVerifier = null, includeSecurity = true } = {}) {
+async function setupRotation({ repo = memoryDeviceRepository(), env = stagingEnv(), now = () => Date.now(), ownerVerifier = null, includeSecurity = true, securityRepository: securityRepositoryOverride = null } = {}) {
   const app = makeApp();
   const verifier = ownerVerifier || createOwnerAttestation({ secret: ATTESTATION_KEY, now });
-  const securityRepository = includeSecurity ? createMemorySecurityEventRepository() : null;
+  const securityRepository = includeSecurity ? (securityRepositoryOverride || createMemorySecurityEventRepository()) : null;
   const bridge = registerDeviceCommandBridge(app, {
     env,
     repository: repo,
@@ -483,6 +496,7 @@ test("M062-A04 success replaces only the target credential once, keeps identity,
   assert.ok(nonceRow, "durable nonce row exists");
   assert.equal(nonceRow.ownerDeviceId, OWNER_ID);
   assert.equal(nonceRow.operation, "owner.device.rotate");
+  assert.equal(nonceRow.outcome, "audited", "nonce row records the fully audited final outcome");
   assert.ok(nonceRow.rotatedAt, "nonce row records completion");
   assertNoCredentialMaterial(JSON.stringify(nonceRow), [newToken, newHash, "s26-old-token-test-only", digest("s26-old-token-test-only"), oldMac, ATTESTATION_KEY], "nonce audit row");
   assert.equal(Object.keys(nonceRow).some(key => /token|credential|mac|secret/i.test(key)), false, "nonce row has no credential columns");
@@ -533,6 +547,8 @@ test("M062-A05 failed storage and nonce failures leave the old credential and pa
   assert.equal(repo.devices.size, 1);
   assert.equal(repo.devices.get(OWNER_ID).createdAt, OLD_CREATED);
   assert.equal(repo.rotationNonces.size, 1, "failed replacement spends the nonce");
+  assert.equal([...repo.rotationNonces.values()][0].outcome, "consumed");
+  assert.equal([...repo.rotationNonces.values()][0].rotatedAt, null);
   delete repo.faults.failRotateBeforeUpdate;
 
   repo.faults.throwBeforeRotate = true;
@@ -542,6 +558,7 @@ test("M062-A05 failed storage and nonce failures leave the old credential and pa
   assert.equal(JSON.stringify(thrown.body || {}).includes("token"), false);
   assert.equal(await repo.verifyDeviceToken(oldToken, OWNER_ID), true);
   assert.equal(repo.rotationNonces.size, 2);
+  assert.equal([...repo.rotationNonces.values()][1].outcome, "consumed");
   delete repo.faults.throwBeforeRotate;
 
   repo.faults.failNonce = true;
@@ -574,7 +591,8 @@ test("M062-A06 interrupted rotation after update loses delivery, invalidates old
   assert.equal(repo.devices.get(OWNER_ID).createdAt, OLD_CREATED);
   assert.deepEqual(repo.devices.get(OWNER_ID).deviceInfo, { model: "SM-S948U1" });
   const nonceRow = [...repo.rotationNonces.values()][0];
-  assert.equal(nonceRow.rotatedAt, null, "interrupted rotation is visible as consumed but not marked complete");
+  assert.equal(nonceRow.outcome, "rotated_unaudited", "interrupted rotation has an unambiguous token-replaced outcome");
+  assert.ok(nonceRow.rotatedAt, "token replacement timestamp is committed with the outcome");
   assert.equal(securityRepository._rows.filter(event => event.category === "credential.rotation").length, 0, "no false success audit");
   delete repo.faults.throwAfterRotate;
 
@@ -621,6 +639,9 @@ test("M062-A07 duplicate and concurrent rotation attempts produce one winner and
   assert.equal(loser.body.code, "rotation_conflict");
   assert.equal(JSON.stringify(loser.body || {}).includes(winner.body.token), false);
   assert.equal(repo.rotationNonces.size, 3, "both racing nonces were consumed; the loser needs a fresh proof");
+  const raceNonces = [...repo.rotationNonces.values()];
+  assert.equal(raceNonces.filter(row => row.outcome === "audited").length, 2);
+  assert.equal(raceNonces.filter(row => row.outcome === "consumed").length, 1);
   assert.equal(await repo.verifyDeviceToken("old-device-token-test-only", OWNER_ID), false);
   assert.equal(await repo.verifyDeviceToken(winner.body.token, OWNER_ID), true);
   assert.equal(repo.devices.size, 1);
@@ -655,10 +676,15 @@ test("M062-A09 Android import is Keystore-encrypted, masked, screenshot-blocked 
   assert.match(importBlock, /cipher\.init\(Cipher\.ENCRYPT_MODE, getOrCreateKey\(\)\)/);
   assert.match(importBlock, /prefs\.edit\(\)\s*\n\s*\.putString\("encrypted_token", Base64\.encodeToString\(packed, Base64\.NO_WRAP\)\)\s*\n\s*\.commit\(\)/);
   assert.match(importBlock, /if \(!committed\)/, "failed commit path present");
-  assert.match(importBlock, /restore\.putString\("encrypted_token", previous\)/, "failed commit restores previous ciphertext");
+  assert.match(importBlock, /restore\.putString\("encrypted_token", previousSnapshot\)/, "failed commit restores previous ciphertext");
   assert.match(importBlock, /restore\.remove\("encrypted_token"\)/, "no previous credential restores absence");
   assert.equal(importBlock.includes("clearCredentials"), false, "failed import never clears pairing");
-  assert.equal(importBlock.includes("device_id"), false, "import never rewrites device identity");
+  assert.equal(/putString\(\s*"device_id"|remove\(\s*"device_id"/.test(importBlock), false, "import never rewrites device identity");
+  assert.match(importBlock, /prefs\.getString\("device_id", null\)/, "import reads the existing paired device ID");
+  assert.match(importBlock, /OwnerCredentialImport\.existingDeviceId/, "import requires an existing valid device ID");
+  assert.match(importBlock, /verifyRotatedCredential\(clean, existingDeviceId\)/, "import verifies the candidate before replacement");
+  assert.match(importBlock, /synchronized\(CREDENTIAL_STORE_LOCK\)/, "import serializes writers with one process-wide lock");
+  assert.match(importBlock, /prefs\.getString\("encrypted_token", null\) != previousSnapshot/, "import checks the ciphertext snapshot again before commit");
   assert.equal(/Log\.[a-z]+\(/i.test(importBlock), false, "import never logs");
   assert.equal(importBlock.includes("ClipboardManager"), false, "import never copies to clipboard");
   assert.equal(importBlock.includes("Toast"), false, "bridge never shows credential UI");
@@ -705,9 +731,10 @@ test("M062-M01 migration 0040 is additive, nonce-unique and stores no credential
   for (const forbidden of ["token_hash", "device_token", "raw_token", "attestation_mac", "secret_key"]) {
     assert.equal(statements.includes(forbidden), false, "migration stores no credential material: " + forbidden);
   }
+  assert.match(statements, /CHECK \(outcome IN \('consumed', 'rotated_unaudited', 'audited', 'audit_failed'\)\)/);
   const columns = [...statements.matchAll(/^\s{2}([a-z_]+)\s+(?:TEXT|INTEGER)/gm)].map(match => match[1]);
   assert.deepEqual(columns.sort(), [
-    "consumed_at", "expires_at", "issued_at", "key_id", "nonce", "operation",
+    "consumed_at", "expires_at", "issued_at", "key_id", "nonce", "operation", "outcome",
     "owner_device_id", "rotated_at", "rotation_id", "statement_hash"
   ]);
   const contract = read("scripts/schema-contract.mjs");
@@ -733,7 +760,8 @@ test("M062-S02 rotation source enforces staging, auth, attestation, nonce and on
     "store.consumeRotationNonce(",
     "randomBytes(32).toString(\"base64url\")",
     "store.rotateDeviceToken(",
-    "securityEvents.record("
+    "securityEvents.record(",
+    "store.markRotationAudited("
   ];
   let previous = -1;
   for (const needle of order) {
@@ -745,7 +773,10 @@ test("M062-S02 rotation source enforces staging, auth, attestation, nonce and on
   assert.equal(route.includes("token_hash"), false, "route delegates hashing/storage to repository");
   assert.match(repo, /ON CONFLICT\(key_id, nonce\) DO NOTHING RETURNING rotation_id/);
   assert.match(repo, /UPDATE habitat_paired_devices SET token_hash = \? WHERE device_id = \? AND revoked_at IS NULL AND token_hash = \? RETURNING device_id/);
-  assert.match(repo, /UPDATE habitat_ax_owner_device_rotation_nonces SET rotated_at = \? WHERE rotation_id = \? AND rotated_at IS NULL RETURNING rotation_id/);
+  assert.match(repo, /SET outcome = 'rotated_unaudited', rotated_at = \? WHERE rotation_id = \? AND outcome = 'consumed' AND EXISTS/);
+  assert.match(repo, /SET outcome = 'audited' WHERE rotation_id = \? AND outcome = 'rotated_unaudited' RETURNING rotation_id/);
+  assert.match(repo, /SET outcome = 'audit_failed' WHERE rotation_id = \? AND outcome = 'rotated_unaudited' RETURNING rotation_id/);
+  assert.match(repo, /body: JSON\.stringify\(\{ batch: statements \}\)/);
   assert.equal(/return\s+\{[^}]*token_hash/.test(repo), false);
   const helper = read("ax-owner-device-rotation.mjs");
   assert.match(helper, /validateOwnerDeviceRotationTarget/);

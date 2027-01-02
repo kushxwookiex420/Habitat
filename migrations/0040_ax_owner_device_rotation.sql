@@ -7,10 +7,18 @@
 --
 -- (key_id, nonce) is the replay boundary. A row is retained after consumption so a replayed owner
 -- attestation stays refused. The table stores only public identifiers, the operation, statement
--- hash, timing and the rotation id/outcome marker. It never stores a raw device credential, token
--- hash, MAC, private attestation key or request body. rotated_at NULL with consumed_at set means the
--- nonce was consumed but the credential replacement did not complete; a fresh signed statement is
--- required to try again.
+-- hash, timing, rotation id and an explicit final outcome. It never stores a raw device credential,
+-- token hash, MAC, private attestation key or request body.
+--
+-- Outcome state machine (no credential delivery unless outcome = 'audited'):
+--   consumed           Nonce spent; no token replacement committed (failed/conflicting replacement
+--                      or interrupted before the atomic replacement batch). Requires a fresh proof.
+--   rotated_unaudited  Token replacement committed atomically with this state; durable security
+--                      audit/completion is not confirmed. No credential delivered; fresh proof needed.
+--   audited            Token replacement committed, security event durably recorded and completion
+--                      marked. This is the only state in which the one-time credential is returned.
+--   audit_failed       Token replacement committed but the durable security event failed. No
+--                      credential delivered; replay remains refused and a fresh proof is needed.
 --
 -- Rollback (only with owner approval, after disabling the rotation route):
 --   DROP INDEX IF EXISTS habitat_ax_owner_device_rotation_device;
@@ -25,6 +33,7 @@ CREATE TABLE IF NOT EXISTS habitat_ax_owner_device_rotation_nonces (
   expires_at TEXT NOT NULL,
   consumed_at TEXT NOT NULL,
   rotation_id TEXT NOT NULL UNIQUE CHECK (length(rotation_id) BETWEEN 1 AND 80),
+  outcome TEXT NOT NULL CHECK (outcome IN ('consumed', 'rotated_unaudited', 'audited', 'audit_failed')),
   rotated_at TEXT,
   PRIMARY KEY (key_id, nonce)
 );

@@ -54,6 +54,7 @@
   },
   "workflows": [
     {"path":".github/workflows/android-apk.yml","classification":"non-staging","scope":"build"},
+    {"path":".github/workflows/android-unit-tests.yml","classification":"non-staging","scope":"build"},
     {"path":".github/workflows/artifact_001.yml","classification":"non-staging","scope":"production","profileOverrides":{"staging":{"classification":"staging-d1","scope":"staging"},"pr357":{"classification":"staging-d1","scope":"staging"}}},
     {"path":".github/workflows/artifact_002.yml","classification":"non-staging","scope":"production","profileOverrides":{"staging":{"classification":"staging-d1","scope":"staging"},"pr357":{"classification":"staging-d1","scope":"staging"}}},
     {"path":".github/workflows/artifact_003.yml","classification":"non-staging","scope":"production","profileOverrides":{"staging":{"classification":"staging-d1","scope":"staging"},"pr357":{"classification":"staging-d1","scope":"staging"}}},

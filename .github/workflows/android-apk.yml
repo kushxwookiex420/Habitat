@@ -1,14 +1,9 @@
 name: Android APK
 
+# Manual owner dispatch only. Automatic source checks run in android-unit-tests.yml without
+# APK artifacts, release signing or upload. This workflow never runs on a push.
 on:
   workflow_dispatch:
-  push:
-    paths:
-      - "app/**"
-      - "build.gradle.kts"
-      - "settings.gradle.kts"
-      - "gradle.properties"
-      - ".github/workflows/android-apk.yml"
 
 permissions:
   contents: read

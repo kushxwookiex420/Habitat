@@ -22,16 +22,44 @@ class OwnerCredentialImportTest {
     }
 
     @Test
+    fun requiresExistingPairedDeviceIdAndNeverCreatesIdentity() {
+        assertEquals("android-b01dcf", OwnerCredentialImport.existingDeviceId("  android-b01dcf \n"))
+        assertEquals("s26-ultra", OwnerCredentialImport.existingDeviceId("s26-ultra"))
+        assertNull(OwnerCredentialImport.existingDeviceId(null))
+        assertNull(OwnerCredentialImport.existingDeviceId(""))
+        assertNull(OwnerCredentialImport.existingDeviceId("   "))
+        assertNull(OwnerCredentialImport.existingDeviceId("*"))
+        assertNull(OwnerCredentialImport.existingDeviceId("-starts-with-dash"))
+        assertNull(OwnerCredentialImport.existingDeviceId("bad id"))
+        assertNull(OwnerCredentialImport.existingDeviceId("a".repeat(129)))
+    }
+
+    @Test
+    fun verificationIsPinnedToExactStagingHttpsOrigin() {
+        assertTrue(OwnerCredentialImport.isPinnedStagingBaseUrl("https://habitat-staging-e3ie.onrender.com"))
+        assertTrue(OwnerCredentialImport.isPinnedStagingBaseUrl("https://habitat-staging-e3ie.onrender.com/"))
+        assertTrue(OwnerCredentialImport.isPinnedStagingBaseUrl("  https://habitat-staging-e3ie.onrender.com  "))
+        assertFalse(OwnerCredentialImport.isPinnedStagingBaseUrl("http://habitat-staging-e3ie.onrender.com"))
+        assertFalse(OwnerCredentialImport.isPinnedStagingBaseUrl("https://habitat-1-szzd.onrender.com"))
+        assertFalse(OwnerCredentialImport.isPinnedStagingBaseUrl("https://habitat-staging-e3ie.onrender.com/path"))
+        assertFalse(OwnerCredentialImport.isPinnedStagingBaseUrl("https://habitat-staging-e3ie.onrender.com?query=1"))
+        assertFalse(OwnerCredentialImport.isPinnedStagingBaseUrl("https://user@habitat-staging-e3ie.onrender.com"))
+        assertFalse(OwnerCredentialImport.isPinnedStagingBaseUrl(""))
+        assertFalse(OwnerCredentialImport.isPinnedStagingBaseUrl(null))
+    }
+
+    @Test
     fun statusMessagesNeverContainCredentialMaterial() {
         val token = "secret-token-" + "z".repeat(40)
         val success = OwnerCredentialImport.successMessage()
         val failure = OwnerCredentialImport.failureMessage()
         assertTrue(success.contains("unchanged"))
         assertTrue(failure.contains("unchanged"))
+        assertTrue(success.contains("verified"))
         assertFalse(success.contains(token))
         assertFalse(failure.contains(token))
         assertFalse(success.contains("token"))
         assertFalse(failure.contains("token"))
-        assertEquals("Phone credential replaced securely. Pairing identity is unchanged.", success)
+        assertEquals("Phone credential verified and replaced securely. Pairing identity is unchanged.", success)
     }
 }

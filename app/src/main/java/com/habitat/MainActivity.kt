@@ -722,7 +722,7 @@ class MainActivity : Activity() {
             setPadding(0, 16, 0, 0)
         }
         val importHelp = TextView(this).apply {
-            text = "After the owner rotates the credential on pinned staging, paste the new one-time value here. It is encrypted with the existing Android Keystore key. A failed import keeps the current pairing unchanged."
+            text = "After the owner rotates the credential on pinned staging, paste the new one-time value here. The phone verifies it with pinned staging before storing it with the existing Android Keystore key. A rejected, failed or interrupted import keeps the current pairing unchanged."
             textSize = 11f
             setTextColor(Color.DKGRAY)
         }
@@ -796,12 +796,12 @@ class MainActivity : Activity() {
             importButton.setOnClickListener {
                 val candidate = importCredential.text?.toString()?.trim().orEmpty()
                 importCredential.setText("")
-                if (candidate.length !in OwnerCredentialImport.MIN_LENGTH..OwnerCredentialImport.MAX_LENGTH) {
+                if (OwnerCredentialImport.normalizeToken(candidate) == null) {
                     importStatus.text = OwnerCredentialImport.failureMessage()
                     return@setOnClickListener
                 }
                 importButton.isEnabled = false
-                importStatus.text = "Encrypting and storing the new credential..."
+                importStatus.text = "Verifying with pinned staging, then encrypting and storing..."
                 Thread({
                     val imported = deviceBridge.importRotatedCredential(candidate)
                     runOnUiThread {
