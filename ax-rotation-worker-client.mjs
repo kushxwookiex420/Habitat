@@ -65,7 +65,6 @@ export function createOwnerRotationWorkerClient({
     const endpoint = origin + OWNER_ROTATION_WORKER_PATH;
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), safeTimeout);
-    timer.unref?.();
     let response;
     let payload = null;
     try {
