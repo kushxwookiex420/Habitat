@@ -42,7 +42,16 @@ function clean(value, max) {
 function redact(value) {
   return clean(value, 400)
     .replace(/sk-[A-Za-z0-9_-]{8,}/g, "[redacted]")
-    .replace(/Bearer\s+[A-Za-z0-9._~+/=-]{8,}/gi, "Bearer [redacted]");
+    .replace(/Bearer\s+[A-Za-z0-9._~+/=-]{8,}/gi, "Bearer [redacted]")
+    .replace(/\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{12,}/g, "[redacted]");
+}
+
+function evidenceRefsOf(value) {
+  if (!Array.isArray(value)) return [];
+  const refs = value
+    .map(item => redact(typeof item === "string" ? item : JSON.stringify(item)))
+    .filter(Boolean);
+  return [...new Set(refs)].slice(0, 12);
 }
 
 export function incidentFingerprint(kind, subject) {
@@ -61,12 +70,15 @@ export function createIncidentService({
 } = {}) {
   const tokens = new Map();
 
-  async function record({ kind, severity = "warning", subject = "global", title, detail = null, recommendation = null, safeAction = null, observedAt = null } = {}) {
+  async function record({ kind, severity = "warning", subject = "global", title, detail = null, recommendation = null, safeAction = null, observedAt = null, subsystem = null, evidenceRefs = [], operation = null } = {}) {
     if (!repository) return { ok: false, code: "incidents_not_configured" };
     const incidentKind = clean(kind, 60);
     if (!incidentKind) return { ok: false, code: "incident_kind_required" };
     const level = INCIDENT_SEVERITIES.includes(severity) ? severity : "warning";
     const fingerprint = incidentFingerprint(incidentKind, subject);
+    const refs = evidenceRefsOf(evidenceRefs);
+    const subsystemName = subsystem ? clean(subsystem, 60) : null;
+    const operationName = operation ? clean(operation, 120) : null;
     let existing = null;
     try {
       existing = await repository.getByFingerprint(fingerprint);
@@ -82,13 +94,63 @@ export function createIncidentService({
       incident.updatedAt = at;
       incident.severity = level;
       if (detail) incident.detail = redact(detail);
+      if (recommendation) incident.recommendation = clean(recommendation, 300);
+      if (safeAction && SAFE_RECOVERY_ACTIONS.includes(safeAction)) incident.safeAction = safeAction;
+      if (subsystemName) incident.subsystem = subsystemName;
+      if (operationName) incident.operation = operationName;
+      incident.evidenceRefs = evidenceRefsOf([...(Array.isArray(incident.evidenceRefs) ? incident.evidenceRefs : []), ...refs]);
       try {
         const outcome = await repository.update(incident, existing.recordJson);
         if (!outcome.ok) return { ok: false, code: "incident_conflict", incident: outcome.incident };
         tokens.set(incident.id, outcome.recordJson);
-        return { ok: true, created: false, incident };
+        return { ok: true, created: false, reopened: false, incident };
       } catch (error) {
         log.error?.("AX_INCIDENT_UPDATE_FAILED", redact(error?.message || error));
+        return { ok: false, code: "incident_store_unavailable" };
+      }
+    }
+    // A resolved fingerprint is the same persistent incident identity. When the fault returns it is
+    // reopened, not silently ignored by the unique fingerprint, and the previous resolution plus the
+    // new evidence are kept as regression history.
+    if (existing?.incident && existing.incident.status === "resolved") {
+      const previous = existing.incident;
+      const regression = {
+        detectedAt: observedAt || at,
+        previousResolvedAt: previous.resolvedAt || null,
+        previousVerification: previous.recovery?.verification || previous.lastRecovery?.verification || null,
+        evidenceRefs: refs
+      };
+      const incident = {
+        ...previous,
+        status: "open",
+        severity: level,
+        subject: clean(subject, 160),
+        title: clean(title, 200) || previous.title || incidentKind,
+        detail: detail ? redact(detail) : previous.detail || null,
+        recommendation: recommendation ? clean(recommendation, 300) : previous.recommendation || null,
+        safeAction: safeAction && SAFE_RECOVERY_ACTIONS.includes(safeAction) ? safeAction : null,
+        subsystem: subsystemName || previous.subsystem || null,
+        operation: operationName || previous.operation || null,
+        evidenceRefs: evidenceRefsOf([...(Array.isArray(previous.evidenceRefs) ? previous.evidenceRefs : []), ...refs]),
+        occurrences: Number(previous.occurrences || 1) + 1,
+        regressionCount: Number(previous.regressionCount || 0) + 1,
+        openedAt: at,
+        regressionStartedAt: observedAt || at,
+        lastObservedAt: observedAt || at,
+        updatedAt: at,
+        resolvedAt: null,
+        resolvedBy: null,
+        lastRecovery: previous.recovery || previous.lastRecovery || null,
+        recovery: null,
+        regressions: [...(Array.isArray(previous.regressions) ? previous.regressions : []), regression].slice(-10)
+      };
+      try {
+        const outcome = await repository.update(incident, existing.recordJson);
+        if (!outcome.ok) return { ok: false, code: "incident_conflict", incident: outcome.incident };
+        tokens.set(incident.id, outcome.recordJson);
+        return { ok: true, created: false, reopened: true, incident };
+      } catch (error) {
+        log.error?.("AX_INCIDENT_REOPEN_FAILED", redact(error?.message || error));
         return { ok: false, code: "incident_store_unavailable" };
       }
     }
@@ -103,8 +165,13 @@ export function createIncidentService({
       detail: detail ? redact(detail) : null,
       recommendation: recommendation ? clean(recommendation, 300) : null,
       safeAction: safeAction && SAFE_RECOVERY_ACTIONS.includes(safeAction) ? safeAction : null,
+      subsystem: subsystemName,
+      operation: operationName,
+      evidenceRefs: refs,
       occurrences: 1,
+      regressionCount: 0,
       firstObservedAt: observedAt || at,
+      openedAt: at,
       lastObservedAt: observedAt || at,
       createdAt: at,
       updatedAt: at,
@@ -114,7 +181,7 @@ export function createIncidentService({
       const created = await repository.create(incident);
       const stored = created.incident || incident;
       tokens.set(stored.id, created.recordJson);
-      return { ok: true, created: created.created === true, incident: stored };
+      return { ok: true, created: created.created === true, reopened: false, incident: stored };
     } catch (error) {
       log.error?.("AX_INCIDENT_CREATE_FAILED", redact(error?.message || error));
       return { ok: false, code: "incident_store_unavailable" };
@@ -156,6 +223,7 @@ export function createIncidentService({
     incident.resolvedBy = clean(by, 120) || "system";
     incident.recovery = {
       ...(incident.recovery || {}),
+      resolvedAt: incident.resolvedAt,
       verified: verification?.verified === true,
       verification: {
         verified: verification?.verified === true,
