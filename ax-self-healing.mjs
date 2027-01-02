@@ -400,8 +400,9 @@ function withTimeout(promise, ms) {
       clearTimeout(timer);
       resolve({ timedOut, value: null });
     };
+    // Keep the timer referenced while we await the bounded action. An unref timer let the event
+    // loop drain before the timeout could resolve when a stuck action had no other handle.
     const timer = setTimeout(() => finish(true), Math.max(1, Number(ms) || 1));
-    timer.unref?.();
     Promise.resolve(promise).then(
       value => {
         if (done) return;
