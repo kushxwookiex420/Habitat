@@ -231,131 +231,41 @@ function captureLogs() {
   };
 }
 
-test("M064-D01 REST batch contract is not proven atomic; batch rejection fails closed and the adapter claims no guarantee", async () => {
+test("M064-D01 REST batch path is removed from rotation; the Worker D1 binding path is required", async () => {
   const adapterSource = read("d1-device-command-repository.mjs");
+  const workerSource = read("workers/owner-credential-rotation/src/index.mjs");
   const migrationSource = read("migrations/0040_ax_owner_device_rotation.sql");
-  assert.match(adapterSource, /Do not treat REST batch atomicity as proven/);
-  assert.match(adapterSource, /documented only for the Workers/);
-  assert.match(migrationSource, /actual Cloudflare D1 REST/);
-  assert.match(migrationSource, /not proven/);
+  assert.match(adapterSource, /documented Workers D1 binding env\.DB\.batch\(\) transaction guarantee/);
+  assert.equal(adapterSource.includes("body: JSON.stringify({ batch: statements })"), false, "Render no longer sends a REST batch for rotation");
+  assert.equal(adapterSource.includes("batchQuery"), false, "the unproven REST batch helper is removed");
+  assert.match(workerSource, /env\.DB\.batch\(\[/);
+  assert.match(migrationSource, /documented Workers D1 binding env\.DB\.batch\(\)/);
 
-  const oldHash = digest("mission-064-old-hash-test-only");
-  const nextHash = digest("mission-064-next-hash-test-only");
-  const rotationId = "rot_mission_064_d01";
-  const calls = [];
-  let batchBody = null;
-  const fetchImpl = async (_url, options) => {
-    const body = JSON.parse(options.body);
-    calls.push(body);
-    if (!body.batch) {
-      return { ok: true, status: 200, async json() { return { success: true, result: [{ results: [{ token_hash: oldHash }] }] }; } };
-    }
-    batchBody = body.batch;
-    return { ok: true, status: 200, async json() { return { success: true, result: [{ results: [{ device_id: OWNER_ID }] }, { results: [{ rotation_id: rotationId }] }] }; } };
-  };
+  let fetchCalls = 0;
   const adapter = createD1DeviceCommandRepository({
     accountId: STAGING_ACCOUNT,
     databaseId: STAGING_DB,
     apiToken: "mission-064-test-only-d1-token",
-    fetchImpl
+    fetchImpl: async () => { fetchCalls += 1; return { ok: true, status: 200, async json() { return { success: true, result: [{ results: [] }] }; } }; }
   });
-  assert.deepEqual(await adapter.rotateDeviceToken({
-    deviceId: OWNER_ID,
-    nextTokenHash: nextHash,
-    rotationId,
-    rotatedAt: "2027-01-02T05:00:00.000Z"
-  }), { ok: true });
-  assert.equal(calls.length, 2);
-  assert.equal(Array.isArray(batchBody), true, "adapter still sends the D1 REST batch body");
-  assert.equal(batchBody.length, 2);
-
-  const repo = memoryRepo({ throwBeforeRotate: true });
-  seed(repo);
-  const { app, verifier, securityRepository } = await setup({ repo });
-  const request = signedRequest(verifier);
-  const capture = captureLogs();
-  let res;
-  try {
-    res = await rotate(app, request);
-  } finally {
-    capture.restore();
-  }
-  assert.equal(res.statusCode, 503);
-  assert.equal(res.body.code, "owner_rotation_unavailable");
-  assert.equal(Object.hasOwn(res.body, "token"), false);
-  assert.equal(await repo.verifyDeviceToken(OLD_TOKEN, OWNER_ID), true, "batch rejection left the old credential valid");
-  assert.equal(repo.devices.get(OWNER_ID).lastSeenAt, OLD_SEEN);
-  assert.deepEqual(repo.devices.get(OWNER_ID).deviceInfo, OLD_INFO);
-  const row = [...repo.nonces.values()][0];
-  assert.equal(row.outcome, "consumed");
-  assert.equal(securityRepository._rows.length, 0);
-  const replay = await rotate(app, request);
-  assert.equal(replay.statusCode, 403);
-  assert.equal(replay.body.code, "owner_attestation_replayed");
-  assertNoSecrets(JSON.stringify(res.body) + "\n" + capture.logs.join("\n"), [OLD_TOKEN, digest(OLD_TOKEN), ATTESTATION_KEY, OPERATOR_TOKEN, request.body.attestation.mac], "batch rejection evidence");
-});
-
-test("M064-D02 REST batch partial commit is not atomic and leaves the durable nonce outcome ambiguous (blocker)", async () => {
-  const oldHash = digest("mission-064-partial-old-hash");
-  const nextHash = digest("mission-064-partial-next-hash");
-  const rotationId = "rot_mission_064_d02";
-  const state = { tokenHash: oldHash, outcome: "consumed" };
-  const fetchImpl = async (_url, options) => {
-    const body = JSON.parse(options.body);
-    if (!body.batch) {
-      return { ok: true, status: 200, async json() { return { success: true, result: [{ results: [{ token_hash: state.tokenHash }] }] }; } };
-    }
-    // Deliberately non-atomic REST behavior: first UPDATE commits, second UPDATE does not, response fails.
-    const [next, , expectedOld] = body.batch[0].params;
-    if (state.tokenHash === expectedOld) state.tokenHash = next;
-    return { ok: false, status: 500, async json() { return { success: false }; } };
-  };
-  const adapter = createD1DeviceCommandRepository({
-    accountId: STAGING_ACCOUNT,
-    databaseId: STAGING_DB,
-    apiToken: "mission-064-test-only-d1-token",
-    fetchImpl
-  });
+  assert.equal(adapter.rotationReady, false, "unconfigured Worker makes rotation not ready");
   await assert.rejects(adapter.rotateDeviceToken({
     deviceId: OWNER_ID,
-    nextTokenHash: nextHash,
-    rotationId,
-    rotatedAt: "2027-01-02T05:10:00.000Z"
-  }), /batch failed/);
-  assert.equal(state.tokenHash, nextHash, "simulated partial commit replaced the token hash");
-  assert.equal(state.outcome, "consumed", "simulated partial commit left the nonce outcome ambiguous");
+    nextTokenHash: digest("mission-064-next-hash-test-only"),
+    rotationId: "rot_mission_064_d01",
+    rotatedAt: "2027-01-02T05:00:00.000Z"
+  }), /Worker is not configured/);
+  assert.equal(fetchCalls, 0, "unconfigured rotation fails before any D1 REST query or batch");
+});
 
-  const repo = memoryRepo({ partialCommitRotate: true });
-  seed(repo);
-  const { app, verifier, securityRepository } = await setup({ repo });
-  const request = signedRequest(verifier);
-  const capture = captureLogs();
-  let res;
-  try {
-    res = await rotate(app, request);
-  } finally {
-    capture.restore();
-  }
-  assert.equal(res.statusCode, 503);
-  assert.equal(res.body.code, "owner_rotation_unavailable");
-  assert.equal(Object.hasOwn(res.body, "token"), false, "no credential delivered after partial commit");
-  assert.equal(await repo.verifyDeviceToken(OLD_TOKEN, OWNER_ID), false, "old credential was invalidated by the partial commit");
-  const firstRow = [...repo.nonces.values()][0];
-  assert.equal(firstRow.outcome, "consumed", "BLOCKER: nonce says consumed while the device token changed");
-  assert.equal(firstRow.rotatedAt, null);
-  assert.equal(securityRepository._rows.length, 0);
-  const replay = await rotate(app, request);
-  assert.equal(replay.statusCode, 403);
-  assert.equal(replay.body.code, "owner_attestation_replayed");
-
-  delete repo.faults.partialCommitRotate;
-  const fresh = await rotate(app, signedRequest(verifier));
-  assert.equal(fresh.statusCode, 200);
-  assert.equal(await repo.verifyDeviceToken(OLD_TOKEN, OWNER_ID), false);
-  assert.equal(await repo.verifyDeviceToken(fresh.body.token, OWNER_ID), true);
-  assert.equal([...repo.nonces.values()].filter(item => item.outcome === "audited").length, 1);
-  assert.equal([...repo.nonces.values()].filter(item => item.outcome === "consumed").length, 1);
-  assertNoSecrets(JSON.stringify(res.body) + "\n" + capture.logs.join("\n"), [OLD_TOKEN, digest(OLD_TOKEN), ATTESTATION_KEY, OPERATOR_TOKEN, request.body.attestation.mac, fresh.body.token], "partial commit evidence");
+test("M064-D02 partial REST batch path is removed; coupled update uses the documented Worker D1 batch primitive", () => {
+  const adapterSource = read("d1-device-command-repository.mjs");
+  const workerSource = read("workers/owner-credential-rotation/src/index.mjs");
+  assert.equal(/batchQuery|body:\s*JSON\.stringify\(\{\s*batch:/.test(adapterSource), false);
+  assert.match(adapterSource, /rotationWorker\.rotate\(/);
+  assert.match(workerSource, /results\s*=\s*await\s+env\.DB\.batch\(\[/);
+  assert.match(workerSource, /results\.length !== 2/);
+  assert.match(workerSource, /deviceChanged && outcomeChanged/);
 });
 
 test("M064-D03 ambiguous transport loss after commit does not replay or issue a second credential for the same proof", async () => {

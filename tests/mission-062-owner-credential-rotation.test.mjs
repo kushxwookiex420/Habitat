@@ -771,12 +771,17 @@ test("M062-S02 rotation source enforces staging, auth, attestation, nonce and on
   }
   assert.equal(/console\.(log|warn|error)\([^\n]*(deviceToken|nextTokenHash|body\.attestation|oldMac)/i.test(route), false, "route never logs credential or attestation material");
   assert.equal(route.includes("token_hash"), false, "route delegates hashing/storage to repository");
+  const rotationWorkerSource = read("workers/owner-credential-rotation/src/index.mjs");
   assert.match(repo, /ON CONFLICT\(key_id, nonce\) DO NOTHING RETURNING rotation_id/);
-  assert.match(repo, /UPDATE habitat_paired_devices SET token_hash = \? WHERE device_id = \? AND revoked_at IS NULL AND token_hash = \? RETURNING device_id/);
-  assert.match(repo, /SET outcome = 'rotated_unaudited', rotated_at = \? WHERE rotation_id = \? AND outcome = 'consumed' AND EXISTS/);
+  assert.match(repo, /rotationWorker\.rotate\(/);
+  assert.equal(repo.includes("body: JSON.stringify({ batch: statements })"), false, "Render never sends a D1 REST batch for rotation");
+  assert.match(rotationWorkerSource, /env\.DB\.batch\(\[/);
+  assert.match(rotationWorkerSource, /UPDATE habitat_paired_devices SET token_hash = \?/);
+  assert.match(rotationWorkerSource, /WHERE device_id = \? AND revoked_at IS NULL AND token_hash = \?/);
+  assert.match(rotationWorkerSource, /SET outcome = 'rotated_unaudited', rotated_at = \?/);
+  assert.match(rotationWorkerSource, /WHERE rotation_id = \? AND owner_device_id = \? AND outcome = 'consumed'/);
   assert.match(repo, /SET outcome = 'audited' WHERE rotation_id = \? AND outcome = 'rotated_unaudited' RETURNING rotation_id/);
   assert.match(repo, /SET outcome = 'audit_failed' WHERE rotation_id = \? AND outcome = 'rotated_unaudited' RETURNING rotation_id/);
-  assert.match(repo, /body: JSON\.stringify\(\{ batch: statements \}\)/);
   assert.equal(/return\s+\{[^}]*token_hash/.test(repo), false);
   const helper = read("ax-owner-device-rotation.mjs");
   assert.match(helper, /validateOwnerDeviceRotationTarget/);

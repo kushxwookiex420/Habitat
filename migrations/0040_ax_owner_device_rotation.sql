@@ -1,10 +1,11 @@
 -- 0040: durable single-use nonces and audit evidence for staging-only owner device credential rotation.
 --
--- Proposal only. Not executed by Mission 062/063 and not applied to staging or production.
--- Mission 064 keeps this migration unapplied and blocks it for staging: actual Cloudflare D1 REST
--- batch atomicity for the coupled device/nonce updates is not proven. Applied only by the reviewed
--- migration runner after owner approval, staging backup and target identity verification, and after
--- the atomicity blocker is resolved. Runtime code never creates this table.
+-- Proposal only. Not executed by Mission 062/063/064 and not applied to staging or production.
+-- Mission 065 replaces the unproven D1 REST batch path with a dedicated staging Cloudflare
+-- Worker that uses the documented Workers D1 binding env.DB.batch() one-SQLite-transaction
+-- guarantee for the coupled device/nonce updates. This migration remains unapplied; migration
+-- and Worker deployment require separate owner approval, staging backup and target identity
+-- verification. Runtime code never creates this table.
 -- Additive only: no existing table, column, index or constraint is touched.
 --
 -- (key_id, nonce) is the replay boundary. A row is retained after consumption so a replayed owner
@@ -13,14 +14,12 @@
 -- token hash, MAC, private attestation key or request body.
 --
 -- Outcome state machine (no credential delivery unless outcome = 'audited'):
---   consumed           Nonce spent; intended to mean no token replacement committed (failed or
---                      conflicting replacement). Mission 064 blocker: a partial REST batch commit
---                      can replace the token while this outcome stays 'consumed'. Requires a fresh
---                      proof; not yet safe to rely on for staging migration.
---   rotated_unaudited  Intended to be committed with token replacement in the same REST batch;
---                      REST batch atomicity is NOT guaranteed by current Cloudflare documentation
---                      (developer-platform issue #79). Durable security audit/completion is not
---                      confirmed. No credential delivered; fresh proof needed.
+--   consumed           Nonce spent; no token replacement committed. With the Worker D1 batch
+--                      transaction, a failed coupled replacement rolls back atomically. Requires a
+--                      fresh proof.
+--   rotated_unaudited  Token replacement committed in the same Worker D1 batch transaction as this
+--                      outcome. Durable security audit/completion is not confirmed. No credential
+--                      delivered; fresh proof needed.
 --   audited            Token replacement committed, security event durably recorded and completion
 --                      marked. This is the only state in which the one-time credential is returned.
 --   audit_failed       Token replacement committed but the durable security event failed. No

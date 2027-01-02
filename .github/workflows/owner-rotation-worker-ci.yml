@@ -1,0 +1,71 @@
+name: Owner rotation D1 Worker tests
+
+# Source-only verification for the Mission 065 Worker/client/repository path.
+# No Cloudflare credentials, no wrangler deploy, no secrets, no artifact upload, no dispatch.
+on:
+  push:
+    paths:
+      - "workers/owner-credential-rotation/**"
+      - "ax-rotation-worker-client.mjs"
+      - "d1-device-command-repository.mjs"
+      - "device-command-bridge.mjs"
+      - "ax-owner-device-rotation.mjs"
+      - "tests/mission-061-owner-credential-recovery.test.mjs"
+      - "tests/mission-062-owner-credential-rotation.test.mjs"
+      - "tests/mission-063-credential-rotation-hardening.test.mjs"
+      - "tests/mission-064-final-security-closeout.test.mjs"
+      - "tests/mission-065-d1-atomicity-redesign.test.mjs"
+      - ".github/workflows/owner-rotation-worker-ci.yml"
+  pull_request:
+    paths:
+      - "workers/owner-credential-rotation/**"
+      - "ax-rotation-worker-client.mjs"
+      - "d1-device-command-repository.mjs"
+      - "device-command-bridge.mjs"
+      - "ax-owner-device-rotation.mjs"
+      - "tests/mission-061-owner-credential-recovery.test.mjs"
+      - "tests/mission-062-owner-credential-rotation.test.mjs"
+      - "tests/mission-063-credential-rotation-hardening.test.mjs"
+      - "tests/mission-064-final-security-closeout.test.mjs"
+      - "tests/mission-065-d1-atomicity-redesign.test.mjs"
+      - ".github/workflows/owner-rotation-worker-ci.yml"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: owner-rotation-worker-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: Owner rotation Worker syntax and focused tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: "22"
+
+      - name: Check Worker, client and rotation module syntax
+        run: |
+          set -euo pipefail
+          node --check workers/owner-credential-rotation/src/index.mjs
+          node --check ax-rotation-worker-client.mjs
+          node --check d1-device-command-repository.mjs
+          node --check device-command-bridge.mjs
+          node --check ax-owner-device-rotation.mjs
+
+      - name: Run focused Missions 061-065 tests
+        run: |
+          set -euo pipefail
+          node --test \
+            tests/mission-061-owner-credential-recovery.test.mjs \
+            tests/mission-062-owner-credential-rotation.test.mjs \
+            tests/mission-063-credential-rotation-hardening.test.mjs \
+            tests/mission-064-final-security-closeout.test.mjs \
+            tests/mission-065-d1-atomicity-redesign.test.mjs

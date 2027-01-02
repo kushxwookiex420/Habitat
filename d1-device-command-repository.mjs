@@ -2,7 +2,7 @@ import { createHash, timingSafeEqual } from "node:crypto";
 
 const API = "https://api.cloudflare.com/client/v4";
 
-export function createD1DeviceCommandRepository({ accountId, databaseId, apiToken, fetchImpl = fetch }) {
+export function createD1DeviceCommandRepository({ accountId, databaseId, apiToken, fetchImpl = fetch, rotationWorker = null }) {
   if (![accountId, databaseId, apiToken].every(value => String(value || "").trim())) {
     throw new Error("Device command storage requires Cloudflare D1 credentials.");
   }
@@ -21,23 +21,6 @@ export function createD1DeviceCommandRepository({ accountId, databaseId, apiToke
     }
     return payload.result || [];
   }
-  async function batchQuery(statements) {
-    // Mission 064: D1 REST batch request body. Cloudflare documents this request shape, but the
-    // explicit all-or-nothing SQLite transaction guarantee is documented only for the Workers
-    // D1Database.batch() binding, not for this REST body (developer-platform issue #79 is open).
-    // Do not treat REST batch atomicity as proven; migration 0040 stays gated until it is.
-    const response = await fetchImpl(endpoint, {
-      method: "POST",
-      headers: { Authorization: `Bearer ${apiToken}`, "Content-Type": "application/json" },
-      body: JSON.stringify({ batch: statements })
-    });
-    let payload = {};
-    try { payload = await response.json(); } catch {}
-    if (!response.ok || payload?.success !== true || !Array.isArray(payload.result)) {
-      throw new Error(`D1 device-command batch failed with HTTP ${response.status}; verify D1 configuration.`);
-    }
-    return payload.result;
-  }
   function decode(row) {
     try {
       const command = JSON.parse(row.record_json);
@@ -51,6 +34,11 @@ export function createD1DeviceCommandRepository({ accountId, databaseId, apiToke
   return Object.freeze({
     adapter: "cloudflare-d1",
     durable: true,
+    // Mission 065: the coupled rotation transaction runs only in the dedicated staging Worker,
+    // which uses the documented Workers D1 binding env.DB.batch() transaction guarantee. The
+    // Render process never sends a REST batch for rotation. False makes the route fail closed
+    // before consuming a nonce.
+    rotationReady: Boolean(rotationWorker?.configured),
     async initialize() {
       await query("CREATE TABLE IF NOT EXISTS habitat_device_commands (id TEXT PRIMARY KEY NOT NULL, device_id TEXT NOT NULL, record_json TEXT NOT NULL, status TEXT NOT NULL, created_at TEXT NOT NULL, expires_at TEXT NOT NULL)");
       await query("CREATE INDEX IF NOT EXISTS habitat_device_commands_queue ON habitat_device_commands(device_id, status, created_at)");
@@ -120,39 +108,35 @@ export function createD1DeviceCommandRepository({ accountId, databaseId, apiToke
       return Boolean(result[0]?.results?.length);
     },
     /**
-     * Mission 062/063/064: replace the credential hash for one active paired device without
-     * changing its identity, and request the durable nonce outcome transition in the same D1 REST
-     * batch body. The device UPDATE only matches the current hash, so two concurrent rotations or
-     * a concurrent revocation cannot both succeed. The nonce outcome UPDATE only matches when the
-     * new hash is present on the same active device. Neither hash is returned.
-     *
-     * Mission 064 blocker: Cloudflare does not document all-or-nothing rollback for the REST batch
-     * body (only for the Workers D1Database.batch() binding). A partial or ambiguous commit could
-     * replace the token while leaving the nonce outcome 'consumed'. This is not claimed atomic
-     * until proven on live D1; migration 0040 remains unapplied and blocked for staging.
+     * Mission 065: replace the credential hash for one active paired device and finalize the
+     * durable nonce outcome. Render has no D1 binding, so the two coupled SQL updates are delegated
+     * to the dedicated staging Worker, which executes them through the documented Workers D1
+     * binding env.DB.batch() one-SQLite-transaction guarantee. The Worker owns both updates; this
+     * process never sends a D1 REST batch. The repository reads the current hash internally for
+     * the conditional guard; neither hash is returned or logged. Any Worker failure throws so the
+     * route fails closed with no credential delivery. No automatic retry is performed.
      */
     async rotateDeviceToken({ deviceId, nextTokenHash, rotationId, rotatedAt }) {
+      if (!rotationWorker || rotationWorker.configured !== true) {
+        throw new Error("Owner credential rotation Worker is not configured.");
+      }
       const current = await query(
         "SELECT token_hash FROM habitat_paired_devices WHERE device_id = ? AND revoked_at IS NULL LIMIT 1",
         [deviceId]
       );
       const previousHash = String(current[0]?.results?.[0]?.token_hash || "");
       if (!previousHash) return { ok: false, code: "device_not_paired" };
-      const results = await batchQuery([
-        {
-          sql: "UPDATE habitat_paired_devices SET token_hash = ? WHERE device_id = ? AND revoked_at IS NULL AND token_hash = ? RETURNING device_id",
-          params: [nextTokenHash, deviceId, previousHash]
-        },
-        {
-          sql: "UPDATE habitat_ax_owner_device_rotation_nonces SET outcome = 'rotated_unaudited', rotated_at = ? WHERE rotation_id = ? AND outcome = 'consumed' AND EXISTS (SELECT 1 FROM habitat_paired_devices WHERE device_id = ? AND revoked_at IS NULL AND token_hash = ?) RETURNING rotation_id",
-          params: [rotatedAt, rotationId, deviceId, nextTokenHash]
-        }
-      ]);
-      const deviceChanged = Boolean(results[0]?.results?.length);
-      const outcomeChanged = Boolean(results[1]?.results?.length);
-      if (!deviceChanged) return { ok: false, code: "rotation_conflict" };
-      if (!outcomeChanged) return { ok: false, code: "rotation_outcome_not_recorded" };
-      return { ok: true };
+      const result = await rotationWorker.rotate({
+        deviceId,
+        previousTokenHash: previousHash,
+        nextTokenHash,
+        rotationId,
+        rotatedAt
+      });
+      if (result?.ok === true) return { ok: true };
+      if (result?.code === "rotation_conflict") return { ok: false, code: "rotation_conflict" };
+      if (result?.code === "rotation_outcome_not_recorded") return { ok: false, code: "rotation_outcome_not_recorded" };
+      throw new Error("Owner credential rotation Worker returned an unexpected result.");
     },
     /** Mark the rotation fully audited only after the security event was durably recorded. */
     async markRotationAudited({ rotationId }) {

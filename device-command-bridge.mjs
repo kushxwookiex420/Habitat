@@ -1,6 +1,7 @@
 import { createHash, randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
 import { AUTH_LEVELS, markAuth } from "./ax-route-policy.mjs";
 import { createD1DeviceCommandRepository } from "./d1-device-command-repository.mjs";
+import { createOwnerRotationWorkerClient } from "./ax-rotation-worker-client.mjs";
 import { registerHomeBridgeConsole } from "./home-bridge-console.mjs";
 import { registerDeviceHabitat } from "./device-habitat.mjs";
 import { registerUniversalCommandRoutes } from "./command-routes.mjs";
@@ -243,11 +244,20 @@ export function registerDeviceCommandBridge(app, {
 } = {}) {
   const hasD1 = ["CLOUDFLARE_ACCOUNT_ID", "HABITAT_D1_DATABASE_ID", "HABITAT_D1_API_TOKEN"]
     .every(key => String(env[key] || "").trim());
+  // Mission 065: the coupled rotation transaction runs only in the dedicated staging Worker
+  // through its D1 binding. Construction is safe when unconfigured; the rotation route fails
+  // closed before nonce consumption unless both the pinned Worker URL and service token exist.
+  const rotationWorker = createOwnerRotationWorkerClient({
+    url: env.HABITAT_ROTATION_WORKER_URL,
+    token: env.HABITAT_ROTATION_WORKER_TOKEN,
+    fetchImpl
+  });
   const store = repository || (hasD1 ? createD1DeviceCommandRepository({
     accountId: env.CLOUDFLARE_ACCOUNT_ID,
     databaseId: env.HABITAT_D1_DATABASE_ID,
     apiToken: env.HABITAT_D1_API_TOKEN,
-    fetchImpl
+    fetchImpl,
+    rotationWorker
   }) : null);
 
   const axToken = String(env.HABITAT_AX_BRIDGE_TOKEN || "");
@@ -1222,6 +1232,9 @@ export function registerDeviceCommandBridge(app, {
       }
       if (!securityEvents || typeof securityEvents.record !== "function") {
         return fail(503, "rotation_audit_unavailable", "Durable rotation audit storage is not available.");
+      }
+      if (store.rotationReady === false) {
+        return fail(503, "owner_rotation_unavailable", "Durable owner credential rotation Worker is not configured. No credential was rotated.");
       }
       let pairedNow = false;
       try {

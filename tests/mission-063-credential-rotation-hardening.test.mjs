@@ -312,34 +312,37 @@ test("M063-S02 incomplete audit completion cannot report success or deliver a cr
   assert.equal(second.securityRepository._rows.length, 0);
 });
 
-test("M063-S03 D1 repository sends conditional replacement and final outcome transitions in one REST batch request (REST atomicity unproven, see M064)", async () => {
+test("M063-S03 D1 repository delegates the coupled rotation write to the Worker D1 binding and never uses a REST batch", async () => {
   const oldHash = digest("mission-063-old-hash-test-only");
   const nextHash = digest("mission-063-next-hash-test-only");
   const rotationId = "rot_mission_063_test";
   const rotatedAt = "2027-01-02T04:00:00.000Z";
   const calls = [];
-  let mode = "normal";
-  let batchRows = () => [{ results: [{ device_id: OWNER_ID }] }, { results: [{ rotation_id: rotationId }] }];
+  const workerCalls = [];
+  let workerResult = { ok: true };
+  let workerError = null;
   const fetchImpl = async (_url, options) => {
     const body = JSON.parse(options.body);
     calls.push(body);
-    if (body.batch) {
-      if (mode === "batch_error") {
-        return { ok: false, status: 500, async json() { return { success: false }; } };
-      }
-      return { ok: true, status: 200, async json() { return { success: true, result: batchRows(body.batch) }; } };
+    assert.equal(body.batch, undefined, "Render must never send a D1 REST batch for rotation");
+    return { ok: true, status: 200, async json() { return { success: true, result: [{ results: [{ token_hash: oldHash, rotation_id: rotationId }] }] }; } };
+  };
+  const rotationWorker = {
+    configured: true,
+    async rotate(payload) {
+      workerCalls.push(payload);
+      if (workerError) throw workerError;
+      return workerResult;
     }
-    if (mode === "query_error") {
-      return { ok: false, status: 503, async json() { return { success: false }; } };
-    }
-    return { ok: true, status: 200, async json() { return { success: true, result: [{ results: [{ token_hash: oldHash }] }] }; } };
   };
   const repo = createD1DeviceCommandRepository({
     accountId: STAGING_ACCOUNT,
     databaseId: STAGING_DB,
     apiToken: "mission-063-test-only-d1-token",
-    fetchImpl
+    fetchImpl,
+    rotationWorker
   });
+  assert.equal(repo.rotationReady, true);
 
   calls.length = 0;
   const consumed = await repo.consumeRotationNonce({
@@ -359,25 +362,30 @@ test("M063-S03 D1 repository sends conditional replacement and final outcome tra
   assert.equal(calls[0].params.length, 9);
 
   calls.length = 0;
+  workerCalls.length = 0;
   const rotated = await repo.rotateDeviceToken({ deviceId: OWNER_ID, nextTokenHash: nextHash, rotationId, rotatedAt });
   assert.deepEqual(rotated, { ok: true });
+  assert.equal(calls.length, 1, "rotation reads the current hash once and sends no REST batch");
   assert.match(calls[0].sql, /^SELECT token_hash FROM habitat_paired_devices WHERE device_id = \? AND revoked_at IS NULL/);
-  assert.equal(Array.isArray(calls[1].batch), true, "replacement uses the D1 REST batch request body");
-  assert.equal(calls[1].batch.length, 2);
-  assert.equal(calls[1].sql, undefined);
-  assert.match(calls[1].batch[0].sql, /UPDATE habitat_paired_devices SET token_hash = \? WHERE device_id = \? AND revoked_at IS NULL AND token_hash = \? RETURNING device_id/);
-  assert.deepEqual(calls[1].batch[0].params, [nextHash, OWNER_ID, oldHash]);
-  assert.match(calls[1].batch[1].sql, /SET outcome = 'rotated_unaudited', rotated_at = \? WHERE rotation_id = \? AND outcome = 'consumed' AND EXISTS/);
-  assert.match(calls[1].batch[1].sql, /SELECT 1 FROM habitat_paired_devices WHERE device_id = \? AND revoked_at IS NULL AND token_hash = \?/);
-  assert.deepEqual(calls[1].batch[1].params, [rotatedAt, rotationId, OWNER_ID, nextHash]);
+  assert.deepEqual(workerCalls[0], { deviceId: OWNER_ID, previousTokenHash: oldHash, nextTokenHash: nextHash, rotationId, rotatedAt });
 
-  batchRows = () => [{ results: [] }, { results: [] }];
+  workerResult = { ok: false, code: "rotation_conflict" };
   assert.deepEqual(await repo.rotateDeviceToken({ deviceId: OWNER_ID, nextTokenHash: nextHash, rotationId, rotatedAt }), { ok: false, code: "rotation_conflict" });
-  batchRows = () => [{ results: [{ device_id: OWNER_ID }] }, { results: [] }];
+  workerResult = { ok: false, code: "rotation_outcome_not_recorded" };
   assert.deepEqual(await repo.rotateDeviceToken({ deviceId: OWNER_ID, nextTokenHash: nextHash, rotationId, rotatedAt }), { ok: false, code: "rotation_outcome_not_recorded" });
-  mode = "batch_error";
-  await assert.rejects(repo.rotateDeviceToken({ deviceId: OWNER_ID, nextTokenHash: nextHash, rotationId, rotatedAt }), /batch failed/);
-  mode = "normal";
+  workerResult = { ok: true };
+  workerError = new Error("worker runtime failure");
+  await assert.rejects(repo.rotateDeviceToken({ deviceId: OWNER_ID, nextTokenHash: nextHash, rotationId, rotatedAt }), /worker runtime failure/);
+  workerError = null;
+
+  const noWorkerRepo = createD1DeviceCommandRepository({
+    accountId: STAGING_ACCOUNT,
+    databaseId: STAGING_DB,
+    apiToken: "mission-063-test-only-d1-token",
+    fetchImpl
+  });
+  assert.equal(noWorkerRepo.rotationReady, false);
+  await assert.rejects(noWorkerRepo.rotateDeviceToken({ deviceId: OWNER_ID, nextTokenHash: nextHash, rotationId, rotatedAt }), /not configured/);
 
   calls.length = 0;
   assert.equal(await repo.markRotationAudited({ rotationId }), true);

@@ -85,6 +85,7 @@
     {"path":".github/workflows/nexus-d1-live.yml","classification":"non-staging","scope":"disposable-d1"},
     {"path":".github/workflows/nexus-free-d1-scheduler.yml","classification":"staging-d1","scope":"staging"},
     {"path":".github/workflows/nexus-sandbox-security.yml","classification":"non-staging","scope":"ci"},
+    {"path":".github/workflows/owner-rotation-worker-ci.yml","classification":"non-staging","scope":"ci"},
     {"path":".github/workflows/product-demo-ci.yml","classification":"non-staging","scope":"ci"},
     {"path":".github/workflows/release-checks.yml","classification":"non-staging","scope":"ci"},
     {"path":".github/workflows/spark-quick-view.yml","classification":"non-staging","scope":"ci"},
