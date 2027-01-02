@@ -423,6 +423,12 @@
       "classification": "staging-d1",
       "scope": "staging"
     },
+
+    {
+      "path": ".github/workflows/staging-migrate-0040.yml",
+      "classification": "staging-d1",
+      "scope": "staging"
+    },
     {
       "path": ".github/workflows/staging-migrate-0044.yml",
       "classification": "staging-d1",
