@@ -5,7 +5,7 @@
 - Branch: `mission/ax-predeployment-security-correction-066`
 - Base / records head: `bf4b0b0264ae6949ac19d6285da1ef1086dbe6be`
 - Source commit: `cfc73b146bb1bd122f0b560ab5be5b3692d84766`
-- Records commit: recorded in the closure commit on this branch
+- Records commit: `9655bf4a7740444a894044359f5668f8bc4c16aa` (canonical records; closure commit follows on the same isolated branch)
 - Verdict: **READY_FOR_STAGING_DEPLOYMENT_REVIEW**
 - Scope: source-only. No migration applied, no Worker or Render deployment, no merge, no live route/Worker call, no D1 write, no credential rotation.
 
