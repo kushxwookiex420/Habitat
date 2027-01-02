@@ -37,6 +37,7 @@ import { createD1AxObjectiveRepository } from "./ax-objective-repository.mjs";
 import { createAgentRuntime } from "./ax-agents.mjs";
 import { createWorkCycle } from "./ax-work-cycle.mjs";
 import { createIncidentService, createOperationalMonitor, createRecoveryService } from "./ax-recovery.mjs";
+import { createRuntimeSelfHealing } from "./ax-runtime-self-healing.mjs";
 import { createD1AxIncidentRepository } from "./ax-incident-repository.mjs";
 import { createSecurityEventService } from "./ax-security-events.mjs";
 import { createD1AxSecurityEventRepository } from "./ax-security-event-repository.mjs";
@@ -186,6 +187,9 @@ export function registerDeviceCommandBridge(app, {
   // improvement engine runs inside the existing scheduler tick. When absent, the scheduler behaves
   // exactly as before and no improvement is claimed.
   improvementSignals = null,
+  // Mission 073: the existing process status collector. The self-healing scan uses this same
+  // read-only status document for observations, so there is no second health collector.
+  systemStatusProvider = null,
   // Workforce coordination, also inside the existing scheduler tick and lease. Both callbacks come
   // from the runtime, which refuses to do anything unless its own flag is on and its schema exists,
   // so passing them here never activates the workforce by itself.
@@ -1668,6 +1672,7 @@ export function registerDeviceCommandBridge(app, {
   let agentRuntimeRef = null;
   let workCycleRef = null;
   let recoveryRef = null;
+  let selfHealingRef = null;
   try {
     commandApi = registerUniversalCommandRoutes(app, {
       env,
@@ -1725,6 +1730,9 @@ export function registerDeviceCommandBridge(app, {
       missionProvider: () => (typeof missions === "function" ? missions() : missions),
       recoveryProvider: () => resolveRecovery(),
       incidentProvider: () => incidents,
+      // Mission 073: bounded self-healing sits on the existing incident store, recovery routes and
+      // security audit trail. It is absent when the incident store is absent, never a fake surface.
+      selfHealingProvider: () => resolveSelfHealing(),
       securityProvider: () => securityEvents,
       // Unification is deliberately NOT done by swapping this provider: the bounded scheduler answers
       // `disabled` until it is configured, and four scheduler-driven integration tests prove the
@@ -2061,6 +2069,24 @@ export function registerDeviceCommandBridge(app, {
     return recoveryRef;
   }
 
+  /**
+   * Mission 073: the bounded self-healing engine for this process. It reads the existing incident
+   * store, writes audit events to the existing security log, and uses the existing read-only
+   * diagnostics probe for its one real autonomous repair (recheck the D1 dependency).
+   */
+  function resolveSelfHealing() {
+    if (!incidents) return null;
+    if (selfHealingRef) return selfHealingRef;
+    selfHealingRef = createRuntimeSelfHealing({
+      incidents,
+      securityEvents,
+      diagnostics: () => diagnosticsRef(),
+      statusProvider: systemStatusProvider,
+      log
+    });
+    return selfHealingRef;
+  }
+
   // Assigned here so diagnostics can probe the engine and runtime mounted above.
   diagnosticsRef = () => createAxDiagnostics({
     env,
@@ -2114,6 +2140,17 @@ export function registerDeviceCommandBridge(app, {
     boundedScheduler: () => boundedScheduler,
     // Read-only identity facts for /system/status: name, digest and persistence, never a provider.
     identityStatus: () => identity.status(),
+    // Mission 073: integrated self-healing surface. The scan observes the same /system/status
+    // document the owner already reads; execution stays bounded by the self-healing policy.
+    selfHealing: () => resolveSelfHealing(),
+    async selfHealingView() {
+      const runtime = resolveSelfHealing();
+      return runtime ? runtime.view() : { ok: false, code: "self_healing_not_configured" };
+    },
+    async selfHealingScan(options = {}) {
+      const runtime = resolveSelfHealing();
+      return runtime ? runtime.scan(options) : { ok: false, code: "self_healing_not_configured" };
+    },
     // Read-only scheduler health for /system/status. The scheduler owns its own freshness verdict;
     // this exposes it and says "unavailable" when the durable record cannot be read, so an operator
     // never sees an unreadable store presented as a healthy scheduler.

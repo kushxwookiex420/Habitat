@@ -829,13 +829,22 @@ function clientApp() {
   async function renderRecovery() {
     const data = await api("/ax/command/recovery/incidents?status=open");
     const scheduler = await schedulerCard();
+    let healing = null;
+    try {
+      healing = await api("/ax/command/recovery/self-healing");
+    } catch (error) {
+      healing = { ok: false, code: error.code || "self_healing_unavailable" };
+    }
     const scan = el("button", { class: "btn", type: "button", text: "Scan now", onclick: async event => {
       const button = event.currentTarget;
       button.disabled = true;
       button.textContent = "Scanning…";
       try {
         const report = await api("/ax/command/recovery/scan", { method: "POST" });
-        notify("Scan observed " + report.report.findings.length + " finding(s)");
+        const healingNote = report.selfHealing && report.selfHealing.ok
+          ? " · self-healing observed " + (report.selfHealing.observations || []).length + " subsystem(s)"
+          : "";
+        notify("Scan observed " + report.report.findings.length + " finding(s)" + healingNote);
         render();
       } catch (error) {
         panel.replaceChildren(errorCard(error));
@@ -844,13 +853,85 @@ function clientApp() {
     const intro = el("div", { class: "card" }, el("h2", { text: "Operational incidents" }),
       el("p", { class: "small muted", text: "Findings come from live probes. Repairs are limited to reversible actions; nothing here deploys, migrates, deletes data or changes a permission." }),
       el("div", { class: "actions" }, scan));
+    const cards = [intro, scheduler];
+    const healingClass = state => state === "HEALTHY" ? "good" : (state === "FAILED" || state === "DEGRADED") ? "bad" : "warn";
+    if (healing && healing.ok) {
+      const counts = healing.counts || {};
+      const observations = el("div", { class: "card" }, el("h2", { text: "Self-healing observations" }),
+        el("p", { class: "small muted", text: "Live observations from the existing status collector. UNKNOWN and NOT_CONFIGURED are never shown as healthy." }));
+      observations.appendChild(row("Observed", (counts.healthy || 0) + " healthy · " + (counts.degraded || 0) + " degraded · " + (counts.failed || 0) + " failed · " + (counts.unknown || 0) + " unknown · " + (counts.notConfigured || 0) + " not configured", (counts.failed || 0) > 0 ? "bad" : (counts.degraded || 0) > 0 ? "warn" : "good"));
+      for (const obs of healing.observations || []) {
+        observations.appendChild(row(obs.subsystem, String(obs.state || "UNKNOWN") + " · " + (obs.source || "source unknown") + " · " + (obs.lastObservedAt || "never"), healingClass(obs.state)));
+      }
+      cards.push(observations);
+
+      const proposalCard = el("div", { class: "card" }, el("h2", { text: "Repair proposals" }),
+        el("p", { class: "small muted", text: "Each proposal names the target, evidence, risk, permission, postcondition and containment. Approval-required proposals cannot run from the Ax command token." }));
+      const proposals = healing.proposals || [];
+      if (!proposals.length) proposalCard.appendChild(el("p", { class: "small muted", text: "No repair proposal is open for an observed incident. Run Scan now to observe the live subsystems." }));
+      for (const proposal of proposals) {
+        const item = el("div", { class: "item" });
+        item.appendChild(el("div", { class: "top" }, el("strong", { text: proposal.intendedAction }), pill(proposal.risk)));
+        item.appendChild(el("p", { class: "small", text: "Target: " + proposal.subsystem + " · incident " + proposal.incidentId + " · diagnosis " + ((proposal.diagnosis && proposal.diagnosis.category) || "unknown") + " · " + proposal.status }));
+        item.appendChild(el("p", { class: "small muted", text: "Why: " + (proposal.description || "") }));
+        item.appendChild(el("p", { class: "small", text: "Success check: " + ((proposal.expectedResult && proposal.expectedResult.postcondition) || proposal.postcondition || "") }));
+        item.appendChild(el("p", { class: "small muted", text: "Containment: " + (proposal.containment || "") + " · Timeout " + Math.round(Number(proposal.timeoutMs || 0) / 1000) + "s · Attempts " + proposal.maxAttempts + " · Cost $" + Number(proposal.estimatedCostUsd || 0).toFixed(2) }));
+        item.appendChild(el("p", { class: "small", text: "Permission: " + proposal.permission + (proposal.requiresApproval ? " · owner approval required" : " · autonomous low-risk") }));
+        if (proposal.execution) {
+          item.appendChild(el("p", { class: "small muted", text: "Runtime execution: " + (proposal.execution.result || "recorded") + " · " + (proposal.execution.code || "") }));
+        } else if (proposal.autonomous) {
+          const run = el("button", { class: "btn", type: "button", text: "Run permitted repair", onclick: async () => {
+            try {
+              const outcome = await api("/ax/command/recovery/self-healing/proposals/" + encodeURIComponent(proposal.proposalId) + "/execute", { method: "POST" });
+              notify(outcome.ok ? "Repair verified: " + outcome.code : "Repair stopped: " + (outcome.code || "failed"));
+              render();
+            } catch (error) {
+              notify(error.code || "repair_failed");
+            }
+          } });
+          item.appendChild(el("div", { class: "actions" }, run));
+        } else {
+          item.appendChild(el("p", { class: "small muted", text: "Owner approval required through the owner device workflow; this command token cannot approve it." }));
+        }
+        proposalCard.appendChild(item);
+      }
+      cards.push(proposalCard);
+
+      const blockers = healing.blockers || [];
+      const blockerCard = el("div", { class: "card" }, el("h2", { text: "Outstanding blockers" }));
+      if (!blockers.length) blockerCard.appendChild(el("p", { class: "small muted", text: "No approval or retry-budget blocker is open." }));
+      for (const blocker of blockers) {
+        blockerCard.appendChild(el("p", { class: "small", text: blocker.code + " · " + blocker.action + " · " + blocker.message }));
+      }
+      cards.push(blockerCard);
+
+      const history = healing.history || [];
+      const historyCard = el("div", { class: "card" }, el("h2", { text: "Repair history and verification" }));
+      if (!history.length) historyCard.appendChild(el("p", { class: "small muted", text: "No resolved self-healing repair is recorded yet." }));
+      for (const entry of history) {
+        const attempt = entry.lastRecovery && Array.isArray(entry.lastRecovery.attempts) && entry.lastRecovery.attempts.length
+          ? entry.lastRecovery.attempts[entry.lastRecovery.attempts.length - 1]
+          : null;
+        const verified = Boolean(entry.verification && entry.verification.verified);
+        historyCard.appendChild(row(entry.kind + " · " + (entry.subsystem || "unknown"), entry.status + " · verified " + (verified ? "yes" : "no") + (entry.resolvedAt ? " · " + entry.resolvedAt : "") + (attempt ? " · last attempt " + attempt.result + " (" + attempt.code + ")" : "") + " · regressions " + Number(entry.regressionCount || 0), verified ? "good" : "warn"));
+      }
+      cards.push(historyCard);
+    } else {
+      cards.push(el("div", { class: "card" }, el("h2", { text: "Self-healing" }), el("p", { class: "small muted", text: "Self-healing runtime is not available on this service (" + (healing && healing.code ? healing.code : "not mounted") + ")." })));
+    }
+
     const incidents = data.incidents || [];
     if (!incidents.length) {
-      panel.replaceChildren(intro, scheduler, el("div", { class: "card" }, el("div", { class: "empty", text: "No open incidents. That is the result of a scan, not a promise that nothing is wrong." })));
+      cards.push(el("div", { class: "card" }, el("div", { class: "empty", text: "No open incidents. That is the result of a scan, not a promise that nothing is wrong." })));
+      panel.replaceChildren(...cards);
       return;
     }
+    const healingById = new Map(((healing && healing.ok && healing.openIncidents) || []).map(item => [item.id, item]));
     const list = el("div", { class: "list" });
     for (const incident of incidents) {
+      const enriched = healingById.get(incident.id) || null;
+      const attempts = (enriched && enriched.attempts) || [];
+      const lastAttempt = attempts.length ? attempts[attempts.length - 1] : null;
       const recover = el("button", {
         class: "btn danger",
         type: "button",
@@ -869,15 +950,20 @@ function clientApp() {
           }
         }
       });
-      list.appendChild(el("div", { class: "item" },
+      const item = el("div", { class: "item" },
         el("div", { class: "top" }, el("strong", { text: incident.title }), pill(incident.severity)),
         el("p", { text: incident.detail || incident.kind }),
         el("p", { class: "small muted", text: incident.kind + " · seen " + Number(incident.occurrences || 1) + "x · first " + (incident.firstObservedAt || "unknown") }),
+        enriched && enriched.diagnosis ? el("p", { class: "small", text: "Root cause: " + enriched.diagnosis.category + " · subsystem " + enriched.diagnosis.subsystem + " · " + enriched.diagnosis.reason + (enriched.diagnosis.failedOperation ? " · operation " + enriched.diagnosis.failedOperation : "") }) : null,
+        enriched && enriched.diagnosis && enriched.diagnosis.evidence && enriched.diagnosis.evidence.refs && enriched.diagnosis.evidence.refs.length ? el("p", { class: "small muted", text: "Evidence: " + enriched.diagnosis.evidence.refs.slice(0, 3).join(" · ") }) : null,
         incident.recommendation ? el("p", { class: "small", text: incident.recommendation }) : null,
-        incident.recovery ? el("p", { class: "small muted", text: "Last repair: " + incident.recovery.action + " · verified " + (incident.recovery.verification && incident.recovery.verification.verified ? "yes" : "no") }) : null,
-        el("div", { class: "actions" }, recover)));
+        lastAttempt ? el("p", { class: "small muted", text: "Last repair attempt: " + lastAttempt.result + " · " + lastAttempt.code + (lastAttempt.postcondition ? " · postcondition verified " + (lastAttempt.postcondition.verified ? "yes" : "no") : "") }) : null,
+        incident.recovery ? el("p", { class: "small muted", text: "Last repair: " + (incident.recovery.action || (incident.recovery.selfHealing && incident.recovery.selfHealing.lastAttemptId) || "recorded") + " · verified " + (incident.recovery.verification && incident.recovery.verification.verified ? "yes" : "no") }) : null,
+        el("div", { class: "actions" }, recover));
+      list.appendChild(item);
     }
-    panel.replaceChildren(intro, scheduler, list);
+    cards.push(list);
+    panel.replaceChildren(...cards);
   }
 
   async function renderSecurity() {

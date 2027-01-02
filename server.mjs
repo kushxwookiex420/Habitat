@@ -510,6 +510,9 @@ const deviceCommandBridge = registerDeviceCommandBridge(app, {
   // The improvement engine reads the real status report this process assembles, so its findings are
   // about observed state rather than a guess. It runs inside the existing scheduler tick.
   improvementSignals: async () => ({ systemStatus: await collectSystemStatus() }),
+  // Mission 073: the self-healing scan observes the same real status document. The bridge keeps
+  // the lifecycle and audit wiring; this callback is the one status collector for the process.
+  systemStatusProvider: collectSystemStatus,
   workforceIntake: workforceRuntime.intake,
   workforceRunner: workforceRuntime.run,
   missions: workforceRuntime.missions,

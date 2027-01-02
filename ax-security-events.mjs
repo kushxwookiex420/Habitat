@@ -51,7 +51,9 @@ export const SECURITY_CATEGORIES = Object.freeze([
   "ax.message.failed",
   "ax.message.dead_letter",
   "ax.message.question",
-  "ax.message.answered"
+  "ax.message.answered",
+  // Mission 073: bounded self-healing proposals, decisions and verified repair attempts.
+  "self_healing.action"
 ]);
 
 export const SECURITY_SEVERITIES = Object.freeze(["info", "low", "medium", "high", "critical"]);
