@@ -14,9 +14,12 @@
 # token/nonce transition.
 # Do not add preview_database_id, production database bindings, KV, R2, AI or service bindings.
 
+# Mission 068: pin the staging Cloudflare account in addition to the staging database and
+# production guard vars. Deployment must use this account only; no production binding exists.
 name = "habitat-staging-owner-rotation"
 main = "src/index.mjs"
 compatibility_date = "2026-12-01"
+account_id = "e43f2644d05e76ecbcf537d67480d607"
 workers_dev = true
 
 [vars]

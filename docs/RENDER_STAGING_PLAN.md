@@ -1,93 +1,55 @@
 # Render staging plan
 
-Status: **not created**. There is no Render credential in the development workspace, and creating a
-service is an owner account action. Everything below is prepared so the service can be created in one
-sitting; nothing here is deployed.
+Status: **reconciled source record (Mission 068)**. Live Render settings were not changed by this
+mission. This page replaces the earlier pre-creation plan that named a paid `starter` plan and the now
+retired `deploy/render.staging.yaml` duplicate.
 
-## What exists today
-
-- Production service `habitat-1-szzd` serves `https://habitat-1-szzd.onrender.com`.
-- Its `/health` reports commit `0d5eb6e`, `version` 0.5.0, `deviceBridge.durable=true`,
-  `axTokenConfigured=true`, `nexus.configured=false`.
-- `origin/main` is `4d1f2e5` and **does not contain** `0d5eb6e`, so the production service tracks a
-  branch other than `main`. That value must be read from the dashboard before staging is created.
-
-## Owner approvals required, one at a time
-
-1. **Paid plan** — creating `habitat-staging` on the `starter` plan commits to a recurring charge. Not
-   created, not started. If a free instance is preferred, scheduler and heartbeat testing must be
-   accepted as unreliable (it sleeps when idle).
-2. **Service creation** — the service itself does not exist. Nothing was created on any account.
-3. **Secrets entry** — the dashboard names in the table below must be filled by the owner; no value is
-   requested in chat and none is written to a file.
-4. **Production branch confirmation** — production tracks a branch that is not `main`; that value is
-   read-only information the owner must supply from the dashboard before staging is created.
-5. **Promotion** — deploying this branch to production remains a separate, explicit decision after the
-   acceptance run passes.
-
-## Access still required (exact)
-
-Either of these, and nothing more:
-
-1. **Dashboard access** — the owner adds the operating account as a collaborator on the Render team
-   with permission to create services in the workspace, or performs the two dashboard steps below.
-2. **API key** — a Render API key stored as the repository secret `RENDER_API_KEY` (name only; never
-   pasted in chat, never written to a file) plus the workspace id as the variable
-   `RENDER_WORKSPACE_ID`, and the existing service id as `RENDER_PRODUCTION_SERVICE_ID`.
-
-Without one of them, no staging service can be created by an agent, and the remaining deliverables
-(acceptance tests against a running staging origin) stay blocked.
-
-## Service specification
+## Authoritative configuration
 
 | Field | Value |
 | --- | --- |
-| Name | `habitat-staging` |
+| Blueprint | `render.staging.yaml` at the repository root (canonical; read by `scripts/staging-deploy-preflight.mjs` and the parity tests) |
+| Live staging service | `habitat-staging-e3ie` (`https://habitat-staging-e3ie.onrender.com`), recorded service id `srv-dc2gddek1f9s73fu1gi0` |
+| Production service (never a staging target) | `habitat-1-szzd` |
 | Branch | `staging/integration` |
-| Auto-deploy | **off** — deploy on an explicit action |
-| Build | `npm ci --omit=dev` |
-| Start | `node server.mjs` (not `npm start`: that script runs the syntax check on every boot) |
+| Auto-deploy | **off** (`autoDeploy: false`) — deploy on an explicit action |
+| Runtime | Docker (`./Dockerfile`, context `.`) |
+| Plan | **free** ($0); no paid resource is requested |
 | Health check | `/health` |
-| Plan | `starter`. Render's free instances sleep when idle, which breaks scheduler and heartbeat tests; the published starter price should be confirmed at signup. This is a **paid** service and needs owner approval. |
-| Region | same as production, to keep latency comparable |
+| Environment marker | `HABITAT_ENVIRONMENT=staging` (enables the production-database guard) |
+| Pinned staging database | `HABITAT_D1_DATABASE_ID=0fdf1ac9-65a3-4e83-8042-f3fa52282068` and `HABITAT_STAGING_D1_DATABASE_ID` with the same value |
+| Pinned staging account | `CLOUDFLARE_ACCOUNT_ID=e43f2644d05e76ecbcf537d67480d607` |
+| Autonomy flags | `NEXUS_RUNTIME_ENABLED=false`, `HABITAT_MISSIONS_ENABLED=false`, `HABITAT_WORKFORCE_ENABLED=false` |
 
-Blueprint: `deploy/render.staging.yaml`. It is deliberately not at the repository root so Render
-cannot auto-apply it and it cannot redefine production.
+## Blueprint reconciliation (Mission 068)
 
-## Environment variables (names only)
+- Repository history shows the root `render.staging.yaml` was added after `deploy/render.staging.yaml`
+  and carries the live contract: Docker runtime, free plan, `HABITAT_ENVIRONMENT=staging`, and the
+  staging D1 identity.
+- The stale `deploy/render.staging.yaml` used `runtime: node`, `plan: starter`,
+  `HABITAT_ENV`, `CLOUDFLARE_API_TOKEN`, and provider keys that are not part of the current staging
+  configuration. No code, workflow, or test read it. It was removed so it cannot be applied by
+  mistake. Removing it does not change the live Render service.
+- The canonical root blueprint now declares every key name the staging rotation route reads,
+  including `HABITAT_PRODUCTION_D1_DATABASE_ID`, `HABITAT_EXPECTED_STAGING_COMMIT`,
+  `HABITAT_AX_BRIDGE_TOKEN`, `HABITAT_OPERATOR_TOKEN`, `HABITAT_OWNER_DEVICE_ID`,
+  `HABITAT_ROTATION_WORKER_URL`, and `HABITAT_ROTATION_WORKER_TOKEN`. Secret or
+  deployment-specific values stay `sync: false` for the owner to enter directly in Render; no value
+  or placeholder is committed.
+- The production database UUID is never written in the blueprint. The production guard value is
+  entered in the dashboard (`sync: false`). The guard remains enforced at runtime by
+  `HABITAT_ENVIRONMENT=staging` plus the pinned staging D1 id.
+- Actual live Render key presence, value formats, and secret sources remain **UNKNOWN** until the
+  owner verifies them in the dashboard; no Render API credential is present in this workspace.
 
-Set in the Render dashboard, never in the repository:
+## Owner checklist before any staging deploy
 
-`CLOUDFLARE_ACCOUNT_ID`, `CLOUDFLARE_API_TOKEN` (scoped to D1), `HABITAT_AX_BRIDGE_TOKEN`,
-`HABITAT_OWNER_DEVICE_ID` (optional), `GROQ_API_KEY`, `GEMINI_API_KEY`, `OPENROUTER_API_KEY`,
-`CEREBRAS_API_KEY`.
+Use `docs/STAGING_OWNER_CHECKLIST.md` and the Mission 068 records. In summary:
 
-Fixed in the blueprint: `HABITAT_ENV=staging`, `NEXUS_RUNTIME_ENABLED=false`,
-`HABITAT_D1_DATABASE_ID=0fdf1ac9-65a3-4e83-8042-f3fa52282068` (the adopted staging database).
-
-Production's database id must never appear in the staging service. The preflight refuses a staging
-target equal to `HABITAT_D1_DATABASE_ID`, so a copy-paste error fails closed.
-
-## Acceptance run, once the service exists
-
-Run in this order and record the response bodies (no secrets in them):
-
-1. `GET /health` → 200, `deviceBridge.ready=true`, `nexus.configured=false`.
-2. `GET /system/status` → 200, `secretsExposed=false`, `redaction.policyVersion=2`, real worker
-   counts, `requiredConfiguration.keys` all `configured: true` for what was set.
-3. `GET /workers` → 200 with `counts` and per-worker `state`, `lastRunAt`, `capabilities`.
-4. `POST /ax/command/...` with no credential → `401`, and with a wrong credential → `401`
-   (`owner_invalid`), proving the gate is on.
-5. One authenticated command with the staging bridge token → `202`, task id returned, replay of the
-   same idempotency key returns the same task.
-6. Approval: request as agent → owner decision → replay of the decision → `409 already_decided`.
-7. Scheduler: one tick recorded, `approvalExpiry` provider present, no second scheduler registered.
-8. D1: read back the task and the audit event through the service; confirm the staging database grew
-   by one row, not the production database.
-9. Recovery: restart the service, confirm the task and its audit trail survive.
-
-## Rollback
-
-Render keeps prior deploys: "Rollback" to the previous successful deploy, then re-run steps 1–2. No
-data migration is reversed by a rollback, so a migration that ran must be recorded in
-`docs/D1_STAGING_VERIFICATION.md` before the rollback.
+1. Confirm the service is `habitat-staging-e3ie`, never `habitat-1-szzd`.
+2. Enter secrets directly in Render's Environment page; never paste them into chat, a file, or a
+   ticket.
+3. Keep `autoDeploy` off and deploy only an approved `staging/integration` commit after every
+   separate owner gate.
+4. Rollback is Render → Deploys → previous successful deploy → Redeploy. No data migration is
+   reversed by a code rollback; follow the migration gate's rollback rule instead.
