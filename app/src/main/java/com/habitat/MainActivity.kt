@@ -712,6 +712,42 @@ class MainActivity : Activity() {
         panel.addView(code)
         panel.addView(status)
 
+        // Mission 062: owner-only import of a one-time rotated credential. The field is masked, not
+        // copied to the clipboard, excluded from autofill, and cleared after submission. The paired
+        // device ID and existing credential are kept if the import fails.
+        val importTitle = TextView(this).apply {
+            text = "Owner credential rotation (staging only)"
+            textSize = 14f
+            setTextColor(Color.DKGRAY)
+            setPadding(0, 16, 0, 0)
+        }
+        val importHelp = TextView(this).apply {
+            text = "After the owner rotates the credential on pinned staging, paste the new one-time value here. It is encrypted with the existing Android Keystore key. A failed import keeps the current pairing unchanged."
+            textSize = 11f
+            setTextColor(Color.DKGRAY)
+        }
+        val importCredential = EditText(this).apply {
+            hint = "New one-time owner credential"
+            inputType = android.text.InputType.TYPE_CLASS_TEXT or android.text.InputType.TYPE_TEXT_VARIATION_PASSWORD
+            textSize = 15f
+            setSingleLine(true)
+            isLongClickable = false
+            setTextIsSelectable(false)
+            importantForAutofill = View.IMPORTANT_FOR_AUTOFILL_NO
+        }
+        val importButton = Button(this).apply { text = "Import rotated credential"; textSize = 13f; isAllCaps = false }
+        val importStatus = TextView(this).apply {
+            text = "No rotated credential imported."
+            textSize = 12f
+            setTextColor(Color.DKGRAY)
+            setPadding(0, 4, 0, 0)
+        }
+        panel.addView(importTitle)
+        panel.addView(importHelp)
+        panel.addView(importCredential)
+        panel.addView(importButton)
+        panel.addView(importStatus)
+
         // Mission 055 owner controls for the separate status:read heartbeat credential. Every state
         // string is credential-free; no token or hash is ever rendered, persisted in UI state or logged.
         val heartbeatTitle = TextView(this).apply {
@@ -753,6 +789,43 @@ class MainActivity : Activity() {
         dialog.setOnShowListener {
             val pairButton = dialog.getButton(AlertDialog.BUTTON_POSITIVE)
             val disconnectButton = dialog.getButton(AlertDialog.BUTTON_NEUTRAL)
+            try {
+                dialog.window?.setFlags(WindowManager.LayoutParams.FLAG_SECURE, WindowManager.LayoutParams.FLAG_SECURE)
+            } catch (_: Throwable) {}
+
+            importButton.setOnClickListener {
+                val candidate = importCredential.text?.toString()?.trim().orEmpty()
+                importCredential.setText("")
+                if (candidate.length !in OwnerCredentialImport.MIN_LENGTH..OwnerCredentialImport.MAX_LENGTH) {
+                    importStatus.text = OwnerCredentialImport.failureMessage()
+                    return@setOnClickListener
+                }
+                importButton.isEnabled = false
+                importStatus.text = "Encrypting and storing the new credential..."
+                Thread({
+                    val imported = deviceBridge.importRotatedCredential(candidate)
+                    runOnUiThread {
+                        importButton.isEnabled = true
+                        if (isFinishing || isDestroyed || !dialog.isShowing) return@runOnUiThread
+                        if (imported) {
+                            importStatus.text = OwnerCredentialImport.successMessage()
+                            deviceBridgeButton?.text = "AX SET"
+                            try {
+                                HabitatBridgeService.start(this)
+                                deviceBridge.start()
+                                DeviceBridgeScheduler.schedule(this)
+                            } catch (_: Throwable) {}
+                            Toast.makeText(this, OwnerCredentialImport.successMessage(), Toast.LENGTH_LONG).show()
+                        } else {
+                            importStatus.text = OwnerCredentialImport.failureMessage()
+                            Toast.makeText(this, OwnerCredentialImport.failureMessage(), Toast.LENGTH_LONG).show()
+                        }
+                    }
+                }, "Habitat-Phone-Credential-Import").apply {
+                    isDaemon = true
+                    start()
+                }
+            }
 
             pairButton.setOnClickListener {
                 val value = code.text?.toString()?.trim().orEmpty()

@@ -60,7 +60,9 @@ import {
   SCHEDULER_ACK_CONFIRMATION_TABLES,
   SCHEDULER_ACK_CONFIRMATION_INDEXES,
   SCHEDULER_FINDING_TABLES,
-  SCHEDULER_FINDING_INDEXES
+  SCHEDULER_FINDING_INDEXES,
+  OWNER_DEVICE_ROTATION_TABLES,
+  OWNER_DEVICE_ROTATION_INDEXES
 } from "./schema-contract.mjs";
 
 export {
@@ -120,7 +122,9 @@ export {
   SCHEDULER_ACK_CONFIRMATION_TABLES,
   SCHEDULER_ACK_CONFIRMATION_INDEXES,
   SCHEDULER_FINDING_TABLES,
-  SCHEDULER_FINDING_INDEXES
+  SCHEDULER_FINDING_INDEXES,
+  OWNER_DEVICE_ROTATION_TABLES,
+  OWNER_DEVICE_ROTATION_INDEXES
 };
 
 /**
@@ -433,6 +437,14 @@ export function schedulerFindingRollbackStatements() {
   ];
 }
 
+/** 0040 owner device rotation nonce/audit table: additive, dropped before the pre-0008 comparison. */
+export function ownerDeviceRotationRollbackStatements() {
+  return [
+    ...OWNER_DEVICE_ROTATION_INDEXES.map(name => "DROP INDEX IF EXISTS " + name),
+    ...OWNER_DEVICE_ROTATION_TABLES.map(name => "DROP TABLE IF EXISTS " + name)
+  ];
+}
+
 /** 0034 cross-client commit claim: additive, dropped in the 0030+ group. */
 export function acceptanceClaimRollbackStatements() {
   return [
@@ -508,6 +520,9 @@ export async function runRollbackChecks() {
     check("0039 creates the scheduler finding evidence table and its index",
       SCHEDULER_FINDING_TABLES.every(name => tables(db).includes(name)) &&
       SCHEDULER_FINDING_INDEXES.every(name => objects(db).includes("index:" + name)));
+    check("0040 creates the owner device rotation nonce table and its index",
+      OWNER_DEVICE_ROTATION_TABLES.every(name => tables(db).includes(name)) &&
+      OWNER_DEVICE_ROTATION_INDEXES.every(name => objects(db).includes("index:" + name)));
     check("0030 creates the mission graph tables and index", MISSION_GRAPH_TABLES.every(name => tables(db).includes(name)) && MISSION_GRAPH_INDEXES.every(name => objects(db).includes("index:" + name)));
     check("0024 creates every ChatGPT submission table", CHATGPT_TABLES.every(name => tables(db).includes(name)) && CHATGPT_INDEXES.every(name => objects(db).includes("index:" + name)));
     // 0018 stands alone: a database that stops there still has a working lease layer.
@@ -565,6 +580,10 @@ export async function runRollbackChecks() {
     // confirmations, so confirmation rolls back first, then claims, then nonces; all are additive
     // and independent of tick-run retention, so rolling them back leaves the run ledger intact.
     // 0039 finding evidence is additive and independent of the scheduler record and tick ledger.
+    for (const statement of ownerDeviceRotationRollbackStatements()) db.exec(statement);
+    check("0040 rollback removes the owner device rotation nonce table and its index",
+      OWNER_DEVICE_ROTATION_TABLES.every(name => !tables(db).includes(name)) &&
+      OWNER_DEVICE_ROTATION_INDEXES.every(name => objects(db).every(item => item !== "index:" + name)));
     for (const statement of schedulerFindingRollbackStatements()) db.exec(statement);
     check("0039 rollback removes the scheduler finding evidence table and its index",
       SCHEDULER_FINDING_TABLES.every(name => !tables(db).includes(name)) &&
@@ -700,6 +719,9 @@ export async function runRollbackChecks() {
     check("scheduler finding evidence table can be recreated after rollback",
       SCHEDULER_FINDING_TABLES.every(name => tables(db).includes(name)) &&
       SCHEDULER_FINDING_INDEXES.every(name => objects(db).includes("index:" + name)));
+    check("owner device rotation nonce table can be recreated after rollback",
+      OWNER_DEVICE_ROTATION_TABLES.every(name => tables(db).includes(name)) &&
+      OWNER_DEVICE_ROTATION_INDEXES.every(name => objects(db).includes("index:" + name)));
     check("heartbeat tables can be recreated after rollback", HEARTBEAT_TABLES.every(name => tables(db).includes(name)));
     check("rate-limit table can be recreated after rollback", RATE_LIMIT_TABLES.every(name => tables(db).includes(name)));
     check("MCP events tables can be recreated after rollback", MCP_TABLES.every(name => tables(db).includes(name)));

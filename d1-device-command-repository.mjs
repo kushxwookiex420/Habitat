@@ -89,6 +89,47 @@ export function createD1DeviceCommandRepository({ accountId, databaseId, apiToke
       );
       return true;
     },
+    /**
+     * Mission 062: atomically record a single-use rotation nonce as consumed. The composite primary
+     * key (key_id, nonce) is the durable replay boundary; there is no release/delete path. Returns
+     * false when the nonce was already consumed. Never stores or returns credential material.
+     */
+    async consumeRotationNonce({ rotationId, keyId, nonce, ownerDeviceId, operation, statementHash, issuedAt, expiresAt, consumedAt }) {
+      const result = await query(
+        "INSERT INTO habitat_ax_owner_device_rotation_nonces (key_id, nonce, owner_device_id, operation, statement_hash, issued_at, expires_at, consumed_at, rotation_id) " +
+        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(key_id, nonce) DO NOTHING RETURNING rotation_id",
+        [keyId, nonce, ownerDeviceId, operation, statementHash, issuedAt, expiresAt, consumedAt, rotationId]
+      );
+      return Boolean(result[0]?.results?.length);
+    },
+    /**
+     * Replace the credential hash for one active paired device without changing its identity.
+     * Reads the current hash internally and updates only when it still matches, so two concurrent
+     * rotations or a concurrent revocation cannot both succeed. The old hash is invalidated by the
+     * same single UPDATE; the method never returns either hash.
+     */
+    async rotateDeviceToken({ deviceId, nextTokenHash }) {
+      const current = await query(
+        "SELECT token_hash FROM habitat_paired_devices WHERE device_id = ? AND revoked_at IS NULL LIMIT 1",
+        [deviceId]
+      );
+      const previousHash = String(current[0]?.results?.[0]?.token_hash || "");
+      if (!previousHash) return { ok: false, code: "device_not_paired" };
+      const updated = await query(
+        "UPDATE habitat_paired_devices SET token_hash = ? WHERE device_id = ? AND revoked_at IS NULL AND token_hash = ? RETURNING device_id",
+        [nextTokenHash, deviceId, previousHash]
+      );
+      if (!updated[0]?.results?.length) return { ok: false, code: "rotation_conflict" };
+      return { ok: true };
+    },
+    /** Mark the durable rotation audit row complete after the token replacement committed. */
+    async markRotationComplete({ rotationId, rotatedAt }) {
+      const result = await query(
+        "UPDATE habitat_ax_owner_device_rotation_nonces SET rotated_at = ? WHERE rotation_id = ? AND rotated_at IS NULL RETURNING rotation_id",
+        [rotatedAt, rotationId]
+      );
+      return Boolean(result[0]?.results?.length);
+    },
     async verifyDeviceToken(token, deviceId) {
       const result = await query(
         "SELECT token_hash FROM habitat_paired_devices WHERE device_id = ? AND revoked_at IS NULL LIMIT 1",

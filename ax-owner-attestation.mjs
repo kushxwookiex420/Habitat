@@ -37,8 +37,8 @@ function safeEqual(left, right) {
 }
 
 /** The fields a signature covers. `operation` separates a write from a delete or an approval. */
-export function attestationPayload({ operation = "memory.put", project, key, kind, statement, tags = [], confidence = null } = {}) {
-  return {
+export function attestationPayload({ operation = "memory.put", project, key, kind, statement, tags = [], confidence = null, deviceId, statementHash } = {}) {
+  const payload = {
     v: OWNER_ATTESTATION_VERSION,
     operation: String(operation),
     project: String(project || ""),
@@ -48,6 +48,11 @@ export function attestationPayload({ operation = "memory.put", project, key, kin
     tags: (Array.isArray(tags) ? tags : []).map(tag => String(tag)),
     confidence: confidence === null || confidence === undefined ? null : Number(confidence)
   };
+  // Mission 062: optional binding fields are included only when supplied so existing attestation
+  // payloads keep their exact canonical shape. Device rotation signs over both fields.
+  if (deviceId !== undefined && deviceId !== null) payload.deviceId = String(deviceId);
+  if (statementHash !== undefined && statementHash !== null) payload.statementHash = String(statementHash);
+  return payload;
 }
 
 export function createOwnerAttestation({

@@ -68,6 +68,18 @@ import {
   revokeHeartbeatClient,
   validateHeartbeatStagingTarget
 } from "./ax-mobile-heartbeat-client.mjs";
+import {
+  OWNER_DEVICE_ROTATION_BODY_FIELDS,
+  OWNER_DEVICE_ROTATION_OPERATION,
+  OWNER_DEVICE_ROTATION_ROUTE,
+  OWNER_DEVICE_ROTATION_TTL_MS,
+  ownerDeviceRotationAllowed,
+  ownerDeviceRotationFields,
+  ownerDeviceRotationServiceDecision,
+  ownerDeviceRotationStatement,
+  validRotationDeviceId,
+  validateOwnerDeviceRotationTarget
+} from "./ax-owner-device-rotation.mjs";
 
 // The command contract lives in device-commands.mjs so the allowlist, the payload validation and
 // the Android agent cannot drift apart. Sensitive input commands require explicit owner approval.
@@ -1114,6 +1126,180 @@ export function registerDeviceCommandBridge(app, {
     } catch (error) {
       console.error("DEVICE_PAIRING_EXCHANGE_FAILED", String(error?.message || error));
       return res.status(500).json({ ok: false, error: "Unable to complete device pairing." });
+    }
+  });
+
+  // Mission 062: staging-only owner credential rotation. The raw credential is generated only after
+  // staging identity, service auth, owner allowlist, exact device binding, fresh owner attestation,
+  // durable single-use nonce and active-device checks all pass. It is returned once with no-store
+  // headers and is never logged, persisted or included in audit evidence.
+  function requireOwnerRotationStaging(_req, res, next) {
+    const target = validateOwnerDeviceRotationTarget(env);
+    if (!target.ok) {
+      return res.status(403).json({
+        ok: false,
+        code: target.code,
+        error: "Owner credential rotation is limited to the pinned staging environment. No action was taken."
+      });
+    }
+    next();
+  }
+  const requireOwnerRotationService = markAuth(function requireOwnerRotationService(req, res, next) {
+    const decision = ownerDeviceRotationServiceDecision({ headers: req.headers || {}, env });
+    if (!decision.ok) {
+      return res.status(decision.status).json({
+        ok: false,
+        code: decision.code,
+        error: "An operator or Ax service credential is required for owner credential rotation."
+      });
+    }
+    req.ownerRotationServiceActor = decision.actor;
+    next();
+  }, AUTH_LEVELS.AUTHENTICATED, "requireOwnerRotationService");
+
+  app.post(OWNER_DEVICE_ROTATION_ROUTE, requireOwnerRotationStaging, requireOwnerRotationService, requireStore, async (req, res) => {
+    res.setHeader("Cache-Control", "no-store");
+    res.setHeader("Pragma", "no-cache");
+    const fail = (status, code, error) => res.status(status).json({ ok: false, code, error });
+    try {
+      const pathDeviceId = String(req.params?.deviceId || "").trim();
+      if (!validRotationDeviceId(pathDeviceId)) {
+        return fail(400, "invalid_device_id", "A valid paired deviceId is required.");
+      }
+      const body = req.body;
+      if (!body || typeof body !== "object" || Array.isArray(body)) {
+        return fail(400, "invalid_rotation_request", "A JSON rotation request is required.");
+      }
+      if (Object.keys(body).some(key => !OWNER_DEVICE_ROTATION_BODY_FIELDS.includes(key))) {
+        return fail(400, "unexpected_field", "Only deviceId, statement and attestation are accepted.");
+      }
+      const bodyDeviceId = String(body.deviceId || "").trim();
+      if (!validRotationDeviceId(bodyDeviceId) || bodyDeviceId !== pathDeviceId) {
+        return fail(400, "device_binding_mismatch", "The path and body deviceId must match exactly.");
+      }
+      if (!ownerDeviceRotationAllowed(env, pathDeviceId)) {
+        return fail(403, "not_owner", "This device is not a configured owner device.");
+      }
+      if (typeof body.statement !== "string" || body.statement !== ownerDeviceRotationStatement(pathDeviceId)) {
+        return fail(400, "rotation_statement_mismatch", "The rotation statement must bind the exact deviceId.");
+      }
+      if (!ownerVerifier || typeof ownerVerifier.verify !== "function") {
+        return fail(503, "owner_attestation_not_configured", "Owner attestation is not configured on this service.");
+      }
+      const fields = ownerDeviceRotationFields({ deviceId: pathDeviceId });
+      const verified = ownerVerifier.verify(fields, body.attestation, {
+        ttl: OWNER_DEVICE_ROTATION_TTL_MS,
+        consumeReplay: false
+      });
+      if (!verified?.ok) {
+        const code = String(verified?.code || "owner_attestation_invalid");
+        console.warn("OWNER_DEVICE_ROTATION_REFUSED", JSON.stringify({ code }));
+        return fail(code === "owner_attestation_not_configured" ? 503 : 403, code, "Owner attestation was refused. No credential was rotated.");
+      }
+      if (typeof store.consumeRotationNonce !== "function" || typeof store.rotateDeviceToken !== "function") {
+        return fail(503, "owner_rotation_unavailable", "Durable owner credential rotation storage is not available.");
+      }
+      if (!securityEvents || typeof securityEvents.record !== "function") {
+        return fail(503, "rotation_audit_unavailable", "Durable rotation audit storage is not available.");
+      }
+      let pairedNow = false;
+      try {
+        pairedNow = await store.isDevicePaired(pathDeviceId);
+      } catch {
+        console.error("OWNER_DEVICE_ROTATION_DEVICE_CHECK_FAILED", "storage_error");
+        return fail(503, "device_store_unavailable", "Device storage is temporarily unavailable. No credential was rotated.");
+      }
+      if (!pairedNow) {
+        return fail(404, "device_not_paired", "The paired device was not found or is revoked. No credential was rotated.");
+      }
+      const issuedMs = Date.parse(String(verified.issuedAt || ""));
+      if (!Number.isFinite(issuedMs)) {
+        return fail(403, "owner_attestation_invalid_time", "Owner attestation time is invalid. No credential was rotated.");
+      }
+      const consumedAt = new Date().toISOString();
+      const expiresAt = new Date(issuedMs + OWNER_DEVICE_ROTATION_TTL_MS).toISOString();
+      const rotationId = "rot_" + randomUUID();
+      const nonce = String(body.attestation.nonce);
+      let consumed = false;
+      try {
+        consumed = await store.consumeRotationNonce({
+          rotationId,
+          keyId: verified.keyId,
+          nonce,
+          ownerDeviceId: pathDeviceId,
+          operation: OWNER_DEVICE_ROTATION_OPERATION,
+          statementHash: fields.statementHash,
+          issuedAt: verified.issuedAt,
+          expiresAt,
+          consumedAt
+        });
+      } catch {
+        console.error("OWNER_DEVICE_ROTATION_NONCE_FAILED", "storage_error");
+        return fail(503, "owner_rotation_unavailable", "Durable replay protection is unavailable. No credential was rotated.");
+      }
+      if (!consumed) {
+        console.warn("OWNER_DEVICE_ROTATION_REFUSED", JSON.stringify({ code: "owner_attestation_replayed" }));
+        return fail(403, "owner_attestation_replayed", "This owner attestation nonce was already used. Sign a fresh rotation statement.");
+      }
+      // The fresh credential exists only here and in the one-time response below.
+      const deviceToken = randomBytes(32).toString("base64url");
+      const nextTokenHash = digest(deviceToken);
+      let rotated = null;
+      try {
+        rotated = await store.rotateDeviceToken({ deviceId: pathDeviceId, nextTokenHash });
+      } catch {
+        console.error("OWNER_DEVICE_ROTATION_FAILED", "storage_error");
+        return fail(503, "owner_rotation_unavailable", "The credential rotation did not complete. Sign a fresh statement to retry.");
+      }
+      if (!rotated?.ok) {
+        if (rotated?.code === "device_not_paired") {
+          return fail(404, "device_not_paired", "The paired device was not found or is revoked. No credential was delivered.");
+        }
+        console.warn("OWNER_DEVICE_ROTATION_REFUSED", JSON.stringify({ code: "rotation_conflict" }));
+        return fail(409, "rotation_conflict", "Another rotation or revocation changed this device first. No credential was delivered.");
+      }
+      const rotatedAt = new Date().toISOString();
+      try {
+        if (typeof store.markRotationComplete === "function") {
+          await store.markRotationComplete({ rotationId, rotatedAt });
+        }
+      } catch {
+        console.warn("OWNER_DEVICE_ROTATION_AUDIT_MARK_FAILED", "storage_error");
+      }
+      try {
+        const recorded = await securityEvents.record({
+          category: "credential.rotation",
+          severity: "high",
+          outcome: "allowed",
+          actor: "owner:" + pathDeviceId,
+          deviceId: pathDeviceId,
+          correlationId: String(req.headers?.["x-correlation-id"] || "").slice(0, 120) || null,
+          summary: "Owner device credential rotated on pinned staging; previous credential invalidated",
+          evidence: JSON.stringify({
+            keyId: verified.keyId,
+            nonceFingerprint: digest(String(verified.keyId) + ":" + nonce).slice(0, 16),
+            rotationId,
+            rotatedAt,
+            stagingOnly: true
+          })
+        });
+        if (recorded?.ok === false) {
+          console.warn("OWNER_DEVICE_ROTATION_AUDIT_FAILED", String(recorded.code || "audit_failed").slice(0, 80));
+        }
+      } catch {
+        console.warn("OWNER_DEVICE_ROTATION_AUDIT_FAILED", "audit_failed");
+      }
+      return res.status(200).json({
+        ok: true,
+        rotated: true,
+        deviceId: pathDeviceId,
+        rotatedAt,
+        token: deviceToken,
+        device: { deviceId: pathDeviceId }
+      });
+    } catch {
+      console.error("OWNER_DEVICE_ROTATION_FAILED", "unexpected_error");
+      return fail(500, "rotation_failed", "Owner credential rotation did not complete.");
     }
   });
 

@@ -152,7 +152,8 @@ test("M061-R01 server stores only hashes and has no raw-token recovery route", (
   assert.equal(/return\s+\{[^}]*token_hash/.test(repositorySource), false, "repository never returns token_hash");
   assert.equal(/return\s+\{[^}]*code_hash/.test(repositorySource.replace(/findPairing[\s\S]*?async latestPairing/, "")), false, "raw pairing code is never returned");
 
-  assert.equal(/app\.(get|post)\(["']\/[^"']*rotate/.test(bridgeSource), false, "rotation route is not implemented in Mission 061");
+  assert.match(bridgeSource, /app\.post\(OWNER_DEVICE_ROTATION_ROUTE, requireOwnerRotationStaging, requireOwnerRotationService/);
+  assert.equal(/app\.(get|post)\(["']\/(?:device\/rotate|ax\/owner\/rotate|ax\/device\/[^"']*rotate)/.test(bridgeSource), false, "only the staging-gated Mission 062 rotation route exists");
   assert.equal(bridgeSource.includes("token_hash"), false, "routes never read token_hash directly");
   assert.equal(bridgeSource.includes("habitat_paired_devices"), false, "routes never query device tokens directly");
   assert.match(bridgeSource, /The raw credential is returned only in this one-time exchange response/);
@@ -262,14 +263,21 @@ test("M061-A1 unauthorized rotation surface is refused", async () => {
   });
   assert.equal(revoke.statusCode, 401);
 
+  assert.equal(app.routes.has("POST /ax/command/device/:deviceId/rotate"), true, "Mission 062 staging-gated rotation route exists");
   for (const key of [
     "POST /ax/device/:deviceId/rotate",
     "POST /device/rotate",
     "POST /ax/owner/rotate",
     "POST /ax/command/device/rotate"
   ]) {
-    assert.equal(app.routes.has(key), false, "rotation route is not implemented yet: " + key);
+    assert.equal(app.routes.has(key), false, "no alternative rotation route exists: " + key);
   }
+  const unauthorizedRotate = await invoke(app, "POST /ax/command/device/:deviceId/rotate", {
+    headers: {}, params: { deviceId: "s26-ultra" }, body: { deviceId: "s26-ultra" }
+  });
+  assert.notEqual(unauthorizedRotate.statusCode, 200);
+  assert.equal(unauthorizedRotate.body?.ok, false);
+  assert.equal(JSON.stringify(unauthorizedRotate.body || {}).toLowerCase().includes("token"), false);
 });
 
 test("M061-A2 replay of pairing codes and owner attestations is refused; replacement invalidates old token", async () => {

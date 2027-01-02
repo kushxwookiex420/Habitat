@@ -256,6 +256,41 @@ class AndroidDeviceBridge(
         }
     }
 
+    /**
+     * Mission 062: owner-only import of a one-time rotated credential. Encrypts with the existing
+     * non-exportable Android Keystore key and commits only the encrypted_token entry. The paired
+     * device_id is never changed, and a failed import restores the previous ciphertext.
+     */
+    @Synchronized
+    fun importRotatedCredential(token: String): Boolean {
+        val clean = OwnerCredentialImport.normalizeToken(token) ?: return false
+        val previous = prefs.getString("encrypted_token", null)
+        return try {
+            val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+            cipher.init(Cipher.ENCRYPT_MODE, getOrCreateKey())
+            val encrypted = cipher.doFinal(clean.toByteArray(Charsets.UTF_8))
+            val packed = cipher.iv + encrypted
+            val committed = prefs.edit()
+                .putString("encrypted_token", Base64.encodeToString(packed, Base64.NO_WRAP))
+                .commit()
+            if (!committed) {
+                try {
+                    val restore = prefs.edit()
+                    if (previous == null) restore.remove("encrypted_token")
+                    else restore.putString("encrypted_token", previous)
+                    restore.commit()
+                } catch (_: Throwable) {}
+                return false
+            }
+            authRejections = 0
+            authBackoffUntil = 0L
+            tokenProblemReported = false
+            true
+        } catch (_: Exception) {
+            false
+        }
+    }
+
     @Synchronized
     fun clearCredentials() {
         stop()
