@@ -1,0 +1,172 @@
+name: Staging migration 0040 owner device rotation (owner dispatch)
+
+# Manual dispatch only. This workflow is fixed to exactly 0040_ax_owner_device_rotation.sql.
+# It cannot apply any earlier, later or different migration. It has no push, schedule,
+# pull_request or workflow_call trigger: a commit cannot reach the database.
+#
+# Only the repository owner may dispatch it from staging/integration with the exact
+# confirmation phrase and the exact 40-character approved commit SHA. The target must match
+# the independently pinned staging identity, expected owner device and differ from the pinned
+# production guard before any D1 request. A read-only preflight must prove live /health and
+# /system/status identity, the single active paired device, an exact 0040 migration scope and
+# a matching migration checksum before the migration runner starts. The migration script then
+# performs read-only schema preflight and verifies a D1 Time Travel restore point first.
+# This workflow is an approval-gated mechanism; adding it does not apply the migration.
+
+on:
+  workflow_dispatch:
+    inputs:
+      confirm:
+        description: "Type apply-staging-migration-0040 to apply only migration 0040 to staging"
+        required: true
+        type: string
+      expected_commit:
+        description: "Full 40-character lowercase SHA of the approved staging/integration commit"
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: habitat-staging-d1-operations
+  cancel-in-progress: false
+
+jobs:
+  migrate:
+    if: github.ref == 'refs/heads/staging/integration'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Check out the exact approved commit
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Require owner, exact phrase, exact commit, exact 0040 scope and pinned identity
+        env:
+          CONFIRM: ${{ inputs.confirm }}
+          EXPECTED_COMMIT: ${{ inputs.expected_commit }}
+          ACTOR: ${{ github.actor }}
+          OWNER: ${{ github.repository_owner }}
+          HEAD_COMMIT: ${{ github.sha }}
+          TARGET: ${{ vars.HABITAT_STAGING_D1_DATABASE_ID }}
+          PRODUCTION: ${{ vars.HABITAT_D1_DATABASE_ID }}
+          ACCOUNT: ${{ vars.CLOUDFLARE_ACCOUNT_ID }}
+          D1_TOKEN: ${{ secrets.HABITAT_D1_API_TOKEN }}
+          SCOPE_FROM: "0040"
+          SCOPE_EXPECT: "0040_ax_owner_device_rotation.sql"
+          EXPECTED_OWNER_DEVICE_ID: "android-b01dcf50-4053-41af-ac89-ebfc1260cb70"
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ "${ACTOR,,}" != "${OWNER,,}" ]; then
+            echo "::error::only the repository owner may apply staging migrations"
+            exit 1
+          fi
+          if [ "${CONFIRM:-}" != "apply-staging-migration-0040" ]; then
+            echo "::error::confirmation phrase must be exactly apply-staging-migration-0040; nothing was sent"
+            exit 1
+          fi
+          if ! [[ "${EXPECTED_COMMIT:-}" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::expected_commit must be a full 40-character lowercase SHA; nothing was sent"
+            exit 1
+          fi
+          actual_head="$(git rev-parse HEAD)"
+          if [ "$actual_head" != "$EXPECTED_COMMIT" ]; then
+            echo "::error::checked-out commit does not match expected_commit; nothing was sent"
+            exit 1
+          fi
+          if [ "${HEAD_COMMIT:-}" != "$EXPECTED_COMMIT" ]; then
+            echo "::error::dispatched commit does not match expected_commit; nothing was sent"
+            exit 1
+          fi
+          SCOPE_EXPECT_FIXED="0040_ax_owner_device_rotation.sql"
+          if [ "${SCOPE_FROM}" != "0040" ] || [ "${SCOPE_EXPECT}" != "${SCOPE_EXPECT_FIXED}" ]; then
+            echo "::error::this workflow is fixed to ${SCOPE_EXPECT_FIXED}; nothing was sent"
+            exit 1
+          fi
+          uuid_re='^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$'
+          account_re='^[0-9a-fA-F]{32}$'
+          if [ -z "${PRODUCTION:-}" ] || ! [[ "${PRODUCTION}" =~ $uuid_re ]]; then
+            echo "::error::repository variable HABITAT_D1_DATABASE_ID must be a D1 UUID; production cannot be excluded"
+            exit 1
+          fi
+          if [ -z "${TARGET:-}" ] || ! [[ "${TARGET}" =~ $uuid_re ]]; then
+            echo "::error::HABITAT_STAGING_D1_DATABASE_ID must be a D1 UUID; nothing was sent"
+            exit 1
+          fi
+          if [ -z "${ACCOUNT:-}" ] || ! [[ "${ACCOUNT}" =~ $account_re ]]; then
+            echo "::error::CLOUDFLARE_ACCOUNT_ID must be the 32-character account id; nothing was sent"
+            exit 1
+          fi
+          if [ "${TARGET,,}" = "${PRODUCTION,,}" ]; then
+            echo "::error::staging target equals production; nothing was sent"
+            exit 1
+          fi
+          pinned_staging="0fdf1ac9-65a3-4e83-8042-f3fa52282068"
+          pinned_production="3a906029-bc64-4e2a-b648-163e34a2d502"
+          pinned_account="e43f2644d05e76ecbcf537d67480d607"
+          pinned_owner_device="android-b01dcf50-4053-41af-ac89-ebfc1260cb70"
+          if [ "${TARGET,,}" != "$pinned_staging" ]; then
+            echo "::error::staging target does not match the independently pinned staging database; nothing was sent"
+            exit 1
+          fi
+          if [ "${PRODUCTION,,}" != "$pinned_production" ]; then
+            echo "::error::production guard does not match the independently pinned production database; nothing was sent"
+            exit 1
+          fi
+          if [ "${ACCOUNT,,}" != "$pinned_account" ]; then
+            echo "::error::Cloudflare account does not match the independently pinned staging account; nothing was sent"
+            exit 1
+          fi
+          if [ "${EXPECTED_OWNER_DEVICE_ID}" != "$pinned_owner_device" ]; then
+            echo "::error::expected owner device identity does not match the pinned owner device; nothing was sent"
+            exit 1
+          fi
+          if [ -z "${D1_TOKEN:-}" ]; then
+            echo "::error::repository secret HABITAT_D1_API_TOKEN is missing; nothing was sent"
+            exit 1
+          fi
+          echo "guard ok: owner dispatch, exact phrase, exact approved commit, 0040-only scope, pinned staging identity and owner device verified"
+
+      - name: Read-only live staging identity preflight before any migration path
+        env:
+          ACTOR: ${{ github.actor }}
+          OWNER: ${{ github.repository_owner }}
+          CONFIRM: ${{ inputs.confirm }}
+          EXPECTED_COMMIT: ${{ inputs.expected_commit }}
+          STAGING_MIGRATE_FROM: "0040"
+          STAGING_MIGRATE_EXPECT: "0040_ax_owner_device_rotation.sql"
+          CLOUDFLARE_ACCOUNT_ID: ${{ vars.CLOUDFLARE_ACCOUNT_ID }}
+          STAGING_D1_DATABASE_ID: ${{ vars.HABITAT_STAGING_D1_DATABASE_ID }}
+          PRODUCTION_D1_DATABASE_ID: ${{ vars.HABITAT_D1_DATABASE_ID }}
+          HABITAT_D1_API_TOKEN: ${{ secrets.HABITAT_D1_API_TOKEN }}
+          EXPECTED_OWNER_DEVICE_ID: "android-b01dcf50-4053-41af-ac89-ebfc1260cb70"
+        run: node scripts/staging-migrate-0040-preflight.mjs > staging-migration-0040-preflight.json
+
+      - name: Read-only preflight, bookmark, apply exactly 0040 and verify
+        env:
+          CLOUDFLARE_ACCOUNT_ID: ${{ vars.CLOUDFLARE_ACCOUNT_ID }}
+          HABITAT_D1_API_TOKEN: ${{ secrets.HABITAT_D1_API_TOKEN }}
+          STAGING_D1_DATABASE_ID: ${{ vars.HABITAT_STAGING_D1_DATABASE_ID }}
+          PRODUCTION_D1_DATABASE_ID: ${{ vars.HABITAT_D1_DATABASE_ID }}
+          STAGING_MIGRATE_FROM: "0040"
+          STAGING_MIGRATE_EXPECT: "0040_ax_owner_device_rotation.sql"
+        run: node scripts/staging-migrate.mjs > staging-migration-0040-evidence.json
+
+      - name: Upload sanitized migration and preflight evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: staging-migration-0040-evidence
+          path: |
+            staging-migration-0040-preflight.json
+            staging-migration-0040-evidence.json
+          if-no-files-found: warn
+          retention-days: 30
