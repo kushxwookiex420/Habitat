@@ -67,6 +67,20 @@ test("M057-W03 ack-only workflow requires owner proof and accepts only the exact
   assert.equal(workflow.includes('echo "${HABITAT_OWNER_ATTESTATION_KEY'), false, "owner signing key is never echoed");
 });
 
+test("M057-W05 recovery NEXUS workflow is pinned to the exact staging identity, commit and production guard", () => {
+  const source = readFileSync(path.join(ROOT, ".github", "workflows", "nexus-free-d1-scheduler.yml"), "utf8");
+  assert.match(source, /https:\/\/habitat-staging-e3ie\.onrender\.com/);
+  assert.match(source, /e43f2644d05e76ecbcf537d67480d607/);
+  assert.match(source, /0fdf1ac9-65a3-4e83-8042-f3fa52282068/);
+  assert.match(source, /3a906029-bc64-4e2a-b648-163e34a2d502/);
+  assert.match(source, /HABITAT_EXPECTED_STAGING_COMMIT/);
+  assert.match(source, /ref: \$\{\{ vars\.HABITAT_EXPECTED_STAGING_COMMIT \}\}/);
+  assert.match(source, /git rev-parse HEAD/);
+  assert.match(source, /HABITAT_PRODUCTION_D1_DATABASE_ID/);
+  assert.match(source, /NEXUS_SCHEDULER_ENABLED/);
+  assert.match(source, /execution gate passed|Execution gate passed/i);
+});
+
 test("M057-W04 ack-only workflow shell blocks pass bash syntax check", () => {
   for (const step of [
     "Require the owner-pinned expected staging commit",

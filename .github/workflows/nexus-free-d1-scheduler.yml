@@ -35,6 +35,7 @@ jobs:
           MANUAL_RUN_TICK: ${{ inputs.run_tick }}
           SCHEDULER_ENABLED: ${{ vars.NEXUS_SCHEDULER_ENABLED }}
           HABITAT_BASE_URL: ${{ vars.HABITAT_BASE_URL }}
+          EXPECTED_STAGING_COMMIT: ${{ vars.HABITAT_EXPECTED_STAGING_COMMIT }}
           AX_SCHEDULER_TOKEN: ${{ secrets.AX_SCHEDULER_TOKEN }}
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
           HABITAT_D1_DATABASE_ID: ${{ secrets.HABITAT_D1_DATABASE_ID }}
@@ -61,6 +62,14 @@ jobs:
             printf 'NEXUS tick refused: missing GitHub Actions secrets: %s\n' "${missing[*]}" >&2
             exit 3
           fi
+          # Fail closed: this recovery tick may only run the exact deployed staging commit against
+          # the pinned staging account and database. A weaker setting can never reach production.
+          printf '%s' "${EXPECTED_STAGING_COMMIT:-}" | grep -Eq '^[0-9a-f]{40}$' || { echo "NEXUS tick refused: HABITAT_EXPECTED_STAGING_COMMIT is not a 40-character commit SHA" >&2; exit 3; }
+          base="${HABITAT_BASE_URL%/}"
+          [ "${base}" = "https://habitat-staging-e3ie.onrender.com" ] || { echo "NEXUS tick refused: target is not the approved staging service" >&2; exit 3; }
+          [ "${CLOUDFLARE_ACCOUNT_ID}" = "e43f2644d05e76ecbcf537d67480d607" ] || { echo "NEXUS tick refused: Cloudflare account is not the pinned staging account" >&2; exit 3; }
+          [ "${HABITAT_D1_DATABASE_ID}" = "0fdf1ac9-65a3-4e83-8042-f3fa52282068" ] || { echo "NEXUS tick refused: D1 database is not the pinned staging database" >&2; exit 3; }
+          [ "${HABITAT_D1_DATABASE_ID}" != "3a906029-bc64-4e2a-b648-163e34a2d502" ] || { echo "NEXUS tick refused: production database is forbidden" >&2; exit 3; }
           echo "execute=true" >> "$GITHUB_OUTPUT"
           echo "Execution gate passed. Habitat autonomy scheduler and one read-only-adapter NEXUS tick will run." >> "$GITHUB_STEP_SUMMARY"
 
@@ -88,6 +97,18 @@ jobs:
 
       - uses: actions/checkout@v4
         if: steps.gate.outputs.execute == 'true'
+        with:
+          ref: ${{ vars.HABITAT_EXPECTED_STAGING_COMMIT }}
+
+      - name: Verify exact staging source checkout
+        if: steps.gate.outputs.execute == 'true'
+        shell: bash
+        env:
+          EXPECTED_STAGING_COMMIT: ${{ vars.HABITAT_EXPECTED_STAGING_COMMIT }}
+        run: |
+          set -euo pipefail
+          actual="$(git rev-parse HEAD)"
+          [ "${actual}" = "${EXPECTED_STAGING_COMMIT}" ] || { echo "NEXUS tick refused: checkout ${actual} does not match the expected staging commit" >&2; exit 1; }
 
       - uses: actions/setup-node@v4
         if: steps.gate.outputs.execute == 'true'
@@ -105,6 +126,7 @@ jobs:
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
           HABITAT_D1_DATABASE_ID: ${{ secrets.HABITAT_D1_DATABASE_ID }}
           HABITAT_D1_API_TOKEN: ${{ secrets.HABITAT_D1_API_TOKEN }}
+          HABITAT_PRODUCTION_D1_DATABASE_ID: "3a906029-bc64-4e2a-b648-163e34a2d502"
           NEXUS_RUNTIME_ENABLED: "true"
           NEXUS_HEARTBEAT_SECONDS: "30"
           NEXUS_RETENTION_DAYS: "7"
