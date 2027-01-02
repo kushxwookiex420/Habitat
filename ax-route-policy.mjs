@@ -144,6 +144,7 @@ export const ROUTE_POLICIES = Object.freeze([
   { method: "*", pattern: "/device/commands/**", level: "authenticated", reason: "paired device token" },
   { method: "POST", pattern: "/device/screenshots", level: "authenticated", reason: "paired device token" },
   { method: "POST", pattern: "/device/heartbeat", level: "authenticated", reason: "paired device token" },
+  { method: "POST", pattern: "/device/credential/verify", level: "authenticated", reason: "paired device token; staging-only read-only credential verification with per-client rate limit" },
   { method: "POST", pattern: "/device/gateway-client", level: "authenticated", reason: "paired device token; staging-only hash-only heartbeat client registration" },
   { method: "POST", pattern: "/device/gateway-client/revoke", level: "authenticated", reason: "paired device token; owner-controlled heartbeat client revocation" },
   { method: "*", pattern: "/device/command/**", level: "authenticated", reason: "owner device proof in the handler", ownerProof: "handler" },
@@ -154,6 +155,7 @@ export const ROUTE_POLICIES = Object.freeze([
   // is verified there, so the chain carries the service proof and the handler carries the owner one.
   { method: "POST", pattern: "/ax/missions/:id/approve", level: "owner", reason: "verified owner device; command token refused", ownerProof: "handler" },
   { method: "POST", pattern: "/ax/missions/:id/revoke", level: "owner", reason: "verified owner device; command token refused", ownerProof: "handler" },
+  { method: "POST", pattern: "/ax/command/device/:deviceId/rotate", level: "owner", reason: "staging-only owner credential rotation; service auth plus device-bound owner attestation and durable nonce in the handler", ownerProof: "handler" },
   { method: "*", pattern: "/ax/command/**", level: "authenticated", reason: "Ax service token; owner-only actions verify the owner device in the handler", ownerProof: "handler" },
   { method: "*", pattern: "/ax/v1/**", level: "authenticated", reason: "scoped gateway client token" },
   { method: "POST", pattern: "/mcp", level: "authenticated", reason: "scoped gateway client token" }

@@ -54,6 +54,7 @@
   },
   "workflows": [
     {"path":".github/workflows/android-apk.yml","classification":"non-staging","scope":"build"},
+    {"path":".github/workflows/android-unit-tests.yml","classification":"non-staging","scope":"build"},
     {"path":".github/workflows/artifact_001.yml","classification":"non-staging","scope":"production","profileOverrides":{"staging":{"classification":"staging-d1","scope":"staging"},"pr357":{"classification":"staging-d1","scope":"staging"}}},
     {"path":".github/workflows/artifact_002.yml","classification":"non-staging","scope":"production","profileOverrides":{"staging":{"classification":"staging-d1","scope":"staging"},"pr357":{"classification":"staging-d1","scope":"staging"}}},
     {"path":".github/workflows/artifact_003.yml","classification":"non-staging","scope":"production","profileOverrides":{"staging":{"classification":"staging-d1","scope":"staging"},"pr357":{"classification":"staging-d1","scope":"staging"}}},
@@ -84,6 +85,7 @@
     {"path":".github/workflows/nexus-d1-live.yml","classification":"non-staging","scope":"disposable-d1"},
     {"path":".github/workflows/nexus-free-d1-scheduler.yml","classification":"staging-d1","scope":"staging"},
     {"path":".github/workflows/nexus-sandbox-security.yml","classification":"non-staging","scope":"ci"},
+    {"path":".github/workflows/owner-rotation-worker-ci.yml","classification":"non-staging","scope":"ci"},
     {"path":".github/workflows/product-demo-ci.yml","classification":"non-staging","scope":"ci"},
     {"path":".github/workflows/release-checks.yml","classification":"non-staging","scope":"ci"},
     {"path":".github/workflows/spark-quick-view.yml","classification":"non-staging","scope":"ci"},
@@ -121,6 +123,7 @@
     {"path":".github/workflows/staging-ingest-opportunities.yml","classification":"staging-d1","scope":"staging"},
     {"path":".github/workflows/staging-migrate-0036.yml","classification":"staging-d1","scope":"staging"},
     {"path":".github/workflows/staging-migrate-0039.yml","classification":"staging-d1","scope":"staging"},
+    {"path":".github/workflows/staging-migrate-0040.yml","classification":"staging-d1","scope":"staging"},
     {"path":".github/workflows/staging-migrate-0044.yml","classification":"staging-d1","scope":"staging"},
     {"path":".github/workflows/staging-migrate.yml","classification":"staging-d1","scope":"staging"},
     {"path":".github/workflows/staging-one-task-acceptance.yml","classification":"staging-d1","scope":"staging"},

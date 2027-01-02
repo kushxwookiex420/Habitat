@@ -52,6 +52,8 @@ class AndroidDeviceBridge(
         // 15-minute scheduled job instead of hammering the server.
         private const val MAX_AUTH_REJECTIONS = 3
         private const val AUTH_BACKOFF_MS = 15L * 60L * 1000L
+        // Mission 063: one process-wide lock serializes every encrypted_token writer across bridge instances.
+        private val CREDENTIAL_STORE_LOCK = Any()
     }
 
     private val appContext = context.applicationContext
@@ -245,12 +247,80 @@ class AndroidDeviceBridge(
         val clean = token.trim()
         if (clean.length < 40 || clean.length > 512) return false
         return try {
-            val cipher = Cipher.getInstance("AES/GCM/NoPadding")
-            cipher.init(Cipher.ENCRYPT_MODE, getOrCreateKey())
-            val encrypted = cipher.doFinal(clean.toByteArray(Charsets.UTF_8))
-            val packed = cipher.iv + encrypted
-            prefs.edit().putString("encrypted_token", Base64.encodeToString(packed, Base64.NO_WRAP)).apply()
-            true
+            synchronized(CREDENTIAL_STORE_LOCK) {
+                val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+                cipher.init(Cipher.ENCRYPT_MODE, getOrCreateKey())
+                val encrypted = cipher.doFinal(clean.toByteArray(Charsets.UTF_8))
+                val packed = cipher.iv + encrypted
+                prefs.edit().putString("encrypted_token", Base64.encodeToString(packed, Base64.NO_WRAP)).commit()
+            }
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    /**
+     * Mission 063/064: prove a candidate credential with the staging-only read-only credential
+     * verification route on the exact pinned staging origin before any local replacement. The
+     * route performs no heartbeat, device metadata, pairing or audit write. The candidate is sent
+     * only over HTTPS to staging; no token, hash or response body is logged, displayed or persisted.
+     */
+    private fun verifyRotatedCredential(candidate: String, existingDeviceId: String): Boolean {
+        if (!OwnerCredentialImport.isPinnedStagingBaseUrl(BASE_URL)) return false
+        return try {
+            val response = request(
+                "POST",
+                "/device/credential/verify",
+                candidate,
+                JSONObject().put("deviceId", existingDeviceId)
+            )
+            response.optBoolean("ok", false) &&
+                response.optBoolean("verified", false) &&
+                response.optString("deviceId", "") == existingDeviceId
+        } catch (_: Throwable) {
+            false
+        }
+    }
+
+    /**
+     * Mission 062/063: owner-only import of a one-time rotated credential. The candidate must pass
+     * server verification first. The existing encrypted credential stays untouched until then; the
+     * replacement is serialized by one process-wide lock, compares the ciphertext snapshot again
+     * before commit, encrypts with the existing non-exportable Android Keystore key, commits only
+     * encrypted_token, and restores the previous ciphertext on a failed commit. The exact existing
+     * paired device_id is required and is never created, changed or removed.
+     */
+    @Synchronized
+    fun importRotatedCredential(token: String): Boolean {
+        val clean = OwnerCredentialImport.normalizeToken(token) ?: return false
+        val existingDeviceId = OwnerCredentialImport.existingDeviceId(prefs.getString("device_id", null)) ?: return false
+        if (!OwnerCredentialImport.isPinnedStagingBaseUrl(BASE_URL)) return false
+        val previousSnapshot = prefs.getString("encrypted_token", null)
+        if (!verifyRotatedCredential(clean, existingDeviceId)) return false
+        return try {
+            synchronized(CREDENTIAL_STORE_LOCK) {
+                if (prefs.getString("encrypted_token", null) != previousSnapshot) return false
+                val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+                cipher.init(Cipher.ENCRYPT_MODE, getOrCreateKey())
+                val encrypted = cipher.doFinal(clean.toByteArray(Charsets.UTF_8))
+                val packed = cipher.iv + encrypted
+                val committed = prefs.edit()
+                    .putString("encrypted_token", Base64.encodeToString(packed, Base64.NO_WRAP))
+                    .commit()
+                if (!committed) {
+                    try {
+                        val restore = prefs.edit()
+                        if (previousSnapshot == null) restore.remove("encrypted_token")
+                        else restore.putString("encrypted_token", previousSnapshot)
+                        restore.commit()
+                    } catch (_: Throwable) {}
+                    return false
+                }
+                authRejections = 0
+                authBackoffUntil = 0L
+                tokenProblemReported = false
+                true
+            }
         } catch (_: Exception) {
             false
         }
@@ -264,7 +334,9 @@ class AndroidDeviceBridge(
         // foreground service holds its own poll loop and would otherwise stay connected after the
         // credential was destroyed.
         HabitatBridgeService.stop(appContext)
-        prefs.edit().remove("encrypted_token").apply()
+        synchronized(CREDENTIAL_STORE_LOCK) {
+            prefs.edit().remove("encrypted_token").commit()
+        }
     }
 
     @Synchronized
@@ -291,14 +363,10 @@ class AndroidDeviceBridge(
 
     fun pollOnceNow() = pollOnce()
 
-    private fun sendHeartbeat(token: String) {
-        val now = System.currentTimeMillis()
-        val last = prefs.getLong("last_heartbeat_at", 0L)
-        if (now - last < 60_000L) return
-
+    private fun deviceDetails(): JSONObject {
         val battery = appContext.getSystemService(Context.BATTERY_SERVICE) as? BatteryManager
         val power = appContext.getSystemService(Context.POWER_SERVICE) as? PowerManager
-        val details = JSONObject().apply {
+        return JSONObject().apply {
             put("manufacturer", Build.MANUFACTURER)
             put("model", Build.MODEL)
             put("androidSdk", Build.VERSION.SDK_INT)
@@ -315,7 +383,13 @@ class AndroidDeviceBridge(
             } catch (_: Exception) { false })
             put("interactive", power?.isInteractive ?: false)
         }
-        request("POST", "/device/heartbeat", token, JSONObject().put("deviceId", deviceId).put("details", details))
+    }
+
+    private fun sendHeartbeat(token: String) {
+        val now = System.currentTimeMillis()
+        val last = prefs.getLong("last_heartbeat_at", 0L)
+        if (now - last < 60_000L) return
+        request("POST", "/device/heartbeat", token, JSONObject().put("deviceId", deviceId).put("details", deviceDetails()))
         prefs.edit().putLong("last_heartbeat_at", now).apply()
     }
 

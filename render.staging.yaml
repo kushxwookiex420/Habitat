@@ -1,10 +1,16 @@
-# Separate staging web service. This file is NOT the Render blueprint that owns production.
+# Canonical staging web service blueprint. This file is NOT the Render blueprint that owns
+# production, and it must not be applied to the existing `habitat-1-szzd` service, which is
+# production/shared (it serves the Android app, content publishing and the live backend).
 #
-# Create a NEW Blueprint instance from this file; do not apply it to the existing
-# `habitat-1-szzd` service, which is production/shared (it serves the Android app, content
-# publishing and the live backend). Free plan only; no paid resource is requested here.
+# Mission 068: this root file is the single authoritative staging blueprint. The stale
+# deploy/render.staging.yaml duplicate (node runtime, paid starter plan, HABITAT_ENV,
+# CLOUDFLARE_API_TOKEN) was retired without changing any live Render setting. The staging
+# preflight and configuration-parity tests read this file.
 #
-# Secrets are prompted by Render (`sync: false`) and never stored in this repository.
+# Create a NEW Blueprint instance from this file. Free plan only; no paid resource is requested.
+# Secrets stay `sync: false` (prompted by Render) and are never stored in this repository.
+# Public staging identifiers are pinned here. The production database id is intentionally not
+# written in this file; the production guard value is entered in the Render dashboard.
 
 services:
   - type: web
@@ -26,9 +32,23 @@ services:
         value: staging
       - key: HABITAT_D1_DATABASE_ID
         value: 0fdf1ac9-65a3-4e83-8042-f3fa52282068
-      - key: CLOUDFLARE_ACCOUNT_ID
+      - key: HABITAT_STAGING_D1_DATABASE_ID
+        value: 0fdf1ac9-65a3-4e83-8042-f3fa52282068
+      - key: HABITAT_PRODUCTION_D1_DATABASE_ID
         sync: false
+      - key: CLOUDFLARE_ACCOUNT_ID
+        value: e43f2644d05e76ecbcf537d67480d607
       - key: HABITAT_D1_API_TOKEN
+        sync: false
+      - key: HABITAT_BASE_URL
+        value: https://habitat-staging-e3ie.onrender.com
+      - key: HABITAT_EXPECTED_STAGING_COMMIT
+        sync: false
+      - key: HABITAT_AX_BRIDGE_TOKEN
+        sync: false
+      - key: HABITAT_OPERATOR_TOKEN
+        sync: false
+      - key: HABITAT_OWNER_DEVICE_ID
         sync: false
       - key: HABITAT_GATEWAY_ENABLED
         value: "true"
@@ -39,6 +59,10 @@ services:
       - key: HABITAT_MCP_SECRET_KEY
         sync: false
       - key: HABITAT_OWNER_ATTESTATION_KEY
+        sync: false
+      - key: HABITAT_ROTATION_WORKER_URL
+        sync: false
+      - key: HABITAT_ROTATION_WORKER_TOKEN
         sync: false
       - key: HABITAT_WORKFORCE_ENABLED
         value: "false"

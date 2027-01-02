@@ -1,0 +1,34 @@
+# Mission 065: staging-only owner credential rotation Worker.
+#
+# Source-only proposal. Not deployed by Mission 065. Deploy only after separate owner approval,
+# after the previous migration gate is approved, and with a least-privilege Cloudflare token that
+# can deploy this one Worker. The existing Render staging API token is documented as lacking
+# Workers Scripts permission; do not broaden it inside this mission.
+#
+# Secret setup (after approval, never stored in this file or git):
+#   wrangler secret put HABITAT_ROTATION_WORKER_TOKEN --config workers/owner-credential-rotation/wrangler.toml
+#
+# The Worker receives no raw credential. It receives only two SHA-256 hex hashes, the existing
+# device ID, rotation ID and timestamp. It binds only to the established staging D1 database
+# ax-nexus-habitat-nonprod (UUID below) and uses env.DB.batch() for the documented one-transaction
+# token/nonce transition.
+# Do not add preview_database_id, production database bindings, KV, R2, AI or service bindings.
+
+# Mission 068: pin the staging Cloudflare account in addition to the staging database and
+# production guard vars. Deployment must use this account only; no production binding exists.
+name = "habitat-staging-owner-rotation"
+main = "src/index.mjs"
+compatibility_date = "2026-12-01"
+account_id = "e43f2644d05e76ecbcf537d67480d607"
+workers_dev = true
+
+[vars]
+HABITAT_ENVIRONMENT = "staging"
+HABITAT_D1_DATABASE_ID = "0fdf1ac9-65a3-4e83-8042-f3fa52282068"
+HABITAT_STAGING_D1_DATABASE_ID = "0fdf1ac9-65a3-4e83-8042-f3fa52282068"
+HABITAT_PRODUCTION_D1_DATABASE_ID = "3a906029-bc64-4e2a-b648-163e34a2d502"
+
+[[d1_databases]]
+binding = "DB"
+database_name = "ax-nexus-habitat-nonprod"
+database_id = "0fdf1ac9-65a3-4e83-8042-f3fa52282068"
