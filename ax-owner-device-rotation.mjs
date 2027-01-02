@@ -8,12 +8,13 @@ import {
 } from "./staging-identity.mjs";
 
 /**
- * Mission 062: staging-only owner device credential rotation.
+ * Mission 062/064: staging-only owner device credential rotation and read-only verification.
  *
  * These helpers are pure or environment-only. They never read, return, hash or log a device
  * credential. A caller must present a service/operator credential plus a fresh owner attestation
  * bound to the exact device ID and rotation statement; the route consumes a durable single-use
- * nonce and lets the repository replace the stored credential hash atomically.
+ * nonce and requests replacement of the stored credential hash. Mission 064 treats actual D1 REST
+ * batch atomicity as unproven and keeps migration 0040 gated.
  */
 
 export const OWNER_DEVICE_ROTATION_OPERATION = "owner.device.rotate";
@@ -22,6 +23,44 @@ export const OWNER_DEVICE_ROTATION_ROUTE = "/ax/command/device/:deviceId/rotate"
 export const OWNER_DEVICE_ROTATION_STAGING_BASE_URL = "https://habitat-staging-e3ie.onrender.com";
 export const OWNER_DEVICE_ROTATION_BODY_FIELDS = Object.freeze(["deviceId", "statement", "attestation"]);
 export const OWNER_DEVICE_ROTATION_TTL_ENV = "HABITAT_OWNER_DEVICE_ROTATION_TTL_MS";
+export const OWNER_CREDENTIAL_VERIFY_ROUTE = "/device/credential/verify";
+export const OWNER_CREDENTIAL_VERIFY_LIMIT = 30;
+export const OWNER_CREDENTIAL_VERIFY_WINDOW_MS = 60_000;
+export const OWNER_CREDENTIAL_VERIFY_MAX_KEYS = 4096;
+
+/**
+ * Mission 064: bounded per-client limiter for the read-only credential verification route. It is
+ * keyed by client address (never by device ID or credential), stores only a window start and
+ * count, and fails closed when the live-key bound is reached. It returns no identifier to callers.
+ */
+export function createOwnerCredentialVerifyLimiter({
+  limit = OWNER_CREDENTIAL_VERIFY_LIMIT,
+  windowMs = OWNER_CREDENTIAL_VERIFY_WINDOW_MS,
+  maxKeys = OWNER_CREDENTIAL_VERIFY_MAX_KEYS,
+  now = () => Date.now()
+} = {}) {
+  const buckets = new Map();
+  function consume(key, at = now()) {
+    const safeKey = String(key || "unknown").slice(0, 128);
+    let bucket = buckets.get(safeKey);
+    if (!bucket || at - bucket.start >= windowMs) {
+      if (!bucket && buckets.size >= maxKeys) {
+        for (const [entryKey, entry] of buckets) {
+          if (at - entry.start >= windowMs) buckets.delete(entryKey);
+        }
+        if (buckets.size >= maxKeys) return { allowed: false, retryAfterMs: windowMs };
+      }
+      bucket = { start: at, count: 0 };
+      buckets.set(safeKey, bucket);
+    }
+    bucket.count += 1;
+    if (bucket.count > limit) {
+      return { allowed: false, retryAfterMs: Math.max(1, bucket.start + windowMs - at) };
+    }
+    return { allowed: true, retryAfterMs: 0 };
+  }
+  return { consume, size: () => buckets.size };
+}
 
 const HEX40 = /^[0-9a-f]{40}$/i;
 const DEVICE_ID = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/;

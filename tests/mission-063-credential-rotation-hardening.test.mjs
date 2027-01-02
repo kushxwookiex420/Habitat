@@ -312,7 +312,7 @@ test("M063-S02 incomplete audit completion cannot report success or deliver a cr
   assert.equal(second.securityRepository._rows.length, 0);
 });
 
-test("M063-S03 D1 repository uses one atomic batch for conditional replacement and final outcome transitions", async () => {
+test("M063-S03 D1 repository sends conditional replacement and final outcome transitions in one REST batch request (REST atomicity unproven, see M064)", async () => {
   const oldHash = digest("mission-063-old-hash-test-only");
   const nextHash = digest("mission-063-next-hash-test-only");
   const rotationId = "rot_mission_063_test";
@@ -362,7 +362,7 @@ test("M063-S03 D1 repository uses one atomic batch for conditional replacement a
   const rotated = await repo.rotateDeviceToken({ deviceId: OWNER_ID, nextTokenHash: nextHash, rotationId, rotatedAt });
   assert.deepEqual(rotated, { ok: true });
   assert.match(calls[0].sql, /^SELECT token_hash FROM habitat_paired_devices WHERE device_id = \? AND revoked_at IS NULL/);
-  assert.equal(Array.isArray(calls[1].batch), true, "replacement uses the D1 batch transaction body");
+  assert.equal(Array.isArray(calls[1].batch), true, "replacement uses the D1 REST batch request body");
   assert.equal(calls[1].batch.length, 2);
   assert.equal(calls[1].sql, undefined);
   assert.match(calls[1].batch[0].sql, /UPDATE habitat_paired_devices SET token_hash = \? WHERE device_id = \? AND revoked_at IS NULL AND token_hash = \? RETURNING device_id/);
@@ -475,8 +475,10 @@ test("M063-A01 Android import verifies before commit, serializes writers, preser
 
   assert.match(bridge, /private val CREDENTIAL_STORE_LOCK = Any\(\)/);
   assert.match(verifyBlock, /OwnerCredentialImport\.isPinnedStagingBaseUrl\(BASE_URL\)/);
-  assert.match(verifyBlock, /request\(\s*"POST",\s*"\/device\/heartbeat",\s*candidate,\s*JSONObject\(\)\.put\("deviceId", existingDeviceId\)/);
-  assert.match(verifyBlock, /response\.optBoolean\("ok", false\) && response\.optString\("deviceId", ""\) == existingDeviceId/);
+  assert.match(verifyBlock, /request\(\s*"POST",\s*"\/device\/credential\/verify",\s*candidate,\s*JSONObject\(\)\.put\("deviceId", existingDeviceId\)/);
+  assert.equal(verifyBlock.includes("details"), false, "verification sends no heartbeat metadata");
+  assert.equal(verifyBlock.includes("deviceDetails()"), false, "verification does not read device heartbeat details");
+  assert.match(verifyBlock, /response\.optBoolean\("ok", false\) &&\s*response\.optBoolean\("verified", false\) &&\s*response\.optString\("deviceId", ""\) == existingDeviceId/);
   assert.equal(/Log\.[a-z]+\(|println\(|printStackTrace\(|ClipboardManager|Toast/.test(verifyBlock), false, "verification never logs or displays the credential");
   assert.match(verifyBlock, /catch \(_: Throwable\) \{\s*false\s*\}/, "verification fails closed on network or server errors");
 
@@ -503,8 +505,8 @@ test("M063-A01 Android import verifies before commit, serializes writers, preser
   assert.match(clearBlock, /synchronized\(CREDENTIAL_STORE_LOCK\)/);
   assert.equal(/putString\(\s*"device_id"|remove\(\s*"device_id"/.test(clearBlock), false, "clearing credential never removes device identity");
 
-  assert.match(main, /paste the new one-time value here\. The phone verifies it with pinned staging before storing it/);
-  assert.match(main, /importButton\.isEnabled = false\s*\n\s*importStatus\.text = "Verifying with pinned staging, then encrypting and storing\.\.\."/);
+  assert.match(main, /paste the new one-time value here\. The phone verifies it with a read-only staging credential check before storing it/);
+  assert.match(main, /importButton\.isEnabled = false\s*\n\s*importStatus\.text = "Verifying with pinned staging \(read-only\), then encrypting and storing\.\.\."/);
   assert.match(main, /if \(OwnerCredentialImport\.normalizeToken\(candidate\) == null\)/);
   const uiStart = main.indexOf("Owner credential rotation (staging only)");
   const uiEnd = main.indexOf("Heartbeat (phone-owned", uiStart);

@@ -69,10 +69,12 @@ import {
   validateHeartbeatStagingTarget
 } from "./ax-mobile-heartbeat-client.mjs";
 import {
+  OWNER_CREDENTIAL_VERIFY_ROUTE,
   OWNER_DEVICE_ROTATION_BODY_FIELDS,
   OWNER_DEVICE_ROTATION_OPERATION,
   OWNER_DEVICE_ROTATION_ROUTE,
   OWNER_DEVICE_ROTATION_TTL_MS,
+  createOwnerCredentialVerifyLimiter,
   ownerDeviceRotationAllowed,
   ownerDeviceRotationFields,
   ownerDeviceRotationServiceDecision,
@@ -1157,6 +1159,20 @@ export function registerDeviceCommandBridge(app, {
     next();
   }, AUTH_LEVELS.AUTHENTICATED, "requireOwnerRotationService");
 
+  // Mission 064: read-only credential verification for Android import. The limiter is per bridge
+  // instance, keyed by client address (never by device ID or credential), holds a bounded number
+  // of live buckets and fails closed when full. No credential or device ID is logged.
+  const ownerCredentialVerifyLimiter = createOwnerCredentialVerifyLimiter();
+  function requireOwnerCredentialVerifyRateLimit(req, res, next) {
+    const client = String(req?.ip || req?.socket?.remoteAddress || "unknown").slice(0, 128);
+    const decision = ownerCredentialVerifyLimiter.consume(client);
+    if (!decision.allowed) {
+      res.setHeader("Retry-After", String(Math.max(1, Math.ceil(decision.retryAfterMs / 1000))));
+      return res.status(429).json({ ok: false, error: "Too many credential verification attempts. Try again later." });
+    }
+    next();
+  }
+
   app.post(OWNER_DEVICE_ROTATION_ROUTE, requireOwnerRotationStaging, requireOwnerRotationService, requireStore, async (req, res) => {
     res.setHeader("Cache-Control", "no-store");
     res.setHeader("Pragma", "no-cache");
@@ -1322,6 +1338,38 @@ export function registerDeviceCommandBridge(app, {
       console.error("OWNER_DEVICE_ROTATION_FAILED", "unexpected_error");
       return fail(500, "rotation_failed", "Owner credential rotation did not complete.");
     }
+  });
+
+  // Mission 064: staging-only read-only credential verification. It authenticates the candidate
+  // for the exact existing paired device and returns only the device ID. It performs no device
+  // metadata, heartbeat, pairing or audit write, uses one uniform 401 for all authentication
+  // failures (no device-ID existence oracle), is rate limited, and logs no credential material.
+  const requireCredentialVerifyDevice = markAuth(async function requireCredentialVerifyDevice(req, res, next) {
+    res.setHeader("Cache-Control", "no-store");
+    res.setHeader("Pragma", "no-cache");
+    const body = req.body;
+    if (!body || typeof body !== "object" || Array.isArray(body) || Object.keys(body).some(key => key !== "deviceId") || typeof body.deviceId !== "string") {
+      return res.status(400).json({ ok: false, error: "A deviceId is required." });
+    }
+    const deviceId = String(body.deviceId).trim();
+    const token = bearer(req);
+    const unauthorized = () => res.status(401).json({ ok: false, error: "Paired device authentication required." });
+    if (!validRotationDeviceId(deviceId) || !token) return unauthorized();
+    try {
+      const verified = await store.verifyDeviceToken(token, deviceId);
+      if (!verified) return unauthorized();
+      req.habitatVerifyDeviceId = deviceId;
+      next();
+    } catch {
+      console.error("DEVICE_CREDENTIAL_VERIFY_FAILED", "storage_error");
+      return res.status(503).json({ ok: false, error: "Device authentication is temporarily unavailable." });
+    }
+  }, AUTH_LEVELS.AUTHENTICATED, "requireCredentialVerifyDevice");
+
+  app.post(OWNER_CREDENTIAL_VERIFY_ROUTE, requireOwnerRotationStaging, requireOwnerCredentialVerifyRateLimit, requireStore, requireCredentialVerifyDevice, async (req, res) => {
+    res.setHeader("Cache-Control", "no-store");
+    res.setHeader("Pragma", "no-cache");
+    return res.json({ ok: true, verified: true, deviceId: req.habitatVerifyDeviceId });
   });
 
   app.get("/ax/device/devices", requireAx, requireStore, async (_req, res) => {

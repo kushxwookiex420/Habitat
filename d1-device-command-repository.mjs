@@ -22,7 +22,10 @@ export function createD1DeviceCommandRepository({ accountId, databaseId, apiToke
     return payload.result || [];
   }
   async function batchQuery(statements) {
-    // D1 REST batch form: all statements run in one SQLite transaction and commit together.
+    // Mission 064: D1 REST batch request body. Cloudflare documents this request shape, but the
+    // explicit all-or-nothing SQLite transaction guarantee is documented only for the Workers
+    // D1Database.batch() binding, not for this REST body (developer-platform issue #79 is open).
+    // Do not treat REST batch atomicity as proven; migration 0040 stays gated until it is.
     const response = await fetchImpl(endpoint, {
       method: "POST",
       headers: { Authorization: `Bearer ${apiToken}`, "Content-Type": "application/json" },
@@ -117,12 +120,16 @@ export function createD1DeviceCommandRepository({ accountId, databaseId, apiToke
       return Boolean(result[0]?.results?.length);
     },
     /**
-     * Mission 062/063: replace the credential hash for one active paired device without changing
-     * its identity, and atomically move the durable nonce row to rotated_unaudited in the same D1
-     * batch transaction. The device UPDATE only matches the current hash, so two concurrent
-     * rotations or a concurrent revocation cannot both succeed. The nonce outcome UPDATE only
-     * matches when the new hash is present on the same active device, so it cannot mark a failed
-     * replacement as rotated. Neither hash is returned.
+     * Mission 062/063/064: replace the credential hash for one active paired device without
+     * changing its identity, and request the durable nonce outcome transition in the same D1 REST
+     * batch body. The device UPDATE only matches the current hash, so two concurrent rotations or
+     * a concurrent revocation cannot both succeed. The nonce outcome UPDATE only matches when the
+     * new hash is present on the same active device. Neither hash is returned.
+     *
+     * Mission 064 blocker: Cloudflare does not document all-or-nothing rollback for the REST batch
+     * body (only for the Workers D1Database.batch() binding). A partial or ambiguous commit could
+     * replace the token while leaving the nonce outcome 'consumed'. This is not claimed atomic
+     * until proven on live D1; migration 0040 remains unapplied and blocked for staging.
      */
     async rotateDeviceToken({ deviceId, nextTokenHash, rotationId, rotatedAt }) {
       const current = await query(

@@ -260,20 +260,23 @@ class AndroidDeviceBridge(
     }
 
     /**
-     * Mission 063: prove a candidate credential with the existing authenticated heartbeat route
-     * on the exact pinned staging origin before any local replacement. The candidate is sent only
-     * over HTTPS to staging; no token, hash or response body is logged, displayed or persisted here.
+     * Mission 063/064: prove a candidate credential with the staging-only read-only credential
+     * verification route on the exact pinned staging origin before any local replacement. The
+     * route performs no heartbeat, device metadata, pairing or audit write. The candidate is sent
+     * only over HTTPS to staging; no token, hash or response body is logged, displayed or persisted.
      */
     private fun verifyRotatedCredential(candidate: String, existingDeviceId: String): Boolean {
         if (!OwnerCredentialImport.isPinnedStagingBaseUrl(BASE_URL)) return false
         return try {
             val response = request(
                 "POST",
-                "/device/heartbeat",
+                "/device/credential/verify",
                 candidate,
-                JSONObject().put("deviceId", existingDeviceId).put("details", deviceDetails())
+                JSONObject().put("deviceId", existingDeviceId)
             )
-            response.optBoolean("ok", false) && response.optString("deviceId", "") == existingDeviceId
+            response.optBoolean("ok", false) &&
+                response.optBoolean("verified", false) &&
+                response.optString("deviceId", "") == existingDeviceId
         } catch (_: Throwable) {
             false
         }
