@@ -88,8 +88,11 @@ test("registers the complete command route surface without duplicate paths", () 
   const app = makeApp();
   mountTestApp(app, memoryRepository());
   const paths = [...app.routes.keys()];
-  assert.equal(paths.length, 116, "the previous 115 plus the separate owner-only scheduler overrun acknowledgement route");
+  assert.equal(paths.length, 119, "the previous 116 plus the three Mission 073 self-healing recovery routes");
   assert.ok(paths.includes("POST /ax/command/scheduler/overrun/acknowledge"), "overrun acknowledgement has its own route");
+  assert.ok(paths.includes("GET /ax/command/recovery/self-healing"), "self-healing view has its own route");
+  assert.ok(paths.includes("POST /ax/command/recovery/self-healing/scan"), "self-healing scan has its own route");
+  assert.ok(paths.includes("POST /ax/command/recovery/self-healing/proposals/:id/execute"), "self-healing proposal execution has its own route");
   assert.equal(new Set(paths).size, paths.length);
   assert.ok(paths.includes("GET /ax/command/roles"));
   assert.ok(paths.includes("GET /ax/command/tools"));
