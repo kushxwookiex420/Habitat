@@ -7,7 +7,9 @@ import android.os.PowerManager
 import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyProperties
 import android.util.Base64
+import org.json.JSONArray
 import org.json.JSONObject
+import java.io.InputStream
 import java.net.HttpURLConnection
 import java.security.KeyStore
 import java.util.UUID
@@ -34,6 +36,14 @@ class AndroidDeviceBridge(
     companion object {
         private const val PREFS = "habitat_ax_device_bridge"
         private const val KEY_ALIAS = "habitat_ax_device_bridge_v1"
+        // Mission 055: the gateway heartbeat credential is deliberately separate from the paired
+        // device credential: its own SharedPreferences file and its own Android Keystore alias.
+        private const val GATEWAY_PREFS = "habitat_ax_gateway_bridge"
+        private const val GATEWAY_KEY_ALIAS = "habitat_ax_gateway_bridge_v1"
+        private const val GATEWAY_TOKEN_KEY = "encrypted_gateway_token"
+        private const val GATEWAY_STATE_KEY = "gateway_state"
+        private const val GATEWAY_FAILURE_COUNT_KEY = "gateway_failure_count"
+        private const val GATEWAY_LAST_HEARTBEAT_KEY = "gateway_last_heartbeat_at"
         // Build-time origin (default production, overridable with -PhabitatBaseUrl) so a staging
         // build can be produced without editing source.
         private val BASE_URL: String = BuildConfig.HABITAT_BASE_URL
@@ -46,7 +56,9 @@ class AndroidDeviceBridge(
 
     private val appContext = context.applicationContext
     private val prefs = appContext.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+    private val gatewayPrefs = appContext.getSharedPreferences(GATEWAY_PREFS, Context.MODE_PRIVATE)
     private var executor: ScheduledExecutorService? = null
+    private var gatewayExecutor: ScheduledExecutorService? = null
     private var authRejections = 0
     private var authBackoffUntil = 0L
     private var tokenProblemReported = false
@@ -71,6 +83,124 @@ class AndroidDeviceBridge(
             "x-habitat-device-id" to deviceId,
             "x-habitat-device-token" to token
         )
+    }
+
+    // ---- Mission 055: separate phone-owned gateway heartbeat credential (status:read only) ----
+
+    /** Safe state label for the owner UI; never returns the token, hash or client secret. */
+    fun gatewayHeartbeatStatusText(): String {
+        val state = gatewayPrefs.getString(GATEWAY_STATE_KEY, "disconnected") ?: "disconnected"
+        if (!gatewayPrefs.contains(GATEWAY_TOKEN_KEY)) {
+            return if (state == "disconnected") "Heartbeat disconnected" else "Heartbeat not connected (credential missing)"
+        }
+        return when (state) {
+            "active" -> if (readGatewayToken() == null) "Heartbeat unavailable: stored credential failed Keystore validation; no fallback"
+                else "Heartbeat connected (status:read)"
+            "pending" -> "Heartbeat not active: registration pending or failed; retry Connect"
+            "invalid" -> "Heartbeat stopped: credential rejected (401/403). Replace or disconnect"
+            "paused" -> "Heartbeat stopped after bounded failures. Retry Connect or replace"
+            "keystore_failed" -> "Heartbeat unavailable: Android Keystore failed closed"
+            else -> "Heartbeat disconnected"
+        }
+    }
+
+    /** Connect or safely retry the fixed status:read heartbeat client. Never displays the raw token. */
+    fun connectHeartbeat(onComplete: (Boolean, String) -> Unit) {
+        Thread({
+            val result = try {
+                connectHeartbeatInternal()
+            } catch (_: Throwable) {
+                HeartbeatActionResult(false, "Heartbeat connection failed safely; no connection started.")
+            }
+            try {
+                onComplete(result.ok, result.message)
+            } catch (_: Throwable) {
+                // A destroyed Activity must not crash the worker.
+            }
+        }, "Habitat-Heartbeat-Connect").apply {
+            isDaemon = true
+            start()
+        }
+    }
+
+    /** Local-only disconnect: clears gateway credential and stops gateway polling; device pairing untouched. */
+    fun disconnectHeartbeat(): Boolean = disconnectHeartbeatInternal()
+
+    /** Revoke on the server, then create and register a fresh phone-generated credential. */
+    fun replaceHeartbeatCredential(onComplete: (Boolean, String) -> Unit) {
+        Thread({
+            val result = try {
+                replaceHeartbeatCredentialInternal()
+            } catch (_: Throwable) {
+                HeartbeatActionResult(false, "Heartbeat credential replace failed safely; no connection started.")
+            }
+            try {
+                onComplete(result.ok, result.message)
+            } catch (_: Throwable) {
+            }
+        }, "Habitat-Heartbeat-Replace").apply {
+            isDaemon = true
+            start()
+        }
+    }
+
+    /** Revoke the fixed server client and delete only the local gateway credential. */
+    fun revokeHeartbeatCredential(onComplete: (Boolean, String) -> Unit) {
+        Thread({
+            val result = try {
+                revokeHeartbeatCredentialInternal()
+            } catch (_: Throwable) {
+                HeartbeatActionResult(false, "Heartbeat revoke failed safely; heartbeat stopped.")
+            }
+            try {
+                onComplete(result.ok, result.message)
+            } catch (_: Throwable) {
+            }
+        }, "Habitat-Heartbeat-Revoke").apply {
+            isDaemon = true
+            start()
+        }
+    }
+
+    /** One bounded background tick used by JobService when the foreground service is unavailable. */
+    fun gatewayHeartbeatOnceNow() {
+        val state = gatewayPrefs.getString(GATEWAY_STATE_KEY, "disconnected")
+        if (state != "active") return
+        if (!GatewayHeartbeatCredential.isStagingBaseUrl(BASE_URL)) return
+        val token = readGatewayToken()
+        if (token.isNullOrBlank()) {
+            if (gatewayPrefs.contains(GATEWAY_TOKEN_KEY)) {
+                stopGatewayHeartbeat()
+                setGatewayState("keystore_failed")
+                onStatus("AX HEARTBEAT stopped: stored credential unavailable")
+            }
+            return
+        }
+        val outcome = gatewayHeartbeatRequest(token)
+        when {
+            GatewayHeartbeatPolicy.isAuthStopStatus(outcome.status) -> {
+                stopGatewayHeartbeat()
+                setGatewayState("invalid")
+                onStatus("AX HEARTBEAT credential rejected; stopped without retry")
+            }
+            outcome.ok -> {
+                gatewayPrefs.edit()
+                    .putString(GATEWAY_STATE_KEY, "active")
+                    .putInt(GATEWAY_FAILURE_COUNT_KEY, 0)
+                    .putLong(GATEWAY_LAST_HEARTBEAT_KEY, System.currentTimeMillis())
+                    .apply()
+                onStatus("AX HEARTBEAT connected")
+            }
+            else -> {
+                val failures = gatewayFailureCount() + 1
+                gatewayPrefs.edit().putInt(GATEWAY_FAILURE_COUNT_KEY, failures).apply()
+                if (GatewayHeartbeatPolicy.shouldStopAfterFailures(failures)) {
+                    stopGatewayHeartbeat()
+                    setGatewayState("paused")
+                    onStatus("AX HEARTBEAT paused after bounded failures")
+                }
+            }
+        }
     }
 
     fun pair(code: String, onComplete: (Boolean, String) -> Unit) {
@@ -139,20 +269,23 @@ class AndroidDeviceBridge(
 
     @Synchronized
     fun start() {
-        if (!isConfigured() || executor != null) return
-        if (startForegroundService) HabitatBridgeService.start(appContext)
-        // The scheduled job is the fallback when Android kills the foreground service, so make sure it
-        // exists even if only the Activity path ever runs.
-        DeviceBridgeScheduler.ensureScheduled(appContext)
-        executor = Executors.newSingleThreadScheduledExecutor()
-        executor?.scheduleWithFixedDelay({ pollOnce() }, 0, 5, TimeUnit.SECONDS)
-        onStatus("AX device bridge polling started")
+        if (isConfigured() && executor == null) {
+            if (startForegroundService) HabitatBridgeService.start(appContext)
+            // The scheduled job is the fallback when Android kills the foreground service, so make sure it
+            // exists even if only the Activity path ever runs.
+            DeviceBridgeScheduler.ensureScheduled(appContext)
+            executor = Executors.newSingleThreadScheduledExecutor()
+            executor?.scheduleWithFixedDelay({ pollOnce() }, 0, 5, TimeUnit.SECONDS)
+            onStatus("AX device bridge polling started")
+        }
+        startGatewayHeartbeatExecutorIfActive()
     }
 
     @Synchronized
     fun stop() {
         executor?.shutdownNow()
         executor = null
+        stopGatewayHeartbeat()
         if (startForegroundService) HabitatBridgeService.stop(appContext)
     }
 
@@ -352,6 +485,451 @@ class AndroidDeviceBridge(
             return JSONObject(raw)
         } finally {
             connection.disconnect()
+        }
+    }
+
+    private class HeartbeatActionResult(val ok: Boolean, val message: String)
+    private class GatewayRequestOutcome(val ok: Boolean, val status: Int, val detail: String)
+
+    private fun setGatewayState(state: String) {
+        gatewayPrefs.edit().putString(GATEWAY_STATE_KEY, state).apply()
+    }
+
+    private fun gatewayFailureCount(): Int = gatewayPrefs.getInt(GATEWAY_FAILURE_COUNT_KEY, 0)
+
+    @Synchronized
+    private fun connectHeartbeatInternal(): HeartbeatActionResult {
+        if (!GatewayHeartbeatCredential.isStagingBaseUrl(BASE_URL)) {
+            return HeartbeatActionResult(false, "Heartbeat requires the staging build; production is refused.")
+        }
+        val deviceToken = readToken()
+        if (deviceToken.isNullOrBlank()) {
+            return HeartbeatActionResult(false, "Pair this phone before connecting heartbeat. The phone pairing was not changed.")
+        }
+        val currentState = gatewayPrefs.getString(GATEWAY_STATE_KEY, "disconnected") ?: "disconnected"
+        if (currentState == "keystore_failed") {
+            return HeartbeatActionResult(false, "Android Keystore failed closed; heartbeat did not start.")
+        }
+        if (currentState == "invalid") {
+            return HeartbeatActionResult(false, "Heartbeat credential was rejected. Use Replace / revoke.")
+        }
+        val credential: GatewayHeartbeatCredential.Credential
+        val existing = readGatewayToken()
+        if (existing != null) {
+            val parsed = GatewayHeartbeatCredential.parseToken(existing)
+                ?: return HeartbeatActionResult(false, "Stored heartbeat credential format is invalid; replace or disconnect heartbeat.")
+            if (!GatewayHeartbeatCredential.belongsToDevice(parsed, deviceId)) {
+                return HeartbeatActionResult(false, "Stored heartbeat credential does not belong to this phone; replace or disconnect heartbeat.")
+            }
+            credential = parsed
+        } else {
+            if (gatewayPrefs.contains(GATEWAY_TOKEN_KEY)) {
+                setGatewayState("keystore_failed")
+                return HeartbeatActionResult(false, "Stored heartbeat credential failed Keystore validation; no heartbeat started.")
+            }
+            val generated = GatewayHeartbeatCredential.generate(deviceId)
+            if (!storeGatewayToken(generated.token)) {
+                return HeartbeatActionResult(false, "Android Keystore could not save heartbeat credential; no connection started.")
+            }
+            setGatewayState("pending")
+            credential = generated
+        }
+        val registered = registerGatewayCredential(deviceToken, credential)
+        if (!registered.ok) {
+            // Never leave an apparently active connection; keep only the encrypted pending credential
+            // so the same id/hash retries idempotently after a lost response.
+            if (gatewayPrefs.contains(GATEWAY_TOKEN_KEY)) setGatewayState("pending")
+            return registered
+        }
+        gatewayPrefs.edit()
+            .putString(GATEWAY_STATE_KEY, "active")
+            .putInt(GATEWAY_FAILURE_COUNT_KEY, 0)
+            .apply()
+        stopGatewayHeartbeat()
+        startGatewayHeartbeatExecutorIfActive()
+        return HeartbeatActionResult(true, "Heartbeat connected (status:read).")
+    }
+
+    @Synchronized
+    private fun disconnectHeartbeatInternal(): Boolean {
+        stopGatewayHeartbeat()
+        return try {
+            val cleared = gatewayPrefs.edit()
+                .remove(GATEWAY_TOKEN_KEY)
+                .remove(GATEWAY_LAST_HEARTBEAT_KEY)
+                .putInt(GATEWAY_FAILURE_COUNT_KEY, 0)
+                .putString(GATEWAY_STATE_KEY, "disconnected")
+                .commit()
+            deleteGatewayKey()
+            // Only gateway prefs and the gateway Keystore alias are touched. The paired-device
+            // credential, device prefs, foreground service and device scheduler remain intact.
+            cleared
+        } catch (_: Throwable) {
+            false
+        }
+    }
+
+    @Synchronized
+    private fun replaceHeartbeatCredentialInternal(): HeartbeatActionResult {
+        if (!GatewayHeartbeatCredential.isStagingBaseUrl(BASE_URL)) {
+            return HeartbeatActionResult(false, "Heartbeat replacement requires the staging build.")
+        }
+        val deviceToken = readToken()
+        if (deviceToken.isNullOrBlank()) {
+            return HeartbeatActionResult(false, "Pair this phone before replacing heartbeat. The phone pairing was not changed.")
+        }
+        stopGatewayHeartbeat()
+        val revoked = revokeGatewayCredentialOnServer(deviceToken)
+        if (!revoked.ok) {
+            setGatewayState("paused")
+            return HeartbeatActionResult(false, revoked.message)
+        }
+        if (!disconnectHeartbeatInternal()) {
+            return HeartbeatActionResult(false, "Server heartbeat client revoked, but local cleanup failed; no new connection started.")
+        }
+        val connected = connectHeartbeatInternal()
+        return if (connected.ok) HeartbeatActionResult(true, "Heartbeat credential replaced and connected (status:read).") else connected
+    }
+
+    @Synchronized
+    private fun revokeHeartbeatCredentialInternal(): HeartbeatActionResult {
+        if (!GatewayHeartbeatCredential.isStagingBaseUrl(BASE_URL)) {
+            return HeartbeatActionResult(false, "Heartbeat revocation requires the staging build.")
+        }
+        val deviceToken = readToken()
+        if (deviceToken.isNullOrBlank()) {
+            return HeartbeatActionResult(false, "Pair this phone before revoking heartbeat. The phone pairing was not changed.")
+        }
+        stopGatewayHeartbeat()
+        val revoked = revokeGatewayCredentialOnServer(deviceToken)
+        if (!revoked.ok) {
+            setGatewayState("paused")
+            return HeartbeatActionResult(false, revoked.message)
+        }
+        if (!disconnectHeartbeatInternal()) {
+            return HeartbeatActionResult(false, "Server heartbeat client revoked, but local cleanup failed; disconnect heartbeat again.")
+        }
+        return HeartbeatActionResult(true, "Heartbeat credential revoked on the server and disconnected locally. Phone pairing is unchanged.")
+    }
+
+    @Synchronized
+    private fun startGatewayHeartbeatExecutorIfActive() {
+        if (gatewayExecutor != null) return
+        val state = gatewayPrefs.getString(GATEWAY_STATE_KEY, "disconnected") ?: "disconnected"
+        if (state != "active") return
+        if (!GatewayHeartbeatCredential.isStagingBaseUrl(BASE_URL)) {
+            setGatewayState("paused")
+            return
+        }
+        if (GatewayHeartbeatPolicy.shouldStopAfterFailures(gatewayFailureCount())) {
+            setGatewayState("paused")
+            return
+        }
+        val token = readGatewayToken()
+        if (token.isNullOrBlank()) {
+            if (gatewayPrefs.contains(GATEWAY_TOKEN_KEY)) setGatewayState("keystore_failed")
+            return
+        }
+        gatewayExecutor = Executors.newSingleThreadScheduledExecutor()
+        scheduleGatewayPoll(0L)
+    }
+
+    @Synchronized
+    private fun stopGatewayHeartbeat() {
+        gatewayExecutor?.shutdownNow()
+        gatewayExecutor = null
+    }
+
+    @Synchronized
+    private fun scheduleGatewayPoll(delayMs: Long) {
+        val executor = gatewayExecutor ?: return
+        try {
+            executor.schedule({ gatewayPollOnce() }, delayMs, TimeUnit.MILLISECONDS)
+        } catch (_: Throwable) {
+            stopGatewayHeartbeat()
+        }
+    }
+
+    private fun gatewayPollOnce() {
+        val token = readGatewayToken()
+        if (token.isNullOrBlank()) {
+            val hadStored = gatewayPrefs.contains(GATEWAY_TOKEN_KEY)
+            stopGatewayHeartbeat()
+            setGatewayState(if (hadStored) "keystore_failed" else "disconnected")
+            onStatus("AX HEARTBEAT stopped: stored credential unavailable")
+            return
+        }
+        if (!GatewayHeartbeatCredential.isStagingBaseUrl(BASE_URL)) {
+            stopGatewayHeartbeat()
+            setGatewayState("paused")
+            onStatus("AX HEARTBEAT stopped: staging host required")
+            return
+        }
+        val outcome = gatewayHeartbeatRequest(token)
+        when {
+            GatewayHeartbeatPolicy.isAuthStopStatus(outcome.status) -> {
+                stopGatewayHeartbeat()
+                setGatewayState("invalid")
+                onStatus("AX HEARTBEAT credential rejected; stopped without retry")
+            }
+            outcome.ok -> {
+                gatewayPrefs.edit()
+                    .putString(GATEWAY_STATE_KEY, "active")
+                    .putInt(GATEWAY_FAILURE_COUNT_KEY, 0)
+                    .putLong(GATEWAY_LAST_HEARTBEAT_KEY, System.currentTimeMillis())
+                    .apply()
+                onStatus("AX HEARTBEAT connected")
+                scheduleGatewayPoll(GatewayHeartbeatPolicy.POLL_INTERVAL_MS)
+            }
+            else -> {
+                val failures = gatewayFailureCount() + 1
+                gatewayPrefs.edit().putInt(GATEWAY_FAILURE_COUNT_KEY, failures).apply()
+                if (GatewayHeartbeatPolicy.shouldStopAfterFailures(failures)) {
+                    stopGatewayHeartbeat()
+                    setGatewayState("paused")
+                    onStatus("AX HEARTBEAT paused after bounded failures")
+                } else {
+                    val delay = GatewayHeartbeatPolicy.retryDelayMs(failures) ?: GatewayHeartbeatPolicy.POLL_INTERVAL_MS
+                    onStatus("AX HEARTBEAT temporarily unavailable; retrying with bounded backoff")
+                    scheduleGatewayPoll(delay)
+                }
+            }
+        }
+    }
+
+    private fun registerGatewayCredential(
+        deviceToken: String,
+        credential: GatewayHeartbeatCredential.Credential
+    ): HeartbeatActionResult {
+        // Only the public client id, hash, fixed label and sole fixed scope go in the body; the
+        // existing paired-device auth identifier travels in the query string.
+        val body = JSONObject()
+            .put("clientId", credential.clientId)
+            .put("tokenHash", credential.tokenHash)
+            .put("label", GatewayHeartbeatCredential.LABEL)
+            .put("scopes", JSONArray().put(GatewayHeartbeatCredential.SCOPE))
+        var connection: HttpURLConnection? = null
+        return try {
+            val encodedDeviceId = java.net.URLEncoder.encode(deviceId, "UTF-8")
+            val active = HabitatNetwork.openConnection(BASE_URL.trimEnd('/') + "/device/gateway-client?deviceId=" + encodedDeviceId)
+            connection = active
+            active.requestMethod = "POST"
+            active.connectTimeout = GatewayHeartbeatPolicy.CONNECT_TIMEOUT_MS
+            active.readTimeout = GatewayHeartbeatPolicy.READ_TIMEOUT_MS
+            // Registration uses only the existing paired-device credential; the raw gateway token
+            // never leaves the phone and is never placed in this body.
+            active.setRequestProperty("Authorization", "Bearer " + deviceToken)
+            active.setRequestProperty("Content-Type", "application/json")
+            active.setRequestProperty("Accept", "application/json")
+            active.doOutput = true
+            active.outputStream.use { it.write(body.toString().toByteArray(Charsets.UTF_8)) }
+            val code = active.responseCode
+            if (code !in 200..299) {
+                val message = when (code) {
+                    401 -> "Phone pairing authentication failed; the paired-device credential is unchanged. Pair again only if needed."
+                    403 -> "Heartbeat registration is only allowed for a paired device on staging."
+                    409 -> "A conflicting or revoked heartbeat client exists. Use Replace / revoke."
+                    503 -> "Staging gateway registration is temporarily unavailable; retry Connect."
+                    else -> "Heartbeat registration did not complete (HTTP " + code + "); no heartbeat started."
+                }
+                return HeartbeatActionResult(false, message)
+            }
+            val raw = readBoundedBody(active.inputStream, GatewayHeartbeatPolicy.MAX_RESPONSE_CHARS)
+                ?: return HeartbeatActionResult(false, "Registration response was unreadable; no heartbeat started.")
+            val json = try {
+                JSONObject(raw)
+            } catch (_: Exception) {
+                return HeartbeatActionResult(false, "Registration response was invalid; no heartbeat started.")
+            }
+            val client = json.optJSONObject("client")
+            val scopes = client?.optJSONArray("scopes")
+            val metadataOk = json.optBoolean("ok", false) &&
+                client != null &&
+                client.optString("id", "") == credential.clientId &&
+                client.optString("label", "") == GatewayHeartbeatCredential.LABEL &&
+                scopes != null && scopes.length() == 1 &&
+                scopes.optString(0, "") == GatewayHeartbeatCredential.SCOPE
+            if (!metadataOk) {
+                return HeartbeatActionResult(false, "Registration metadata did not match the fixed heartbeat client; no heartbeat started.")
+            }
+            // Metadata only: the response is never stored or logged; no token or hash is read from it.
+            HeartbeatActionResult(true, "Heartbeat registered (status:read).")
+        } catch (_: Throwable) {
+            HeartbeatActionResult(false, "Heartbeat registration unavailable; retry Connect. No heartbeat started.")
+        } finally {
+            try { connection?.disconnect() } catch (_: Throwable) {}
+        }
+    }
+
+    private fun revokeGatewayCredentialOnServer(deviceToken: String): HeartbeatActionResult {
+        if (!GatewayHeartbeatCredential.isStagingBaseUrl(BASE_URL)) {
+            return HeartbeatActionResult(false, "Heartbeat revocation requires the staging build.")
+        }
+        val body = JSONObject()
+            .put("label", GatewayHeartbeatCredential.LABEL)
+        var connection: HttpURLConnection? = null
+        return try {
+            val encodedDeviceId = java.net.URLEncoder.encode(deviceId, "UTF-8")
+            val active = HabitatNetwork.openConnection(BASE_URL.trimEnd('/') + "/device/gateway-client/revoke?deviceId=" + encodedDeviceId)
+            connection = active
+            active.requestMethod = "POST"
+            active.connectTimeout = GatewayHeartbeatPolicy.CONNECT_TIMEOUT_MS
+            active.readTimeout = GatewayHeartbeatPolicy.READ_TIMEOUT_MS
+            active.setRequestProperty("Authorization", "Bearer " + deviceToken)
+            active.setRequestProperty("Content-Type", "application/json")
+            active.setRequestProperty("Accept", "application/json")
+            active.doOutput = true
+            active.outputStream.use { it.write(body.toString().toByteArray(Charsets.UTF_8)) }
+            val code = active.responseCode
+            if (code !in 200..299) {
+                val message = when (code) {
+                    401 -> "Phone pairing authentication failed; the paired-device credential is unchanged and heartbeat was not revoked."
+                    403 -> "Heartbeat revocation is only allowed for a paired device on staging."
+                    503 -> "Staging gateway revocation is temporarily unavailable; heartbeat polling stopped locally."
+                    else -> "Server heartbeat revocation did not complete (HTTP " + code + "); heartbeat polling stopped locally."
+                }
+                return HeartbeatActionResult(false, message)
+            }
+            val raw = readBoundedBody(active.inputStream, GatewayHeartbeatPolicy.MAX_RESPONSE_CHARS)
+                ?: return HeartbeatActionResult(false, "Server revocation response was unreadable; heartbeat polling stopped locally.")
+            val json = try {
+                JSONObject(raw)
+            } catch (_: Exception) {
+                return HeartbeatActionResult(false, "Server revocation response was invalid; heartbeat polling stopped locally.")
+            }
+            if (!json.optBoolean("ok", false)) {
+                return HeartbeatActionResult(false, "Server revocation was refused; heartbeat polling stopped locally.")
+            }
+            HeartbeatActionResult(true, "Server heartbeat client revoked.")
+        } catch (_: Throwable) {
+            HeartbeatActionResult(false, "Server revocation unavailable; heartbeat polling stopped locally; retry Replace / revoke.")
+        } finally {
+            try { connection?.disconnect() } catch (_: Throwable) {}
+        }
+    }
+
+    /** GET /ax/v1/heartbeat with only the gateway bearer token; never acks events or logs the body. */
+    private fun gatewayHeartbeatRequest(token: String): GatewayRequestOutcome {
+        var connection: HttpURLConnection? = null
+        return try {
+            val active = HabitatNetwork.openConnection(BASE_URL.trimEnd('/') + "/ax/v1/heartbeat")
+            connection = active
+            active.requestMethod = "GET"
+            active.connectTimeout = GatewayHeartbeatPolicy.CONNECT_TIMEOUT_MS
+            active.readTimeout = GatewayHeartbeatPolicy.READ_TIMEOUT_MS
+            // Gateway credential only: no paired-device headers and no fallback authentication.
+            active.setRequestProperty("Authorization", "Bearer " + token)
+            active.setRequestProperty("Accept", "application/json")
+            val code = active.responseCode
+            if (GatewayHeartbeatPolicy.isAuthStopStatus(code)) {
+                return GatewayRequestOutcome(false, code, "credential_rejected")
+            }
+            if (code !in 200..299) return GatewayRequestOutcome(false, code, "unavailable")
+            val raw = readBoundedBody(active.inputStream, GatewayHeartbeatPolicy.MAX_RESPONSE_CHARS)
+                ?: return GatewayRequestOutcome(false, code, "response_unreadable")
+            val json = try {
+                JSONObject(raw)
+            } catch (_: Exception) {
+                return GatewayRequestOutcome(false, code, "invalid_response")
+            }
+            if (!json.optBoolean("ok", false)) return GatewayRequestOutcome(false, code, "invalid_response")
+            // Parse only bounded safe metadata; queued events/missions are ignored and never acked.
+            val safeState = GatewayHeartbeatPolicy.safeConnectionState(json.optString("connection", ""))
+            val generatedAt = json.optString("generatedAt", "").take(64)
+            val trigger = json.optString("trigger", "").take(80)
+            if (generatedAt.isNotEmpty() && trigger.isEmpty()) {
+                // Both safe fields are allowed to be absent; reading them never changes the outcome.
+            }
+            GatewayRequestOutcome(true, code, safeState)
+        } catch (_: Throwable) {
+            GatewayRequestOutcome(false, 0, "network_unavailable")
+        } finally {
+            try { connection?.disconnect() } catch (_: Throwable) {}
+        }
+    }
+
+    private fun readBoundedBody(stream: InputStream?, maxChars: Int): String? {
+        if (stream == null) return null
+        return try {
+            stream.bufferedReader(Charsets.UTF_8).use { reader ->
+                val out = StringBuilder()
+                val buffer = CharArray(4096)
+                var total = 0
+                while (true) {
+                    val read = reader.read(buffer)
+                    if (read < 0) break
+                    if (total + read > maxChars) return null
+                    out.append(buffer, 0, read)
+                    total += read
+                }
+                out.toString()
+            }
+        } catch (_: Throwable) {
+            null
+        }
+    }
+
+    private fun readGatewayToken(): String? {
+        val packed = gatewayPrefs.getString(GATEWAY_TOKEN_KEY, null) ?: return null
+        return try {
+            // Decryption must not create a replacement key; a missing/broken alias fails closed.
+            val key = getExistingGatewayKey() ?: return null
+            val plain = GatewayHeartbeatCredential.decrypt(key, packed) ?: return null
+            GatewayHeartbeatCredential.parseToken(plain)?.token
+        } catch (_: Throwable) {
+            null
+        }
+    }
+
+    @Synchronized
+    private fun storeGatewayToken(token: String): Boolean {
+        val parsed = GatewayHeartbeatCredential.parseToken(token) ?: return false
+        return try {
+            val encrypted = GatewayHeartbeatCredential.encrypt(getOrCreateGatewayKey(), parsed.token) ?: return false
+            val stored = gatewayPrefs.edit()
+                .putString(GATEWAY_TOKEN_KEY, encrypted)
+                .putString(GATEWAY_STATE_KEY, "pending")
+                .putInt(GATEWAY_FAILURE_COUNT_KEY, 0)
+                .remove(GATEWAY_LAST_HEARTBEAT_KEY)
+                .commit()
+            if (!stored) {
+                gatewayPrefs.edit().remove(GATEWAY_TOKEN_KEY).commit()
+                return false
+            }
+            true
+        } catch (_: Throwable) {
+            try { gatewayPrefs.edit().remove(GATEWAY_TOKEN_KEY).commit() } catch (_: Throwable) {}
+            false
+        }
+    }
+
+    private fun getExistingGatewayKey(): SecretKey? {
+        val store = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
+        return store.getKey(GATEWAY_KEY_ALIAS, null) as? SecretKey
+    }
+
+    private fun getOrCreateGatewayKey(): SecretKey {
+        val existing = getExistingGatewayKey()
+        if (existing != null) return existing
+        val generator = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, "AndroidKeyStore")
+        generator.init(
+            KeyGenParameterSpec.Builder(
+                GATEWAY_KEY_ALIAS,
+                KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT
+            ).setBlockModes(KeyProperties.BLOCK_MODE_GCM)
+                .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
+                .setRandomizedEncryptionRequired(true)
+                .build()
+        )
+        return generator.generateKey()
+    }
+
+    private fun deleteGatewayKey() {
+        try {
+            val store = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
+            if (store.containsAlias(GATEWAY_KEY_ALIAS)) store.deleteEntry(GATEWAY_KEY_ALIAS)
+        } catch (_: Throwable) {
+            // Local prefs were already cleared; a leftover key cannot decrypt the removed ciphertext.
         }
     }
 

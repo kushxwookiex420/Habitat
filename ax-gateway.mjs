@@ -156,6 +156,15 @@ export const SCOPE_DESCRIPTIONS = Object.freeze({
 
 const NONCE_WINDOW_MS = 5 * 60 * 1000;
 const TOKEN_PATTERN = /^axg_([a-z0-9][a-z0-9-]{2,31})_([A-Za-z0-9_-]{32,120})$/;
+// Mission 055 phone-generated credentials use the same shapes accepted by TOKEN_PATTERN.
+// Registration validates against these exported constants instead of inventing a second format.
+export const GATEWAY_CLIENT_ID_PATTERN = /^gw-[0-9a-f]{12}$/;
+export const GATEWAY_TOKEN_HASH_PATTERN = /^[0-9a-f]{64}$/;
+
+export function validGatewayClientCredential({ clientId, tokenHash } = {}) {
+  return GATEWAY_CLIENT_ID_PATTERN.test(String(clientId || "")) &&
+    GATEWAY_TOKEN_HASH_PATTERN.test(String(tokenHash || ""));
+}
 
 export function gatewayEnabled(env = process.env) {
   return String(env?.[GATEWAY_FLAG] ?? "").trim().toLowerCase() === "true";

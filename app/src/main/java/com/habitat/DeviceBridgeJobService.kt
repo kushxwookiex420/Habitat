@@ -12,7 +12,10 @@ class DeviceBridgeJobService : JobService() {
         activeRun = cancelled
         Thread {
             try {
-                AndroidDeviceBridge(applicationContext) {}.pollOnceNow()
+                val bridge = AndroidDeviceBridge(applicationContext) {}
+                bridge.pollOnceNow()
+                // Bounded fallback for the separate status:read heartbeat credential; never acks.
+                bridge.gatewayHeartbeatOnceNow()
             } finally {
                 if (!cancelled.get()) jobFinished(params, false)
             }

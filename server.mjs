@@ -503,6 +503,8 @@ const deviceCommandBridge = registerDeviceCommandBridge(app, {
   // The same plane the mission engine uses, not a second one built here.
   controls: executionControls,
   providerRuntime,
+  // Mission 055: phone heartbeat registration uses the same staging gateway identity store.
+  gatewayRepository,
   fetchImpl: d1StartupFetch,
   ownerAttestationEnforce: String(process.env.HABITAT_OWNER_ATTESTATION_ENFORCE || "").toLowerCase() === "true",
   // The improvement engine reads the real status report this process assembles, so its findings are
@@ -2260,8 +2262,11 @@ app.get("/system/autonomy", async (_req, res) => {
     const status = await collectSystemStatus();
     const missionArtifacts = status?.components?.missions?.artifactStorage || status?.missions?.artifactStorage || null;
     const artifactObservations = artifactObservationsFromProviderStatus(providerRuntime.status(), missionArtifacts);
+    const cockpitObservation = typeof deviceCommandBridge.cockpitObservation === "function"
+      ? await deviceCommandBridge.cockpitObservation()
+      : {};
     res.setHeader("cache-control", "no-store");
-    return res.json(autonomyFromSystemStatus(status, artifactObservations));
+    return res.json(autonomyFromSystemStatus(status, { ...artifactObservations, cockpit: cockpitObservation }));
   } catch (error) {
     console.error("SYSTEM_AUTONOMY_FAILED", String(error?.message || error));
     return res.status(503).json({

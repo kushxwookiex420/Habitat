@@ -46,8 +46,8 @@ import { createQueryTickRuns } from "./ax-tick-run-repository.mjs";
 import { createExecutionControls, executionRefusal } from "./ax-execution-controls.mjs";
 import { createQueryControlRepository } from "./ax-control-repository.mjs";
 import { createBoundedScheduler, createQuerySchedulerStore } from "./ax-bounded-scheduler.mjs";
-import { buildCockpitPayload } from "./ax-cockpit.mjs";
-import { artifactObservationsFromProviderStatus, autonomyFromSystemStatus } from "./ax-autonomy-status.mjs";
+import { buildCockpitPayload, COCKPIT_VERSION } from "./ax-cockpit.mjs";
+import { artifactObservationsFromProviderStatus, autonomyFromSystemStatus, cockpitObservationFromProbe } from "./ax-autonomy-status.mjs";
 import { detectExceptions } from "./ax-exceptions.mjs";
 import { buildReadiness } from "./ax-readiness.mjs";
 import { createAcceptanceMode } from "./ax-acceptance-mode.mjs";
@@ -62,6 +62,12 @@ import { createD1AxMessageRepository } from "./d1-ax-message-repository.mjs";
 import { createMessageChannel } from "./ax-message-channel.mjs";
 import { autonomousPolicy, dispatchObjective } from "./ax-objective-dispatch.mjs";
 import { createAxNetworkService } from "./ax-network-service.mjs";
+import { gatewayEnabled } from "./ax-gateway.mjs";
+import {
+  registerHeartbeatClient,
+  revokeHeartbeatClient,
+  validateHeartbeatStagingTarget
+} from "./ax-mobile-heartbeat-client.mjs";
 
 // The command contract lives in device-commands.mjs so the allowlist, the payload validation and
 // the Android agent cannot drift apart. Sensitive input commands require explicit owner approval.
@@ -191,6 +197,9 @@ export function registerDeviceCommandBridge(app, {
   // derived from the same env object, so /ax/command and the Nexus worker can only ever address
   // one database: the D1 id named by HABITAT_D1_DATABASE_ID.
   taskRepository = null,
+  // Mission 055: the existing staging gateway repository, injected by server.mjs. Tests inject an
+  // isolated SQLite-backed repository; the route refuses any non-staging or production target first.
+  gatewayRepository = null,
   query = null,
   adapters = null,
   // Optional injection for tests/embedders. In a deployment both are derived from the same D1
@@ -545,10 +554,19 @@ export function registerDeviceCommandBridge(app, {
       .sort((left, right) => String(right.completedAt || right.updatedAt || right.createdAt || "")
         .localeCompare(String(left.completedAt || left.updatedAt || left.createdAt || "")));
     const lastAutonomousTask = completedTasks[0] || null;
+    // Report the cockpit from the same control snapshot this payload carries. A static healthy flag
+    // here made the authenticated cockpit claim a healthy autonomy model even when the control
+    // store was unreadable; a missing control plane stays UNKNOWN and a failed read is FAILED.
+    const cockpitObserved = Boolean(snapshot && snapshot.ok === true && typeof snapshot.state === "string" && snapshot.state.length > 0);
+    const cockpitObservation = !controls
+      ? cockpitObservationFromProbe({ mounted: false, code: "cockpit_not_mounted" })
+      : cockpitObserved
+        ? cockpitObservationFromProbe({ ok: true, observed: true, generatedAt: status.generatedAt, version: COCKPIT_VERSION })
+        : cockpitObservationFromProbe({ ok: false, observed: true, code: "cockpit_controls_unavailable" });
     const autonomy = autonomyFromSystemStatus(status, {
       queue,
       ...artifactObservationsFromProviderStatus(providerRuntime ? providerRuntime.status() : {}),
-      cockpit: { configured: true, mounted: true, healthy: true, evidence: { route: "/ax/command/cockpit" } }
+      cockpit: cockpitObservation
     });
     let autonomyProof = null;
     if (typeof autonomyProofProvider === "function") {
@@ -597,6 +615,29 @@ export function registerDeviceCommandBridge(app, {
           }
         : null
     });
+  }
+
+  /**
+   * Observe the mounted cockpit route by composing the same payload it serves.
+   * No secrets are copied: only the ok result, version and timestamp become evidence.
+   */
+  async function cockpitObservation() {
+    if (!controls) return cockpitObservationFromProbe({ mounted: false, code: "cockpit_not_mounted" });
+    try {
+      const payload = await cockpitProvider();
+      const controlsObserved = typeof payload?.controls?.state === "string" && payload.controls.state.length > 0;
+      const observedOk = payload?.ok === true && controlsObserved;
+      return cockpitObservationFromProbe({
+        ok: observedOk,
+        observed: true,
+        code: observedOk || payload?.ok !== true ? undefined : "cockpit_controls_unavailable",
+        generatedAt: payload?.generatedAt || null,
+        version: payload?.version ?? null
+      });
+    } catch (error) {
+      log.warn?.("COCKPIT_OBSERVATION_FAILED " + String(error?.message || error).slice(0, 120));
+      return cockpitObservationFromProbe({ ok: false, observed: false, code: "cockpit_load_failed" });
+    }
   }
 
   /** Latest durable tick, or null. A missing table is unknown, never an empty healthy history. */
@@ -939,6 +980,63 @@ export function registerDeviceCommandBridge(app, {
     } catch (error) {
       console.error("DEVICE_HEARTBEAT_FAILED", String(error?.message || error));
       return res.status(500).json({ ok: false, error: "Unable to record device status." });
+    }
+  });
+
+  // Mission 055/056: staging-only, paired-device-authenticated registration of the phone-owned
+  // heartbeat client. Runs the pinned-identity and gateway-readiness checks before any device or
+  // gateway write; scope, label and credential format are fixed server-side, and ownership is
+  // bound to the authenticated `req.habitatDeviceId`. The response is metadata only and no
+  // application log contains the token, hash or request body.
+  function requireStagingGatewayRegistration(_req, res, next) {
+    const target = validateHeartbeatStagingTarget(env);
+    if (!target.ok) {
+      return res.status(403).json({
+        ok: false,
+        code: target.code,
+        error: "Heartbeat client registration is limited to the pinned staging environment."
+      });
+    }
+    if (!gatewayEnabled(env) || !gatewayRepository) {
+      return res.status(503).json({
+        ok: false,
+        code: "gateway_not_configured",
+        error: "The staging gateway is not available."
+      });
+    }
+    next();
+  }
+
+  app.post("/device/gateway-client", requireStagingGatewayRegistration, requireStore, requireDevice, async (req, res) => {
+    try {
+      const result = await registerHeartbeatClient({ gatewayRepository, body: req.body, ownerDeviceId: req.habitatDeviceId });
+      if (!result.ok) return res.status(result.status).json({ ok: false, code: result.code, error: result.error });
+      return res.status(result.status).json({
+        ok: true,
+        created: result.created,
+        idempotent: result.idempotent,
+        client: result.client
+      });
+    } catch {
+      console.warn("GATEWAY_CLIENT_REGISTRATION_FAILED", "storage_error");
+      return res.status(503).json({ ok: false, code: "gateway_registration_unavailable", error: "Heartbeat client registration is temporarily unavailable." });
+    }
+  });
+
+  app.post("/device/gateway-client/revoke", requireStagingGatewayRegistration, requireStore, requireDevice, async (req, res) => {
+    try {
+      const result = await revokeHeartbeatClient({ gatewayRepository, body: req.body, ownerDeviceId: req.habitatDeviceId });
+      if (!result.ok) return res.status(result.status).json({ ok: false, code: result.code, error: result.error });
+      return res.json({
+        ok: true,
+        revoked: result.revoked,
+        alreadyRevoked: result.alreadyRevoked,
+        absent: result.absent,
+        client: result.client
+      });
+    } catch {
+      console.warn("GATEWAY_CLIENT_REVOKE_FAILED", "storage_error");
+      return res.status(503).json({ ok: false, code: "gateway_revocation_unavailable", error: "Heartbeat client revocation is temporarily unavailable." });
     }
   });
 
@@ -1993,6 +2091,7 @@ export function registerDeviceCommandBridge(app, {
     commandDiagnostics() {
       return diagnosticsRef();
     },
+    cockpitObservation,
     status() {
       return {
         ready,

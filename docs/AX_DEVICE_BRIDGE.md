@@ -57,8 +57,38 @@ Ax/MCP side (Ax bearer token):
 
 Android side:
 - `POST /device/pair` with `deviceId` and one-time `code` — exchange pairing code for a per-device token.
+- `POST /device/gateway-client` with the paired-device bearer token — register the phone-generated gateway client hash only, with fixed label `chatgpt-heartbeat-readonly` and sole scope `status:read` (Mission 055 staging-only route).
+- `POST /device/gateway-client/revoke` with the paired-device bearer token — revoke the fixed-label gateway client on the server (Mission 055 staging-only route).
 - `GET /device/commands/next?deviceId=...` with the device bearer token — claim one pending command.
 - `POST /device/commands/:id/result` with the device bearer token — return a bounded structured result.
+
+## Phone-owned heartbeat client (Mission 055, source only)
+
+The Android Bridge can generate its own separate gateway credential in memory: client ID, random
+secret, and the `axg_<clientId>_<secret>` token expected by the gateway. It encrypts the raw token in
+a separate SharedPreferences file (`habitat_ax_gateway_bridge`) with a separate Keystore AES-GCM key
+alias (`habitat_ax_gateway_bridge_v1`), never in the paired-device prefs/alias. Backup is disabled and
+both credential files are explicitly excluded. Keystore/encryption/decryption failures fail closed and
+never erase or replace the paired-device credential.
+
+Registration uses the existing paired-device authentication and sends only client ID, SHA-256 token
+hash, fixed label `chatgpt-heartbeat-readonly`, and fixed scope `status:read`. Ownership is bound to
+the authenticated paired-device identity: the client ID is derived from that identity and the token
+hash, registration and revocation verify the derived owner, and another paired device cannot claim
+the fixed label, replay idempotent success, revoke, or replace the owner's client. The staging-only
+server route verifies the staging identity pin before any write, refuses production, rejects arbitrary
+labels/scopes/malformed values, stores only the hash, is idempotent/conflict-safe, returns metadata
+only, and audits without recording the secret or hash. It does not weaken existing gateway auth.
+
+The phone retrieves events with `GET /ax/v1/heartbeat` using only
+`Authorization: Bearer <gateway token>`; it enforces the staging host, uses bounded timeouts/retries,
+parses only safe fields, never logs raw bodies or tokens, never calls heartbeat ack, never requests
+`events:write`, never falls back to the paired-device token, and stops on HTTP 401/403.
+
+Owner controls in the Bridge app: Connect heartbeat, show secret-free status, Disconnect local-only,
+and Replace/server revoke. Local Disconnect clears only the gateway credential and stops its polling.
+Server-side revocation is separate: it invalidates the client in the gateway database and requires
+the Replace/server-revoke action; local deletion alone does not revoke a server credential.
 
 ## Remaining integration steps
 
@@ -70,4 +100,4 @@ Android side:
 
 ## Verification
 
-Run `npm test` and `npm run check`; then deploy to a staging service first. Test unauthorized requests, command allowlisting, device scoping, expiry, duplicate claims, and result ownership before production rollout.
+Run `npm test` and `npm run check`; then deploy to a staging service first. Test unauthorized requests, command allowlisting, device scoping, expiry, duplicate claims, and result ownership before production rollout. Mission 055 adds `tests/mission-055-heartbeat-client.test.mjs`, `tests/mission-055-android-heartbeat.test.mjs`, and JVM tests in `app/src/test/java/com/habitat/GatewayHeartbeatCredentialTest.kt`; Android CI runs the JVM tests before building a staging-pinned debug APK.

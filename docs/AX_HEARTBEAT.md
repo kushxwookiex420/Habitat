@@ -69,6 +69,27 @@ The guaranteed path today is pull: `GET /ax/v1/heartbeat` returns the trigger an
 Both are gateway routes: they answer 503 when the gateway is disabled and follow the same token, expiry,
 revocation, rate-limit and nonce rules. `events:write` cannot submit, approve or deploy.
 
+## Phone-owned heartbeat client (Mission 055, staging source only)
+
+The Android AX Bridge can hold a separate phone-generated gateway credential for `GET /ax/v1/heartbeat`
+with only `status:read`. The raw token is encrypted with a separate Keystore alias and SharedPreferences
+file, excluded from backup, and never displayed, logged, returned by the server, or sent in chat. The
+phone registers only the client ID, SHA-256 hash, fixed label `chatgpt-heartbeat-readonly`, and fixed
+scope `status:read` through paired-device-authenticated `POST /device/gateway-client`; the staging-only
+route pins staging identity, refuses production, stores only the hash, and returns metadata only.
+Ownership is bound to the authenticated paired-device identity (derived client ID from device identity
+and token hash), so another paired device cannot claim, replay idempotent success, revoke, or replace
+this client; fixed label and sole scope stay unchanged.
+
+Heartbeat polling sends only `Authorization: Bearer <gateway token>`, enforces the staging host, uses
+bounded timeouts/retries, parses safe fields only, never logs raw bodies/tokens, never acknowledges
+events, never requests `events:write`, never falls back to the paired-device token, and stops on 401/403.
+Owner controls are Connect, secret-free status, local-only Disconnect, and Replace/server revoke. Local
+Disconnect clears only the gateway credential and stops its polling; server-side revocation is a
+separate action that invalidates the client in the gateway database. Existing paired-device heartbeat
+behavior is preserved. No phone activation, live D1 write, or live heartbeat was performed by Mission
+055; real-device behavior remains unverified.
+
 ## Failure and recovery behaviour
 
 | Situation | Result |
@@ -89,6 +110,11 @@ delivered ≠ acknowledged; no resend after delivery; bounded retries then dead;
 missed-beat disconnection and stale detection; reconnect context with active/completed/failed/approval
 work; idempotent ack; recovery after two failures; snapshot never invents completion.
 `tests/ax-gateway.test.mjs` adds 2 real-HTTP tests: heartbeat payload and scoped, idempotent ack.
+Mission 055 adds `tests/mission-055-heartbeat-client.test.mjs` (7 server tests),
+`tests/mission-055-android-heartbeat.test.mjs` (9 Android static/contract tests), and
+`app/src/test/java/com/habitat/GatewayHeartbeatCredentialTest.kt` (6 JVM tests) covering hash/scope/
+auth/production refusal/idempotency/revocation/redaction, credential separation, AES-GCM tamper and
+failure behavior, staging-host policy, 401/403 stop, no ack, no fallback, and CI staging-only APK build.
 
 ## Limits
 
