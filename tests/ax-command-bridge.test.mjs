@@ -1,8 +1,10 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { DatabaseSync } from "node:sqlite";
+import { applyTickLedger } from "./helpers/apply-tick-ledger.mjs";
 import { registerUniversalCommandRoutes } from "../command-routes.mjs";
-import { registerNexusRuntime, createD1Query } from "../nexus-runtime.mjs";
+import { registerNexusRuntime, createD1Query, createD1RowQuery } from "../nexus-runtime.mjs";
+import { enableTestExecutionControls } from "./helpers/enable-test-execution-controls.mjs";
 import { createD1CommandTaskRepository } from "../d1-command-task-repository.mjs";
 import { runTick } from "../scripts/nexus-tick.mjs";
 
@@ -29,7 +31,7 @@ const ENV = { ...CREDS, HABITAT_AX_COMMAND_TOKEN: COMMAND_TOKEN, HABITAT_AX_BRID
 const quiet = { log() {}, warn() {}, error() {} };
 
 function sqliteD1() {
-  const db = new DatabaseSync(":memory:");
+  const db = applyTickLedger(new DatabaseSync(":memory:"));
   const fetchImpl = async (url, init = {}) => {
     const { sql, params = [] } = JSON.parse(init.body || "{}");
     const rows = db.prepare(sql).all(...params);
@@ -41,7 +43,8 @@ function sqliteD1() {
     apiToken: CREDS.HABITAT_D1_API_TOKEN,
     fetchImpl
   });
-  return { db, fetchImpl, repository };
+  const query = createD1RowQuery({ accountId: CREDS.CLOUDFLARE_ACCOUNT_ID, databaseId: CREDS.HABITAT_D1_DATABASE_ID, apiToken: CREDS.HABITAT_D1_API_TOKEN, fetchImpl });
+  return { db, fetchImpl, repository, query };
 }
 
 function makeApp() {
@@ -179,6 +182,7 @@ test("progress and result come from an actual NEXUS execution, not from the requ
   assert.equal(before.body.task.status, "queued");
   assert.equal(before.body.task.result ?? null, null);
 
+  await enableTestExecutionControls({ query: d1.query });
   const tick = await runTick({ env: { ...ENV }, fetchImpl: d1.fetchImpl, log: quiet });
   assert.equal(tick.exitCode, 0, JSON.stringify(tick.report));
   assert.equal(tick.report.tick.completed, 1);
@@ -369,6 +373,9 @@ test("the OpenAPI document is public, valid and carries no credential", async ()
     "/ax/command/messages/thread/{correlationId}",
     "/ax/command/messages/{id}/answer",
     "/ax/command/presence",
+    "/ax/command/supervisor",
+    "/ax/command/supervisor/autonomy",
+    "/ax/command/supervisor/cycle",
     "/ax/command/tasks",
     "/ax/command/tasks/{id}",
     "/ax/command/tools"

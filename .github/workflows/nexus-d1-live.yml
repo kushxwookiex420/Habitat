@@ -34,4 +34,5 @@ jobs:
           test -n "$NEXUS_D1_TEST_DATABASE_ID"
           test -n "$HABITAT_D1_DATABASE_ID"
           test "$NEXUS_D1_TEST_DATABASE_ID" != "$HABITAT_D1_DATABASE_ID"
+          test "$NEXUS_D1_TEST_DATABASE_ID" != "0fdf1ac9-65a3-4e83-8042-f3fa52282068"
           node scripts/d1-live-test.mjs

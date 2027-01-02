@@ -2,6 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { registerDeviceCommandBridge } from "../device-command-bridge.mjs";
+import { evaluateSubsystem } from "../ax-autonomy-status.mjs";
 
 function responseRecorder() {
   return {
@@ -75,6 +76,149 @@ function memoryRepository() {
   };
 }
 
+
+test("command bridge mounts the workforce mission provider on the HTTP mission routes", async () => {
+  const app = makeApp();
+  const missions = {
+    async submit(spec) {
+      return { ok: true, missionId: "mission-http-1", replay: false, commandTaskId: null, objective: spec.objective };
+    },
+    async get(id) {
+      return id === "mission-http-1"
+        ? { id, objective: "Read-only staging mission", status: "planned", acceptanceCriteria: ["evidence"], approvals: [], milestones: [], tasks: [] }
+        : null;
+    },
+    async run(id, options) {
+      return { ok: true, missionId: id, status: "completed", maxRounds: options.maxRounds };
+    }
+  };
+  const bridge = registerDeviceCommandBridge(app, {
+    env: { HABITAT_AX_COMMAND_TOKEN: "command-secret" },
+    repository: memoryRepository(),
+    missions,
+    // The mission run route refuses unless the durable control plane is readable and running.
+    controls: { snapshot: async () => ({ ok: true, state: "running", limits: {} }), audit: async () => ({ ok: true }) }
+  });
+  await bridge.initialize();
+
+  const submitted = await invoke(app, "POST /ax/missions", {
+    headers: { authorization: "Bearer command-secret" },
+    body: { objective: "Read-only staging mission", acceptanceCriteria: ["evidence"] }
+  });
+  assert.equal(submitted.statusCode, 201);
+  assert.equal(submitted.body.mission.missionId, "mission-http-1");
+
+  const run = await invoke(app, "POST /ax/missions/:missionId/run", {
+    headers: { authorization: "Bearer command-secret" },
+    params: { missionId: "mission-http-1" },
+    body: { maxRounds: 2 }
+  });
+  assert.equal(run.statusCode, 200);
+  assert.equal(run.body.run.status, "completed");
+});
+
+test("the bridge exposes the real cockpit observation instead of leaving it UNKNOWN", async () => {
+  const app = makeApp();
+  const bridge = registerDeviceCommandBridge(app, {
+    env: { HABITAT_AX_COMMAND_TOKEN: "command-secret" },
+    repository: memoryRepository(),
+    controls: {
+      snapshot: async () => ({ ok: true, state: "running", limits: {} }),
+      events: async () => ({ events: [] })
+    }
+  });
+  await bridge.initialize();
+  const observed = await bridge.cockpitObservation();
+  assert.equal(observed.configured, true);
+  assert.equal(observed.mounted, true);
+  assert.equal(observed.healthy, true);
+  assert.equal(observed.evidence.route, "/ax/command/cockpit");
+  assert.equal(typeof observed.evidence.generatedAt, "string");
+});
+
+test("the bridge reports a failed cockpit probe when the control snapshot is unavailable", async () => {
+  const bridge = registerDeviceCommandBridge(makeApp(), {
+    env: { HABITAT_AX_COMMAND_TOKEN: "command-secret" },
+    repository: memoryRepository(),
+    controls: {
+      snapshot: async () => { throw new Error("control store unavailable"); },
+      events: async () => ({ events: [] })
+    }
+  });
+  await bridge.initialize();
+  const observed = await bridge.cockpitObservation();
+  assert.equal(observed.configured, true);
+  assert.equal(observed.mounted, true);
+  assert.equal(observed.failed, true);
+  assert.equal(observed.healthy, undefined);
+  assert.equal(observed.reason, "cockpit_controls_unavailable");
+  assert.equal(evaluateSubsystem("cockpit", observed).state, "FAILED");
+});
+
+test("the bridge reports an unmounted cockpit when controls are absent", async () => {
+  const bridge = registerDeviceCommandBridge(makeApp(), {
+    env: { HABITAT_AX_COMMAND_TOKEN: "command-secret" },
+    repository: memoryRepository()
+  });
+  await bridge.initialize();
+  const observed = await bridge.cockpitObservation();
+  assert.equal(observed.configured, false);
+  assert.equal(observed.mounted, false);
+  assert.equal(observed.reason, "cockpit_not_mounted");
+  assert.equal(evaluateSubsystem("cockpit", observed).state, "UNKNOWN");
+});
+
+test("the authenticated cockpit autonomy follows the real control snapshot", async () => {
+  const cases = [
+    {
+      label: "valid control state",
+      controls: { snapshot: async () => ({ ok: true, state: "running", limits: {} }), events: async () => ({ events: [] }) },
+      state: "HEALTHY",
+      reason: "healthy"
+    },
+    {
+      label: "unreadable control state",
+      controls: { snapshot: async () => { throw new Error("control store unavailable"); }, events: async () => ({ events: [] }) },
+      state: "FAILED",
+      reason: "cockpit_controls_unavailable"
+    },
+    {
+      label: "invalid control state",
+      controls: { snapshot: async () => ({ ok: false, code: "control_uninitialized", state: null }), events: async () => ({ events: [] }) },
+      state: "FAILED",
+      reason: "cockpit_controls_unavailable"
+    }
+  ];
+  for (const item of cases) {
+    const app = makeApp();
+    const bridge = registerDeviceCommandBridge(app, {
+      env: { HABITAT_AX_COMMAND_TOKEN: "command-secret" },
+      repository: memoryRepository(),
+      controls: item.controls
+    });
+    await bridge.initialize();
+    const res = await invoke(app, "GET /ax/command/cockpit", {
+      headers: { authorization: "Bearer command-secret" }
+    });
+    assert.equal(res.statusCode, 200, item.label);
+    const cockpit = res.body.autonomy.subsystems.find((subsystem) => subsystem.id === "cockpit");
+    assert.equal(cockpit.state, item.state, item.label);
+    assert.equal(cockpit.reason, item.reason, item.label);
+  }
+});
+
+test("the cockpit route is not mounted without controls and reports UNKNOWN", async () => {
+  const app = makeApp();
+  const bridge = registerDeviceCommandBridge(app, {
+    env: { HABITAT_AX_COMMAND_TOKEN: "command-secret" },
+    repository: memoryRepository()
+  });
+  await bridge.initialize();
+  assert.equal(app.routes.has("GET /ax/command/cockpit"), false);
+  const observed = await bridge.cockpitObservation();
+  assert.equal(observed.reason, "cockpit_not_mounted");
+  assert.equal(evaluateSubsystem("cockpit", observed).state, "UNKNOWN");
+});
 
 test("bootstrap pairing is short-lived, single-use, and never exposes an Ax token", async () => {
   const app = makeApp();
@@ -221,4 +365,39 @@ test("pairing codes are one-time and issue individual phone credentials", async 
     headers: { authorization: "Bearer " + token }, query: { deviceId: "s26" }
   });
   assert.equal(afterRevoke.statusCode, 401);
+});
+
+test("a read-only command stays claimable across the phone's 15-minute fallback poll", async () => {
+  const app = makeApp();
+  const repository = memoryRepository();
+  const bridge = registerDeviceCommandBridge(app, { env: { HABITAT_AX_BRIDGE_TOKEN: "ax-secret" }, repository });
+  await bridge.initialize();
+
+  const pairing = await invoke(app, "POST /ax/device/pairings", {
+    headers: { authorization: "Bearer ax-secret" }, body: { deviceId: "s26" }
+  });
+  assert.equal(pairing.statusCode, 201);
+  const paired = await invoke(app, "POST /device/pair", {
+    headers: {}, body: { deviceId: "s26", code: pairing.body.pairing.code }
+  });
+  assert.equal(paired.statusCode, 200);
+  const token = paired.body.device.token;
+  const heartbeat = await invoke(app, "POST /device/heartbeat", {
+    headers: { authorization: "Bearer " + token },
+    body: { deviceId: "s26", details: { model: "Galaxy S26 Ultra", batteryPercent: 80 } }
+  });
+  assert.equal(heartbeat.statusCode, 200, JSON.stringify(heartbeat.body));
+
+  const queued = await invoke(app, "POST /ax/device/commands", {
+    headers: { authorization: "Bearer ax-secret" }, body: { deviceId: "s26", type: "device.status" }
+  });
+  assert.equal(queued.statusCode, 202);
+  const queuedMs = Date.parse(queued.body.command.expiresAt) - Date.now();
+  assert.ok(queuedMs > 15 * 60 * 1000, "read-only command must outlive the fallback poll: " + queuedMs);
+
+  const status = await bridge.requestDeviceStatus();
+  assert.equal(status.ok, true, JSON.stringify(status));
+  const command = await bridge.getCommand(status.commandId);
+  const windowMs = Date.parse(command.expiresAt) - Date.parse(command.createdAt);
+  assert.ok(windowMs > 15 * 60 * 1000, "device.status must outlive the fallback poll: " + windowMs);
 });

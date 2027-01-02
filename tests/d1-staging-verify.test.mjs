@@ -4,7 +4,7 @@ import { runD1StagingVerification, migrationFiles } from "../scripts/d1-staging-
 import { P1_TABLES } from "../scripts/migration-rollback-check.mjs";
 
 const ACCOUNT = "e43f2644d05e76ecbcf537d67480d607";
-const STAGING = "baaa7965-c723-4d42-831c-a9530762f726";
+const STAGING = "0fdf1ac9-65a3-4e83-8042-f3fa52282068";
 const PRODUCTION = "3a906029-bc64-4e2a-b648-163e34a2d502";
 const TOKEN = "d1-secret-token-value-do-not-print";
 
@@ -90,6 +90,16 @@ test("a target equal to production is refused with no request at all", async () 
   });
   assert.equal(report.code, "staging_is_production");
   assert.equal(sim.calls.length, 0, "production must never receive a request");
+});
+
+test("production isolation compares D1 UUIDs case-insensitively", async () => {
+  const sim = d1Sim();
+  const report = await runD1StagingVerification({
+    env: { ...baseEnv(), STAGING_D1_DATABASE_ID: PRODUCTION.toUpperCase() },
+    fetchImpl: sim.fetchImpl
+  });
+  assert.equal(report.code, "staging_is_production");
+  assert.equal(sim.calls.length, 0);
 });
 
 test("verify mode is read-only and reports the missing P1 tables", async () => {

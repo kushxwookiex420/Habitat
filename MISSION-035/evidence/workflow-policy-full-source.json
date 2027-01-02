@@ -1,0 +1,1136 @@
+{
+  "schemaVersion": 1,
+  "mission": "MISSION-035 shared staging D1 concurrency hardening",
+  "sharedGroup": "habitat-staging-d1-operations",
+  "cancelInProgress": false,
+  "concurrencyLimitation": "GitHub Actions concurrency permits one running and one pending run per group; a newer pending run can replace an older pending run. This is mutual exclusion, not a durable FIFO queue.",
+  "acceptanceWorkflow": {
+    "path": ".github/workflows/staging-autonomy-proof-acceptance.yml",
+    "sha256": "bf632ea6ed929c9f7202959566e9e46ce8d86f3a4945656c725fc688bafe9610",
+    "requiredGroup": "habitat-staging-d1-operations",
+    "requiredCancelInProgress": false,
+    "safety": {
+      "permissions": [
+        "contents: read",
+        "actions: read"
+      ],
+      "ownerOnlyCondition": "github.actor == github.repository_owner",
+      "stagingDatabaseId": "0fdf1ac9-65a3-4e83-8042-f3fa52282068",
+      "productionGuardDatabaseId": "3a906029-bc64-4e2a-b648-163e34a2d502",
+      "restorePointPreflight": true,
+      "oneTaskLimit": true,
+      "exactCommitRequired": true,
+      "failClosed": true
+    }
+  },
+  "workflows": [
+    {
+      "path": ".github/workflows/android-apk.yml",
+      "classification": "non-staging",
+      "scope": "build",
+      "d1Access": "none",
+      "method": "none",
+      "operation": "apk-build",
+      "reason": "Builds APK pinned to staging URL only; no D1/API token or D1 access",
+      "presentOn": [
+        "staging",
+        "pr357"
+      ]
+    },
+    {
+      "path": ".github/workflows/artifact_001.yml",
+      "classification": "non-staging",
+      "scope": "production",
+      "d1Access": "none",
+      "method": "none",
+      "operation": "content-render",
+      "reason": "Production content artifact render workflow; no staging D1 access",
+      "presentOn": [
+        "main",
+        "staging",
+        "pr357"
+      ]
+    },
+    {
+      "path": ".github/workflows/artifact_002.yml",
+      "classification": "non-staging",
+      "scope": "production",
+      "d1Access": "none",
+      "method": "none",
+      "operation": "content-render",
+      "reason": "Production content artifact render workflow; no staging D1 access",
+      "presentOn": [
+        "main",
+        "staging",
+        "pr357"
+      ]
+    },
+    {
+      "path": ".github/workflows/artifact_003.yml",
+      "classification": "non-staging",
+      "scope": "production",
+      "d1Access": "none",
+      "method": "none",
+      "operation": "content-render",
+      "reason": "Production content artifact render workflow; no staging D1 access",
+      "presentOn": [
+        "main",
+        "staging",
+        "pr357"
+      ]
+    },
+    {
+      "path": ".github/workflows/artifact_004.yml",
+      "classification": "non-staging",
+      "scope": "production",
+      "d1Access": "none",
+      "method": "none",
+      "operation": "content-render",
+      "reason": "Production content artifact render workflow; no staging D1 access",
+      "presentOn": [
+        "main",
+        "staging",
+        "pr357"
+      ]
+    },
+    {
+      "path": ".github/workflows/ax-comment-bridge.yml",
+      "classification": "staging-d1",
+      "scope": "staging",
+      "d1Access": "write",
+      "method": "staging-api",
+      "operation": "comment-bridge",
+      "reason": "Active owner issue_comment/manual bridge forwards AX command messages through HABITAT_BASE_URL + HABITAT_AX_COMMAND_TOKEN (scripts/ax-comment-bridge.mjs -> scripts/ax-relay.mjs POST /ax/command/messages), which can write staging tasks/D1 indirectly; shared gate required",
+      "presentOn": [
+        "main"
+      ]
+    },
+    {
+      "path": ".github/workflows/ax-pr-checks.yml",
+      "classification": "non-staging",
+      "scope": "ci",
+      "d1Access": "none",
+      "method": "none",
+      "operation": "tests",
+      "reason": "Pull request test workflow; no live staging D1 access",
+      "presentOn": [
+        "staging",
+        "pr357"
+      ]
+    },
+    {
+      "path": ".github/workflows/build.yml",
+      "classification": "non-staging",
+      "scope": "build",
+      "d1Access": "none",
+      "method": "none",
+      "operation": "apk-release",
+      "reason": "Android release build; no D1 access",
+      "presentOn": [
+        "main",
+        "staging",
+        "pr357"
+      ]
+    },
+    {
+      "path": ".github/workflows/ci.yml",
+      "classification": "non-staging",
+      "scope": "ci",
+      "d1Access": "none",
+      "method": "none",
+      "operation": "tests",
+      "reason": "Pull request/push tests for content tooling; no live staging D1 access",
+      "presentOn": [
+        "main",
+        "staging",
+        "pr357"
+      ]
+    },
+    {
+      "path": ".github/workflows/d1-staging-verify.yml",
+      "classification": "staging-d1",
+      "scope": "staging",
+      "d1Access": "write",
+      "method": "direct-d1",
+      "operation": "migration+verify",
+      "reason": "Push read-only verification or owner-confirmed staging migration/verify via direct D1",
+      "presentOn": [
+        "staging",
+        "pr357"
+      ]
+    },
+    {
+      "path": ".github/workflows/d1-tests.yml",
+      "classification": "non-staging",
+      "scope": "ci",
+      "d1Access": "none",
+      "method": "none",
+      "operation": "tests",
+      "reason": "Repository D1/unit test suite; no live staging D1 access",
+      "presentOn": [
+        "main",
+        "staging",
+        "pr357"
+      ]
+    },
+    {
+      "path": ".github/workflows/dropilot-product-video.yml",
+      "classification": "non-staging",
+      "scope": "research",
+      "d1Access": "none",
+      "method": "none",
+      "operation": "content-render",
+      "reason": "Content video render job; no staging D1 access",
+      "presentOn": [
+        "main",
+        "staging",
+        "pr357"
+      ]
+    },
+    {
+      "path": ".github/workflows/droppilot-demo-research-batches.yml",
+      "classification": "non-staging",
+      "scope": "research",
+      "d1Access": "none",
+      "method": "none",
+      "operation": "research",
+      "reason": "Product demo research batch; no staging D1 access",
+      "presentOn": [
+        "main",
+        "staging",
+        "pr357"
+      ]
+    },
+    {
+      "path": ".github/workflows/droppilot-demo-research-daily.yml",
+      "classification": "non-staging",
+      "scope": "research",
+      "d1Access": "none",
+      "method": "none",
+      "operation": "research",
+      "reason": "Daily product demo research job; no staging D1 access",
+      "presentOn": [
+        "main",
+        "staging",
+        "pr357"
+      ]
+    },
+    {
+      "path": ".github/workflows/droppilot-economics-gate.yml",
+      "classification": "non-staging",
+      "scope": "research",
+      "d1Access": "none",
+      "method": "none",
+      "operation": "research",
+      "reason": "Product economics/ranking gate; no staging D1 access",
+      "presentOn": [
+        "main",
+        "staging",
+        "pr357"
+      ]
+    },
+    {
+      "path": ".github/workflows/droppilot-full-catalog-research.yml",
+      "classification": "non-staging",
+      "scope": "research",
+      "d1Access": "none",
+      "method": "none",
+      "operation": "research",
+      "reason": "Product catalog research job; no staging D1 access",
+      "presentOn": [
+        "main",
+        "staging",
+        "pr357"
+      ]
+    },
+    {
+      "path": ".github/workflows/droppilot-live-catalog-refresh.yml",
+      "classification": "non-staging",
+      "scope": "research",
+      "d1Access": "none",
+      "method": "none",
+      "operation": "catalog",
+      "reason": "Shopify/catalog refresh; no staging D1 access",
+      "presentOn": [
+        "main",
+        "staging",
+        "pr357"
+      ]
+    },
+    {
+      "path": ".github/workflows/droppilot-product-picture-videos.yml",
+      "classification": "non-staging",
+      "scope": "research",
+      "d1Access": "none",
+      "method": "none",
+      "operation": "content-render",
+      "reason": "Product picture video render; no staging D1 access",
+      "presentOn": [
+        "main",
+        "staging",
+        "pr357"
+      ]
+    },
+    {
+      "path": ".github/workflows/habitat-agent-worker.yml",
+      "classification": "staging-d1",
+      "scope": "staging",
+      "d1Access": "write",
+      "method": "staging-api+direct-d1",
+      "operation": "agent-worker",
+      "reason": "Scheduled/manual agent worker claims deliveries and persists outcomes in staging D1",
+      "presentOn": [
+        "staging",
+        "pr357"
+      ]
+    },
+    {
+      "path": ".github/workflows/habitat-autonomous-scheduler.yml",
+      "classification": "non-staging",
+      "scope": "production",
+      "d1Access": "none",
+      "method": "none",
+      "operation": "content-scheduler",
+      "reason": "Production autonomous content scheduler; no staging D1 access",
+      "presentOn": [
+        "main",
+        "staging",
+        "pr357"
+      ]
+    },
+    {
+      "path": ".github/workflows/habitat-health-watch.yml",
+      "classification": "non-staging",
+      "scope": "production",
+      "d1Access": "none",
+      "method": "none",
+      "operation": "production-health",
+      "reason": "Production health watch; no staging D1 access",
+      "presentOn": [
+        "main",
+        "staging",
+        "pr357"
+      ]
+    },
+    {
+      "path": ".github/workflows/habitat-live-smoke.yml",
+      "classification": "non-staging",
+      "scope": "production",
+      "d1Access": "none",
+      "method": "none",
+      "operation": "production-smoke",
+      "reason": "Production live smoke; no staging D1 access",
+      "presentOn": [
+        "main",
+        "staging",
+        "pr357"
+      ]
+    },
+    {
+      "path": ".github/workflows/habitat-staging-keepalive.yml",
+      "classification": "staging-d1",
+      "scope": "staging",
+      "d1Access": "read",
+      "method": "indirect-http",
+      "operation": "health-keepalive",
+      "reason": "Wake staging /health; /health runs D1 task/content/vault/lease health checks (indirect D1 read)",
+      "presentOn": [
+        "main"
+      ]
+    },
+    {
+      "path": ".github/workflows/habitat-staging-nexus-worker.yml",
+      "classification": "staging-d1",
+      "scope": "staging",
+      "d1Access": "write",
+      "method": "direct-d1+staging-api",
+      "operation": "nexus-scheduler",
+      "reason": "Scheduled/manual NEXUS tick claims queue, writes D1 and triggers staging scheduler",
+      "presentOn": [
+        "main"
+      ]
+    },
+    {
+      "path": ".github/workflows/habitat-task-worker.yml",
+      "classification": "staging-d1",
+      "scope": "staging",
+      "d1Access": "write",
+      "method": "staging-api+direct-d1",
+      "operation": "task-worker",
+      "reason": "Staging task worker claims/completes tasks through staging API with D1 identity guards",
+      "presentOn": [
+        "main",
+        "staging",
+        "pr357"
+      ]
+    },
+    {
+      "path": ".github/workflows/land-free-policy.yml",
+      "classification": "non-staging",
+      "scope": "policy-landing",
+      "d1Access": "none",
+      "method": "none",
+      "operation": "git-policy",
+      "reason": "Applies free-provider policy commit to staging branch; no D1 access",
+      "presentOn": [
+        "staging",
+        "pr357"
+      ]
+    },
+    {
+      "path": ".github/workflows/localbook-android-debug.yml",
+      "classification": "non-staging",
+      "scope": "build",
+      "d1Access": "none",
+      "method": "none",
+      "operation": "apk-debug",
+      "reason": "Localbook Android debug build; no D1 access",
+      "presentOn": [
+        "main"
+      ]
+    },
+    {
+      "path": ".github/workflows/mission-034-ci.yml",
+      "classification": "non-staging",
+      "scope": "ci",
+      "d1Access": "none",
+      "method": "none",
+      "operation": "tests",
+      "reason": "Mission 034 CI tests; no live staging D1 access",
+      "presentOn": [
+        "staging",
+        "pr357"
+      ]
+    },
+    {
+      "path": ".github/workflows/nexus-d1-live.yml",
+      "classification": "non-staging",
+      "scope": "disposable-d1",
+      "d1Access": "disposable-d1",
+      "method": "none",
+      "operation": "live-d1-test",
+      "reason": "Manual disposable-database-only D1 test; uses vars.NEXUS_D1_TEST_DATABASE_ID distinct from production; no staging D1 pin/group",
+      "presentOn": [
+        "main",
+        "staging",
+        "pr357"
+      ]
+    },
+    {
+      "path": ".github/workflows/nexus-free-d1-scheduler.yml",
+      "classification": "staging-d1",
+      "scope": "staging",
+      "d1Access": "write",
+      "method": "direct-d1+staging-api",
+      "operation": "nexus-scheduler",
+      "reason": "Staging/PR357 scheduled/manual NEXUS tick uses vars.HABITAT_BASE_URL + AX_SCHEDULER_TOKEN to POST /ax/command/scheduler/tick and runs scripts/nexus-tick.mjs with HABITAT_D1_DATABASE_ID, HABITAT_D1_API_TOKEN and NEXUS_RUNTIME_ENABLED=true; owner gate NEXUS_SCHEDULER_ENABLED is unset by default, but enabled execution can write staging scheduler/D1 state; shared gate required; target DB secret remains owner-gated/unverified",
+      "presentOn": [
+        "staging",
+        "pr357"
+      ]
+    },
+    {
+      "path": ".github/workflows/nexus-sandbox-security.yml",
+      "classification": "non-staging",
+      "scope": "ci",
+      "d1Access": "none",
+      "method": "none",
+      "operation": "tests",
+      "reason": "NEXUS sandbox security tests; no staging D1 access",
+      "presentOn": [
+        "staging",
+        "pr357"
+      ]
+    },
+    {
+      "path": ".github/workflows/product-demo-ci.yml",
+      "classification": "non-staging",
+      "scope": "ci",
+      "d1Access": "none",
+      "method": "none",
+      "operation": "tests",
+      "reason": "Product demo CI tests; no staging D1 access",
+      "presentOn": [
+        "main",
+        "staging",
+        "pr357"
+      ]
+    },
+    {
+      "path": ".github/workflows/release-checks.yml",
+      "classification": "non-staging",
+      "scope": "ci",
+      "d1Access": "none",
+      "method": "none",
+      "operation": "release-checks",
+      "reason": "Release check suite; no staging D1 access",
+      "presentOn": [
+        "main",
+        "staging",
+        "pr357"
+      ]
+    },
+    {
+      "path": ".github/workflows/spark-quick-view.yml",
+      "classification": "non-staging",
+      "scope": "ci",
+      "d1Access": "none",
+      "method": "none",
+      "operation": "demo",
+      "reason": "Quick-view demo job; no staging D1 access",
+      "presentOn": [
+        "main",
+        "staging",
+        "pr357"
+      ]
+    },
+    {
+      "path": ".github/workflows/staging-acceptance.yml",
+      "classification": "staging-d1",
+      "scope": "staging",
+      "d1Access": "write",
+      "method": "direct-d1+staging-api",
+      "operation": "acceptance",
+      "reason": "Real-D1 staging acceptance with read-only preflight and bounded mission run",
+      "presentOn": [
+        "staging",
+        "pr357"
+      ]
+    },
+    {
+      "path": ".github/workflows/staging-approval-acceptance.yml",
+      "classification": "staging-d1",
+      "scope": "staging",
+      "d1Access": "write",
+      "method": "staging-api",
+      "operation": "approval-acceptance",
+      "reason": "Staging approval acceptance writes/reads bounded approval state via staging API",
+      "presentOn": [
+        "staging",
+        "pr357"
+      ]
+    },
+    {
+      "path": ".github/workflows/staging-autonomy-proof-acceptance.yml",
+      "classification": "staging-d1",
+      "scope": "staging",
+      "d1Access": "write",
+      "method": "direct-d1+staging-api",
+      "operation": "acceptance-proof",
+      "reason": "Owner acceptance proof writes bounded staging mission/task after restore-point preflight",
+      "presentOn": [
+        "main",
+        "pr357"
+      ]
+    },
+    {
+      "path": ".github/workflows/staging-ax-command-roundtrip.yml",
+      "classification": "staging-d1",
+      "scope": "staging",
+      "d1Access": "write",
+      "method": "direct-d1+staging-api",
+      "operation": "command-roundtrip",
+      "reason": "Staging AX command roundtrip with direct D1 checks and staging API calls",
+      "presentOn": [
+        "staging",
+        "pr357"
+      ]
+    },
+    {
+      "path": ".github/workflows/staging-ax-execution.yml",
+      "classification": "staging-d1",
+      "scope": "staging",
+      "d1Access": "write",
+      "method": "staging-api",
+      "operation": "ax-execution",
+      "reason": "Owner-dispatched staging execution through AX API (indirect D1 read/write)",
+      "presentOn": [
+        "staging",
+        "pr357"
+      ]
+    },
+    {
+      "path": ".github/workflows/staging-content-auth-acceptance.yml",
+      "classification": "staging-d1",
+      "scope": "staging",
+      "d1Access": "write",
+      "method": "staging-api",
+      "operation": "content-auth-acceptance",
+      "reason": "Probes staging content routes/auth and triggers bounded content run (indirect D1 read/write)",
+      "presentOn": [
+        "staging",
+        "pr357"
+      ]
+    },
+    {
+      "path": ".github/workflows/staging-credential-inventory.yml",
+      "classification": "staging-d1",
+      "scope": "staging",
+      "d1Access": "read",
+      "method": "direct-d1",
+      "operation": "credential-inventory",
+      "reason": "Reads staging credential/D1 metadata to inventory boundaries",
+      "presentOn": [
+        "staging",
+        "pr357"
+      ]
+    },
+    {
+      "path": ".github/workflows/staging-d1-0020-0021.yml",
+      "classification": "staging-d1",
+      "scope": "staging",
+      "d1Access": "write",
+      "method": "direct-d1",
+      "operation": "migration",
+      "reason": "Applies migrations 0020-0021 to staging D1 and verifies pipeline",
+      "presentOn": [
+        "staging",
+        "pr357"
+      ]
+    },
+    {
+      "path": ".github/workflows/staging-d1-0029-supervisor.yml",
+      "classification": "staging-d1",
+      "scope": "staging",
+      "d1Access": "write",
+      "method": "direct-d1",
+      "operation": "migration",
+      "reason": "Applies migration 0029 to staging D1",
+      "presentOn": [
+        "staging",
+        "pr357"
+      ]
+    },
+    {
+      "path": ".github/workflows/staging-d1-0031-provider-executions.yml",
+      "classification": "staging-d1",
+      "scope": "staging",
+      "d1Access": "write",
+      "method": "direct-d1",
+      "operation": "migration",
+      "reason": "Applies migration 0031 to staging D1 and probes persistence",
+      "presentOn": [
+        "staging",
+        "pr357"
+      ]
+    },
+    {
+      "path": ".github/workflows/staging-d1-0032-artifacts.yml",
+      "classification": "staging-d1",
+      "scope": "staging",
+      "d1Access": "write",
+      "method": "direct-d1",
+      "operation": "migration",
+      "reason": "Applies migration 0032 and probes D1 artifact tables",
+      "presentOn": [
+        "main",
+        "staging",
+        "pr357"
+      ]
+    },
+    {
+      "path": ".github/workflows/staging-d1-0033-scheduler-fencing.yml",
+      "classification": "staging-d1",
+      "scope": "staging",
+      "d1Access": "write",
+      "method": "direct-d1",
+      "operation": "migration",
+      "reason": "Applies migration 0033 and probes scheduler fencing tables",
+      "presentOn": [
+        "main",
+        "staging",
+        "pr357"
+      ]
+    },
+    {
+      "path": ".github/workflows/staging-d1-0036-overrun-ack.yml",
+      "classification": "staging-d1",
+      "scope": "staging",
+      "d1Access": "write",
+      "method": "direct-d1",
+      "operation": "migration",
+      "reason": "Applies migration 0036 and probes scheduler acknowledgement state",
+      "presentOn": [
+        "main",
+        "staging",
+        "pr357"
+      ]
+    },
+    {
+      "path": ".github/workflows/staging-d1-0037-overrun-ack-claims.yml",
+      "classification": "staging-d1",
+      "scope": "staging",
+      "d1Access": "write",
+      "method": "direct-d1",
+      "operation": "migration",
+      "reason": "Applies migration 0037 and probes acknowledgement claims",
+      "presentOn": [
+        "main",
+        "staging",
+        "pr357"
+      ]
+    },
+    {
+      "path": ".github/workflows/staging-d1-0037-readonly-preflight.yml",
+      "classification": "staging-d1",
+      "scope": "staging",
+      "d1Access": "read",
+      "method": "direct-d1",
+      "operation": "preflight",
+      "reason": "Read-only staging D1 preflight for migration 0037",
+      "presentOn": [
+        "main"
+      ]
+    },
+    {
+      "path": ".github/workflows/staging-d1-0038-overrun-ack-confirmations-pinned.yml",
+      "classification": "staging-d1",
+      "scope": "staging",
+      "d1Access": "write",
+      "method": "direct-d1",
+      "operation": "migration",
+      "reason": "Applies migration 0038 and probes acknowledgement confirmations",
+      "presentOn": [
+        "main"
+      ]
+    },
+    {
+      "path": ".github/workflows/staging-d1-0038-overrun-ack-confirmations.yml",
+      "classification": "staging-d1",
+      "scope": "staging",
+      "d1Access": "write",
+      "method": "direct-d1",
+      "operation": "migration",
+      "reason": "Applies migration 0038 to staging D1 and verifies confirmation state",
+      "presentOn": [
+        "staging",
+        "pr357"
+      ]
+    },
+    {
+      "path": ".github/workflows/staging-d1-0038-readonly-preflight.yml",
+      "classification": "staging-d1",
+      "scope": "staging",
+      "d1Access": "read",
+      "method": "direct-d1",
+      "operation": "preflight",
+      "reason": "Read-only staging D1 preflight for migration 0038",
+      "presentOn": [
+        "main"
+      ]
+    },
+    {
+      "path": ".github/workflows/staging-d1-backup-check.yml",
+      "classification": "staging-d1",
+      "scope": "staging",
+      "d1Access": "read",
+      "method": "direct-d1",
+      "operation": "backup-check",
+      "reason": "Read-only staging D1 backup/bookmark verification",
+      "presentOn": [
+        "main"
+      ]
+    },
+    {
+      "path": ".github/workflows/staging-d1-migrate-0023-0027.yml",
+      "classification": "staging-d1",
+      "scope": "staging",
+      "d1Access": "write",
+      "method": "direct-d1",
+      "operation": "migration",
+      "reason": "Applies bounded staging migrations 0023-0027",
+      "presentOn": [
+        "staging",
+        "pr357"
+      ]
+    },
+    {
+      "path": ".github/workflows/staging-d1-migrate-0024.yml",
+      "classification": "staging-d1",
+      "scope": "staging",
+      "d1Access": "write",
+      "method": "direct-d1",
+      "operation": "migration",
+      "reason": "Applies staging migration 0024",
+      "presentOn": [
+        "staging",
+        "pr357"
+      ]
+    },
+    {
+      "path": ".github/workflows/staging-d1-migrate-0030.yml",
+      "classification": "staging-d1",
+      "scope": "staging",
+      "d1Access": "write",
+      "method": "direct-d1",
+      "operation": "migration",
+      "reason": "Applies staging migration 0030",
+      "presentOn": [
+        "staging",
+        "pr357"
+      ]
+    },
+    {
+      "path": ".github/workflows/staging-d1-migrate-0032.yml",
+      "classification": "staging-d1",
+      "scope": "staging",
+      "d1Access": "write",
+      "method": "direct-d1",
+      "operation": "migration",
+      "reason": "Applies staging migration 0032",
+      "presentOn": [
+        "staging",
+        "pr357"
+      ]
+    },
+    {
+      "path": ".github/workflows/staging-d1-migrate.yml",
+      "classification": "staging-d1",
+      "scope": "staging",
+      "d1Access": "write",
+      "method": "direct-d1",
+      "operation": "migration",
+      "reason": "Applies bounded staging D1 migrations",
+      "presentOn": [
+        "main"
+      ]
+    },
+    {
+      "path": ".github/workflows/staging-d1-read-ops.yml",
+      "classification": "staging-d1",
+      "scope": "staging",
+      "d1Access": "read",
+      "method": "direct-d1",
+      "operation": "read-ops",
+      "reason": "Read-only staging D1 operational queries",
+      "presentOn": [
+        "main"
+      ]
+    },
+    {
+      "path": ".github/workflows/staging-d1-readiness-check.yml",
+      "classification": "staging-d1",
+      "scope": "staging",
+      "d1Access": "read",
+      "method": "direct-d1",
+      "operation": "readiness",
+      "reason": "Read-only staging D1 schema/tick/delivery readiness checks",
+      "presentOn": [
+        "main"
+      ]
+    },
+    {
+      "path": ".github/workflows/staging-device-audit.yml",
+      "classification": "staging-d1",
+      "scope": "staging",
+      "d1Access": "write",
+      "method": "direct-d1",
+      "operation": "device-audit",
+      "reason": "Runs staging device audit with direct D1 writes/reads",
+      "presentOn": [
+        "staging",
+        "pr357"
+      ]
+    },
+    {
+      "path": ".github/workflows/staging-escalation.yml",
+      "classification": "staging-d1",
+      "scope": "staging",
+      "d1Access": "write",
+      "method": "staging-api",
+      "operation": "escalation",
+      "reason": "Owner-dispatched staging escalation checks/commands via staging API",
+      "presentOn": [
+        "staging",
+        "pr357"
+      ]
+    },
+    {
+      "path": ".github/workflows/staging-first-mission.yml",
+      "classification": "staging-d1",
+      "scope": "staging",
+      "d1Access": "write",
+      "method": "staging-api",
+      "operation": "acceptance",
+      "reason": "Submits a staging mission/task and runs bounded worker ticks through staging API",
+      "presentOn": [
+        "main",
+        "staging",
+        "pr357"
+      ]
+    },
+    {
+      "path": ".github/workflows/staging-gateway-read-verify.yml",
+      "classification": "staging-d1",
+      "scope": "staging",
+      "d1Access": "read",
+      "method": "direct-d1+staging-api",
+      "operation": "gateway-verification",
+      "reason": "Read-only gateway D1/staging API verification",
+      "presentOn": [
+        "staging",
+        "pr357"
+      ]
+    },
+    {
+      "path": ".github/workflows/staging-ingest-opportunities.yml",
+      "classification": "staging-d1",
+      "scope": "staging",
+      "d1Access": "write",
+      "method": "direct-d1",
+      "operation": "opportunity-ingest",
+      "reason": "Ingests opportunities into staging D1",
+      "presentOn": [
+        "staging",
+        "pr357"
+      ]
+    },
+    {
+      "path": ".github/workflows/staging-migrate-0036.yml",
+      "classification": "staging-d1",
+      "scope": "staging",
+      "d1Access": "write",
+      "method": "direct-d1",
+      "operation": "migration",
+      "reason": "Applies migration 0036 to staging D1",
+      "presentOn": [
+        "main"
+      ]
+    },
+    {
+      "path": ".github/workflows/staging-migrate-0044.yml",
+      "classification": "staging-d1",
+      "scope": "staging",
+      "d1Access": "none",
+      "method": "no-network",
+      "operation": "migration-proposal",
+      "reason": "Read-only static 0044 proposal validation; holds no D1 token and makes no network/D1 request; included in shared group as migration-family coordination",
+      "presentOn": [
+        "main"
+      ]
+    },
+    {
+      "path": ".github/workflows/staging-migrate.yml",
+      "classification": "staging-d1",
+      "scope": "staging",
+      "d1Access": "write",
+      "method": "direct-d1",
+      "operation": "migration",
+      "reason": "Applies staging D1 migrations through guarded script",
+      "presentOn": [
+        "main",
+        "staging",
+        "pr357"
+      ]
+    },
+    {
+      "path": ".github/workflows/staging-one-task-acceptance.yml",
+      "classification": "staging-d1",
+      "scope": "staging",
+      "d1Access": "write",
+      "method": "staging-api",
+      "operation": "acceptance",
+      "reason": "One-task staging acceptance writes mission/task through staging API and runs worker ticks",
+      "presentOn": [
+        "main",
+        "staging",
+        "pr357"
+      ]
+    },
+    {
+      "path": ".github/workflows/staging-post-deploy-verify.yml",
+      "classification": "staging-d1",
+      "scope": "staging",
+      "d1Access": "read",
+      "method": "direct-d1+staging-api",
+      "operation": "post-deploy-verify",
+      "reason": "Read-only post-deploy verification of staging D1 and autonomy model",
+      "presentOn": [
+        "staging",
+        "pr357"
+      ]
+    },
+    {
+      "path": ".github/workflows/staging-provider-acceptance.yml",
+      "classification": "staging-d1",
+      "scope": "staging",
+      "d1Access": "write",
+      "method": "staging-api",
+      "operation": "provider-acceptance",
+      "reason": "Staging provider acceptance through guarded staging API",
+      "presentOn": [
+        "staging",
+        "pr357"
+      ]
+    },
+    {
+      "path": ".github/workflows/staging-readonly-audit.yml",
+      "classification": "staging-d1",
+      "scope": "staging",
+      "d1Access": "read",
+      "method": "direct-d1",
+      "operation": "readonly-audit",
+      "reason": "Read-only staging D1 audit",
+      "presentOn": [
+        "staging",
+        "pr357"
+      ]
+    },
+    {
+      "path": ".github/workflows/staging-roundtrip.yml",
+      "classification": "staging-d1",
+      "scope": "staging",
+      "d1Access": "write",
+      "method": "staging-api",
+      "operation": "roundtrip",
+      "reason": "Staging command roundtrip through staging API (indirect D1 read/write)",
+      "presentOn": [
+        "staging",
+        "pr357"
+      ]
+    },
+    {
+      "path": ".github/workflows/staging-scheduler-health.yml",
+      "classification": "staging-d1",
+      "scope": "staging",
+      "d1Access": "read",
+      "method": "direct-d1",
+      "operation": "scheduler-health",
+      "reason": "Reads staging D1 scheduler row/tick history and reports health",
+      "presentOn": [
+        "main",
+        "staging",
+        "pr357"
+      ]
+    },
+    {
+      "path": ".github/workflows/staging-scheduler-overrun-ack-only.yml",
+      "classification": "staging-d1",
+      "scope": "staging",
+      "d1Access": "write",
+      "method": "direct-d1",
+      "operation": "scheduler-ack",
+      "reason": "Writes bounded scheduler overrun acknowledgement to staging D1",
+      "presentOn": [
+        "main"
+      ]
+    },
+    {
+      "path": ".github/workflows/staging-scheduler-readonly-evidence.yml",
+      "classification": "staging-d1",
+      "scope": "staging",
+      "d1Access": "read",
+      "method": "direct-d1",
+      "operation": "scheduler-evidence",
+      "reason": "Reads staging scheduler/D1 evidence without writes",
+      "presentOn": [
+        "main"
+      ]
+    },
+    {
+      "path": ".github/workflows/staging-scheduler-recurring.yml",
+      "classification": "staging-d1",
+      "scope": "staging",
+      "d1Access": "write",
+      "method": "staging-api+direct-d1",
+      "operation": "scheduler-tick",
+      "reason": "Recurring guarded staging scheduler tick writes via staging API and verifies D1 freshness",
+      "presentOn": [
+        "main",
+        "staging",
+        "pr357"
+      ]
+    },
+    {
+      "path": ".github/workflows/staging-scheduler-tick.yml",
+      "classification": "staging-d1",
+      "scope": "staging",
+      "d1Access": "write",
+      "method": "staging-api+direct-d1",
+      "operation": "scheduler-tick",
+      "reason": "Manual guarded staging scheduler tick writes via staging API and verifies D1 state",
+      "presentOn": [
+        "main",
+        "staging",
+        "pr357"
+      ]
+    },
+    {
+      "path": ".github/workflows/staging-supervisor-observe.yml",
+      "classification": "staging-d1",
+      "scope": "staging",
+      "d1Access": "read",
+      "method": "staging-api",
+      "operation": "supervisor-observe",
+      "reason": "Read-only staging supervisor observation through staging API",
+      "presentOn": [
+        "staging",
+        "pr357"
+      ]
+    },
+    {
+      "path": ".github/workflows/staging-task-inventory.yml",
+      "classification": "staging-d1",
+      "scope": "staging",
+      "d1Access": "read",
+      "method": "staging-api",
+      "operation": "task-inventory",
+      "reason": "Reads staging task inventory through staging API (indirect D1 read)",
+      "presentOn": [
+        "main"
+      ]
+    },
+    {
+      "path": ".github/workflows/staging-tasks-read-verify.yml",
+      "classification": "staging-d1",
+      "scope": "staging",
+      "d1Access": "read",
+      "method": "staging-api",
+      "operation": "read-verification",
+      "reason": "Reads staging tasks through staging API (indirect D1 read)",
+      "presentOn": [
+        "main"
+      ]
+    },
+    {
+      "path": ".github/workflows/staging-worker-scope-probe.yml",
+      "classification": "staging-d1",
+      "scope": "staging",
+      "d1Access": "read",
+      "method": "staging-api",
+      "operation": "worker-probe",
+      "reason": "Probes staging worker scope/token and API state (indirect D1 read)",
+      "presentOn": [
+        "main"
+      ]
+    },
+    {
+      "path": ".github/workflows/test_runner.yml",
+      "classification": "non-staging",
+      "scope": "ci",
+      "d1Access": "none",
+      "method": "none",
+      "operation": "tests",
+      "reason": "Repository test runner; no live staging D1 access",
+      "presentOn": [
+        "main",
+        "staging",
+        "pr357"
+      ]
+    },
+    {
+      "path": ".github/workflows/vice-city-channel-audit.yml",
+      "classification": "non-staging",
+      "scope": "production",
+      "d1Access": "none",
+      "method": "none",
+      "operation": "content-audit",
+      "reason": "Vice City channel audit; no staging D1 access",
+      "presentOn": [
+        "main",
+        "staging",
+        "pr357"
+      ]
+    }
+  ]
+}

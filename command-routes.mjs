@@ -1,4 +1,5 @@
-import { timingSafeEqual } from "node:crypto";
+import { randomUUID, timingSafeEqual } from "node:crypto";
+import { executionRefusal } from "./ax-execution-controls.mjs";
 import { createD1CommandTaskRepository } from "./d1-command-task-repository.mjs";
 import { createToolRegistry } from "./tool-registry.mjs";
 import { createUniversalCommandEngine } from "./universal-command-engine.mjs";
@@ -7,6 +8,23 @@ import { applyMemoryImport, deriveMemoryCandidates } from "./ax-memory-import.mj
 import { buildMissionHistory, missionSummary } from "./mission-history.mjs";
 import { memoryInsights } from "./ax-memory-insights.mjs";
 import { auditPairingLifecycle, capabilityManifest, deriveDeviceState, pairingGuidance } from "./ax-device-capabilities.mjs";
+import { AUTH_LEVELS, authLevelOf, authNameOf, markAuth } from "./ax-route-policy.mjs";
+import { createOwnerApproval } from "./ax-self-healing.mjs";
+import {
+  ACK_ATTEMPT_AUDIT_EVENT,
+  ACK_CONFIRMATION_AUDIT_EVENT,
+  ACK_CONFIRMATION_AUDIT_OUTCOME,
+  ACK_MAX_FUTURE_SKEW_MS,
+  ACK_NONCE_RE,
+  ACK_TTL_MS,
+  acknowledgementAuditDedupeKey,
+  acknowledgementFields,
+  acknowledgementStatement,
+  buildAcknowledgementProof,
+  controlEventIdFor,
+  factsFromStatus,
+  validateAttestationShape
+} from "./ax-scheduler-overrun-ack.mjs";
 
 /**
  * The universal command API.
@@ -19,14 +37,92 @@ import { auditPairingLifecycle, capabilityManifest, deriveDeviceState, pairingGu
  * Storage is the dedicated habitat_command_tasks table, so a command objective can never appear in
  * the existing worker-task list with an unknown status.
  */
+// Explicit status map for the overrun acknowledgement path. Do not fold these into the generic
+// command status map: a scheduler refusal must keep its own HTTP meaning.
+function overrunAckHttpStatus(code) {
+  switch (String(code || "")) {
+    case "overrun_ack_required":
+    case "overrun_ack_malformed":
+    case "overrun_ack_invalid_nonce":
+    case "overrun_ack_route_required":
+      return 409;
+    case "overrun_ack_invalid_time":
+    case "overrun_ack_expired":
+    case "overrun_ack_invalid":
+    case "overrun_ack_invalid_key":
+    case "overrun_ack_owner_required":
+    case "overrun_ack_claim_invalid":
+    case "overrun_ack_claim_invalid_time":
+    case "overrun_ack_claim_required":
+      return 403;
+    case "overrun_ack_replayed":
+    case "overrun_ack_binding_mismatch":
+    case "overrun_ack_not_applicable":
+    case "overrun_ack_confirmation_required":
+    case "tick_overlap":
+    case "overlap":
+      return 409;
+    case "overrun_ack_audit_failed":
+      return 500;
+    case "overrun_ack_replay_unavailable":
+    case "overrun_ack_claim_unavailable":
+    case "overrun_ack_confirmation_unavailable":
+      return 503;
+    default:
+      return 500;
+  }
+}
+
+function overrunVerifierFailureCode(verifierCode) {
+  const value = String(verifierCode || "");
+  if (value === "owner_attestation_required") return "overrun_ack_required";
+  if (value === "owner_attestation_invalid_nonce") return "overrun_ack_invalid_nonce";
+  if (value === "owner_attestation_invalid_time") return "overrun_ack_invalid_time";
+  if (value === "owner_attestation_expired") return "overrun_ack_expired";
+  if (value === "owner_attestation_replayed") return "overrun_ack_replayed";
+  if (["owner_attestation_unknown_key", "owner_attestation_key_revoked",
+       "owner_attestation_version_unsupported", "owner_attestation_not_configured"].includes(value)) {
+    return "overrun_ack_invalid_key";
+  }
+  return "overrun_ack_invalid";
+}
+
+function overrunAckErrorMessage(code) {
+  switch (String(code || "")) {
+    case "overrun_ack_replayed":
+      return "The acknowledgement was already claimed or its nonce was already used.";
+    case "overrun_ack_expired":
+      return "The acknowledgement has expired; the owner must sign a fresh acknowledgement.";
+    case "overrun_ack_binding_mismatch":
+      return "The acknowledgement is bound to different overrun facts; the owner must sign a fresh acknowledgement.";
+    case "overrun_ack_owner_required":
+      return "No acknowledgement from a configured owner device is eligible for this overrun.";
+    case "overrun_ack_required":
+      return "An owner acknowledgement is required before the scheduler can run after an overrun.";
+    case "overrun_ack_confirmation_required":
+      return "The acknowledgement is durably pending but not confirmed; it cannot be claimed or executed.";
+    case "overrun_ack_confirmation_unavailable":
+      return "The acknowledgement confirmation could not be recorded; it is not executable.";
+    case "overrun_ack_claim_unavailable":
+      return "The acknowledgement claim registry is unavailable; no claim was made.";
+    case "overrun_ack_audit_failed":
+      return "The acknowledgement audit could not be recorded; no execution occurred.";
+    default:
+      return "The acknowledgement could not be claimed; no execution occurred.";
+  }
+}
+
 const STATUS_BY_CODE = Object.freeze({
   not_found: 404,
   invalid_transition: 409,
   approval_pending: 409,
+  approval_expired: 409,
+  approval_binding_mismatch: 409,
   attempt_limit_reached: 409,
   approval_required: 409,
   verification_required: 409,
   objective_conflict: 409,
+  idempotency_conflict: 409,
   budget_exhausted: 409,
   objective_terminal: 409,
   key_reused: 409
@@ -45,7 +141,7 @@ import { buildAxOpenApiSpec } from "./scripts/ax-openapi.mjs";
  * understand instead of guessing. Wrapping res.json means new routes cannot forget it.
  */
 function withEnvelope(handler) {
-  return (req, res, next) => {
+  const wrapped = (req, res, next) => {
     if (!res.__axEnvelope) {
       const send = res.json.bind(res);
       res.json = body => {
@@ -58,6 +154,10 @@ function withEnvelope(handler) {
     }
     return handler(req, res, next);
   };
+  // The route-table verifier must still see the credential proof after the envelope wrapper.
+  const level = authLevelOf(handler);
+  if (level) markAuth(wrapped, level, authNameOf(handler) || handler.name);
+  return wrapped;
 }
 
 function withEnvelopeList(handlers) {
@@ -95,6 +195,8 @@ function reply(res, outcome) {
   });
 }
 
+import { registerControlRoutes } from "./ax-control-routes.mjs";
+
 export function registerUniversalCommandRoutes(app, {
   env = process.env,
   fetchImpl = fetch,
@@ -119,6 +221,25 @@ export function registerUniversalCommandRoutes(app, {
   notificationProvider = null,
   diagnosticsProvider = null,
   providerStatusProvider = null,
+  // Read-only durable provider gateway status. There is deliberately no submit route: external
+  // inference stays off until a separate owner decision, and the gateway enforces its own flag.
+  providerGateway = null,
+  // Missions 052-055: the durable execution control plane, the bounded scheduler and the composed
+  // cockpit payload. When `controls` is absent the control routes are not mounted at all: a surface
+  // that would mutate owner state without a durable store must not exist.
+  controls = null,
+  scheduler = null,
+  cockpitProvider = null,
+  exceptionProvider = null,
+  // Mission 057: the owner readiness report, the AX presence state and the sandboxed acceptance
+  // scenarios. Each is a provider, so an unmounted surface answers 503 instead of inventing state.
+  readiness = null,
+  avatar = null,
+  acceptance = null,
+  // Queue depth for the admission gate. Supplied by the mount so the cap is enforced where work
+  // enters the system, not at the claim that drains it.
+  admissionQueueCount = null,
+  log = console,
   // Mission 10 capabilities. Each is a provider so a surface that is not mounted answers 503
   // instead of inventing state. None of these owns a second task store.
   objectiveProvider = null,
@@ -131,6 +252,12 @@ export function registerUniversalCommandRoutes(app, {
   // Mission 11 operational surfaces. Same rule: absent means 503, never an invented status.
   securityProvider = null,
   schedulerProvider = null,
+  // Overrun acknowledgement dependencies. All are optional; absent means the signed acknowledgement
+  // route fails closed before any write or scheduler work. `now` is injected for deterministic tests.
+  ownerVerifier = null,
+  schedulerAckStore = null,
+  schedulerAckFactsProvider = null,
+  now = () => Date.now(),
   projectProvider = null,
   // Mission 14: the durable Ax <-> NEXUS message channel. Absent, its routes answer 503 rather than
   // pretending a channel exists.
@@ -138,9 +265,17 @@ export function registerUniversalCommandRoutes(app, {
   // Mission 17: the agent work cycle that turns an objective into specialist work and verifies it.
   workProvider = null,
   plannerProvider = null,
+  // Mission 2: the objective → durable mission → real workers pipeline. Absent or disabled, the mission
+  // routes answer 503 and name the flag, rather than pretending a pipeline is mounted.
+  missionProvider = null,
   // P1 capability network: capabilities, supplier catalog, channel eligibility, approvals and
   // treasury reporting. Absent, its routes answer 503 rather than pretending the surface exists.
-  networkProvider = null
+  networkProvider = null,
+  // Mission 040: the autonomous supervisor. Absent, its routes answer 503 rather than inventing a
+  // health verdict. It owns no timer and no task store of its own.
+  supervisorProvider = null,
+  // Mission 073: bounded self-healing runtime. Absent, its routes answer 503; no fake state.
+  selfHealingProvider = null
 } = {}) {
   // Two credentials, two permission sets. The bridge token is device-capable and predates this
   // work. The command token may only reach /ax/command, and it can never satisfy an owner action.
@@ -337,7 +472,7 @@ export function registerUniversalCommandRoutes(app, {
     return { retryAfterMs: Math.max(0, rateWindowMs - (now - bucket.start)), limit: rateMax, windowMs: rateWindowMs };
   }
 
-  function requireAx(req, res, next) {
+  const requireAx = markAuth(function requireAx(req, res, next) {
     if (!anyAxToken) {
       return res.status(503).json({
         ok: false,
@@ -378,7 +513,7 @@ export function registerUniversalCommandRoutes(app, {
       });
     }
     return next();
-  }
+  }, AUTH_LEVELS.AUTHENTICATED, "requireAx");
 
   const guard = fn => async (req, res) => {
     try {
@@ -432,6 +567,162 @@ export function registerUniversalCommandRoutes(app, {
     res.json(buildAxOpenApiSpec({ origin: publicOrigin(req, env) }));
   });
 
+  // ------------------------------------------------------------------- missions
+  const missionUnavailable = (res) => res.status(503).json({
+    ok: false,
+    code: "mission_pipeline_unavailable",
+    error: "The mission pipeline is not mounted in this process: set HABITAT_WORKFORCE_ENABLED=true with a complete D1 binding (CLOUDFLARE_ACCOUNT_ID, HABITAT_D1_DATABASE_ID, HABITAT_D1_API_TOKEN) and apply migration 0010_ax_workforce."
+  });
+
+  const missionView = (mission) => mission && ({
+    missionId: mission.id,
+    project: mission.project,
+    objective: mission.objective,
+    status: mission.status,
+    acceptanceCriteria: mission.acceptanceCriteria,
+    approvals: (mission.approvals || []).map((item) => ({ id: item.id, kind: item.kind, status: item.status, reason: item.reason })),
+    commandTaskId: (mission.constraints || []).find((item) => String(item).startsWith("command-task:"))?.slice("command-task:".length) || null,
+    milestones: mission.milestones,
+    createdAt: mission.createdAt,
+    updatedAt: mission.updatedAt,
+    tasks: (mission.tasks || []).map((task) => ({
+      id: task.id,
+      title: task.title,
+      requires: task.requires,
+      dependsOn: task.dependsOn,
+      status: task.status,
+      agentId: task.agentId,
+      // The durable assignment id is the link between the task record and its task.assigned event. It was
+      // missing from this projection, so a completed mission could not be audited against its assignments.
+      assignmentId: task.assignmentId || null,
+      verifierAgentId: task.verifierAgentId,
+      evidence: task.evidence,
+      verificationEvidence: task.verificationEvidence,
+      tests: task.tests,
+      error: task.error
+    }))
+  });
+
+  route.post("/ax/missions", requireAx, serviceGuard(async (req, res) => {
+    const missions = resolveService(missionProvider);
+    if (!missions || typeof missions.submit !== "function") return missionUnavailable(res);
+    const objective = String(req.body?.objective || "").trim();
+    if (!objective) return res.status(400).json({ ok: false, code: "objective_required", error: "An objective is required." });
+    const outcome = await missions.submit({
+      objective,
+      acceptanceCriteria: req.body?.acceptanceCriteria,
+      tasks: Array.isArray(req.body?.tasks) ? req.body.tasks : null,
+      project: req.body?.project,
+      constraints: Array.isArray(req.body?.constraints) ? req.body.constraints : [],
+      priority: Number.isInteger(req.body?.priority) ? req.body.priority : null,
+      signals: req.body?.signals ?? null,
+      idempotencyKey: String(req.body?.idempotencyKey || req.headers?.["idempotency-key"] || "").trim() || null,
+      submittedBy: "owner"
+    });
+    if (!outcome.ok) {
+      const status = outcome.code === "approval_required_for_task" ? 409 : 400;
+      return res.status(status).json({ ok: false, code: outcome.code, error: outcome.detail || outcome.code, taskId: outcome.taskId || null });
+    }
+    const mission = await missions.get(outcome.missionId);
+    return res.status(outcome.replay ? 200 : 201).json({ ok: true, replay: outcome.replay === true, commandTaskId: outcome.commandTaskId || null, mission: missionView(mission) });
+  }));
+
+  route.get("/ax/missions/:missionId", requireAx, serviceGuard(async (req, res) => {
+    const missions = resolveService(missionProvider);
+    if (!missions) return missionUnavailable(res);
+    const mission = await missions.get(String(req.params?.missionId || ""));
+    if (!mission) return res.status(404).json({ ok: false, code: "mission_not_found" });
+    const events = typeof missions.events === "function" ? await missions.events(mission.id) : [];
+    return res.json({ ok: true, mission: missionView(mission), events: events.slice(-50) });
+  }));
+
+  route.post("/ax/missions/:missionId/approve", requireAx, serviceGuard(async (req, res) => {
+    // AUTH-001: an approval is an owner action. The Ax service token may ask; only a verified owner
+    // device may decide. Checked before the mission service is resolved, so a refused caller cannot
+    // reach the engine at all.
+    const deviceId = await authorizeOwnerAction(req, res, "Mission approval");
+    if (!deviceId) return undefined;
+    const missions = resolveService(missionProvider);
+    if (!missions || typeof missions.approve !== "function") return missionUnavailable(res);
+    const missionId = String(req.params?.missionId || "");
+    const existing = await missions.get(missionId);
+    if (!existing) return res.status(404).json({ ok: false, code: "mission_not_found" });
+    const decision = req.body?.decision === "reject" ? "reject" : "approve";
+    const outcome = await missions.approve({
+      missionId,
+      decision,
+      taskId: req.body?.taskId ? String(req.body.taskId) : null,
+      approvalId: req.body?.approvalId ? String(req.body.approvalId) : null,
+      attestation: req.body?.attestation && typeof req.body.attestation === "object" ? req.body.attestation : null,
+      reason: req.body?.reason ? String(req.body.reason).slice(0, 300) : null,
+      // `by` is part of the signed statement, so it stays the stable owner identity the client signs.
+      // The verified device is recorded separately in the audit trail below, never taken from the body.
+      by: "owner"
+    });
+    if (!outcome.ok) return res.status(409).json({ ok: false, code: outcome.code });
+    await recordAudit({
+      event: decision === "approve" ? "mission.approval.approved" : "mission.approval.rejected",
+      actorDeviceId: deviceId,
+      targetDeviceId: missionId,
+      detail: req.body?.reason ? String(req.body.reason).slice(0, 200) : null
+    });
+    res.json({ ok: true, decision, mission: outcome.mission });
+  }));
+
+  route.get("/ax/missions/:missionId/authorizations", requireAx, serviceGuard(async (req, res) => {
+    const missions = resolveService(missionProvider);
+    if (!missions || typeof missions.authorizations !== "function") return missionUnavailable(res);
+    const view = await missions.authorizations({ missionId: String(req.params?.missionId || "") });
+    if (!view.ok) return res.status(404).json({ ok: false, code: view.code });
+    return res.json(view);
+  }));
+
+  route.post("/ax/missions/:missionId/revoke", requireAx, serviceGuard(async (req, res) => {
+    // Revoking a granted approval is the same owner decision in reverse: a service token is not enough.
+    const deviceId = await authorizeOwnerAction(req, res, "Mission revocation");
+    if (!deviceId) return undefined;
+    const missions = resolveService(missionProvider);
+    if (!missions || typeof missions.revoke !== "function") return missionUnavailable(res);
+    const missionId = String(req.params?.missionId || "");
+    const taskId = req.body?.taskId ? String(req.body.taskId) : null;
+    const approvalId = req.body?.approvalId ? String(req.body.approvalId) : null;
+    if (!taskId && !approvalId) return res.status(400).json({ ok: false, code: "approval_target_required" });
+    const existing = await missions.get(missionId);
+    if (!existing) return res.status(404).json({ ok: false, code: "mission_not_found" });
+    // The device credential is forwarded unchanged: the engine re-verifies it at the durable boundary,
+    // so the HTTP check above is the first gate, not the only one.
+    const outcome = await missions.revoke({
+      missionId, taskId, approvalId,
+      reason: req.body?.reason ? String(req.body.reason).slice(0, 200) : null,
+      ownerDevice: {
+        deviceId: String(req.headers?.["x-owner-device-id"] || "").trim(),
+        token: String(req.headers?.["x-owner-device-token"] || "").trim()
+      }
+    });
+    if (!outcome.ok) return res.status(409).json({ ok: false, code: outcome.code });
+    await recordAudit({ event: "mission.approval.revoked", actorDeviceId: deviceId, targetDeviceId: missionId });
+    return res.json({ ok: true, revoked: outcome.revoked, mission: missionView(outcome.mission) });
+  }));
+
+  route.post("/ax/missions/:missionId/run", requireAx, serviceGuard(async (req, res) => {
+    // Pause and stop must hold at every execution boundary. Authentication says who calls; it never
+    // authorizes execution. A missing or unreadable control plane is a refusal too, so the check runs
+    // before the mission service is even resolved and no callback can start.
+    const refusal = await executionRefusal(controls);
+    if (refusal) {
+      return res.status(409).json({ ok: false, ran: false, code: refusal.code, state: refusal.state ?? null, error: refusal.error });
+    }
+    const missions = resolveService(missionProvider);
+    if (!missions || typeof missions.run !== "function") return missionUnavailable(res);
+    const missionId = String(req.params?.missionId || "");
+    const existing = await missions.get(missionId);
+    if (!existing) return res.status(404).json({ ok: false, code: "mission_not_found" });
+    const maxRounds = Math.max(1, Math.min(5, Number(req.body?.maxRounds) || 3));
+    const run = await missions.run(missionId, { maxRounds });
+    const mission = await missions.get(missionId);
+    return res.json({ ok: true, run, mission: missionView(mission) });
+  }));
+
   route.get("/ax/command/presence", requireAx, async (req, res) => {
     let report = null;
     try {
@@ -474,6 +765,15 @@ export function registerUniversalCommandRoutes(app, {
   route.post("/ax/command/runs", requireAx, guard(async (req, res) => {
     const orchestrator = orchestratorUnavailable(res);
     if (!orchestrator) return undefined;
+    const refusal = await executionRefusal(controls);
+    if (refusal) {
+      return res.status(409).json({
+        ok: false,
+        code: refusal.code,
+        state: refusal.state,
+        error: refusal.error
+      });
+    }
     const objective = String(req.body?.objective || "").trim();
     if (!objective) {
       return reply(res, { ok: false, code: "invalid_objective", error: "An objective is required." });
@@ -560,12 +860,30 @@ export function registerUniversalCommandRoutes(app, {
   route.get("/ax/command/tools", requireAx, (_req, res) => res.json(registryInstance.summary()));
 
   route.post("/ax/command/tasks", requireAx, guard(async (req, res) => {
+    // Queue cap at admission: a saturated queue refuses new work without blocking the claims that
+    // drain it. An unreadable queue depth fails closed rather than admitting unbounded work.
+    if (controls && typeof controls.gateAdmission === "function" && typeof admissionQueueCount === "function") {
+      let queueSize = null;
+      try { queueSize = await admissionQueueCount(); } catch { queueSize = null; }
+      const gate = await controls.gateAdmission({ queueSize });
+      if (gate && gate.ok === false) {
+        return res.status(gate.code === "queue_saturated" ? 429 : 503).json({
+          ok: false,
+          code: gate.code,
+          error: "New work is not being admitted: " + gate.code + "."
+        });
+      }
+    }
     const outcome = await engine.submit({
       objective: req.body?.objective,
       requestedBy: "ax",
       role: req.body?.role || "ax",
       idempotencyKey: req.body?.idempotencyKey || null,
-      adapter: req.body?.adapter ?? null
+      adapter: req.body?.adapter ?? null,
+      input: req.body?.input ?? null,
+      // Left undefined when absent so the engine can derive a suggestion from the signals.
+      priority: req.body?.priority,
+      signals: req.body?.signals ?? null
     });
     if (outcome.ok && !outcome.replayed) {
       res.status(201).json(outcome);
@@ -946,7 +1264,7 @@ export function registerUniversalCommandRoutes(app, {
   // A credential distinct from Ax's. The direction of a message is decided by which guard admitted
   // the call, so Ax cannot post as NEXUS and NEXUS cannot submit as Ax. When AX_NEXUS_TOKEN is
   // unset the surface fails closed with 503 instead of accepting the bridge token.
-  function requireNexus(req, res, next) {
+  const requireNexus = markAuth(function requireNexus(req, res, next) {
     if (!nexusToken) {
       return res.status(503).json({
         ok: false,
@@ -961,7 +1279,7 @@ export function registerUniversalCommandRoutes(app, {
     }
     req.nexusRole = "nexus";
     return next();
-  }
+  }, AUTH_LEVELS.INTERNAL, "requireNexus");
 
   const nexusRoute = {
     get: (path, ...handlers) => app.get(path, ...withEnvelopeList(handlers)),
@@ -1188,6 +1506,7 @@ export function registerUniversalCommandRoutes(app, {
   const agents = () => resolveService(agentProvider);
   const recoveryService = () => resolveService(recoveryProvider);
   const incidentService = () => resolveService(incidentProvider);
+  const selfHealing = () => resolveService(selfHealingProvider);
   const deviceSnapshot = () => resolveService(deviceStateProvider);
 
   function capabilityUnavailable(res, code, message) {
@@ -1373,6 +1692,12 @@ export function registerUniversalCommandRoutes(app, {
   // durable lifecycle and the task engine: one dispatch, one deterministic run key, tasks attached
   // to the objective. It never completes the objective; acceptance checks still decide that.
   route.post("/ax/command/objectives/:id/dispatch", requireAx, serviceGuard(async (req, res) => {
+    // Dispatch starts an orchestrator run. Refuse before the objective service or the orchestrator is
+    // resolved, so a paused, stopped, missing or unreadable plane cannot reach a provider.
+    const refusal = await executionRefusal(controls);
+    if (refusal) {
+      return res.status(409).json({ ok: false, ran: false, code: refusal.code, state: refusal.state ?? null, error: refusal.error });
+    }
     const service = objectives();
     if (!service) return capabilityUnavailable(res, "objectives_not_configured", "Durable objectives are not mounted on this service.");
     const orchestrator = orchestratorUnavailable(res);
@@ -1473,6 +1798,12 @@ export function registerUniversalCommandRoutes(app, {
   // One objective -> ordered specialist work -> independent verification -> completion.
   // The cycle never approves anything and never completes an objective whose criteria did not pass.
   route.post("/ax/command/objectives/:id/work", requireAx, serviceGuard(async (req, res) => {
+    // One work cycle executes specialist work and verifies it. It needs the same affirmative control
+    // snapshot as any other execution path, checked before the cycle is resolved or called.
+    const refusal = await executionRefusal(controls);
+    if (refusal) {
+      return res.status(409).json({ ok: false, ran: false, code: refusal.code, state: refusal.state ?? null, error: refusal.error });
+    }
     const service = objectives();
     if (!service) return capabilityUnavailable(res, "objectives_not_configured", "Durable objectives are not mounted on this service.");
     const cycle = typeof workProvider === "function" ? workProvider() : null;
@@ -1617,11 +1948,61 @@ export function registerUniversalCommandRoutes(app, {
     res.json({ ok: true, ...listed });
   }));
 
-  route.post("/ax/command/recovery/scan", requireAx, serviceGuard(async (_req, res) => {
+  route.post("/ax/command/recovery/scan", requireAx, serviceGuard(async (req, res) => {
     const service = recoveryService();
     if (!service) return capabilityUnavailable(res, "recovery_not_configured", "Self-monitoring is not mounted on this service.");
     const report = await service.scanAndRecord();
-    res.json({ ok: true, report });
+    // Mission 073: the same owner scan also feeds live subsystem observations into the bounded
+    // self-healing engine. It only runs when the runtime mounted it; otherwise the legacy report
+    // is unchanged.
+    const healing = selfHealing();
+    let selfHealingReport = null;
+    if (healing) {
+      try {
+        selfHealingReport = await healing.scan({ autoExecute: req.body?.autoExecute !== false });
+      } catch (error) {
+        selfHealingReport = { ok: false, code: "self_healing_scan_failed", error: "Self-healing scan failed; no repair was claimed." };
+      }
+    }
+    res.json({ ok: true, report, ...(selfHealingReport ? { selfHealing: selfHealingReport } : {}) });
+  }));
+
+  // Mission 073: bounded self-healing through the existing recovery surface and audit trail.
+  route.get("/ax/command/recovery/self-healing", requireAx, serviceGuard(async (_req, res) => {
+    const runtime = selfHealing();
+    if (!runtime) return capabilityUnavailable(res, "self_healing_not_configured", "Self-healing runtime is not mounted on this service.");
+    const view = await runtime.view();
+    res.json(view);
+  }));
+
+  route.post("/ax/command/recovery/self-healing/scan", requireAx, serviceGuard(async (req, res) => {
+    const runtime = selfHealing();
+    if (!runtime) return capabilityUnavailable(res, "self_healing_not_configured", "Self-healing runtime is not mounted on this service.");
+    const outcome = await runtime.scan({ autoExecute: req.body?.autoExecute !== false });
+    if (outcome.ok === false) {
+      return res.status(503).json({ ok: false, code: outcome.code || "self_healing_scan_failed", error: outcome.error || "Self-healing scan could not read real status." });
+    }
+    res.json(outcome);
+  }));
+
+  route.post("/ax/command/recovery/self-healing/proposals/:id/execute", requireAx, serviceGuard(async (req, res) => {
+    const runtime = selfHealing();
+    if (!runtime) return capabilityUnavailable(res, "self_healing_not_configured", "Self-healing runtime is not mounted on this service.");
+    const proposal = runtime.getProposal(req.params.id);
+    if (!proposal) return res.status(404).json({ ok: false, code: "proposal_not_found", error: "No self-healing proposal has that id." });
+    let approval = null;
+    let actor = "ax:" + (req.axRole || "command");
+    // Autonomous low-risk actions can run with the Ax credential. Every other proposal needs the
+    // owner's paired device, and the approval is bound to this exact proposal by the engine.
+    if (proposal.requiresApproval) {
+      const deviceId = await authorizeOwnerAction(req, res, "Self-healing repair approval");
+      if (!deviceId) return undefined;
+      approval = createOwnerApproval(proposal, { approvedBy: "owner:" + deviceId });
+      actor = "owner:" + deviceId;
+    }
+    const outcome = await runtime.executeProposal(proposal.proposalId, { approval, actor });
+    const status = outcome.ok ? 200 : ["owner_approval_required", "action_prohibited", "owner_approval_invalid", "owner_approval_reused", "owner_approval_expired"].includes(outcome.code) ? 403 : outcome.code === "proposal_not_found" ? 404 : 400;
+    res.status(status).json(outcome);
   }));
 
   route.post("/ax/command/recovery/incidents/:id/recover", requireAx, serviceGuard(async (req, res) => {
@@ -1647,15 +2028,19 @@ export function registerUniversalCommandRoutes(app, {
   }));
 
   // ------------------------------------------------------- security audit and scheduler contract
-  function requireScheduler(req, res, next) {
-    const manual = Boolean(anyAxToken) && axRole(req) !== null;
+  const requireScheduler = markAuth(function requireScheduler(req, res, next) {
+    const role = axRole(req);
+    const manual = Boolean(anyAxToken) && role !== null;
     const external = Boolean(schedulerToken) && safeEqual(String(req.headers?.["x-scheduler-token"] || ""), schedulerToken);
     if (!manual && !external) {
       recordSecurity({ category: "auth.failure", severity: "medium", outcome: "denied", actor: "scheduler", summary: "Scheduler tick rejected: no valid scheduler or Ax credential" });
       return res.status(401).json({ ok: false, code: "scheduler_auth_required", error: "A scheduler token or Ax credential is required for a tick." });
     }
+    // Preserve the verified Ax role for authorizeOwnerAction(), which must reject the command
+    // token even when a valid scheduler header is also present.
+    if (manual) req.axRole = role;
     next();
-  }
+  }, AUTH_LEVELS.AUTHENTICATED, "requireScheduler");
 
   route.get("/ax/command/security/events", requireAx, serviceGuard(async (req, res) => {
     const service = securityService();
@@ -1680,17 +2065,502 @@ export function registerUniversalCommandRoutes(app, {
     res.json(verified);
   }));
 
-  route.get("/ax/command/scheduler/status", requireAx, serviceGuard(async (_req, res) => {
+  route.get("/ax/command/provider/gateway", requireAx, serviceGuard(async (_req, res) => {
+    const current = typeof providerGateway === "function" ? await providerGateway() : providerGateway;
+    if (!current) {
+      return capabilityUnavailable(res, "provider_gateway_not_configured", "The durable provider gateway is not attached to this service.");
+    }
+    res.set("cache-control", "no-store");
+    res.json(current);
+  }));
+
+  // Read-only scheduler status. It accepts the same two credentials as the tick: the Ax command
+  // bearer credential, or the scheduler token in `x-scheduler-token`. The scheduler token was
+  // previously usable only for a tick, which left the credential with no read-only way to be
+  // verified; this adds no new authority (a tick is strictly stronger) and performs no work.
+  route.get("/ax/command/scheduler/status", requireScheduler, serviceGuard(async (_req, res) => {
     const scheduler = resolveService(schedulerProvider);
     if (!scheduler) return capabilityUnavailable(res, "scheduler_not_configured", "The scheduler contract is not mounted on this service.");
     res.json(await scheduler.status());
   }));
 
+    // Owner-authenticated acknowledgement-only route. It persists and audits the acknowledgement but
+  // NEVER resolves the scheduler, acquires a lock, begins a tick ledger or executes tasks. The later
+  // authenticated tick path claims this durable acknowledgement exactly once.
+  route.post("/ax/command/scheduler/overrun/acknowledge", requireScheduler, serviceGuard(async (req, res) => {
+    const ownerDeviceId = await authorizeOwnerAction(req, res, "Scheduler overrun acknowledgement");
+    if (!ownerDeviceId) return undefined;
+    const auditActor = "owner:" + ownerDeviceId;
+
+    // Fail closed without a verifier. No callback, signature, facts read or store write happens.
+    if (!ownerVerifier || typeof ownerVerifier.verify !== "function") {
+      return res.status(503).json({
+        ok: false, acknowledged: false, ran: false, code: "overrun_ack_owner_required",
+        error: "Scheduler overrun acknowledgement is unavailable: owner verification is not configured."
+      });
+    }
+    const attestation = req.body?.attestation;
+    if (attestation === undefined || attestation === null) {
+      return res.status(400).json({
+        ok: false, acknowledged: false, ran: false, code: "overrun_ack_required",
+        error: "Scheduler overrun acknowledgement requires a signed owner attestation."
+      });
+    }
+    const shape = validateAttestationShape(attestation);
+    if (!shape.ok) {
+      return res.status(400).json({
+        ok: false, acknowledged: false, ran: false, code: "overrun_ack_malformed",
+        error: "The owner attestation envelope is malformed."
+      });
+    }
+    const nowMs = now();
+    const issuedMs = Date.parse(attestation.issuedAt);
+    if (!Number.isFinite(issuedMs) || issuedMs > nowMs + ACK_MAX_FUTURE_SKEW_MS) {
+      return res.status(403).json({
+        ok: false, acknowledged: false, ran: false, code: "overrun_ack_invalid_time",
+        error: "The owner attestation time is not valid."
+      });
+    }
+    const effectiveTtlMs = Math.min(ACK_TTL_MS, Number(ownerVerifier.ttlMs) > 0 ? Number(ownerVerifier.ttlMs) : ACK_TTL_MS);
+    if (nowMs - issuedMs > effectiveTtlMs) {
+      return res.status(403).json({
+        ok: false, acknowledged: false, ran: false, code: "overrun_ack_expired",
+        error: "The owner attestation has expired."
+      });
+    }
+    if (!ACK_NONCE_RE.test(attestation.nonce)) {
+      return res.status(400).json({
+        ok: false, acknowledged: false, ran: false, code: "overrun_ack_invalid_nonce",
+        error: "The owner attestation nonce is not valid."
+      });
+    }
+
+    // Overrun facts come from a read-only facts provider. The scheduler provider is never resolved
+    // here, so acknowledging an overrun cannot initialize execution resources or acquire a lock.
+    if (typeof schedulerAckFactsProvider !== "function") {
+      return res.status(503).json({
+        ok: false, acknowledged: false, ran: false, code: "overrun_ack_replay_unavailable",
+        error: "Scheduler overrun facts are unavailable; no acknowledgement was persisted."
+      });
+    }
+    let facts;
+    try {
+      facts = factsFromStatus(await schedulerAckFactsProvider());
+    } catch {
+      facts = { ok: false, code: "scheduler_status_unavailable" };
+    }
+    if (!facts.ok) {
+      return res.status(503).json({
+        ok: false, acknowledged: false, ran: false, code: "overrun_ack_replay_unavailable",
+        error: "Scheduler overrun facts are unavailable; no acknowledgement was persisted."
+      });
+    }
+    if (facts.overrun !== true) {
+      return res.status(409).json({
+        ok: false, acknowledged: false, ran: false, code: "overrun_ack_not_applicable",
+        error: "The latest scheduler run is not over budget; no acknowledgement was persisted."
+      });
+    }
+    let statement;
+    try {
+      statement = acknowledgementStatement({
+        previousRunId: facts.previousRunId,
+        previousStartedAt: facts.previousStartedAt,
+        previousFinishedAt: facts.previousFinishedAt,
+        maxTickDurationMs: facts.maxTickDurationMs,
+        ownerDeviceId
+      });
+    } catch {
+      return res.status(503).json({
+        ok: false, acknowledged: false, ran: false, code: "overrun_ack_replay_unavailable",
+        error: "Scheduler overrun facts are incomplete; no acknowledgement was persisted."
+      });
+    }
+    let verified;
+    try {
+      verified = ownerVerifier.verify(
+        acknowledgementFields({ previousRunId: facts.previousRunId, statement }),
+        attestation,
+        { ttl: effectiveTtlMs, consumeReplay: false }
+      );
+    } catch {
+      return res.status(503).json({
+        ok: false, acknowledged: false, ran: false, code: "overrun_ack_replay_unavailable",
+        error: "Owner attestation verification is unavailable; no acknowledgement was persisted."
+      });
+    }
+    if (!verified || verified.ok !== true) {
+      const mapped = overrunVerifierFailureCode(verified?.code);
+      return res.status(overrunAckHttpStatus(mapped)).json({
+        ok: false, acknowledged: false, ran: false, code: mapped,
+        error: "The owner attestation was refused; no acknowledgement was persisted."
+      });
+    }
+    const keyId = String(verified.keyId || attestation.keyId || "");
+    const expiresAt = new Date(issuedMs + effectiveTtlMs).toISOString();
+    const proof = buildAcknowledgementProof({
+      keyId,
+      nonce: attestation.nonce,
+      ownerDeviceId,
+      issuedAt: attestation.issuedAt,
+      expiresAt,
+      statement
+    });
+    const record = {
+      nonce: attestation.nonce,
+      ackKey: proof.ackKey,
+      keyId: proof.keyId,
+      ownerDeviceId,
+      operation: "scheduler.overrun.acknowledge",
+      previousRunId: facts.previousRunId,
+      previousStartedAt: facts.previousStartedAt,
+      previousFinishedAt: facts.previousFinishedAt,
+      maxTickDurationMs: facts.maxTickDurationMs,
+      statementHash: proof.statementHash,
+      issuedAt: attestation.issuedAt,
+      expiresAt,
+      consumedAt: new Date(nowMs).toISOString()
+    };
+
+    // State transition 1: audit the verified acknowledgement ATTEMPT fail-closed, before any
+    // persistence. This is not a success record. If audit is missing, throws, rejects or is not
+    // affirmative, nothing is persisted and no acknowledgement can become claimable.
+    let attemptAudit;
+    try {
+      if (!controls || typeof controls.audit !== "function") throw new Error("acknowledgement audit function is not configured");
+      attemptAudit = await controls.audit({
+        event: ACK_ATTEMPT_AUDIT_EVENT,
+        actor: auditActor,
+        subject: "scheduler",
+        detail: "previous run " + facts.previousRunId + " " + facts.durationMs + "ms exceeded " + facts.maxTickDurationMs + "ms; verified owner acknowledgement attempt; pending persistence; not executable; no scheduler execution; ackKey=" + proof.ackKey + "; keyId=" + proof.keyId + "; ownerDeviceId=" + ownerDeviceId,
+        outcome: "attempted"
+      });
+    } catch (error) {
+      log?.warn?.("SCHEDULER_OVERRUN_ACK_AUDIT_FAILED " + String(error?.message || error).slice(0, 160));
+      return res.status(500).json({
+        ok: false, acknowledged: false, confirmed: false, ran: false, code: "overrun_ack_audit_failed",
+        error: "The acknowledgement audit could not be recorded; no acknowledgement was persisted."
+      });
+    }
+    if (!attemptAudit || attemptAudit.ok !== true) {
+      log?.warn?.("SCHEDULER_OVERRUN_ACK_AUDIT_FAILED " + String(attemptAudit?.code || "not_affirmative").slice(0, 80));
+      return res.status(500).json({
+        ok: false, acknowledged: false, confirmed: false, ran: false, code: "overrun_ack_audit_failed",
+        error: "The acknowledgement audit could not be recorded; no acknowledgement was persisted."
+      });
+    }
+
+    // State transition 2: durable single-use persistence (migration 0036). The row is PENDING and
+    // non-executable: the claim SQL requires a matching confirmed 0038 row. No scheduler execution,
+    // lock or ledger begins here. A plain replay or database failure returns now, with no success
+    // audit record; a replay of an exact prepared confirmation resumes that one prepared state.
+    if (!schedulerAckStore ||
+        typeof schedulerAckStore.beginAcknowledgement !== "function" ||
+        typeof schedulerAckStore.prepareAcknowledgementConfirmation !== "function" ||
+        typeof schedulerAckStore.getAcknowledgementConfirmation !== "function" ||
+        typeof schedulerAckStore.confirmAcknowledgement !== "function") {
+      return res.status(503).json({
+        ok: false, acknowledged: false, confirmed: false, ran: false, code: "overrun_ack_replay_unavailable",
+        error: "The acknowledgement store is unavailable; no acknowledgement was persisted."
+      });
+    }
+    let begun;
+    try {
+      begun = await schedulerAckStore.beginAcknowledgement(record);
+    } catch {
+      begun = null;
+    }
+    const replayed = begun?.ok === false && begun?.code === "overrun_ack_replayed";
+    if (!begun || (begun.ok !== true && !replayed) ||
+        (begun.ok === true && (begun.state !== "pending" || begun.nonce !== record.nonce || begun.ackKey !== record.ackKey))) {
+      return res.status(503).json({
+        ok: false, acknowledged: false, confirmed: false, ran: false, code: "overrun_ack_replay_unavailable",
+        error: "The acknowledgement store is unavailable; no acknowledgement was persisted."
+      });
+    }
+
+    function cleanAuditField(value, max) {
+      return String(value ?? "").replace(/\s+/g, " ").trim().slice(0, max);
+    }
+
+    let preparedConfirmation = null;
+    let confirmationAudit = null;
+    if (replayed) {
+      // Replay of a spent nonce is refused unless this exact proof left an incomplete 'prepared'
+      // confirmation. Resuming that same prepared state is an idempotent retry, not a new use.
+      let existing;
+      try {
+        existing = await schedulerAckStore.getAcknowledgementConfirmation({
+          nonce: record.nonce,
+          ackKey: record.ackKey,
+          statementHash: record.statementHash
+        });
+      } catch {
+        existing = null;
+      }
+      if (!existing || existing.ok !== true || existing.state !== "prepared" ||
+          existing.nonce !== record.nonce || existing.ackKey !== record.ackKey ||
+          existing.statementHash !== record.statementHash ||
+          !existing.audit || existing.audit.event !== ACK_CONFIRMATION_AUDIT_EVENT ||
+          existing.audit.outcome !== ACK_CONFIRMATION_AUDIT_OUTCOME) {
+        return res.status(409).json({
+          ok: false, acknowledged: false, confirmed: false, ran: false, code: "overrun_ack_replayed",
+          error: "The acknowledgement nonce was already used."
+        });
+      }
+      preparedConfirmation = existing;
+      confirmationAudit = {
+        eventId: existing.audit.eventId,
+        dedupeKey: existing.audit.dedupeKey,
+        event: existing.audit.event,
+        actor: existing.audit.actor,
+        subject: existing.audit.subject,
+        detail: existing.audit.detail,
+        outcome: existing.audit.outcome
+      };
+    } else {
+      // State transition 3: durable 'prepared' confirmation (migration 0038), still NOT executable.
+      // It stores the exact prepared-confirmation audit payload that must become durable before
+      // finalization. The audit event and outcome say 'prepared', never 'acknowledged', because a
+      // later expiry or database failure can still leave this confirmation unconfirmed.
+      const auditDetail = cleanAuditField(
+        "owner acknowledgement confirmation prepared; not yet confirmed; finalization pending; not executable until confirmed; no scheduler execution; ackKey=" + proof.ackKey +
+        "; keyId=" + proof.keyId + "; ownerDeviceId=" + ownerDeviceId +
+        "; previous run " + facts.previousRunId + " " + facts.durationMs + "ms exceeded " + facts.maxTickDurationMs +
+        "ms",
+        500
+      );
+      const dedupeKey = cleanAuditField(acknowledgementAuditDedupeKey(proof.ackKey), 160);
+      const newAudit = {
+        eventId: controlEventIdFor(dedupeKey),
+        dedupeKey,
+        event: ACK_CONFIRMATION_AUDIT_EVENT,
+        actor: cleanAuditField(auditActor, 80),
+        subject: "scheduler",
+        detail: auditDetail,
+        outcome: ACK_CONFIRMATION_AUDIT_OUTCOME
+      };
+      let prepared;
+      try {
+        prepared = await schedulerAckStore.prepareAcknowledgementConfirmation({
+          nonce: record.nonce,
+          ackKey: record.ackKey,
+          statementHash: record.statementHash,
+          preparedAt: new Date(now()).toISOString(),
+          audit: newAudit
+        });
+      } catch {
+        prepared = null;
+      }
+      if (!prepared || prepared.ok !== true || prepared.state !== "prepared" ||
+          prepared.nonce !== record.nonce || prepared.ackKey !== record.ackKey ||
+          prepared.statementHash !== record.statementHash) {
+        const raw = prepared?.ok === false && typeof prepared.code === "string" ? prepared.code : "";
+        const code = ["overrun_ack_replayed", "overrun_ack_expired", "overrun_ack_confirmation_unavailable"].includes(raw)
+          ? raw
+          : "overrun_ack_confirmation_unavailable";
+        return res.status(overrunAckHttpStatus(code)).json({
+          ok: false, acknowledged: false, confirmed: false, ran: false, code,
+          error: overrunAckErrorMessage(code)
+        });
+      }
+      preparedConfirmation = prepared;
+      confirmationAudit = newAudit;
+    }
+
+    // State transition 4: record the prepared-confirmation audit with a dedupe key bound to this
+    // exact ack key. It honestly records preparation only, never final confirmation. If this
+    // fails, the prepared row stays non-executable. A retry of the same signed proof resumes here;
+    // the audit insert is idempotent by dedupe key.
+    let confirmedAudit;
+    try {
+      if (!controls || typeof controls.audit !== "function") throw new Error("acknowledgement audit function is not configured");
+      confirmedAudit = await controls.audit({
+        eventId: confirmationAudit.eventId,
+        dedupeKey: confirmationAudit.dedupeKey,
+        event: confirmationAudit.event,
+        actor: confirmationAudit.actor,
+        subject: confirmationAudit.subject,
+        detail: confirmationAudit.detail,
+        outcome: confirmationAudit.outcome
+      });
+    } catch (error) {
+      log?.warn?.("SCHEDULER_OVERRUN_ACK_AUDIT_FAILED " + String(error?.message || error).slice(0, 160));
+      return res.status(500).json({
+        ok: false, acknowledged: false, confirmed: false, ran: false, code: "overrun_ack_audit_failed",
+        error: "The confirmation audit could not be recorded; the acknowledgement is not confirmed and cannot execute."
+      });
+    }
+    if (!confirmedAudit || confirmedAudit.ok !== true) {
+      log?.warn?.("SCHEDULER_OVERRUN_ACK_AUDIT_FAILED " + String(confirmedAudit?.code || "not_affirmative").slice(0, 80));
+      return res.status(500).json({
+        ok: false, acknowledged: false, confirmed: false, ran: false, code: "overrun_ack_audit_failed",
+        error: "The confirmation audit could not be recorded; the acknowledgement is not confirmed and cannot execute."
+      });
+    }
+
+    // State transition 5: durable finalization (migration 0038). This single atomic UPDATE moves
+    // 'prepared' to 'confirmed' only if the exact prepared-confirmation audit row is already durable
+    // and the nonce is unexpired. Only a confirmed row is executable by the tick claim. Failure
+    // leaves the prepared row non-claimable and the audit row still says 'prepared'.
+    let confirmed;
+    try {
+      confirmed = await schedulerAckStore.confirmAcknowledgement({
+        nonce: record.nonce,
+        ackKey: record.ackKey,
+        statementHash: record.statementHash,
+        confirmedAt: new Date(now()).toISOString()
+      });
+    } catch {
+      confirmed = null;
+    }
+    if (!confirmed || confirmed.ok !== true || confirmed.state !== "confirmed" ||
+        confirmed.nonce !== record.nonce || confirmed.ackKey !== record.ackKey ||
+        confirmed.statementHash !== record.statementHash || typeof confirmed.confirmedAt !== "string") {
+      const raw = confirmed?.ok === false && typeof confirmed.code === "string" ? confirmed.code : "";
+      const code = ["overrun_ack_replayed", "overrun_ack_expired"].includes(raw) ? raw : "overrun_ack_confirmation_unavailable";
+      return res.status(overrunAckHttpStatus(code)).json({
+        ok: false, acknowledged: false, confirmed: false, ran: false, code,
+        error: overrunAckErrorMessage(code)
+      });
+    }
+    return res.status(200).json({
+      ok: true,
+      acknowledged: true,
+      confirmed: true,
+      ran: false,
+      code: "overrun_ack_acknowledged",
+      previousRunId: facts.previousRunId,
+      ackKey: proof.ackKey,
+      keyId: proof.keyId,
+      expiresAt,
+      acknowledgedAt: record.consumedAt,
+      confirmedAt: confirmed.confirmedAt
+    });
+  }));
+
+  // Authenticated scheduler tick path. A tick never acknowledges an overrun: acknowledgement is the
+  // separate owner-only route above. When fresh read-only facts show an overrun, the tick atomically
+  // claims ONE eligible persisted acknowledgement for exactly those facts before resolving the
+  // scheduler. The bounded scheduler then revalidates the claimed acknowledgement against its own
+  // fresh ledger facts and audit before any lock, ledger begin or task execution.
   route.post("/ax/command/scheduler/tick", requireScheduler, serviceGuard(async (req, res) => {
+    if (req.body?.acknowledgeOverrun === true) {
+      return res.status(409).json({
+        ok: false, ran: false, code: "overrun_ack_route_required",
+        error: "Scheduler overrun acknowledgement must use POST /ax/command/scheduler/overrun/acknowledge. A tick never acknowledges an overrun."
+      });
+    }
+    // Authentication identifies the caller; it does not authorize execution. Refuse before
+    // resolving the provider because provider construction may initialize resources or have effects.
+    const refusal = await executionRefusal(controls);
+    if (refusal) {
+      return res.status(409).json({
+        ok: false,
+        ran: false,
+        code: refusal.code || "control_unavailable",
+        state: refusal.state ?? null,
+        error: refusal.error || "Execution is not authorized."
+      });
+    }
+
+    let claimedAcknowledgement = null;
+    if (typeof schedulerAckFactsProvider === "function") {
+      let facts;
+      try {
+        facts = factsFromStatus(await schedulerAckFactsProvider());
+      } catch {
+        facts = { ok: false, code: "scheduler_status_unavailable" };
+      }
+      if (facts.ok === true && facts.overrun === true) {
+        if (!schedulerAckStore || typeof schedulerAckStore.claimAcknowledgement !== "function") {
+          return res.status(503).json({
+            ok: false, ran: false, code: "overrun_ack_claim_unavailable",
+            error: overrunAckErrorMessage("overrun_ack_claim_unavailable")
+          });
+        }
+        const allowedOwners = [...owners];
+        if (!allowedOwners.length) {
+          return res.status(403).json({
+            ok: false, ran: false, code: "overrun_ack_owner_required",
+            error: overrunAckErrorMessage("overrun_ack_owner_required")
+          });
+        }
+        const claimNowMs = now();
+        let claimed;
+        try {
+          claimed = await schedulerAckStore.claimAcknowledgement({
+            previousRunId: facts.previousRunId,
+            previousStartedAt: facts.previousStartedAt,
+            previousFinishedAt: facts.previousFinishedAt,
+            maxTickDurationMs: facts.maxTickDurationMs,
+            allowedOwnerDeviceIds: allowedOwners,
+            claimToken: randomUUID(),
+            claimRunId: "claim_" + randomUUID(),
+            claimedBy: "scheduler:tick",
+            claimedAt: new Date(claimNowMs).toISOString(),
+            nowMs: claimNowMs
+          });
+        } catch {
+          claimed = null;
+        }
+        if (!claimed || claimed.ok !== true) {
+          const raw = claimed?.ok === false && typeof claimed.code === "string" ? claimed.code : "";
+          const allowed = [
+            "overrun_ack_replayed", "overrun_ack_expired", "overrun_ack_binding_mismatch",
+            "overrun_ack_owner_required", "overrun_ack_required",
+            "overrun_ack_confirmation_required", "overrun_ack_claim_unavailable"
+          ];
+          const code = allowed.includes(raw) ? raw : "overrun_ack_claim_unavailable";
+          return res.status(overrunAckHttpStatus(code)).json({
+            ok: false, ran: false, code, error: overrunAckErrorMessage(code)
+          });
+        }
+        claimedAcknowledgement = claimed.acknowledgement;
+      }
+    }
+
     const scheduler = resolveService(schedulerProvider);
     if (!scheduler) return capabilityUnavailable(res, "scheduler_not_configured", "The scheduler contract is not mounted on this service.");
-    const outcome = await scheduler.tick({ trigger: req.body?.trigger || (req.headers?.["x-scheduler-token"] ? "external" : "manual") });
-    res.status(outcome.ok === true ? 200 : outcome.code === "tick_overlap" ? 409 : 500).json(outcome);
+    const outcome = await scheduler.tick({
+      trigger: req.body?.trigger || (req.headers?.["x-scheduler-token"] ? "external" : "manual"),
+      // Only a durably claimed acknowledgement travels to the bounded scheduler. The proof is the
+      // repository-built metadata only: never the attestation MAC, request body or caller input.
+      ...(claimedAcknowledgement ? { claimedAcknowledgement } : {})
+    });
+    const status = outcome?.ok === true ? 200 : overrunAckHttpStatus(outcome?.code);
+    res.status(status).json(outcome);
+  }));
+
+  // ------------------------------------------------------------ autonomous supervisor (mission 040)
+  //
+  // Reading is a plain Ax capability. Running a pass is bounded and idempotent per cycle id. Raising
+  // the autonomy level is NOT: only the device-capable bridge credential may raise it, because a
+  // supervisor that can grant itself permission has no permission boundary at all. Lowering it is
+  // always allowed, so anyone who notices a problem can reduce the blast radius immediately.
+  route.get("/ax/command/supervisor", requireAx, serviceGuard(async (_req, res) => {
+    const supervisor = resolveService(supervisorProvider);
+    if (!supervisor) return capabilityUnavailable(res, "supervisor_not_configured", "The autonomous supervisor is not mounted on this service.");
+    res.set("cache-control", "no-store");
+    // An unreadable history is not an empty one: the body says so and the status code agrees.
+    const described = await supervisor.describe({ eventLimit: 25 });
+    res.status(described?.ok === false ? 503 : 200).json(described);
+  }));
+
+  route.post("/ax/command/supervisor/cycle", requireAx, serviceGuard(async (req, res) => {
+    const supervisor = resolveService(supervisorProvider);
+    if (!supervisor) return capabilityUnavailable(res, "supervisor_not_configured", "The autonomous supervisor is not mounted on this service.");
+    const outcome = await supervisor.cycle({ trigger: String(req.body?.trigger || "ax").slice(0, 60) });
+    res.status(outcome.ok === true ? 200 : 503).json(outcome);
+  }));
+
+  route.post("/ax/command/supervisor/autonomy", requireAx, serviceGuard(async (req, res) => {
+    const supervisor = resolveService(supervisorProvider);
+    if (!supervisor) return capabilityUnavailable(res, "supervisor_not_configured", "The autonomous supervisor is not mounted on this service.");
+    const presented = String(req.headers?.authorization || "").replace(/^Bearer\s+/i, "").trim();
+    const owner = Boolean(bridgeToken) && safeEqual(presented, bridgeToken);
+    const outcome = await supervisor.setAutonomyLevel({ level: req.body?.level, by: owner ? "owner" : "ax" });
+    res.status(outcome.ok === true ? 200 : 403).json(outcome);
   }));
 
   // ------------------------------------------------------------------ project intelligence
@@ -1942,5 +2812,33 @@ export function registerUniversalCommandRoutes(app, {
     networkReply(res, outcome);
   }));
 
-  return { engine, registry: registryInstance, store: () => store };
+  // Owner control surface. Authenticated with the same Ax credential as every other route; the
+  // consequential actions (stop, reset, limits, cancel) additionally require the owner's paired
+  // device, reusing the existing authorization path rather than a second one.
+  let controlSurface = null;
+  if (controls) {
+    const requireOwnerDevice = async (req, res, next) => {
+      const deviceId = await authorizeOwnerAction(req, res, "Execution control action");
+      if (!deviceId) return undefined;
+      req.ownerDeviceId = deviceId;
+      return next();
+    };
+    controlSurface = registerControlRoutes(app, {
+      requireAx,
+      requireOwnerDevice,
+      controls,
+      scheduler,
+      cockpit: cockpitProvider ? { load: cockpitProvider } : null,
+      exceptions: exceptionProvider || null,
+      readiness: readiness || null,
+      avatar: avatar || null,
+      acceptance: acceptance || null,
+      audit: event => controls.audit(event),
+      engine,
+      taskRepository: store,
+      log
+    });
+  }
+
+  return { engine, registry: registryInstance, store: () => store, controlSurface };
 }

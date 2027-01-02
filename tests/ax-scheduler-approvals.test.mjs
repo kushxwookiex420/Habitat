@@ -2,12 +2,14 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { createSchedulerService } from "../ax-scheduler.mjs";
 import { createMemorySchedulerRepository } from "../ax-scheduler-repository.mjs";
+import { runningControls } from "./helpers/running-controls.mjs";
 
 const NOW = Date.parse("2026-11-23T12:00:00.000Z");
 const now = () => new Date(NOW).toISOString();
 
 function scheduler(overrides = {}) {
   return createSchedulerService({
+  controls: runningControls(),
     ticks: createMemorySchedulerRepository(),
     now,
     nowMs: () => NOW,

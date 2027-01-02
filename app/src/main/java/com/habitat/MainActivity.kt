@@ -29,6 +29,7 @@ class MainActivity : Activity() {
     private lateinit var brain: BrainAdapter
     private lateinit var deviceBridge: AndroidDeviceBridge
     private var deviceBridgeButton: Button? = null
+    private var gatewayStatus: TextView? = null
     private var pairingDialogOpen = false
     private val voiceCode = 700
     private var lastTaskId: String? = null
@@ -37,7 +38,11 @@ class MainActivity : Activity() {
     private val heartbeatIntervalMs = 60_000L
     private val heartbeatRunnable = object : Runnable {
         override fun run() {
-            brain.heartbeat()
+            brain.heartbeat { ok, _ ->
+                runOnUiThread {
+                    if (::ui.isInitialized) ui.setCoreStatus(if (ok) "API OK" else "API OFFLINE")
+                }
+            }
             heartbeatHandler.postDelayed(this, heartbeatIntervalMs)
         }
     }
@@ -47,8 +52,9 @@ class MainActivity : Activity() {
         requestWindowFeature(Window.FEATURE_NO_TITLE)
         window.setFlags(WindowManager.LayoutParams.FLAG_FULLSCREEN, WindowManager.LayoutParams.FLAG_FULLSCREEN)
         window.navigationBarColor = Color.BLACK
-        brain = BrainAdapter(this)
-        deviceBridge = AndroidDeviceBridge(this) { status ->
+        // The Activity never owns the background connection: HabitatBridgeService does. This instance
+        // only polls while a screen is visible and may be stopped in onPause without dropping the link.
+        deviceBridge = AndroidDeviceBridge(this, startForegroundService = false) { status ->
             runOnUiThread {
                 deviceBridgeButton?.text = when {
                     !deviceBridge.isConfigured() -> "LINK"
@@ -56,11 +62,13 @@ class MainActivity : Activity() {
                     status.contains("temporarily unavailable") || status.contains("rejected") -> "OFF"
                     else -> "AX SET"
                 }
+                gatewayStatus?.text = deviceBridge.gatewayHeartbeatStatusText()
                 if (status.contains("authentication failed") || status.contains("command completed") || status.contains("revoked")) {
                     Toast.makeText(this, status, Toast.LENGTH_SHORT).show()
                 }
             }
         }
+        brain = BrainAdapter(this, deviceBridge)
         lastTaskId = taskPrefs.getString("live_system_check_task_id", null)
 
         val root = FrameLayout(this)
@@ -390,6 +398,7 @@ class MainActivity : Activity() {
                 runOnUiThread {
                     when (result.state) {
                         BrainAdapter.State.CONNECTED -> {
+                            ui.setMeshStatus("API OK")
                             val lines = result.text.lines()
                             val status = lines.firstOrNull { it.startsWith("STATUS:") }
                                 ?.removePrefix("STATUS:")?.trim().orEmpty().ifEmpty { "UNKNOWN" }
@@ -401,10 +410,13 @@ class MainActivity : Activity() {
                                 lines.contains("CAN RUN CHECK: YES")
                             )
                         }
-                        BrainAdapter.State.ERROR -> ui.setWorkerDetail(
+                        BrainAdapter.State.ERROR -> {
+                            ui.setMeshStatus("API OFFLINE")
+                            ui.setWorkerDetail(
                             id, workerTitle(id), "ERROR",
                             listOf("Worker detail could not be loaded.", result.detail), false, false
-                        )
+                            )
+                        }
                         else -> Unit
                     }
                 }
@@ -488,13 +500,16 @@ class MainActivity : Activity() {
         // Register this live Android client with Ax before the System Check runs,
         // then refresh the heartbeat every 60 seconds so the backend's 120-second
         // liveness window never expires while Habitat is running.
+        ui.setCoreStatus("CHECKING")
         brain.heartbeat { ok, detail ->
             runOnUiThread {
+                ui.setCoreStatus(if (ok) "API OK" else "API OFFLINE")
                 if (ok) ui.addChatMessage("AX", "Android device heartbeat: VERIFIED")
             }
         }
         heartbeatHandler.postDelayed(heartbeatRunnable, heartbeatIntervalMs)
         if (deviceBridge.isConfigured()) {
+            HabitatBridgeService.start(this)
             deviceBridge.start()
             DeviceBridgeScheduler.schedule(this)
         }
@@ -697,17 +712,120 @@ class MainActivity : Activity() {
         panel.addView(code)
         panel.addView(status)
 
+        // Mission 062: owner-only import of a one-time rotated credential. The field is masked, not
+        // copied to the clipboard, excluded from autofill, and cleared after submission. The paired
+        // device ID and existing credential are kept if the import fails.
+        val importTitle = TextView(this).apply {
+            text = "Owner credential rotation (staging only)"
+            textSize = 14f
+            setTextColor(Color.DKGRAY)
+            setPadding(0, 16, 0, 0)
+        }
+        val importHelp = TextView(this).apply {
+            text = "After the owner rotates the credential on pinned staging, paste the new one-time value here. The phone verifies it with a read-only staging credential check before storing it with the existing Android Keystore key. A rejected, failed or interrupted import keeps the current pairing unchanged."
+            textSize = 11f
+            setTextColor(Color.DKGRAY)
+        }
+        val importCredential = EditText(this).apply {
+            hint = "New one-time owner credential"
+            inputType = android.text.InputType.TYPE_CLASS_TEXT or android.text.InputType.TYPE_TEXT_VARIATION_PASSWORD
+            textSize = 15f
+            setSingleLine(true)
+            isLongClickable = false
+            setTextIsSelectable(false)
+            importantForAutofill = View.IMPORTANT_FOR_AUTOFILL_NO
+        }
+        val importButton = Button(this).apply { text = "Import rotated credential"; textSize = 13f; isAllCaps = false }
+        val importStatus = TextView(this).apply {
+            text = "No rotated credential imported."
+            textSize = 12f
+            setTextColor(Color.DKGRAY)
+            setPadding(0, 4, 0, 0)
+        }
+        panel.addView(importTitle)
+        panel.addView(importHelp)
+        panel.addView(importCredential)
+        panel.addView(importButton)
+        panel.addView(importStatus)
+
+        // Mission 055 owner controls for the separate status:read heartbeat credential. Every state
+        // string is credential-free; no token or hash is ever rendered, persisted in UI state or logged.
+        val heartbeatTitle = TextView(this).apply {
+            text = "Heartbeat (phone-owned, status:read only)"
+            textSize = 14f
+            setTextColor(Color.DKGRAY)
+            setPadding(0, 16, 0, 0)
+        }
+        val heartbeatState = TextView(this).apply {
+            text = deviceBridge.gatewayHeartbeatStatusText()
+            textSize = 12f
+            setTextColor(Color.DKGRAY)
+            setPadding(0, 4, 0, 4)
+        }
+        gatewayStatus = heartbeatState
+        val heartbeatHelp = TextView(this).apply {
+            text = "Disconnect clears only the local heartbeat credential. Server-side revocation is separate: use Replace / revoke. Phone pairing is never changed."
+            textSize = 11f
+            setTextColor(Color.DKGRAY)
+        }
+        val connectHeartbeat = Button(this).apply { text = "Connect heartbeat"; textSize = 13f; isAllCaps = false }
+        val disconnectHeartbeat = Button(this).apply { text = "Disconnect heartbeat (local)"; textSize = 13f; isAllCaps = false }
+        val replaceHeartbeat = Button(this).apply { text = "Replace / revoke heartbeat"; textSize = 13f; isAllCaps = false }
+        panel.addView(heartbeatTitle)
+        panel.addView(heartbeatState)
+        panel.addView(connectHeartbeat)
+        panel.addView(disconnectHeartbeat)
+        panel.addView(replaceHeartbeat)
+        panel.addView(heartbeatHelp)
+
         val dialog = AlertDialog.Builder(this)
             .setTitle("AX • Secure phone pairing")
             .setView(panel)
             .setNegativeButton("Close", null)
-            .setNeutralButton("Disconnect", null)
+            .setNeutralButton("Disconnect phone", null)
             .setPositiveButton("Pair phone", null)
             .create()
 
         dialog.setOnShowListener {
             val pairButton = dialog.getButton(AlertDialog.BUTTON_POSITIVE)
             val disconnectButton = dialog.getButton(AlertDialog.BUTTON_NEUTRAL)
+            try {
+                dialog.window?.setFlags(WindowManager.LayoutParams.FLAG_SECURE, WindowManager.LayoutParams.FLAG_SECURE)
+            } catch (_: Throwable) {}
+
+            importButton.setOnClickListener {
+                val candidate = importCredential.text?.toString()?.trim().orEmpty()
+                importCredential.setText("")
+                if (OwnerCredentialImport.normalizeToken(candidate) == null) {
+                    importStatus.text = OwnerCredentialImport.failureMessage()
+                    return@setOnClickListener
+                }
+                importButton.isEnabled = false
+                importStatus.text = "Verifying with pinned staging (read-only), then encrypting and storing..."
+                Thread({
+                    val imported = deviceBridge.importRotatedCredential(candidate)
+                    runOnUiThread {
+                        importButton.isEnabled = true
+                        if (isFinishing || isDestroyed || !dialog.isShowing) return@runOnUiThread
+                        if (imported) {
+                            importStatus.text = OwnerCredentialImport.successMessage()
+                            deviceBridgeButton?.text = "AX SET"
+                            try {
+                                HabitatBridgeService.start(this)
+                                deviceBridge.start()
+                                DeviceBridgeScheduler.schedule(this)
+                            } catch (_: Throwable) {}
+                            Toast.makeText(this, OwnerCredentialImport.successMessage(), Toast.LENGTH_LONG).show()
+                        } else {
+                            importStatus.text = OwnerCredentialImport.failureMessage()
+                            Toast.makeText(this, OwnerCredentialImport.failureMessage(), Toast.LENGTH_LONG).show()
+                        }
+                    }
+                }, "Habitat-Phone-Credential-Import").apply {
+                    isDaemon = true
+                    start()
+                }
+            }
 
             pairButton.setOnClickListener {
                 val value = code.text?.toString()?.trim().orEmpty()
@@ -738,6 +856,9 @@ class MainActivity : Activity() {
                             try {
                                 if (success) {
                                     deviceBridgeButton?.text = "AX SET"
+                                    // Pairing must survive the owner leaving the app: hand the live
+                                    // connection to the foreground service before polling locally.
+                                    HabitatBridgeService.start(this)
                                     deviceBridge.start()
                                     DeviceBridgeScheduler.schedule(this)
                                     status.text = "Phone credential saved. Starting secure check-in…"
@@ -774,9 +895,86 @@ class MainActivity : Activity() {
                 }
                 dialog.dismiss()
             }
+
+            connectHeartbeat.setOnClickListener {
+                connectHeartbeat.isEnabled = false
+                heartbeatState.text = "Contacting staging gateway…"
+                deviceBridge.connectHeartbeat { success, reason ->
+                    runOnUiThread {
+                        if (isFinishing || isDestroyed || !dialog.isShowing) return@runOnUiThread
+                        connectHeartbeat.isEnabled = true
+                        heartbeatState.text = deviceBridge.gatewayHeartbeatStatusText()
+                        Toast.makeText(this, if (success) "Heartbeat connected (status:read)." else reason.take(180), Toast.LENGTH_LONG).show()
+                        if (success) {
+                            // Keep the heartbeat loop in the foreground service when the app leaves the screen.
+                            HabitatBridgeService.start(this)
+                            DeviceBridgeScheduler.schedule(this)
+                        }
+                    }
+                }
+            }
+
+            disconnectHeartbeat.setOnClickListener {
+                val cleared = deviceBridge.disconnectHeartbeat()
+                heartbeatState.text = deviceBridge.gatewayHeartbeatStatusText()
+                Toast.makeText(
+                    this,
+                    if (cleared) "Heartbeat disconnected locally. Server revocation is separate; use Replace / revoke before discarding access."
+                    else "Local heartbeat cleanup failed closed; heartbeat polling stopped. Phone pairing is unchanged.",
+                    Toast.LENGTH_LONG
+                ).show()
+            }
+
+            replaceHeartbeat.setOnClickListener {
+                val options = AlertDialog.Builder(this)
+                    .setTitle("Heartbeat credential")
+                    .setMessage("Replace revokes the fixed server client and registers a new phone-generated credential. Revoke & disconnect revokes it on the server and clears only the local heartbeat credential. Phone pairing is unchanged.")
+                    .setPositiveButton("Replace") { _, _ ->
+                        connectHeartbeat.isEnabled = false
+                        disconnectHeartbeat.isEnabled = false
+                        replaceHeartbeat.isEnabled = false
+                        heartbeatState.text = "Revoking old credential and registering a new one…"
+                        deviceBridge.replaceHeartbeatCredential { success, reason ->
+                            runOnUiThread {
+                                if (isFinishing || isDestroyed || !dialog.isShowing) return@runOnUiThread
+                                connectHeartbeat.isEnabled = true
+                                disconnectHeartbeat.isEnabled = true
+                                replaceHeartbeat.isEnabled = true
+                                heartbeatState.text = deviceBridge.gatewayHeartbeatStatusText()
+                                Toast.makeText(this, if (success) "Heartbeat credential replaced and connected (status:read)." else reason.take(180), Toast.LENGTH_LONG).show()
+                                if (success) {
+                                    HabitatBridgeService.start(this)
+                                    DeviceBridgeScheduler.schedule(this)
+                                }
+                            }
+                        }
+                    }
+                    .setNeutralButton("Revoke & disconnect") { _, _ ->
+                        connectHeartbeat.isEnabled = false
+                        disconnectHeartbeat.isEnabled = false
+                        replaceHeartbeat.isEnabled = false
+                        heartbeatState.text = "Revoking heartbeat credential on the server…"
+                        deviceBridge.revokeHeartbeatCredential { success, reason ->
+                            runOnUiThread {
+                                if (isFinishing || isDestroyed || !dialog.isShowing) return@runOnUiThread
+                                connectHeartbeat.isEnabled = true
+                                disconnectHeartbeat.isEnabled = true
+                                replaceHeartbeat.isEnabled = true
+                                heartbeatState.text = deviceBridge.gatewayHeartbeatStatusText()
+                                Toast.makeText(this, if (success) "Heartbeat credential revoked and heartbeat disconnected. Phone pairing is unchanged." else reason.take(180), Toast.LENGTH_LONG).show()
+                            }
+                        }
+                    }
+                    .setNegativeButton("Cancel", null)
+                    .create()
+                options.show()
+            }
         }
         pairingDialogOpen = true
-        dialog.setOnDismissListener { pairingDialogOpen = false }
+        dialog.setOnDismissListener {
+            pairingDialogOpen = false
+            gatewayStatus = null
+        }
         dialog.show()
     }
 
@@ -852,11 +1050,15 @@ class MainActivity : Activity() {
     override fun onResume() {
         super.onResume()
         if (::deviceBridge.isInitialized && deviceBridge.isConfigured()) {
+            HabitatBridgeService.start(this)
             deviceBridge.start()
             DeviceBridgeScheduler.schedule(this)
         }
     }
 
+    // Leaving the app must not disconnect the phone. Before this change onPause stopped the
+    // foreground service as well, so check-ins fell back to a 15-minute periodic job and the phone
+    // looked offline. Only this Activity's own poll loop is released here.
     override fun onPause() {
         if (::deviceBridge.isInitialized) deviceBridge.stop()
         super.onPause()

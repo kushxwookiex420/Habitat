@@ -5,11 +5,18 @@ name: AX PR checks
 # authorization, status and command-router tests run on the branch a PR actually targets.
 
 on:
+  # The staging acceptance task verifies the exact deployed commit. A normal merge into the staging
+  # branch creates a merge commit, so run these checks on that push as well as on pull requests.
+  push:
+    branches:
+      - staging/integration
   pull_request:
     branches:
       - main
       - rc/ax-full-stack
       - integration/ax-stack
+      - staging/integration
+      - "mission/**"
   workflow_dispatch:
 
 permissions:
@@ -23,7 +30,7 @@ jobs:
   ax-tests:
     name: AX status, authorization and command tests
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 25
     steps:
       - name: Check out repository
         uses: actions/checkout@v4
@@ -42,8 +49,27 @@ jobs:
         run: |
           node --check server.mjs
           node --check system-status.mjs
+          node --check ax-autonomy-status.mjs
+          node --check ax-cockpit.mjs
+          node --check control-center.mjs
           node --check command-auth.mjs
           node --check device-command-bridge.mjs
+          node --check scripts/scheduler-health.mjs
+          node --check ax-provider-runtime.mjs
+          node --check ax-agent-provider.mjs
+          node --check ax-task-verifier.mjs
+          node --check universal-command-engine.mjs
+          node --check nexus-runtime.mjs
+          node --check ax-recovery.mjs
+          node --check d1-artifact-store.mjs
+          node --check ax-durable-artifact-verifier.mjs
+          node --check ax-agent-task-worker.mjs
+          node --check scripts/habitat-worker.mjs
+          node --check scripts/habitat-agent-worker.mjs
+          node --check ax-task-deliveries.mjs
+          node --check ax-gateway.mjs
+          node --check scripts/ax-gateway-client.mjs
+          node --check scripts/mission-024-d1-acceptance.mjs
 
       - name: Run the AX status, authorization and command tests
         run: |
@@ -53,7 +79,62 @@ jobs:
             tests/command-routes.test.mjs \
             tests/capability-status.test.mjs \
             tests/command-authorization.test.mjs \
-            tests/chat-command-auth-http.test.mjs
+            tests/chat-command-auth-http.test.mjs \
+            tests/ax-provider-runtime.test.mjs \
+            tests/durable-artifacts.test.mjs \
+            tests/durable-artifacts-runtime.test.mjs \
+            tests/durable-artifacts-concurrency.test.mjs \
+            tests/ax-autonomy-status.test.mjs \
+            tests/ax-cockpit-payload.test.mjs
+
+      - name: Durable task acknowledgment and worker transport tests
+        run: node --test tests/habitat-worker-transport.test.mjs tests/habitat-worker-preflight-staging.test.mjs tests/ax-task-deliveries.test.mjs tests/ax-gateway.test.mjs tests/ax-gateway-task-client.test.mjs
+
+      # The provider-backed worker: real Express gateway routes, real sqlite task ledger, real
+      # durable execution store. The external agent is a fixture; no host, account or key is used.
+      - name: Agent task worker lifecycle tests
+        run: node --test tests/agent-task-worker.test.mjs
+
+      # Mission graph, scheduler integration and agent providers. These run the acceptance suites
+      # that prove dispatch, cancellation, idempotency, independent verification and scheduler
+      # progression against a local sqlite shim. No Cloudflare account, host or credential is used.
+      - name: Mission, scheduler and provider tests
+        run: |
+          node --test \
+            tests/ax-scheduler-missions.test.mjs \
+            tests/ax-agent-provider.test.mjs \
+            tests/ax-provider-command-adapter.test.mjs \
+            tests/ax-task-verifier.test.mjs \
+            tests/mission-022-provider-closure.test.mjs \
+            tests/mission-023-completion-gate.test.mjs \
+            tests/mission-024-completion-provenance.test.mjs \
+            tests/provider-execution-durability.test.mjs \
+            tests/ax-provider-runtime.test.mjs \
+            tests/scheduler-health.test.mjs \
+            tests/staging-autonomy-workflows.test.mjs \
+            tests/staging-d1-0032-gate.test.mjs \
+            tests/mission-graph-acceptance.test.mjs \
+            tests/scheduler-mission-acceptance.test.mjs \
+            tests/provider-mission-acceptance.test.mjs
+
+      - name: Security contract tests
+        run: |
+          node --test \
+            tests/sandbox-security-contract.test.mjs \
+            tests/staging-guard.test.mjs \
+            tests/agent-worker-staging-guard.test.mjs \
+            tests/mission-024-d1-acceptance.test.mjs
+
+      - name: Acceptance suites
+        run: |
+          node scripts/mission-graph-acceptance.mjs
+          node scripts/mission-graph-lifecycle-acceptance.mjs
+          node scripts/scheduler-mission-acceptance.mjs
+          node scripts/agent-provider-acceptance.mjs
+          node scripts/provider-mission-acceptance.mjs
+          node scripts/migration-rollback-check.mjs
 
       - name: Run the full syntax gate used by production startup
         run: npm run check
+
+      # This workflow only verifies. It never merges, deploys, publishes or spends.

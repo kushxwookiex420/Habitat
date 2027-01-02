@@ -1,0 +1,150 @@
+{
+  "schemaVersion": 1,
+  "mission": "MISSION-036 Mission 035 evidence close-out",
+  "recordedAt": "2026-12-30T00:35:00Z",
+  "purpose": "Live GitHub and git state captured before Mission 036 documentation edits. Mission 036 then made two documentation-only commits on each PR branch (an evidence-addition commit and a follow-up snapshot-removal commit; exact SHAs and counts are in PR-REVIEW-AND-HANDOFF.md and VERIFICATION-LOG.md). Actual final heads after those commits were on GitHub and in the PR bodies.",
+  "refs": {
+    "main": "96fb035759d842e1963b3cefd9bda745c8e4c1dc",
+    "staging/integration": "6b0cb1381497967180a2d252f67a37586b9ddfb7",
+    "mission-035/main-staging-d1-concurrency": "1ef27cfc2e0198a4ebd8c4b7065e29d7d3c99c08",
+    "mission-031/autonomy-proof": "e5b187d71810803cbe9e6b21133263bd99a7e0f1"
+  },
+  "localHeadsBeforeCloseout": {
+    "pr359_branch": "1ef27cfc2e0198a4ebd8c4b7065e29d7d3c99c08",
+    "pr357_branch": "e5b187d71810803cbe9e6b21133263bd99a7e0f1",
+    "main_worktree_branch": "mission-035/main-staging-d1-concurrency",
+    "pr357_worktree_branch": "mission-035/pr357-staging-d1-concurrency"
+  },
+  "pullRequests": {
+    "359": {
+      "number": 359,
+      "title": "MISSION 035: coordinate shared staging D1 workflow concurrency",
+      "state": "open",
+      "draft": false,
+      "merged": false,
+      "mergeable": true,
+      "mergeable_state": "clean",
+      "html_url": "https://github.com/kushxwookiex420/Habitat/pull/359",
+      "head_ref": "mission-035/main-staging-d1-concurrency",
+      "head_sha": "1ef27cfc2e0198a4ebd8c4b7065e29d7d3c99c08",
+      "base_ref": "main",
+      "base_sha": "96fb035759d842e1963b3cefd9bda745c8e4c1dc",
+      "commits": 3,
+      "changed_files": 31,
+      "additions": 986,
+      "deletions": 24
+    },
+    "357": {
+      "number": 357,
+      "title": "MISSION-031: read-only autonomy proof lifecycle and cockpit diagnosis",
+      "state": "open",
+      "draft": true,
+      "merged": false,
+      "mergeable": true,
+      "mergeable_state": "clean",
+      "html_url": "https://github.com/kushxwookiex420/Habitat/pull/357",
+      "head_ref": "mission-031/autonomy-proof",
+      "head_sha": "e5b187d71810803cbe9e6b21133263bd99a7e0f1",
+      "base_ref": "staging/integration",
+      "base_sha": "6b0cb1381497967180a2d252f67a37586b9ddfb7",
+      "commits": 9,
+      "changed_files": 73,
+      "additions": 3899,
+      "deletions": 76
+    }
+  },
+  "checkRuns": {
+    "359": {
+      "sha": "1ef27cfc2e0198a4ebd8c4b7065e29d7d3c99c08",
+      "runs": [
+        {
+          "name": "backend-regression",
+          "status": "completed",
+          "conclusion": "success",
+          "url": "https://github.com/kushxwookiex420/Habitat/actions/runs/52638921238/job/162895540382"
+        },
+        {
+          "name": "test",
+          "status": "completed",
+          "conclusion": "success",
+          "url": "https://github.com/kushxwookiex420/Habitat/actions/runs/52638921248/job/162895540368"
+        },
+        {
+          "name": "verify",
+          "status": "completed",
+          "conclusion": "success",
+          "url": "https://github.com/kushxwookiex420/Habitat/actions/runs/52638921240/job/162895540073"
+        },
+        {
+          "name": "syntax",
+          "status": "completed",
+          "conclusion": "success",
+          "url": "https://github.com/kushxwookiex420/Habitat/actions/runs/52638921185/job/162895540018"
+        },
+        {
+          "name": "parity",
+          "status": "completed",
+          "conclusion": "success",
+          "url": "https://github.com/kushxwookiex420/Habitat/actions/runs/52638921202/job/162895539847"
+        },
+        {
+          "name": "d1-repository",
+          "status": "completed",
+          "conclusion": "success",
+          "url": "https://github.com/kushxwookiex420/Habitat/actions/runs/52638921163/job/162895539482"
+        }
+      ]
+    },
+    "357": {
+      "sha": "e5b187d71810803cbe9e6b21133263bd99a7e0f1",
+      "runs": [
+        {
+          "name": "AX status, authorization and command tests",
+          "status": "completed",
+          "conclusion": "success",
+          "url": "https://github.com/kushxwookiex420/Habitat/actions/runs/52638927506/job/162895562597"
+        },
+        {
+          "name": "parity",
+          "status": "completed",
+          "conclusion": "success",
+          "url": "https://github.com/kushxwookiex420/Habitat/actions/runs/52638927433/job/162895562070"
+        },
+        {
+          "name": "test",
+          "status": "completed",
+          "conclusion": "success",
+          "url": "https://github.com/kushxwookiex420/Habitat/actions/runs/52638927388/job/162895561593"
+        },
+        {
+          "name": "parity",
+          "status": "completed",
+          "conclusion": "success",
+          "url": "https://github.com/kushxwookiex420/Habitat/actions/runs/52638918333/job/162895531613"
+        }
+      ]
+    }
+  },
+  "acceptanceWorkflow": {
+    "path": ".github/workflows/staging-autonomy-proof-acceptance.yml",
+    "mainHead": "bf632ea6ed929c9f7202959566e9e46ce8d86f3a4945656c725fc688bafe9610",
+    "pr357Head": "bf632ea6ed929c9f7202959566e9e46ce8d86f3a4945656c725fc688bafe9610",
+    "originMainBase": "bf632ea6ed929c9f7202959566e9e46ce8d86f3a4945656c725fc688bafe9610",
+    "originStagingBase": "absent-on-staging-base",
+    "pr357PriorHead_483f0e08": "bf632ea6ed929c9f7202959566e9e46ce8d86f3a4945656c725fc688bafe9610",
+    "byteIdenticalAcrossBranches": true,
+    "unchangedOnMainVsBase": true,
+    "unchangedOnPr357VsPriorHead": true
+  },
+  "productionContentWorkflowsOnMain": {
+    "paths": [
+      ".github/workflows/artifact_001.yml",
+      ".github/workflows/artifact_002.yml",
+      ".github/workflows/artifact_003.yml"
+    ],
+    "diffVsOriginMain": "",
+    "unchanged": true,
+    "policyClassification": "non-staging (main profile); profile overrides staging-d1 only on staging/PR357 copies"
+  },
+  "boundaries": "No merge, deploy, acceptance dispatch, D1 write, migration, scheduler acknowledgement, recovery, provider/Nexus activation, production/Shopify/marketing change, or spend occurred."
+}

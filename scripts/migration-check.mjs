@@ -2,6 +2,7 @@ import { DatabaseSync } from "node:sqlite";
 import { readFile, readdir } from "node:fs/promises";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
+import { MIGRATION_CHECK_TABLES, MIGRATION_CHECK_INDEXES } from "./schema-contract.mjs";
 
 /**
  * Local migration validation against SQLite.
@@ -47,44 +48,10 @@ export async function runMigrationChecks() {
     await applyAll(fresh, files);
     const freshTables = tables(fresh);
     const freshIndexes = indexes(fresh);
-    for (const name of [
-      "habitat_command_tasks",
-      "habitat_ax_memory",
-      "habitat_ax_notifications",
-      "habitat_ax_objectives",
-      "habitat_ax_incidents",
-      "habitat_ax_security_events",
-      "habitat_ax_scheduler",
-      "habitat_ax_messages",
-      "habitat_ax_cost_ledger",
-      "habitat_ax_capabilities",
-      "habitat_ax_access_requests",
-      "habitat_ax_suppliers",
-      "habitat_ax_supplier_offers",
-      "habitat_ax_channel_rules",
-      "habitat_ax_revenue_events",
-      "habitat_ax_payouts",
-      "habitat_ax_treasury_accounts"
-    ]) {
+    for (const name of MIGRATION_CHECK_TABLES) {
       check("fresh table " + name, freshTables.includes(name));
     }
-    for (const name of [
-      "habitat_ax_objectives_status",
-      "habitat_ax_incidents_fingerprint",
-      "habitat_ax_security_events_seq",
-      "habitat_ax_security_events_category",
-      "habitat_ax_messages_correlation",
-      "habitat_ax_messages_status_updated",
-      "habitat_ax_cost_ledger_updated_at",
-      "habitat_ax_capabilities_kind",
-      "habitat_ax_capabilities_state",
-      "habitat_ax_access_requests_status",
-      "habitat_ax_access_requests_fingerprint",
-      "habitat_ax_suppliers_layer",
-      "habitat_ax_channel_rules_channel",
-      "habitat_ax_revenue_events_state",
-      "habitat_ax_payouts_state"
-    ]) {
+    for (const name of MIGRATION_CHECK_INDEXES) {
       check("fresh index " + name, freshIndexes.includes(name));
     }
     // Repeated execution must be a no-op, not an error.
@@ -116,10 +83,31 @@ export async function runMigrationChecks() {
       hash: "0".repeat(64),
       created_at: new Date().toISOString()
     });
+    fresh.prepare("INSERT INTO habitat_ax_artifact_objects (object_key, sha256, bytes, content_type, chunk_bytes, created_at) VALUES (?, ?, ?, ?, ?, ?)")
+      .run("probe/artifact", "a".repeat(64), 5, "text/plain", 4_096, new Date().toISOString());
+    fresh.prepare("INSERT INTO habitat_ax_artifact_manifests (task_id, sha256, object_key, name, objective_sha256, content_type, bytes, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)")
+      .run("probe-task", "a".repeat(64), "probe/artifact", "probe.txt", "b".repeat(64), "text/plain", 5, new Date().toISOString());
+    fresh.prepare("INSERT INTO habitat_ax_artifact_chunks (object_key, seq, content_b64, bytes) VALUES (?, 0, ?, 5)")
+      .run("probe/artifact", Buffer.from("probe").toString("base64"));
+    fresh.prepare("INSERT INTO habitat_ax_artifact_verifications (task_id, artifact_id, state, verifier_id, checks_json, created_at, updated_at) VALUES (?, ?, 'verified', ?, '[]', ?, ?)")
+      .run("probe-task", "a".repeat(64), "verifier:probe", new Date().toISOString(), new Date().toISOString());
+    fresh.prepare("INSERT INTO habitat_ax_scheduler_findings (id, tick_id, seq, kind, severity, title, recorded_at) VALUES (?, ?, ?, ?, ?, ?, ?)")
+      .run("sf_probe", "tick_probe", 0, "probe.finding", "warning", "Probe finding", new Date().toISOString());
+    fresh.prepare("INSERT INTO habitat_ax_scheduler_evidence_status (id, state, code, tick_id, recorded_at, updated_at, consecutive_failures) VALUES ('primary', 'failed', 'finding_readback_mismatch', 'tick_probe', ?, ?, 1)")
+      .run(new Date().toISOString(), new Date().toISOString());
     await applyAll(fresh, files);
+    check("re-running migrations preserves artifact objects and verdicts",
+      fresh.prepare("SELECT COUNT(*) AS n FROM habitat_ax_artifact_objects").get().n === 1 &&
+      fresh.prepare("SELECT COUNT(*) AS n FROM habitat_ax_artifact_manifests").get().n === 1 &&
+      fresh.prepare("SELECT COUNT(*) AS n FROM habitat_ax_artifact_chunks").get().n === 1 &&
+      fresh.prepare("SELECT COUNT(*) AS n FROM habitat_ax_artifact_verifications WHERE state = 'verified'").get().n === 1);
     const schedulerRow = fresh.prepare("SELECT record_json FROM habitat_ax_scheduler WHERE id = 'primary'").get();
     const eventRow = fresh.prepare("SELECT record_json FROM habitat_ax_security_events WHERE id = 'sec_test'").get();
     check("re-running migrations preserves scheduler state", schedulerRow?.record_json?.includes("tickCount"));
+    check("re-running migrations preserves scheduler finding evidence",
+      fresh.prepare("SELECT COUNT(*) AS n FROM habitat_ax_scheduler_findings WHERE id = 'sf_probe'").get().n === 1);
+    check("re-running migrations preserves evidence persistence status",
+      fresh.prepare("SELECT state, code FROM habitat_ax_scheduler_evidence_status WHERE id = 'primary'").get()?.code === "finding_readback_mismatch");
     check("re-running migrations preserves security events", eventRow?.record_json?.includes("sec_test"));
     check("security sequence is unique", uniqueIndexHolds(fresh));
   } finally {

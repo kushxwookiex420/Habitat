@@ -1,6 +1,25 @@
 import crypto from "node:crypto";
 
 export const SHOPIFY_REDIRECT_URI = "https://habitat-1-szzd.onrender.com/auth/shopify/callback";
+export function resolveShopifyRedirectUri(env = process.env) {
+  const path = "/auth/shopify/callback";
+  const explicit = String(env?.SHOPIFY_REDIRECT_URI || "").trim();
+  const external = String(env?.RENDER_EXTERNAL_URL || "").trim();
+  let candidate = explicit;
+  if (!candidate && external) {
+    try {
+      const base = new URL(external);
+      if (base.protocol !== "https:" || base.username || base.password || base.search || base.hash) return "";
+      candidate = base.origin + path;
+    } catch { return ""; }
+  }
+  if (!candidate) candidate = SHOPIFY_REDIRECT_URI;
+  try {
+    const url = new URL(candidate);
+    if (url.protocol !== "https:" || url.username || url.password || url.pathname !== path || url.search || url.hash) return "";
+    return url.toString();
+  } catch { return ""; }
+}
 export const SHOPIFY_SCOPES = ["read_products", "write_products", "read_orders", "read_inventory", "write_inventory"];
 const STATE_TTL_MS = 10 * 60 * 1000;
 const API_VERSION = "2026-07";
@@ -29,13 +48,15 @@ export function normalizeShopDomain(value) {
   return /^[a-z0-9][a-z0-9-]*\.myshopify\.com$/.test(domain) ? domain : "";
 }
 
-export function buildShopifyAuthorizationUrl({ shop, clientId, state, redirectUri = SHOPIFY_REDIRECT_URI }) {
+export function buildShopifyAuthorizationUrl({ shop, clientId, state, redirectUri = resolveShopifyRedirectUri() }) {
   const domain = normalizeShopDomain(shop);
+  const validatedRedirectUri = resolveShopifyRedirectUri({ SHOPIFY_REDIRECT_URI: redirectUri });
+  if (!validatedRedirectUri) throw new Error("A valid HTTPS Shopify callback URL is not configured.");
   if (!domain) throw new Error("A valid *.myshopify.com shop domain is required.");
   const url = new URL(`https://${domain}/admin/oauth/authorize`);
   url.searchParams.set("client_id", String(clientId || "").trim());
   url.searchParams.set("scope", SHOPIFY_SCOPES.join(","));
-  url.searchParams.set("redirect_uri", redirectUri);
+  url.searchParams.set("redirect_uri", validatedRedirectUri);
   url.searchParams.set("state", String(state || ""));
   return url.toString();
 }
@@ -68,8 +89,9 @@ function queryFromRequest(req) {
   return req.query || {};
 }
 
-export function buildShopifyStatus({ clientId, clientSecret, token, vaultReady }) {
+export function buildShopifyStatus({ clientId, clientSecret, token, vaultReady, env = process.env }) {
   const credentialsConfigured = Boolean(String(clientId || "").trim() && String(clientSecret || "").trim());
+  const redirectUri = resolveShopifyRedirectUri(env);
   const connected = Boolean(token?.access_token && normalizeShopDomain(token?.shop));
   const grantedScopes = token?.scope ? String(token.scope).split(/[ ,]+/).filter(Boolean) : [];
   const missingScopes = connected ? SHOPIFY_SCOPES.filter(scope => !grantedScopes.includes(scope)) : [];
@@ -79,8 +101,9 @@ export function buildShopifyStatus({ clientId, clientSecret, token, vaultReady }
     configured: credentialsConfigured,
     credentialsConfigured,
     durableStorageReady: vaultReady === true,
-    canConnect: credentialsConfigured && vaultReady === true,
+    canConnect: credentialsConfigured && vaultReady === true && Boolean(redirectUri),
     connected,
+    redirectUri,
     shop: token?.shop || null,
     scopes: grantedScopes,
     requiredScopes: SHOPIFY_SCOPES,
@@ -89,6 +112,7 @@ export function buildShopifyStatus({ clientId, clientSecret, token, vaultReady }
     tokenStorage: vaultReady === true ? "cloudflare-d1-aes-256-gcm" : "unavailable",
     connectedAt: token?.connected_at || null,
     note: !credentialsConfigured ? "Shopify client credentials are missing."
+      : !redirectUri ? "A valid HTTPS Shopify callback URL is not configured for this deployment."
       : vaultReady !== true ? "Durable encrypted token storage is unavailable."
       : !connected ? "Ready to authorize a Shopify store."
       : missingScopes.length ? "The saved Shopify authorization is missing required scopes: " + missingScopes.join(", ") + ". Enable these scopes in Shopify app settings, then reconnect Habitat."
@@ -124,11 +148,13 @@ export function registerShopifyOAuth(app, secretVault = null, { fetchImpl = fetc
     if (!clientId || !clientSecret) return res.status(503).type("text/plain").send("Shopify client credentials are missing from Habitat runtime configuration.");
     if (!shop) return res.status(400).type("text/plain").send("Provide your store's exact *.myshopify.com domain, for example store-name.myshopify.com.");
     if (!vaultReady) return res.status(503).type("text/plain").send("Habitat encrypted durable storage is unavailable; Shopify authorization was not started.");
+    const redirectUri = resolveShopifyRedirectUri();
+    if (!redirectUri) return res.status(503).type("text/plain").send("A valid HTTPS Shopify callback URL is not configured for this deployment.");
     const state = crypto.randomBytes(32).toString("hex");
     try {
       await secretVault.set("shopify_oauth_state:" + state, { state, shop, expiresAt: Date.now() + STATE_TTL_MS });
       setStateCookie(res, state);
-      return res.redirect(302, buildShopifyAuthorizationUrl({ shop, clientId, state }));
+      return res.redirect(302, buildShopifyAuthorizationUrl({ shop, clientId, state, redirectUri }));
     } catch (error) {
       console.error("SHOPIFY_STATE_SAVE_FAILED", String(error?.message || error));
       return res.status(503).type("text/plain").send("Habitat could not securely save Shopify authorization state. Please retry.");
@@ -183,7 +209,7 @@ export function registerShopifyOAuth(app, secretVault = null, { fetchImpl = fetc
       };
       await secretVault.set("shopify_tokens:" + shop, bundle);
       console.log("SHOPIFY_OAUTH_CONNECTED", JSON.stringify({ shop, scopes: bundle.scope.split(/[ ,]+/).filter(Boolean), tokenPresent: true }));
-      return res.type("text/html").send("<!doctype html><html><head><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><title>Shopify connected</title></head><body style=\"font-family:system-ui;max-width:640px;margin:48px auto;padding:20px\"><h1>Shopify authorization completed</h1><p>Habitat securely stored the Shopify token. Next, test the product catalog before treating the connection as verified.</p><p><a href=\"/auth/shopify/status?shop=" + encodeURIComponent(shop) + "\">Check connection status</a> · <a href=\"/shopify/products?shop=" + encodeURIComponent(shop) + "\">Test product catalog</a></p></body></html>");
+      return res.type("text/html").send("<!doctype html><html><head><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><title>Shopify connected</title></head><body style=\"font-family:system-ui;max-width:640px;margin:48px auto;padding:20px\"><h1>Shopify authorization completed</h1><p>Habitat securely stored the Shopify token. Next, test the product catalog before treating the connection as verified.</p><p><a href=\"/auth/shopify/status?shop=" + encodeURIComponent(shop) + "\">Check connection status</a></p><p>Product catalog access is restricted to an owner-authenticated Habitat session.</p></body></html>");
     } catch (error) {
       console.error("SHOPIFY_TOKEN_EXCHANGE_ERROR", String(error?.message || error).slice(0, 200));
       return res.status(502).type("text/plain").send("Habitat could not complete Shopify token exchange. Check Render logs and retry.");

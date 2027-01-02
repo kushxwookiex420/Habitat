@@ -1,17 +1,18 @@
 // Authorization for chat-originated AX commands.
 //
-// `/chat` is a public conversational surface: anonymous callers may ask for status, but a command
-// objective writes a durable task row. That write must be attributable, so this module decides who
-// is allowed to submit one and fails closed when it cannot prove it.
+// `/chat`, task, orchestration and private content routes require an attributable owner or paired
+// device. Scheduler credentials are separately scoped to content generation and cannot publish.
 //
 // Accepted credentials, strongest first:
 //
 //   1. A signed owner request: HMAC-SHA256 over method, path, timestamp, nonce and the message
-//      digest, keyed by the server-held Ax bridge token. The timestamp window and the single-use
-//      nonce make a captured request unusable twice.
+//      digest, keyed by the server-held Ax bridge token. The timestamp window and bounded
+//      process-local nonce cache reject replays on one live instance; they are not durable across
+//      restarts or multiple instances. The Android client uses the durable paired-device path.
 //   2. The Ax bridge/command bearer token: the same credential the /ax/command routes already use.
 //   3. A paired-device credential: `x-habitat-device-id` plus `x-habitat-device-token`, verified
 //      against the durable paired-device registry (token hashes only, constant-time comparison).
+//   4. A scheduler token, but only when the caller explicitly requests scheduler scope.
 //
 // What is deliberately absent: any anonymous fallback, any IP-based trust, and any "rate limit as
 // authentication". A rate limit is abuse damping; it is not an identity.
@@ -63,21 +64,17 @@ export function createChatCommandAuthorizer({
 } = {}) {
   const bridgeToken = String(env?.HABITAT_AX_BRIDGE_TOKEN || "").trim();
   const commandToken = String(env?.HABITAT_AX_COMMAND_TOKEN || "").trim();
+  const schedulerToken = String(env?.HABITAT_AUTONOMOUS_SCHEDULER_TOKEN || "").trim();
 
   function prune(at) {
     for (const [key, expiresAt] of nonces) {
       if (expiresAt <= at) nonces.delete(key);
     }
-    // Hard cap so a flood of valid-looking nonces cannot grow the map without bound. Oldest first
-    // is a Map insertion-order approximation; the TTL above is the real bound.
-    while (nonces.size > NONCE_MAX) {
-      const oldest = nonces.keys().next().value;
-      if (oldest === undefined) break;
-      nonces.delete(oldest);
-    }
+    // Never evict an unexpired nonce: doing so would make a captured signed request replayable.
+    // If the bounded cache is full, new signed requests fail closed until entries expire.
   }
 
-  function signedOwnerRequest(req, message) {
+  function signedOwnerRequest(req, message, method = "POST", path = "/chat") {
     const timestamp = header(req, "x-habitat-timestamp");
     const nonce = header(req, "x-habitat-nonce");
     const signature = header(req, "x-habitat-signature");
@@ -90,12 +87,13 @@ export function createChatCommandAuthorizer({
     const skew = Math.abs(now() - at);
     if (skew > CLOCK_SKEW_MS) return { ok: false, code: "stale_signature" };
 
-    const canonical = ["POST", "/chat", timestamp, nonce, messageDigest(message)].join("\n");
+    const canonical = [String(method || "POST").toUpperCase(), String(path || "/chat"), timestamp, nonce, messageDigest(message)].join("\n");
     const expected = createHmac("sha256", bridgeToken).update(canonical, "utf8").digest("base64");
     if (!safeEqual(expected, signature)) return { ok: false, code: "bad_signature" };
 
     prune(now());
     if (nonces.has(nonce)) return { ok: false, code: "replayed_nonce" };
+    if (nonces.size >= NONCE_MAX) return { ok: false, code: "nonce_capacity" };
     nonces.set(nonce, now() + NONCE_TTL_MS);
     return { ok: true, actor: "owner:bridge", authorization: "owner_signature" };
   }
@@ -109,15 +107,22 @@ export function createChatCommandAuthorizer({
       const message = String(request.message || "");
       if (!message) return { ok: false, code: "missing_message" };
 
-      const signed = signedOwnerRequest(request, message);
+      const signed = signedOwnerRequest(request, message, request.method, request.path);
       if (signed) return signed;
 
       const token = bearer(request);
       if (token) {
-        if ((bridgeToken && safeEqual(token, bridgeToken)) ||
-            (commandToken && safeEqual(token, commandToken))) {
+        if (bridgeToken && safeEqual(token, bridgeToken)) {
           return { ok: true, actor: "owner:bridge", authorization: "ax_bridge" };
         }
+        if (commandToken && safeEqual(token, commandToken)) {
+          return { ok: true, actor: "ax:command", authorization: "ax_command" };
+        }
+      }
+
+      const schedulerCredential = header(request, "x-habitat-scheduler-token");
+      if (request.allowScheduler === true && schedulerToken && schedulerCredential && safeEqual(schedulerCredential, schedulerToken)) {
+        return { ok: true, actor: "scheduler", authorization: "scheduler_token" };
       }
 
       const deviceId = header(request, "x-habitat-device-id");

@@ -40,6 +40,15 @@ heartbeat("idle")            throttled again
 If any step throws, the tick records `{ok:false, stage:"tick", error}` in `lastTick`, writes an
 `error` heartbeat (never throttled), and returns it. A failed tick is never reported as an idle one.
 
+### Handoff reconciliation
+
+Before claiming work, one tick reconciles `dispatched` deliveries whose command-lane lease expired
+because the handoff worker died. Each row is re-driven through the same idempotent submit, so a
+delivery that already produced a task replays it and one that did not creates exactly one task; the
+tick report carries `handoffs` with the attempted and recovered counts. A missing delivery ledger
+(older schema) is reported there and never fails the tick. This is a step inside the existing tick,
+not a second scheduler, and it runs only when the tick itself is enabled.
+
 ### Exit codes (`scripts/nexus-tick.mjs`)
 
 | Code | Meaning | What an operator should do |
@@ -137,6 +146,11 @@ Reason: the worker retries an expired lease. An adapter that cannot prove it is 
 perform its side effect twice after a crash. Side-effecting adapters stay off until per-task
 idempotency (or an `atMostOnce` class) is implemented **and tested**. `repo.test`, the only adapter
 that executes anything, is not part of the mounted set at all.
+
+`repo.inspect` requires an explicit `input.path` or `input.dir`. The objective is prose and is never
+used as a path, even when it looks like one: a task without typed input fails with
+`input.path_required`. A file above the 64 KiB read ceiling is refused with `file_too_large` rather
+than hashed from a prefix, so every `repo.file:` evidence line covers the whole file it names.
 
 ---
 

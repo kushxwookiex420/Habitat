@@ -1,0 +1,56 @@
+{
+  "ok": false,
+  "code": "schedule_evidence_missing",
+  "dryRun": true,
+  "state": "failed",
+  "enabled": true,
+  "executorEnabled": true,
+  "recoveryState": "degraded",
+  "overrun": false,
+  "scheduledRuns": null,
+  "blockers": [],
+  "steps": [
+    {
+      "order": 1,
+      "dryRun": true,
+      "id": "collect_schedule_evidence",
+      "action": "Capture the workflow's schedule-run count before choosing a recovery step.",
+      "why": "Without run history this plan cannot tell a delivery failure from a scheduler failure.",
+      "evidence": {
+        "scheduledRuns": null
+      },
+      "ownerApproval": false,
+      "writes": "none"
+    },
+    {
+      "order": 2,
+      "dryRun": true,
+      "id": "inspect_failed_tick",
+      "action": "Read the failed run's ledger detail and logs before starting another tick; do not retry blindly.",
+      "why": "The scheduler is in a failed state. An unexamined failure can repeat on every attempt, so the plan must name it rather than route around it.",
+      "evidence": {
+        "code": "duration_exceeded",
+        "runId": null,
+        "missedTicks": 6710,
+        "recognized": false
+      },
+      "ownerApproval": true,
+      "writes": "none"
+    },
+    {
+      "order": 3,
+      "dryRun": true,
+      "id": "confirm_recovery_clears",
+      "action": "Read recovery status again after one successful tick; do not write a recovery result directly.",
+      "why": "A fresh ok tick clears the degraded record because recovery runs inside the tick. A direct write would forge evidence.",
+      "evidence": {
+        "recoveryState": "degraded",
+        "recoveryCode": "duration_exceeded"
+      },
+      "ownerApproval": false,
+      "writes": "none"
+    }
+  ],
+  "nextStep": "collect_schedule_evidence",
+  "note": "Schedule-run evidence is missing. Supply --workflows before treating this plan as complete."
+}

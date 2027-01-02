@@ -1,0 +1,498 @@
+{
+  "evidence": "Mission 073 local runtime repair before/after evidence for recheck_dependency",
+  "generatedAt": "2027-01-02T08:04:13.143Z",
+  "mode": "local-non-production",
+  "honesty": "This used the real runtime bridge, existing diagnostics probe, real registered action/verifier and memory repositories. It did not touch live D1, staging or production. The degraded storage precondition is synthetic, based on the live status document shape.",
+  "runtime": {
+    "integrationPoint": "device-command-bridge resolveSelfHealing -> createRuntimeSelfHealing -> service.executeRepair",
+    "action": "recheck_dependency",
+    "handler": "existing diagnosticsRef() read-only D1 probe through the real command engine",
+    "verifier": "independent second diagnosticsRef() probe",
+    "commandRepository": "in-memory command repository; no D1",
+    "incidentStore": "in-memory incident repository",
+    "auditStore": "in-memory security event repository",
+    "liveWrites": false
+  },
+  "before": {
+    "statusTimestamp": "2027-01-02T08:04:13.130Z",
+    "observations": [
+      {
+        "subsystem": "api",
+        "source": "/system/status#api",
+        "observedAt": "2027-01-02T08:04:13.130Z",
+        "state": "HEALTHY",
+        "created": false,
+        "reopened": false,
+        "incidentId": null,
+        "diagnosis": null
+      },
+      {
+        "subsystem": "database",
+        "source": "/system/status#storage",
+        "observedAt": "2027-01-02T08:04:13.130Z",
+        "state": "FAILED",
+        "created": true,
+        "reopened": false,
+        "incidentId": "inc_d945d42f0bbe5145c2876f92",
+        "diagnosis": {
+          "category": "dependency",
+          "observed": true,
+          "reason": "storage_unavailable_or_schema_missing"
+        }
+      },
+      {
+        "subsystem": "scheduler",
+        "source": "/system/status#scheduler",
+        "observedAt": "2027-01-02T08:04:13.130Z",
+        "state": "HEALTHY",
+        "created": false,
+        "reopened": false,
+        "incidentId": null,
+        "diagnosis": null
+      },
+      {
+        "subsystem": "recovery",
+        "source": "/system/status#recovery",
+        "observedAt": "2027-01-02T08:04:13.130Z",
+        "state": "HEALTHY",
+        "created": false,
+        "reopened": false,
+        "incidentId": null,
+        "diagnosis": null
+      },
+      {
+        "subsystem": "nexus_worker",
+        "source": "/system/status#workers",
+        "observedAt": "2027-01-02T08:04:13.130Z",
+        "state": "HEALTHY",
+        "created": false,
+        "reopened": false,
+        "incidentId": null,
+        "diagnosis": null
+      },
+      {
+        "subsystem": "missions",
+        "source": "/system/status#missions",
+        "observedAt": "2027-01-02T08:04:13.130Z",
+        "state": "HEALTHY",
+        "created": false,
+        "reopened": false,
+        "incidentId": null,
+        "diagnosis": null
+      },
+      {
+        "subsystem": "task_queue",
+        "source": "/system/status#tasks",
+        "observedAt": "2027-01-02T08:04:13.130Z",
+        "state": "UNKNOWN",
+        "created": false,
+        "reopened": false,
+        "incidentId": null,
+        "diagnosis": null
+      },
+      {
+        "subsystem": "workforce",
+        "source": "/system/status#workforce",
+        "observedAt": "2027-01-02T08:04:13.130Z",
+        "state": "HEALTHY",
+        "created": false,
+        "reopened": false,
+        "incidentId": null,
+        "diagnosis": null
+      },
+      {
+        "subsystem": "device_bridge",
+        "source": "/system/status#device",
+        "observedAt": "2027-01-02T08:04:13.130Z",
+        "state": "UNKNOWN",
+        "created": false,
+        "reopened": false,
+        "incidentId": null,
+        "diagnosis": null
+      },
+      {
+        "subsystem": "provider_gateway",
+        "source": "/system/status#providerGateway",
+        "observedAt": "2027-01-02T08:04:13.130Z",
+        "state": "NOT_CONFIGURED",
+        "created": false,
+        "reopened": false,
+        "incidentId": null,
+        "diagnosis": null
+      },
+      {
+        "subsystem": "integration",
+        "source": "/system/status#gateway",
+        "observedAt": "2027-01-02T08:04:13.130Z",
+        "state": "HEALTHY",
+        "created": false,
+        "reopened": false,
+        "incidentId": null,
+        "diagnosis": null
+      }
+    ],
+    "counts": {
+      "healthy": 7,
+      "degraded": 0,
+      "failed": 1,
+      "unknown": 2,
+      "notConfigured": 1
+    },
+    "openIncidents": [
+      {
+        "id": "inc_d945d42f0bbe5145c2876f92",
+        "fingerprint": "database.dependency_unavailable:database",
+        "kind": "database.dependency_unavailable",
+        "severity": "high",
+        "status": "open",
+        "subject": "database",
+        "title": "database failed",
+        "detail": "Local demonstration precondition: D1 task storage is not ready.",
+        "recommendation": null,
+        "safeAction": null,
+        "subsystem": "database",
+        "operation": "storage_readiness",
+        "evidenceRefs": [
+          "source:/system/status#storage",
+          "status:2027-01-02T08:04:13.130Z:observed=storage",
+          "status:2027-01-02T08:04:13.130Z:storage.storage.state=degraded",
+          "status:2027-01-02T08:04:13.130Z:storage.storage.durable=false",
+          "status:2027-01-02T08:04:13.130Z:storage.storage.taskRepositoryReady=false",
+          "status:2027-01-02T08:04:13.130Z:storage.storage.adapter=cloudflare-d1"
+        ],
+        "occurrences": 1,
+        "regressionCount": 0,
+        "firstObservedAt": "2027-01-02T08:04:13.130Z",
+        "openedAt": "2027-01-02T08:04:13.132Z",
+        "lastObservedAt": "2027-01-02T08:04:13.130Z",
+        "createdAt": "2027-01-02T08:04:13.132Z",
+        "updatedAt": "2027-01-02T08:04:13.132Z",
+        "recovery": null,
+        "diagnosis": {
+          "category": "dependency",
+          "subsystem": "database",
+          "observed": true,
+          "failedOperation": "storage_readiness",
+          "retryable": true,
+          "reason": "storage_unavailable_or_schema_missing",
+          "evidence": {
+            "refs": [
+              "source:/system/status#storage",
+              "status:2027-01-02T08:04:13.130Z:observed=storage",
+              "status:2027-01-02T08:04:13.130Z:storage.storage.state=degraded",
+              "status:2027-01-02T08:04:13.130Z:storage.storage.durable=false",
+              "status:2027-01-02T08:04:13.130Z:storage.storage.taskRepositoryReady=false",
+              "status:2027-01-02T08:04:13.130Z:storage.storage.adapter=cloudflare-d1"
+            ],
+            "observed": true,
+            "operation": "storage_readiness",
+            "state": null,
+            "occurrences": 1,
+            "failureCode": "database.dependency_unavailable",
+            "failureMessage": "Local demonstration precondition: D1 task storage is not ready."
+          }
+        },
+        "proposals": [
+          {
+            "proposalId": "prop_6e789c193540d4eb959264fe",
+            "incidentId": "inc_d945d42f0bbe5145c2876f92",
+            "subsystem": "database",
+            "createdAt": "2027-01-02T08:04:13.132Z",
+            "diagnosis": {
+              "category": "dependency",
+              "subsystem": "database",
+              "observed": true,
+              "failedOperation": "storage_readiness",
+              "retryable": true,
+              "reason": "storage_unavailable_or_schema_missing",
+              "evidence": {
+                "refs": [
+                  "source:/system/status#storage",
+                  "status:2027-01-02T08:04:13.130Z:observed=storage",
+                  "status:2027-01-02T08:04:13.130Z:storage.storage.state=degraded",
+                  "status:2027-01-02T08:04:13.130Z:storage.storage.durable=false",
+                  "status:2027-01-02T08:04:13.130Z:storage.storage.taskRepositoryReady=false",
+                  "status:2027-01-02T08:04:13.130Z:storage.storage.adapter=cloudflare-d1"
+                ],
+                "observed": true,
+                "operation": "storage_readiness",
+                "state": null,
+                "occurrences": 1,
+                "failureCode": "database.dependency_unavailable",
+                "failureMessage": "Local demonstration precondition: D1 task storage is not ready."
+              }
+            },
+            "evidence": {
+              "refs": [
+                "source:/system/status#storage",
+                "status:2027-01-02T08:04:13.130Z:observed=storage",
+                "status:2027-01-02T08:04:13.130Z:storage.storage.state=degraded",
+                "status:2027-01-02T08:04:13.130Z:storage.storage.durable=false",
+                "status:2027-01-02T08:04:13.130Z:storage.storage.taskRepositoryReady=false",
+                "status:2027-01-02T08:04:13.130Z:storage.storage.adapter=cloudflare-d1"
+              ],
+              "observed": true,
+              "operation": "storage_readiness",
+              "failureCode": "database.dependency_unavailable"
+            },
+            "intendedAction": "recheck_dependency",
+            "action": "recheck_dependency",
+            "description": "Recheck the D1 dependency with the existing read-only diagnostics probe.",
+            "risk": "low",
+            "permission": "autonomous_low_risk",
+            "requiredPermission": "autonomous_low_risk",
+            "requiresApproval": false,
+            "autonomous": true,
+            "expectedResult": {
+              "postcondition": "The D1 diagnostics probe reports database reachable on an independent second read.",
+              "description": "The D1 diagnostics probe reports database reachable on an independent second read."
+            },
+            "postcondition": "The D1 diagnostics probe reports database reachable on an independent second read.",
+            "timeoutMs": 8000,
+            "maxAttempts": 2,
+            "retryLimit": 2,
+            "containment": "Read-only database probe. No row is written or changed. Stop when the retry budget is exhausted.",
+            "rollback": "Read-only database probe. No row is written or changed. Stop when the retry budget is exhausted.",
+            "estimatedCostUsd": 0,
+            "status": "proposed"
+          }
+        ],
+        "attempts": []
+      }
+    ],
+    "proposals": [
+      {
+        "proposalId": "prop_6e789c193540d4eb959264fe",
+        "incidentId": "inc_d945d42f0bbe5145c2876f92",
+        "subsystem": "database",
+        "createdAt": "2027-01-02T08:04:13.132Z",
+        "diagnosis": {
+          "category": "dependency",
+          "subsystem": "database",
+          "observed": true,
+          "failedOperation": "storage_readiness",
+          "retryable": true,
+          "reason": "storage_unavailable_or_schema_missing",
+          "evidence": {
+            "refs": [
+              "source:/system/status#storage",
+              "status:2027-01-02T08:04:13.130Z:observed=storage",
+              "status:2027-01-02T08:04:13.130Z:storage.storage.state=degraded",
+              "status:2027-01-02T08:04:13.130Z:storage.storage.durable=false",
+              "status:2027-01-02T08:04:13.130Z:storage.storage.taskRepositoryReady=false",
+              "status:2027-01-02T08:04:13.130Z:storage.storage.adapter=cloudflare-d1"
+            ],
+            "observed": true,
+            "operation": "storage_readiness",
+            "state": null,
+            "occurrences": 1,
+            "failureCode": "database.dependency_unavailable",
+            "failureMessage": "Local demonstration precondition: D1 task storage is not ready."
+          }
+        },
+        "evidence": {
+          "refs": [
+            "source:/system/status#storage",
+            "status:2027-01-02T08:04:13.130Z:observed=storage",
+            "status:2027-01-02T08:04:13.130Z:storage.storage.state=degraded",
+            "status:2027-01-02T08:04:13.130Z:storage.storage.durable=false",
+            "status:2027-01-02T08:04:13.130Z:storage.storage.taskRepositoryReady=false",
+            "status:2027-01-02T08:04:13.130Z:storage.storage.adapter=cloudflare-d1"
+          ],
+          "observed": true,
+          "operation": "storage_readiness",
+          "failureCode": "database.dependency_unavailable"
+        },
+        "intendedAction": "recheck_dependency",
+        "action": "recheck_dependency",
+        "description": "Recheck the D1 dependency with the existing read-only diagnostics probe.",
+        "risk": "low",
+        "permission": "autonomous_low_risk",
+        "requiredPermission": "autonomous_low_risk",
+        "requiresApproval": false,
+        "autonomous": true,
+        "expectedResult": {
+          "postcondition": "The D1 diagnostics probe reports database reachable on an independent second read.",
+          "description": "The D1 diagnostics probe reports database reachable on an independent second read."
+        },
+        "postcondition": "The D1 diagnostics probe reports database reachable on an independent second read.",
+        "timeoutMs": 8000,
+        "maxAttempts": 2,
+        "retryLimit": 2,
+        "containment": "Read-only database probe. No row is written or changed. Stop when the retry budget is exhausted.",
+        "rollback": "Read-only database probe. No row is written or changed. Stop when the retry budget is exhausted.",
+        "estimatedCostUsd": 0,
+        "status": "proposed",
+        "execution": null
+      }
+    ],
+    "diagnosticsReads": 0
+  },
+  "execution": {
+    "proposalId": "prop_6e789c193540d4eb959264fe",
+    "ok": true,
+    "code": "repair_verified",
+    "result": "verified",
+    "authorization": {
+      "type": "autonomous_policy",
+      "policy": "low_risk_allowlist"
+    },
+    "postcondition": {
+      "configured": true,
+      "verified": true,
+      "detail": "independent diagnostics status=reachable",
+      "evidenceRefs": [
+        "diagnostics:database:2027-01-02T08:04:13.143Z"
+      ]
+    },
+    "diagnosticsReadsBefore": 0,
+    "diagnosticsReadsAfter": 2
+  },
+  "after": {
+    "openIncidents": [],
+    "proposals": [
+      {
+        "proposalId": "prop_6e789c193540d4eb959264fe",
+        "incidentId": "inc_d945d42f0bbe5145c2876f92",
+        "subsystem": "database",
+        "createdAt": "2027-01-02T08:04:13.132Z",
+        "diagnosis": {
+          "category": "dependency",
+          "subsystem": "database",
+          "observed": true,
+          "failedOperation": "storage_readiness",
+          "retryable": true,
+          "reason": "storage_unavailable_or_schema_missing",
+          "evidence": {
+            "refs": [
+              "source:/system/status#storage",
+              "status:2027-01-02T08:04:13.130Z:observed=storage",
+              "status:2027-01-02T08:04:13.130Z:storage.storage.state=degraded",
+              "status:2027-01-02T08:04:13.130Z:storage.storage.durable=false",
+              "status:2027-01-02T08:04:13.130Z:storage.storage.taskRepositoryReady=false",
+              "status:2027-01-02T08:04:13.130Z:storage.storage.adapter=cloudflare-d1"
+            ],
+            "observed": true,
+            "operation": "storage_readiness",
+            "state": null,
+            "occurrences": 1,
+            "failureCode": "database.dependency_unavailable",
+            "failureMessage": "Local demonstration precondition: D1 task storage is not ready."
+          }
+        },
+        "evidence": {
+          "refs": [
+            "source:/system/status#storage",
+            "status:2027-01-02T08:04:13.130Z:observed=storage",
+            "status:2027-01-02T08:04:13.130Z:storage.storage.state=degraded",
+            "status:2027-01-02T08:04:13.130Z:storage.storage.durable=false",
+            "status:2027-01-02T08:04:13.130Z:storage.storage.taskRepositoryReady=false",
+            "status:2027-01-02T08:04:13.130Z:storage.storage.adapter=cloudflare-d1"
+          ],
+          "observed": true,
+          "operation": "storage_readiness",
+          "failureCode": "database.dependency_unavailable"
+        },
+        "intendedAction": "recheck_dependency",
+        "action": "recheck_dependency",
+        "description": "Recheck the D1 dependency with the existing read-only diagnostics probe.",
+        "risk": "low",
+        "permission": "autonomous_low_risk",
+        "requiredPermission": "autonomous_low_risk",
+        "requiresApproval": false,
+        "autonomous": true,
+        "expectedResult": {
+          "postcondition": "The D1 diagnostics probe reports database reachable on an independent second read.",
+          "description": "The D1 diagnostics probe reports database reachable on an independent second read."
+        },
+        "postcondition": "The D1 diagnostics probe reports database reachable on an independent second read.",
+        "timeoutMs": 8000,
+        "maxAttempts": 2,
+        "retryLimit": 2,
+        "containment": "Read-only database probe. No row is written or changed. Stop when the retry budget is exhausted.",
+        "rollback": "Read-only database probe. No row is written or changed. Stop when the retry budget is exhausted.",
+        "estimatedCostUsd": 0,
+        "status": "verified"
+      }
+    ],
+    "history": [
+      {
+        "id": "inc_d945d42f0bbe5145c2876f92",
+        "kind": "database.dependency_unavailable",
+        "subsystem": "database",
+        "title": "database failed",
+        "status": "resolved",
+        "resolvedAt": "2027-01-02T08:04:13.143Z",
+        "resolvedBy": "mission-073-local-demo",
+        "regressionCount": 0,
+        "verification": {
+          "verified": true,
+          "detail": "independent diagnostics status=reachable"
+        },
+        "lastRecovery": {
+          "action": null,
+          "resolvedAt": "2027-01-02T08:04:13.143Z",
+          "attempts": [
+            {
+              "attemptId": "att_fddff95afe0e636c2a799e88",
+              "proposalId": "prop_6e789c193540d4eb959264fe",
+              "incidentId": "inc_d945d42f0bbe5145c2876f92",
+              "action": "recheck_dependency",
+              "actor": "mission-073-local-demo",
+              "authorization": {
+                "type": "autonomous_policy",
+                "policy": "low_risk_allowlist"
+              },
+              "startedAt": "2027-01-02T08:04:13.134Z",
+              "finishedAt": "2027-01-02T08:04:13.143Z",
+              "durationMs": 9,
+              "timeoutMs": 8000,
+              "result": "verified",
+              "code": "repair_verified",
+              "detail": "database diagnostics status=reachable",
+              "postcondition": {
+                "configured": true,
+                "verified": true,
+                "detail": "independent diagnostics status=reachable",
+                "evidenceRefs": [
+                  "diagnostics:database:2027-01-02T08:04:13.143Z"
+                ]
+              },
+              "containment": "Read-only database probe. No row is written or changed. Stop when the retry budget is exhausted."
+            }
+          ]
+        }
+      }
+    ],
+    "blockers": [],
+    "auditEvents": [
+      {
+        "category": "self_healing.action",
+        "severity": "info",
+        "outcome": "recorded",
+        "summary": "repair.proposed recheck_dependency autonomous_allowed",
+        "action": null,
+        "result": null,
+        "code": null
+      },
+      {
+        "category": "self_healing.action",
+        "severity": "info",
+        "outcome": "allowed",
+        "summary": "repair.started recheck_dependency allowlisted_low_risk",
+        "action": null,
+        "result": null,
+        "code": null
+      },
+      {
+        "category": "self_healing.action",
+        "severity": "info",
+        "outcome": "allowed",
+        "summary": "repair.verified recheck_dependency repair_verified",
+        "action": null,
+        "result": null,
+        "code": null
+      }
+    ]
+  }
+}

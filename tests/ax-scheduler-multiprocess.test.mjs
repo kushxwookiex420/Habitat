@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdir, mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -9,6 +9,7 @@ import { createSqliteSchedulerRepository } from "../ax-scheduler-repository.mjs"
 import { createSchedulerService } from "../ax-scheduler.mjs";
 import { createObjectiveService } from "../ax-objectives.mjs";
 import { createMemoryObjectiveRepository } from "../ax-objective-repository.mjs";
+import { runningControls } from "./helpers/running-controls.mjs";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const FIXTURE = path.join(HERE, "fixtures", "scheduler-process.mjs");
@@ -82,10 +83,16 @@ test("an expired lease is taken over by another process and the stale holder los
 
 test("four processes starting together produce exactly one tick, then state survives restart", async () => {
   const { directory, filename } = await workspace();
+  const barrier = path.join(directory, "barrier");
   try {
-    const startAt = Date.now() + 900;
-    const outcomes = await Promise.all(Array.from({ length: 4 }, () => runProcess(filename, "tick", [], {
-      FIXTURE_START_AT: String(startAt),
+    await mkdir(barrier, { recursive: true });
+    // A file barrier, not a start timestamp: every child must be at the line before any acquires. A
+    // wall-clock start let a CPU-starved child arrive after the winner had completed and legally acquire
+    // the released lease, which failed this test on loaded machines while the repository was correct.
+    const outcomes = await Promise.all(Array.from({ length: 4 }, (_unused, index) => runProcess(filename, "tick", [], {
+      FIXTURE_BARRIER_DIR: barrier,
+      FIXTURE_BARRIER_PARTIES: "4",
+      FIXTURE_PROCESS_ID: "participant-" + index,
       FIXTURE_TICK_DELAY_MS: "300"
     })));
     assert.equal(outcomes.filter(item => item.ok === true).length, 1, JSON.stringify(outcomes.map(item => item.code || "ok")));
@@ -107,6 +114,7 @@ test("missed ticks are detected from durable state after a gap", async () => {
     await repo.acquire({ tickId: "old", owner: "fixture", ttlMs: 1_000, nowMs: Date.parse("2026-11-22T11:50:00.000Z") });
     await repo.complete({ tickId: "old", status: "ok", detail: "old", nowIso: "2026-11-22T11:50:00.000Z" });
     const service = createSchedulerService({
+  controls: runningControls(),
       ticks: repo,
       now: () => "2026-11-22T12:00:00.000Z",
       nowMs: () => Date.parse("2026-11-22T12:00:00.000Z"),
@@ -137,6 +145,7 @@ test("a scheduler tick reconciles a stale reservation but keeps one with a live 
 
   const ticks = createSqliteSchedulerRepository({ filename: path.join(await mkdtemp(path.join(tmpdir(), "habitat-sched-rec-")), "s.sqlite") });
   const scheduler = createSchedulerService({
+  controls: runningControls(),
     ticks,
     objectives,
     runs: { async getRun(runId) { return runId === "run_live" ? { id: runId } : null; } },

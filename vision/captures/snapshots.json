@@ -1,0 +1,240 @@
+{
+ "capturedAt": "2026-12-04T23:20:22.268Z",
+ "snapshots": {
+  "north-end-dental": {
+   "title": "North End Dental — website concept (unofficial)",
+   "lang": "en",
+   "outline": [
+    "H1 A calm dental practice, three minutes from the North End.",
+    "H3 First visit, plainly explained",
+    "H2 What we do",
+    "H3 Cleanings & check-ups",
+    "H3 Fillings & crowns",
+    "H3 Urgent visits",
+    "H2 Why this layout fixes the current site",
+    "H3 Visit"
+   ],
+   "links": [
+    {
+     "text": "Call (208) 344-0134",
+     "href": "tel:1-208-000-0000"
+    },
+    {
+     "text": "Visit us",
+     "href": "#visit"
+    },
+    {
+     "text": "See what we do",
+     "href": "#services"
+    }
+   ],
+   "meta": [
+    {
+     "n": null,
+     "c": null
+    },
+    {
+     "n": "viewport",
+     "c": "width=device-width, initial-scale=1"
+    },
+    {
+     "n": "robots",
+     "c": "noindex"
+    },
+    {
+     "n": "description",
+     "c": "Unofficial website concept prepared for North End Dental. Not affiliated, not published."
+    }
+   ],
+   "bodyText": "UNOFFICIAL DESIGN CONCEPT for North End Dental — prepared without their involvement, not published, not affiliated N North End Dental Call (208) 344-0134 Family dentistry on 17th Street A calm dental practice, three minutes from the North End. Preventive care, straightforward pricing and appointments that start on time. The kind of practice you keep for twenty years and send your family to. Visit us See what we do First visit, plainly explained Exam, cleaning and photos of your own teeth A written plan with costs before anything is booked Insurance verified before you arrive Tell us you are nervous and we schedule extra time What we do General and family dentistry, with referral to a specialist when that is genuinely the better answer. Cleanings & check-ups Scaling, polish and a look at the things that quietly go wrong between visits. Fillings & crowns Tooth-coloured fillings; crowns planned around one or two visits, not five. Urgent visits Toothache and breakages triaged the same week, with honest advice about alternatives. Why this layout fixes the current site The practice already owns northendental.net, but the name no longer resolves, so anyone clicking a directory listing lan"
+  },
+  "granny-cs-bakery": {
+   "title": "Granny C's Bakery — website concept (unofficial)",
+   "lang": "en",
+   "outline": [
+    "H1 Cakes, bread and the smell of a real bakery.",
+    "H3 What customers need to see",
+    "H2 The counter",
+    "H3 Breads",
+    "H3 Custom cakes",
+    "H3 Pastries & coffee",
+    "H2 Why this matters for the site",
+    "H3 Visit"
+   ],
+   "links": [
+    {
+     "text": "Call (208) 424-3677",
+     "href": "tel:1-208-000-0000"
+    },
+    {
+     "text": "Visit us",
+     "href": "#visit"
+    },
+    {
+     "text": "See what we do",
+     "href": "#services"
+    }
+   ],
+   "meta": [
+    {
+     "n": null,
+     "c": null
+    },
+    {
+     "n": "viewport",
+     "c": "width=device-width, initial-scale=1"
+    },
+    {
+     "n": "robots",
+     "c": "noindex"
+    },
+    {
+     "n": "description",
+     "c": "Unofficial website concept prepared for Granny C's Bakery. Not affiliated, not published."
+    }
+   ],
+   "bodyText": "UNOFFICIAL DESIGN CONCEPT for Granny C's Bakery — prepared without their involvement, not published, not affiliated G Granny C's Bakery Call (208) 424-3677 Bakery on West Overland Cakes, bread and the smell of a real bakery. A neighbourhood bakery page that answers the three questions people actually have: what do you make, how much is it, and can I order one for Saturday. Visit us See what we do What customers need to see Today's bakes with prices Custom cake lead time and starting price Pickup hours and parking One tap to call from a phone The counter Sample categories for layout purposes — the real menu, prices and lead times would come from the owner. Breads Sourdough, sandwich loaves and rolls baked the morning they are sold. Custom cakes Celebration cakes with a clear base price, size guide and 48-hour notice. Pastries & coffee Morning pastries, filter coffee and a standing Friday order for offices. Why this matters for the site grannycsbakery.com presents an invalid TLS certificate from an independent network, so most browsers show a full-page security warning before a customer ever sees the bakery. That is a five-minute hosting fix and a one-page site, and it applies to eve"
+  },
+  "a-succulent-day": {
+   "title": "A Succulent Day — website concept (unofficial)",
+   "lang": "en",
+   "outline": [
+    "H1 A plant shop page that is actually open for business.",
+    "H3 What this page would carry",
+    "H2 What the shop offers",
+    "H3 Houseplants",
+    "H3 Gifts & arrangements",
+    "H3 Events & workshops",
+    "H2 The measurable problem",
+    "H3 Visit"
+   ],
+   "links": [
+    {
+     "text": "Call the shop",
+     "href": "#visit"
+    },
+    {
+     "text": "Visit us",
+     "href": "#visit"
+    },
+    {
+     "text": "See what we do",
+     "href": "#services"
+    }
+   ],
+   "meta": [
+    {
+     "n": null,
+     "c": null
+    },
+    {
+     "n": "viewport",
+     "c": "width=device-width, initial-scale=1"
+    },
+    {
+     "n": "robots",
+     "c": "noindex"
+    },
+    {
+     "n": "description",
+     "c": "Unofficial website concept prepared for A Succulent Day. Not affiliated, not published."
+    }
+   ],
+   "bodyText": "UNOFFICIAL DESIGN CONCEPT for A Succulent Day — prepared without their involvement, not published, not affiliated A A Succulent Day Call the shop Plants & gifts on West State A plant shop page that is actually open for business. Succulents, houseplants and gifts, with the details a visitor wants: what is in stock this week, what a delivery costs, and how to ask for something specific. Visit us See what we do What this page would carry This week's plants, with prices Gift and delivery information Care notes for first-time plant owners Enquiry route for events and weddings What the shop offers Placeholder category copy, to be replaced with the owner's real range and pricing. Houseplants Beginner-friendly plants with a care card and honest light advice. Gifts & arrangements Pots, planters and wrapped arrangements for birthdays and openings. Events & workshops Small group sessions and plant styling for workplaces. The measurable problem asucculentday.com currently serves a Squarespace 'Website Expired' page, confirmed from two networks. Every directory listing, QR code and business card points at a dead page. Replacing it is not a redesign project: it is one page, a working domain and "
+  },
+  "common-ground-cafe": {
+   "title": "Common Ground Cafe and Market — website concept (unofficial)",
+   "lang": "en",
+   "outline": [
+    "H1 Coffee, a market shelf, and a reason to stop on Ustick.",
+    "H3 What visitors ask first",
+    "H2 The shop",
+    "H3 Espresso & filter",
+    "H3 Market shelf",
+    "H3 Group orders",
+    "H2 The measurable problem",
+    "H3 Visit"
+   ],
+   "links": [
+    {
+     "text": "Call the shop",
+     "href": "#visit"
+    },
+    {
+     "text": "Visit us",
+     "href": "#visit"
+    },
+    {
+     "text": "See what we do",
+     "href": "#services"
+    }
+   ],
+   "meta": [
+    {
+     "n": null,
+     "c": null
+    },
+    {
+     "n": "viewport",
+     "c": "width=device-width, initial-scale=1"
+    },
+    {
+     "n": "robots",
+     "c": "noindex"
+    },
+    {
+     "n": "description",
+     "c": "Unofficial website concept prepared for Common Ground Cafe and Market. Not affiliated, not published."
+    }
+   ],
+   "bodyText": "UNOFFICIAL DESIGN CONCEPT for Common Ground Cafe and Market — prepared without their involvement, not published, not affiliated C Common Ground Cafe and Market Call the shop Coffee & market on West Ustick Coffee, a market shelf, and a reason to stop on Ustick. A simple page for a cafe that is more than a cafe: what is on the menu, what is on the shelf, when the doors are open, and how to reach someone about a catering order. Visit us See what we do What visitors ask first Menu with prices Opening hours that match the door Whether there is seating and wifi How to order for a group The shop Sample structure: espresso bar, market shelf, and group orders. Real content would come from the owner. Espresso & filter A short menu done well, with milk alternatives and no surprise pricing. Market shelf Local pantry items, bread and refrigerated takeaway. Group orders Boxed lunches and coffee urns with a clear per-head price. The measurable problem The current ordering page returns 404 from two independent networks, so a customer who finds the cafe through a directory or a QR code reaches an error page instead of a menu. A single page with the menu, hours and a phone number would eliminate tha"
+  },
+  "txikiteo": {
+   "title": "Txikiteo — website concept (unofficial)",
+   "lang": "en",
+   "outline": [
+    "H1 The site is down. The restaurant is not.",
+    "H3 What a visitor needs in 10 seconds",
+    "H2 Dinner service",
+    "H3 Pintxos & small plates",
+    "H3 Larger plates",
+    "H3 Groups & events",
+    "H2 The measurable problem",
+    "H3 Visit"
+   ],
+   "links": [
+    {
+     "text": "Call the shop",
+     "href": "#visit"
+    },
+    {
+     "text": "Visit us",
+     "href": "#visit"
+    },
+    {
+     "text": "See what we do",
+     "href": "#services"
+    }
+   ],
+   "meta": [
+    {
+     "n": null,
+     "c": null
+    },
+    {
+     "n": "viewport",
+     "c": "width=device-width, initial-scale=1"
+    },
+    {
+     "n": "robots",
+     "c": "noindex"
+    },
+    {
+     "n": "description",
+     "c": "Unofficial website concept prepared for Txikiteo. Not affiliated, not published."
+    }
+   ],
+   "bodyText": "UNOFFICIAL DESIGN CONCEPT for Txikiteo — prepared without their involvement, not published, not affiliated T Txikiteo Call the shop Downtown Boise The site is down. The restaurant is not. Small plates, wine and a room people book for anniversaries. This page exists to keep the reservations and the directions reachable while the real site is repaired. Visit us See what we do What a visitor needs in 10 seconds Phone number for a table Address and parking Menu by section, with prices Hours that match the actual service Dinner service Placeholder sections for layout: pintxos, larger plates and drinks. The owner's real menu replaces these. Pintxos & small plates A short, changing list built for sharing at the bar. Larger plates Two or three dishes per person, with wine suggestions. Groups & events Set menus for six or more, priced per head. The measurable problem txikiteo.com returns HTTP 521 'web server is down' from an independent network, which means the hosting origin is unreachable. Search results and maps links all point there. This concept shows what the repair looks like when it is done: no plugin dependency, so a one-page fallback can be restored in minutes. Concept page: price"
+  }
+ }
+}

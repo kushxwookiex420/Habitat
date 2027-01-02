@@ -1,0 +1,396 @@
+{
+  "ok": true,
+  "dryRun": true,
+  "mode": "observe_diagnose_propose_only",
+  "source": {
+    "generatedAt": "2027-01-02T07:41:41.563Z",
+    "commit": "9350a41a2060527e33b8cebe3d1ffc3851aae348",
+    "secretsExposed": false,
+    "target": "/system/status"
+  },
+  "observations": [
+    {
+      "subsystem": "api",
+      "state": "HEALTHY",
+      "incidentId": null,
+      "created": false,
+      "reopened": false,
+      "diagnosis": null,
+      "evidenceRefs": [
+        "status:2027-01-02T07:41:41.563Z:backend.state=healthy",
+        "status:2027-01-02T07:41:41.563Z:commit=9350a41a2060527e33b8cebe3d1ffc3851aae348",
+        "status:2027-01-02T07:41:41.563Z:target=/system/status"
+      ]
+    },
+    {
+      "subsystem": "database",
+      "state": "HEALTHY",
+      "incidentId": null,
+      "created": false,
+      "reopened": false,
+      "diagnosis": null,
+      "evidenceRefs": [
+        "status:2027-01-02T07:41:41.563Z:storage.state=ready",
+        "status:2027-01-02T07:41:41.563Z:storage.durable=true",
+        "status:2027-01-02T07:41:41.563Z:storage.adapter=cloudflare-d1"
+      ]
+    },
+    {
+      "subsystem": "scheduler",
+      "state": "FAILED",
+      "incidentId": "inc_ab4dc37ad9d3b745544fea56",
+      "created": true,
+      "reopened": false,
+      "diagnosis": {
+        "category": "safety",
+        "observed": true,
+        "reason": "safety_or_approval_boundary"
+      },
+      "evidenceRefs": [
+        "status:2027-01-02T07:41:41.563Z:scheduler.state=failed",
+        "status:2027-01-02T07:41:41.563Z:scheduler.code=duration_exceeded",
+        "status:2027-01-02T07:41:41.563Z:scheduler.lastTickOutcome=interrupted",
+        "status:2027-01-02T07:41:41.563Z:scheduler.lastTickFinishedAt=2026-12-10T00:22:52.222Z",
+        "status:2027-01-02T07:41:41.563Z:scheduler.lastRunDurationMs=60658",
+        "status:2027-01-02T07:41:41.563Z:scheduler.maxTickDurationMs=60000",
+        "status:2027-01-02T07:41:41.563Z:scheduler.missedTicks=6710",
+        "status:2027-01-02T07:41:41.563Z:scheduler.overrunBlocked=true",
+        "status:2027-01-02T07:41:41.563Z:scheduler.acknowledgementRequired=true"
+      ]
+    },
+    {
+      "subsystem": "recovery",
+      "state": "DEGRADED",
+      "incidentId": "inc_587a2db50f789d4550841f09",
+      "created": true,
+      "reopened": false,
+      "diagnosis": {
+        "category": "persistent",
+        "observed": true,
+        "reason": "repeated_or_bounded_failure"
+      },
+      "evidenceRefs": [
+        "status:2027-01-02T07:41:41.563Z:recovery.state=degraded",
+        "status:2027-01-02T07:41:41.563Z:recovery.lastResult=failed",
+        "status:2027-01-02T07:41:41.563Z:recovery.lastRun.runId=tick_517e1480-a877-4c6d-bd21-0f45f5c2e489",
+        "status:2027-01-02T07:41:41.563Z:recovery.lastRun.outcome=interrupted",
+        "status:2027-01-02T07:41:41.563Z:recovery.lastRun.code=duration_exceeded",
+        "status:2027-01-02T07:41:41.563Z:recovery.lastRun.finishedAt=2026-12-10T00:22:52.222Z"
+      ]
+    },
+    {
+      "subsystem": "device_bridge",
+      "state": "UNKNOWN",
+      "incidentId": null,
+      "created": false,
+      "reopened": false,
+      "diagnosis": null,
+      "evidenceRefs": [
+        "status:2027-01-02T07:41:41.563Z:device.state=stale",
+        "status:2027-01-02T07:41:41.563Z:device.recentlySeen=false",
+        "status:2027-01-02T07:41:41.563Z:device.lastSeenAt=2027-01-02T07:36:54.225Z"
+      ]
+    },
+    {
+      "subsystem": "nexus_worker",
+      "state": "UNKNOWN",
+      "incidentId": null,
+      "created": false,
+      "reopened": false,
+      "diagnosis": null,
+      "evidenceRefs": [
+        "status:2027-01-02T07:41:41.563Z:workers.state=idle",
+        "status:2027-01-02T07:41:41.563Z:workers.running=0",
+        "status:2027-01-02T07:41:41.563Z:workers.healthy=0",
+        "status:2027-01-02T07:41:41.563Z:workers.registered=11"
+      ]
+    }
+  ],
+  "health": {
+    "version": 1,
+    "generatedAt": "2027-01-02T07:41:41.563Z",
+    "subsystems": [
+      {
+        "subsystem": "api",
+        "state": "HEALTHY",
+        "lastObservedAt": "2027-01-02T07:41:41.563Z",
+        "lastSuccessfulAt": "2027-01-02T07:41:41.563Z",
+        "consecutiveFailures": 0,
+        "failureStartedAt": null,
+        "durationMs": 0,
+        "evidenceRefs": [
+          "status:2027-01-02T07:41:41.563Z:backend.state=healthy",
+          "status:2027-01-02T07:41:41.563Z:commit=9350a41a2060527e33b8cebe3d1ffc3851aae348",
+          "status:2027-01-02T07:41:41.563Z:target=/system/status"
+        ],
+        "operation": "system_status",
+        "failureCode": null,
+        "diagnosisCategory": null
+      },
+      {
+        "subsystem": "database",
+        "state": "HEALTHY",
+        "lastObservedAt": "2027-01-02T07:41:41.563Z",
+        "lastSuccessfulAt": "2027-01-02T07:41:41.563Z",
+        "consecutiveFailures": 0,
+        "failureStartedAt": null,
+        "durationMs": 0,
+        "evidenceRefs": [
+          "status:2027-01-02T07:41:41.563Z:storage.state=ready",
+          "status:2027-01-02T07:41:41.563Z:storage.durable=true",
+          "status:2027-01-02T07:41:41.563Z:storage.adapter=cloudflare-d1"
+        ],
+        "operation": "storage_readiness",
+        "failureCode": null,
+        "diagnosisCategory": null
+      },
+      {
+        "subsystem": "scheduler",
+        "state": "FAILED",
+        "lastObservedAt": "2027-01-02T07:41:41.563Z",
+        "lastSuccessfulAt": null,
+        "consecutiveFailures": 1,
+        "failureStartedAt": "2027-01-02T07:41:41.563Z",
+        "durationMs": 0,
+        "evidenceRefs": [
+          "status:2027-01-02T07:41:41.563Z:scheduler.state=failed",
+          "status:2027-01-02T07:41:41.563Z:scheduler.code=duration_exceeded",
+          "status:2027-01-02T07:41:41.563Z:scheduler.lastTickOutcome=interrupted",
+          "status:2027-01-02T07:41:41.563Z:scheduler.lastTickFinishedAt=2026-12-10T00:22:52.222Z",
+          "status:2027-01-02T07:41:41.563Z:scheduler.lastRunDurationMs=60658",
+          "status:2027-01-02T07:41:41.563Z:scheduler.maxTickDurationMs=60000",
+          "status:2027-01-02T07:41:41.563Z:scheduler.missedTicks=6710",
+          "status:2027-01-02T07:41:41.563Z:scheduler.overrunBlocked=true",
+          "status:2027-01-02T07:41:41.563Z:scheduler.acknowledgementRequired=true"
+        ],
+        "operation": "bounded_tick",
+        "failureCode": "duration_exceeded",
+        "diagnosisCategory": "safety"
+      },
+      {
+        "subsystem": "recovery",
+        "state": "DEGRADED",
+        "lastObservedAt": "2027-01-02T07:41:41.563Z",
+        "lastSuccessfulAt": null,
+        "consecutiveFailures": 1,
+        "failureStartedAt": "2027-01-02T07:41:41.563Z",
+        "durationMs": 0,
+        "evidenceRefs": [
+          "status:2027-01-02T07:41:41.563Z:recovery.state=degraded",
+          "status:2027-01-02T07:41:41.563Z:recovery.lastResult=failed",
+          "status:2027-01-02T07:41:41.563Z:recovery.lastRun.runId=tick_517e1480-a877-4c6d-bd21-0f45f5c2e489",
+          "status:2027-01-02T07:41:41.563Z:recovery.lastRun.outcome=interrupted",
+          "status:2027-01-02T07:41:41.563Z:recovery.lastRun.code=duration_exceeded",
+          "status:2027-01-02T07:41:41.563Z:recovery.lastRun.finishedAt=2026-12-10T00:22:52.222Z"
+        ],
+        "operation": "recovery_tick",
+        "failureCode": "duration_exceeded",
+        "diagnosisCategory": "persistent"
+      },
+      {
+        "subsystem": "device_bridge",
+        "state": "UNKNOWN",
+        "lastObservedAt": "2027-01-02T07:41:41.563Z",
+        "lastSuccessfulAt": null,
+        "consecutiveFailures": 0,
+        "failureStartedAt": null,
+        "durationMs": null,
+        "evidenceRefs": [
+          "status:2027-01-02T07:41:41.563Z:device.state=stale",
+          "status:2027-01-02T07:41:41.563Z:device.recentlySeen=false",
+          "status:2027-01-02T07:41:41.563Z:device.lastSeenAt=2027-01-02T07:36:54.225Z"
+        ],
+        "operation": "device_checkin",
+        "failureCode": null,
+        "diagnosisCategory": null
+      },
+      {
+        "subsystem": "nexus_worker",
+        "state": "UNKNOWN",
+        "lastObservedAt": "2027-01-02T07:41:41.563Z",
+        "lastSuccessfulAt": null,
+        "consecutiveFailures": 0,
+        "failureStartedAt": null,
+        "durationMs": null,
+        "evidenceRefs": [
+          "status:2027-01-02T07:41:41.563Z:workers.state=idle",
+          "status:2027-01-02T07:41:41.563Z:workers.running=0",
+          "status:2027-01-02T07:41:41.563Z:workers.healthy=0",
+          "status:2027-01-02T07:41:41.563Z:workers.registered=11"
+        ],
+        "operation": "worker_readiness",
+        "failureCode": null,
+        "diagnosisCategory": null
+      }
+    ],
+    "counts": {
+      "healthy": 2,
+      "degraded": 1,
+      "failed": 1,
+      "unknown": 2
+    }
+  },
+  "incidents": [
+    {
+      "id": "inc_ab4dc37ad9d3b745544fea56",
+      "fingerprint": "scheduler.duration_exceeded:scheduler",
+      "kind": "scheduler.duration_exceeded",
+      "subsystem": "scheduler",
+      "status": "open",
+      "occurrences": 1,
+      "evidenceRefs": [
+        "status:2027-01-02T07:41:41.563Z:scheduler.state=failed",
+        "status:2027-01-02T07:41:41.563Z:scheduler.code=duration_exceeded",
+        "status:2027-01-02T07:41:41.563Z:scheduler.lastTickOutcome=interrupted",
+        "status:2027-01-02T07:41:41.563Z:scheduler.lastTickFinishedAt=2026-12-10T00:22:52.222Z",
+        "status:2027-01-02T07:41:41.563Z:scheduler.lastRunDurationMs=60658",
+        "status:2027-01-02T07:41:41.563Z:scheduler.maxTickDurationMs=60000",
+        "status:2027-01-02T07:41:41.563Z:scheduler.missedTicks=6710",
+        "status:2027-01-02T07:41:41.563Z:scheduler.overrunBlocked=true",
+        "status:2027-01-02T07:41:41.563Z:scheduler.acknowledgementRequired=true"
+      ]
+    },
+    {
+      "id": "inc_587a2db50f789d4550841f09",
+      "fingerprint": "recovery.duration_exceeded:recovery",
+      "kind": "recovery.duration_exceeded",
+      "subsystem": "recovery",
+      "status": "open",
+      "occurrences": 1,
+      "evidenceRefs": [
+        "status:2027-01-02T07:41:41.563Z:recovery.state=degraded",
+        "status:2027-01-02T07:41:41.563Z:recovery.lastResult=failed",
+        "status:2027-01-02T07:41:41.563Z:recovery.lastRun.runId=tick_517e1480-a877-4c6d-bd21-0f45f5c2e489",
+        "status:2027-01-02T07:41:41.563Z:recovery.lastRun.outcome=interrupted",
+        "status:2027-01-02T07:41:41.563Z:recovery.lastRun.code=duration_exceeded",
+        "status:2027-01-02T07:41:41.563Z:recovery.lastRun.finishedAt=2026-12-10T00:22:52.222Z"
+      ]
+    }
+  ],
+  "diagnoses": [
+    {
+      "incidentId": "inc_ab4dc37ad9d3b745544fea56",
+      "subsystem": "scheduler",
+      "category": "safety",
+      "observed": true,
+      "reason": "safety_or_approval_boundary",
+      "failedOperation": "bounded_tick",
+      "evidenceRefs": [
+        "status:2027-01-02T07:41:41.563Z:scheduler.state=failed",
+        "status:2027-01-02T07:41:41.563Z:scheduler.code=duration_exceeded",
+        "status:2027-01-02T07:41:41.563Z:scheduler.lastTickOutcome=interrupted",
+        "status:2027-01-02T07:41:41.563Z:scheduler.lastTickFinishedAt=2026-12-10T00:22:52.222Z",
+        "status:2027-01-02T07:41:41.563Z:scheduler.lastRunDurationMs=60658",
+        "status:2027-01-02T07:41:41.563Z:scheduler.maxTickDurationMs=60000",
+        "status:2027-01-02T07:41:41.563Z:scheduler.missedTicks=6710",
+        "status:2027-01-02T07:41:41.563Z:scheduler.overrunBlocked=true",
+        "status:2027-01-02T07:41:41.563Z:scheduler.acknowledgementRequired=true"
+      ]
+    },
+    {
+      "incidentId": "inc_587a2db50f789d4550841f09",
+      "subsystem": "recovery",
+      "category": "persistent",
+      "observed": true,
+      "reason": "repeated_or_bounded_failure",
+      "failedOperation": "recovery_tick",
+      "evidenceRefs": [
+        "status:2027-01-02T07:41:41.563Z:recovery.state=degraded",
+        "status:2027-01-02T07:41:41.563Z:recovery.lastResult=failed",
+        "status:2027-01-02T07:41:41.563Z:recovery.lastRun.runId=tick_517e1480-a877-4c6d-bd21-0f45f5c2e489",
+        "status:2027-01-02T07:41:41.563Z:recovery.lastRun.outcome=interrupted",
+        "status:2027-01-02T07:41:41.563Z:recovery.lastRun.code=duration_exceeded",
+        "status:2027-01-02T07:41:41.563Z:recovery.lastRun.finishedAt=2026-12-10T00:22:52.222Z"
+      ]
+    }
+  ],
+  "proposals": [
+    {
+      "proposalId": "prop_ca692cebc3efd6314f9cbb72",
+      "incidentId": "inc_ab4dc37ad9d3b745544fea56",
+      "diagnosis": "safety",
+      "intendedAction": "acknowledge_scheduler_overrun",
+      "risk": "medium",
+      "permission": "owner_approval",
+      "requiresApproval": true,
+      "autonomous": false,
+      "expectedResult": {
+        "postcondition": "A fresh bounded tick completes with outcome ok and durable ledger evidence.",
+        "description": "A fresh bounded tick completes with outcome ok and durable ledger evidence."
+      },
+      "timeoutMs": 120000,
+      "maxAttempts": 1,
+      "rollback": "No automatic retry. Acknowledgement is single-use and never changes limits or counters.",
+      "estimatedCostUsd": 0,
+      "status": "proposed",
+      "executed": false
+    },
+    {
+      "proposalId": "prop_cfa30c5ea56473a986049ed8",
+      "incidentId": "inc_587a2db50f789d4550841f09",
+      "diagnosis": "persistent",
+      "intendedAction": "run_one_shot_recovery_tick",
+      "risk": "medium",
+      "permission": "owner_approval",
+      "requiresApproval": true,
+      "autonomous": false,
+      "expectedResult": {
+        "postcondition": "A fresh one-shot recovery tick completes ok and records capability evidence.",
+        "description": "A fresh one-shot recovery tick completes ok and records capability evidence."
+      },
+      "timeoutMs": 120000,
+      "maxAttempts": 1,
+      "rollback": "No automatic retry. Only the owner runs the one-shot tick; this service never triggers it.",
+      "estimatedCostUsd": 0,
+      "status": "proposed",
+      "executed": false
+    }
+  ],
+  "audit": [
+    {
+      "at": "2027-01-02T07:41:41.563Z",
+      "event": "repair.proposed",
+      "actor": "self-healing",
+      "authorization": "policy_evaluation",
+      "incidentId": "inc_ab4dc37ad9d3b745544fea56",
+      "proposalId": "prop_ca692cebc3efd6314f9cbb72",
+      "action": "acknowledge_scheduler_overrun",
+      "result": "proposed",
+      "code": "owner_approval_required",
+      "detail": "safety_or_approval_boundary",
+      "evidenceRefs": [
+        "status:2027-01-02T07:41:41.563Z:scheduler.state=failed",
+        "status:2027-01-02T07:41:41.563Z:scheduler.code=duration_exceeded",
+        "status:2027-01-02T07:41:41.563Z:scheduler.lastTickOutcome=interrupted",
+        "status:2027-01-02T07:41:41.563Z:scheduler.lastTickFinishedAt=2026-12-10T00:22:52.222Z",
+        "status:2027-01-02T07:41:41.563Z:scheduler.lastRunDurationMs=60658",
+        "status:2027-01-02T07:41:41.563Z:scheduler.maxTickDurationMs=60000",
+        "status:2027-01-02T07:41:41.563Z:scheduler.missedTicks=6710",
+        "status:2027-01-02T07:41:41.563Z:scheduler.overrunBlocked=true",
+        "status:2027-01-02T07:41:41.563Z:scheduler.acknowledgementRequired=true"
+      ]
+    },
+    {
+      "at": "2027-01-02T07:41:41.563Z",
+      "event": "repair.proposed",
+      "actor": "self-healing",
+      "authorization": "policy_evaluation",
+      "incidentId": "inc_587a2db50f789d4550841f09",
+      "proposalId": "prop_cfa30c5ea56473a986049ed8",
+      "action": "run_one_shot_recovery_tick",
+      "result": "proposed",
+      "code": "owner_approval_required",
+      "detail": "repeated_or_bounded_failure",
+      "evidenceRefs": [
+        "status:2027-01-02T07:41:41.563Z:recovery.state=degraded",
+        "status:2027-01-02T07:41:41.563Z:recovery.lastResult=failed",
+        "status:2027-01-02T07:41:41.563Z:recovery.lastRun.runId=tick_517e1480-a877-4c6d-bd21-0f45f5c2e489",
+        "status:2027-01-02T07:41:41.563Z:recovery.lastRun.outcome=interrupted",
+        "status:2027-01-02T07:41:41.563Z:recovery.lastRun.code=duration_exceeded",
+        "status:2027-01-02T07:41:41.563Z:recovery.lastRun.finishedAt=2026-12-10T00:22:52.222Z"
+      ]
+    }
+  ],
+  "executedRepairs": 0,
+  "note": "No repair was executed and no live system was changed. Approval-required proposals remain proposed until the owner acts."
+}

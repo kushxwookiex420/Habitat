@@ -4,7 +4,10 @@ import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
+import { readFileSync } from "node:fs";
 import { registerDeviceCommandBridge } from "../device-command-bridge.mjs";
+import { createD1RowQuery } from "../nexus-runtime.mjs";
+import { enableTestExecutionControls } from "./helpers/enable-test-execution-controls.mjs";
 import { runTick } from "../scripts/nexus-tick.mjs";
 
 /**
@@ -28,6 +31,20 @@ const OPENAI_KEY = "sk-mock-" + "0".repeat(32);
 const OWNER_DEVICE = "owner-s26-ultra";
 
 const quiet = { log() {}, warn() {}, error() {} };
+
+/**
+ * Production never creates the scheduler tables at runtime: the reviewed additive migrations do.
+ * This fixture therefore applies both explicitly, exactly as the staging runner would. The ledger
+ * (0028) is required: without it the scheduler now refuses instead of using the unfenced legacy tick.
+ */
+const TICK_LEDGER_MIGRATION = readFileSync(new URL("../migrations/0028_ax_tick_runs.sql", import.meta.url), "utf8");
+const SCHEDULER_MIGRATION = readFileSync(new URL("../migrations/0033_ax_scheduler_fencing.sql", import.meta.url), "utf8");
+function freshDb() {
+  const db = new DatabaseSync(":memory:");
+  db.exec(TICK_LEDGER_MIGRATION);
+  db.exec(SCHEDULER_MIGRATION);
+  return db;
+}
 
 function envFor(overrides = {}) {
   return {
@@ -128,6 +145,11 @@ async function mountBridge({ db, plan, envOverrides = {} } = {}) {
   });
   const init = await bridge.initialize({ startWorker: false });
   assert.equal(init.ok, true, JSON.stringify(init));
+  await enableTestExecutionControls({ query: createD1RowQuery({ accountId: env.CLOUDFLARE_ACCOUNT_ID, databaseId: env.HABITAT_D1_DATABASE_ID, apiToken: env.HABITAT_D1_API_TOKEN, fetchImpl }) });
+  // The schedule is off by default and a tick may not turn it on (mission 078). These tests exercise a
+  // tick that does work, so the owner enables it once, explicitly.
+  const enabled = await bridge.enableSchedule({ by: "test-owner" });
+  assert.equal(enabled.ok, true, JSON.stringify(enabled));
   return { app, bridge, env, fetchImpl };
 }
 
@@ -147,7 +169,7 @@ const PLAN = [{ objective: "report runtime health", adapter: "runtime.health" }]
 // ------------------------------------------------------------------ 1. the 15-point exchange
 
 test("Ax and NEXUS complete an authenticated, persisted, idempotent exchange end to end", async () => {
-  const db = new DatabaseSync(":memory:");
+  const db = freshDb();
   const first = await mountBridge({ db, plan: PLAN });
   const correlationId = "mission14-e2e-exchange";
 
@@ -282,7 +304,7 @@ test("Ax and NEXUS complete an authenticated, persisted, idempotent exchange end
 // ------------------------------------------------- 2. autonomous objective execution
 
 test("NEXUS advances a low-risk planned objective without an owner in the loop", async () => {
-  const db = new DatabaseSync(":memory:");
+  const db = freshDb();
   const h = await mountBridge({ db, plan: PLAN });
 
   const created = await invoke(h.app, "POST /ax/command/objectives", {
@@ -343,7 +365,7 @@ test("NEXUS advances a low-risk planned objective without an owner in the loop",
 // ------------------------------------------------- 3. approval boundaries stay enforced
 
 test("an approval-gated objective is never started autonomously and the command token cannot approve it", async () => {
-  const db = new DatabaseSync(":memory:");
+  const db = freshDb();
   const h = await mountBridge({ db, plan: PLAN });
 
   const created = await invoke(h.app, "POST /ax/command/objectives", {
@@ -420,7 +442,7 @@ test("the scheduler completes an agent-oriented mission autonomously and verifie
     "# Evidence\n\nThe runtime persists objectives and evidence before it reports a verified result.\n"
   );
   try {
-    const db = new DatabaseSync(":memory:");
+    const db = freshDb();
     const h = await mountBridge({ db, plan: PLAN, envOverrides: { AX_AGENT_LOCAL_ROOT: root } });
 
     const created = await invoke(h.app, "POST /ax/command/objectives", {

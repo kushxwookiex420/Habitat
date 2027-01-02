@@ -1,15 +1,10 @@
 name: Habitat Autonomous Content Scheduler
 
 on:
-  # Run daily and allow a manual run; code changes to this scheduler also
-  # exercise the complete production path instead of the old Render dispatch.
-  schedule:
-    - cron: "17 14 * * *"
+  # Manual only. The daily cron and the main-push trigger used to render and QA a video against the
+  # production host with no human in the loop; that indirect automatic path is removed. A human
+  # dispatches this to pick the objective, then dispatches artifact_001 by hand.
   workflow_dispatch:
-  push:
-    branches: ["main"]
-    paths:
-      - ".github/workflows/habitat-autonomous-scheduler.yml"
 
 permissions:
   contents: read
@@ -43,12 +38,10 @@ jobs:
           esac
           objective="Create a fresh Vice City Files short for $day about $angle. Research official sources first; keep every claim limited to verified information; omit rumors and unsupported details. Choose a different hook, scene sequence, captions, and daily-rotated B-roll from recent videos. If model output is weak, use the objective-matched fallback for this angle; never recycle the generic canonical script for a rotated topic. Use six distinct scene beats, readable labels, natural 45-60 second narration, natural scene subtitles rather than generic title-card or verified-closing labels, the approved intro and branded outro, and stop for human approval before publishing."
           echo "objective=$objective" >> "$GITHUB_OUTPUT"
-
-  render:
-    name: Create, render, and QA the daily review artifact
-    needs: choose-daily-topic
-    uses: kushxwookiex420/Habitat/.github/workflows/artifact_001.yml@main
-    with:
-      objective: ${{ needs.choose-daily-topic.outputs.objective }}
-      source_ref: main
-    secrets: inherit
+          {
+            echo "### Manual content objective"
+            echo ""
+            echo "$objective"
+            echo ""
+            echo "Dispatch **Artifact 001 execution** by hand with this objective."
+          } >> "$GITHUB_STEP_SUMMARY"

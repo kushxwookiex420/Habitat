@@ -2,7 +2,7 @@ import { createHash, timingSafeEqual } from "node:crypto";
 
 const API = "https://api.cloudflare.com/client/v4";
 
-export function createD1DeviceCommandRepository({ accountId, databaseId, apiToken, fetchImpl = fetch }) {
+export function createD1DeviceCommandRepository({ accountId, databaseId, apiToken, fetchImpl = fetch, rotationWorker = null }) {
   if (![accountId, databaseId, apiToken].every(value => String(value || "").trim())) {
     throw new Error("Device command storage requires Cloudflare D1 credentials.");
   }
@@ -34,6 +34,11 @@ export function createD1DeviceCommandRepository({ accountId, databaseId, apiToke
   return Object.freeze({
     adapter: "cloudflare-d1",
     durable: true,
+    // Mission 065: the coupled rotation transaction runs only in the dedicated staging Worker,
+    // which uses the documented Workers D1 binding env.DB.batch() transaction guarantee. The
+    // Render process never sends a REST batch for rotation. False makes the route fail closed
+    // before consuming a nonce.
+    rotationReady: Boolean(rotationWorker?.configured),
     async initialize() {
       await query("CREATE TABLE IF NOT EXISTS habitat_device_commands (id TEXT PRIMARY KEY NOT NULL, device_id TEXT NOT NULL, record_json TEXT NOT NULL, status TEXT NOT NULL, created_at TEXT NOT NULL, expires_at TEXT NOT NULL)");
       await query("CREATE INDEX IF NOT EXISTS habitat_device_commands_queue ON habitat_device_commands(device_id, status, created_at)");
@@ -88,6 +93,66 @@ export function createD1DeviceCommandRepository({ accountId, databaseId, apiToke
         [deviceId, tokenHash, createdAt]
       );
       return true;
+    },
+    /**
+     * Mission 062: atomically record a single-use rotation nonce as consumed. The composite primary
+     * key (key_id, nonce) is the durable replay boundary; there is no release/delete path. Returns
+     * false when the nonce was already consumed. Never stores or returns credential material.
+     */
+    async consumeRotationNonce({ rotationId, keyId, nonce, ownerDeviceId, operation, statementHash, issuedAt, expiresAt, consumedAt }) {
+      const result = await query(
+        "INSERT INTO habitat_ax_owner_device_rotation_nonces (key_id, nonce, owner_device_id, operation, statement_hash, issued_at, expires_at, consumed_at, rotation_id, outcome) " +
+        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'consumed') ON CONFLICT(key_id, nonce) DO NOTHING RETURNING rotation_id",
+        [keyId, nonce, ownerDeviceId, operation, statementHash, issuedAt, expiresAt, consumedAt, rotationId]
+      );
+      return Boolean(result[0]?.results?.length);
+    },
+    /**
+     * Mission 065: replace the credential hash for one active paired device and finalize the
+     * durable nonce outcome. Render has no D1 binding, so the two coupled SQL updates are delegated
+     * to the dedicated staging Worker, which executes them through the documented Workers D1
+     * binding env.DB.batch() one-SQLite-transaction guarantee. The Worker owns both updates; this
+     * process never sends a D1 REST batch. The repository reads the current hash internally for
+     * the conditional guard; neither hash is returned or logged. Any Worker failure throws so the
+     * route fails closed with no credential delivery. No automatic retry is performed.
+     */
+    async rotateDeviceToken({ deviceId, nextTokenHash, rotationId, rotatedAt }) {
+      if (!rotationWorker || rotationWorker.configured !== true) {
+        throw new Error("Owner credential rotation Worker is not configured.");
+      }
+      const current = await query(
+        "SELECT token_hash FROM habitat_paired_devices WHERE device_id = ? AND revoked_at IS NULL LIMIT 1",
+        [deviceId]
+      );
+      const previousHash = String(current[0]?.results?.[0]?.token_hash || "");
+      if (!previousHash) return { ok: false, code: "device_not_paired" };
+      const result = await rotationWorker.rotate({
+        deviceId,
+        previousTokenHash: previousHash,
+        nextTokenHash,
+        rotationId,
+        rotatedAt
+      });
+      if (result?.ok === true) return { ok: true };
+      if (result?.code === "rotation_conflict") return { ok: false, code: "rotation_conflict" };
+      if (result?.code === "rotation_outcome_not_recorded") return { ok: false, code: "rotation_outcome_not_recorded" };
+      throw new Error("Owner credential rotation Worker returned an unexpected result.");
+    },
+    /** Mark the rotation fully audited only after the security event was durably recorded. */
+    async markRotationAudited({ rotationId }) {
+      const result = await query(
+        "UPDATE habitat_ax_owner_device_rotation_nonces SET outcome = 'audited' WHERE rotation_id = ? AND outcome = 'rotated_unaudited' RETURNING rotation_id",
+        [rotationId]
+      );
+      return Boolean(result[0]?.results?.length);
+    },
+    /** Mark a completed token replacement whose durable security event failed. */
+    async markRotationAuditFailed({ rotationId }) {
+      const result = await query(
+        "UPDATE habitat_ax_owner_device_rotation_nonces SET outcome = 'audit_failed' WHERE rotation_id = ? AND outcome = 'rotated_unaudited' RETURNING rotation_id",
+        [rotationId]
+      );
+      return Boolean(result[0]?.results?.length);
     },
     async verifyDeviceToken(token, deviceId) {
       const result = await query(

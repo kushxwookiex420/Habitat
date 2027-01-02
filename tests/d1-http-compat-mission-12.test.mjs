@@ -7,6 +7,7 @@ import { createD1SchedulerRepository } from "../ax-scheduler-repository.mjs";
 import { createObjectiveService } from "../ax-objectives.mjs";
 import { createSecurityEventService } from "../ax-security-events.mjs";
 import { createSchedulerService } from "../ax-scheduler.mjs";
+import { runningControls } from "./helpers/running-controls.mjs";
 
 /**
  * The real D1 repositories over the real D1 HTTP request/response shape, with SQLite as the engine.
@@ -82,7 +83,7 @@ test("scheduler repository acquires, completes and reports status through D1", a
   const d1 = sqliteD1();
   const repository = createD1SchedulerRepository({ ...credentials, fetchImpl: d1.fetchImpl });
   await repository.initialize();
-  const service = createSchedulerService({ ticks: repository });
+  const service = createSchedulerService({ controls: runningControls(), ticks: repository });
   const first = await service.tick({ trigger: "compat" });
   assert.equal(first.ok, true);
   const status = await service.status();

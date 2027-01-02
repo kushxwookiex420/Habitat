@@ -1,0 +1,141 @@
+{
+ "capturedAt": "2026-12-04T23:19:49.864Z",
+ "engine": "Chromium via Playwright, documents served from the repository through request interception (no external network)",
+ "results": [
+  {
+   "id": "north-end-dental",
+   "route": "http://demos.local/leads/north-end-dental/",
+   "status": 200,
+   "meta": {
+    "title": "North End Dental — website concept (unofficial)",
+    "h1": "A calm dental practice, three minutes from the North End.",
+    "ribbon": "UNOFFICIAL DESIGN CONCEPT for North End Dental — prepared without their involvement, not published, not affiliated",
+    "sections": [
+     "What we do",
+     "Why this layout fixes the current site"
+    ],
+    "telLinks": 1,
+    "textChars": 2043,
+    "overflow": false,
+    "resources": 0
+   },
+   "consoleErrors": [],
+   "failedRequests": [],
+   "badResponses": [],
+   "screenshotBytes": 292560,
+   "mobile": {
+    "w": 390,
+    "scrollW": 375,
+    "overflow": false
+   }
+  },
+  {
+   "id": "granny-cs-bakery",
+   "route": "http://demos.local/leads/granny-cs-bakery/",
+   "status": 200,
+   "meta": {
+    "title": "Granny C's Bakery — website concept (unofficial)",
+    "h1": "Cakes, bread and the smell of a real bakery.",
+    "ribbon": "UNOFFICIAL DESIGN CONCEPT for Granny C's Bakery — prepared without their involvement, not published, not affiliated",
+    "sections": [
+     "The counter",
+     "Why this matters for the site"
+    ],
+    "telLinks": 1,
+    "textChars": 1855,
+    "overflow": false,
+    "resources": 0
+   },
+   "consoleErrors": [],
+   "failedRequests": [],
+   "badResponses": [],
+   "screenshotBytes": 277744,
+   "mobile": {
+    "w": 390,
+    "scrollW": 375,
+    "overflow": false
+   }
+  },
+  {
+   "id": "a-succulent-day",
+   "route": "http://demos.local/leads/a-succulent-day/",
+   "status": 200,
+   "meta": {
+    "title": "A Succulent Day — website concept (unofficial)",
+    "h1": "A plant shop page that is actually open for business.",
+    "ribbon": "UNOFFICIAL DESIGN CONCEPT for A Succulent Day — prepared without their involvement, not published, not affiliated",
+    "sections": [
+     "What the shop offers",
+     "The measurable problem"
+    ],
+    "telLinks": 0,
+    "textChars": 1839,
+    "overflow": false,
+    "resources": 0
+   },
+   "consoleErrors": [],
+   "failedRequests": [],
+   "badResponses": [],
+   "screenshotBytes": 279977,
+   "mobile": {
+    "w": 390,
+    "scrollW": 375,
+    "overflow": false
+   }
+  },
+  {
+   "id": "common-ground-cafe",
+   "route": "http://demos.local/leads/common-ground-cafe/",
+   "status": 200,
+   "meta": {
+    "title": "Common Ground Cafe and Market — website concept (unofficial)",
+    "h1": "Coffee, a market shelf, and a reason to stop on Ustick.",
+    "ribbon": "UNOFFICIAL DESIGN CONCEPT for Common Ground Cafe and Market — prepared without their involvement, not published, not aff",
+    "sections": [
+     "The shop",
+     "The measurable problem"
+    ],
+    "telLinks": 0,
+    "textChars": 1824,
+    "overflow": false,
+    "resources": 0
+   },
+   "consoleErrors": [],
+   "failedRequests": [],
+   "badResponses": [],
+   "screenshotBytes": 276536,
+   "mobile": {
+    "w": 390,
+    "scrollW": 375,
+    "overflow": false
+   }
+  },
+  {
+   "id": "txikiteo",
+   "route": "http://demos.local/leads/txikiteo/",
+   "status": 200,
+   "meta": {
+    "title": "Txikiteo — website concept (unofficial)",
+    "h1": "The site is down. The restaurant is not.",
+    "ribbon": "UNOFFICIAL DESIGN CONCEPT for Txikiteo — prepared without their involvement, not published, not affiliated",
+    "sections": [
+     "Dinner service",
+     "The measurable problem"
+    ],
+    "telLinks": 0,
+    "textChars": 1750,
+    "overflow": false,
+    "resources": 0
+   },
+   "consoleErrors": [],
+   "failedRequests": [],
+   "badResponses": [],
+   "screenshotBytes": 257275,
+   "mobile": {
+    "w": 390,
+    "scrollW": 375,
+    "overflow": false
+   }
+  }
+ ]
+}

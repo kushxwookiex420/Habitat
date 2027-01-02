@@ -151,20 +151,51 @@ export function createD1AxNotificationRepository({ accountId, databaseId, apiTok
       return (await query(sql, params)).map(parseRow).filter(Boolean);
     },
 
-    async markDelivered({ id, attempts, at }) {
-      await query(
-        "UPDATE habitat_ax_notifications SET status = 'delivered', attempts = ?, delivered_at = ?, updated_at = ?, last_error = NULL WHERE id = ?",
-        [Number(attempts || 0), at, at, String(id)]
-      );
-      return { ok: true, notification: await readRow(String(id)) };
+    /**
+     * Atomically claim one due pending row or reclaim one expired delivery lease.
+     * The compare-and-set predicate means only one concurrent dispatcher can own a row.
+     * updated_at is the lease timestamp; no schema migration is required.
+     */
+    async claim({ id, now, expectedStatus, expectedAttempts, expectedUpdatedAt, staleBefore = null }) {
+      let sql;
+      let params;
+      if (expectedStatus === "pending") {
+        sql = "UPDATE habitat_ax_notifications SET status = 'delivering', attempts = attempts + 1, updated_at = ? " +
+          "WHERE id = ? AND channel = 'external' AND status = 'pending' AND attempts = ? AND updated_at = ? RETURNING *";
+        params = [now, String(id), Number(expectedAttempts), String(expectedUpdatedAt)];
+      } else if (expectedStatus === "delivering" && staleBefore) {
+        sql = "UPDATE habitat_ax_notifications SET attempts = attempts + 1, updated_at = ? " +
+          "WHERE id = ? AND channel = 'external' AND status = 'delivering' AND updated_at = ? AND updated_at <= ? RETURNING *";
+        params = [now, String(id), String(expectedUpdatedAt), String(staleBefore)];
+      } else {
+        return { ok: false, code: "notification_claim_invalid" };
+      }
+      const rows = await query(sql, params);
+      return rows.length === 1
+        ? { ok: true, notification: parseRow(rows[0]), claimAt: now }
+        : { ok: false, code: "notification_claim_lost" };
     },
 
-    async markFailed({ id, attempts, error, exhausted, at }) {
-      await query(
-        "UPDATE habitat_ax_notifications SET status = ?, attempts = ?, last_error = ?, updated_at = ? WHERE id = ?",
-        [exhausted ? "failed" : "pending", Number(attempts || 0), error || null, at, String(id)]
+    async markDelivered({ id, at, claimAt }) {
+      const rows = await query(
+        "UPDATE habitat_ax_notifications SET status = 'delivered', delivered_at = ?, updated_at = ?, last_error = NULL " +
+          "WHERE id = ? AND status = 'delivering' AND updated_at = ? RETURNING id",
+        [at, at, String(id), String(claimAt)]
       );
-      return { ok: true, notification: await readRow(String(id)) };
+      if (rows.length !== 1) return { ok: false, code: "notification_claim_lost", notification: await readRow(String(id)) };
+      const notification = await readRow(String(id));
+      return { ok: notification?.status === "delivered", code: notification?.status === "delivered" ? null : "notification_delivery_unconfirmed", notification };
+    },
+
+    async markFailed({ id, error, exhausted, at, claimAt }) {
+      const rows = await query(
+        "UPDATE habitat_ax_notifications SET status = ?, last_error = ?, updated_at = ? " +
+          "WHERE id = ? AND status = 'delivering' AND updated_at = ? RETURNING id",
+        [exhausted ? "failed" : "pending", error || null, at, String(id), String(claimAt)]
+      );
+      if (rows.length !== 1) return { ok: false, code: "notification_claim_lost", notification: await readRow(String(id)) };
+      const notification = await readRow(String(id));
+      return { ok: notification?.status === (exhausted ? "failed" : "pending"), code: null, notification };
     },
 
     async acknowledge({ id, by, now }) {
