@@ -1969,6 +1969,7 @@ export function registerUniversalCommandRoutes(app, {
 
   // Mission 073: bounded self-healing through the existing recovery surface and audit trail.
   route.get("/ax/command/recovery/self-healing", requireAx, serviceGuard(async (_req, res) => {
+    res.set("cache-control", "no-store");
     const runtime = selfHealing();
     if (!runtime) return capabilityUnavailable(res, "self_healing_not_configured", "Self-healing runtime is not mounted on this service.");
     const view = await runtime.view();
