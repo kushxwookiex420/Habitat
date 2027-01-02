@@ -117,7 +117,10 @@ function responseRecorder() {
   return {
     statusCode: 200,
     body: null,
+    headers: {},
     status(code) { this.statusCode = code; return this; },
+    set(name, value) { this.headers[String(name).toLowerCase()] = String(value); return this; },
+    setHeader(name, value) { return this.set(name, value); },
     json(body) { this.body = body; return this; }
   };
 }
@@ -275,6 +278,7 @@ test("3. recovery routes expose the self-healing view, scan and owner approval b
 
   const view = await invoke(app, "GET /ax/command/recovery/self-healing", { headers: auth });
   assert.equal(view.statusCode, 200);
+  assert.equal(view.headers["cache-control"], "no-store");
   assert.equal(view.body.ok, true);
   assert.equal(view.body.observations.length, 11);
   assert.equal(view.body.proposals.length, 2);
