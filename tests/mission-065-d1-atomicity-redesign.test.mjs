@@ -186,7 +186,7 @@ test("M065-W01 Worker pins staging database, rejects production or wrong identit
   const workerSource = read("workers/owner-credential-rotation/src/index.mjs");
   assert.match(config, /name = "habitat-staging-owner-rotation"/);
   assert.match(config, /main = "src\/index\.mjs"/);
-  assert.match(config, /\[\[d1_databases\]\]\s*\nbinding = "DB"\s*\ndatabase_name = "habitat-staging"\s*\ndatabase_id = "0fdf1ac9-65a3-4e83-8042-f3fa52282068"/);
+  assert.match(config, /\[\[d1_databases\]\]\s*\nbinding = "DB"\s*\ndatabase_name = "ax-nexus-habitat-nonprod"\s*\ndatabase_id = "0fdf1ac9-65a3-4e83-8042-f3fa52282068"/);
   assert.equal((config.match(/\[\[d1_databases\]\]/g) || []).length, 1, "Worker has one D1 binding only");
   assert.equal(/^\s*preview_database_id\s*=/m.test(config), false);
   assert.equal(/HABITAT_ROTATION_WORKER_TOKEN\s*=/.test(config), false, "Worker secret is not stored in config");

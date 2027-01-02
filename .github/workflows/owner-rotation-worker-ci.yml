@@ -1,6 +1,6 @@
 name: Owner rotation D1 Worker tests
 
-# Source-only verification for the Mission 065 Worker/client/repository path.
+# Source-only verification for the Missions 065-066 Worker/client/repository path.
 # No Cloudflare credentials, no wrangler deploy, no secrets, no artifact upload, no dispatch.
 on:
   push:
@@ -15,6 +15,9 @@ on:
       - "tests/mission-063-credential-rotation-hardening.test.mjs"
       - "tests/mission-064-final-security-closeout.test.mjs"
       - "tests/mission-065-d1-atomicity-redesign.test.mjs"
+      - "tests/mission-066-predeployment-security-correction.test.mjs"
+      - "tests/staging-identity.test.mjs"
+      - "staging-identity.mjs"
       - ".github/workflows/owner-rotation-worker-ci.yml"
   pull_request:
     paths:
@@ -28,6 +31,9 @@ on:
       - "tests/mission-063-credential-rotation-hardening.test.mjs"
       - "tests/mission-064-final-security-closeout.test.mjs"
       - "tests/mission-065-d1-atomicity-redesign.test.mjs"
+      - "tests/mission-066-predeployment-security-correction.test.mjs"
+      - "tests/staging-identity.test.mjs"
+      - "staging-identity.mjs"
       - ".github/workflows/owner-rotation-worker-ci.yml"
 
 permissions:
@@ -60,7 +66,7 @@ jobs:
           node --check device-command-bridge.mjs
           node --check ax-owner-device-rotation.mjs
 
-      - name: Run focused Missions 061-065 tests
+      - name: Run focused Missions 061-066 tests
         run: |
           set -euo pipefail
           node --test \
@@ -68,4 +74,5 @@ jobs:
             tests/mission-062-owner-credential-rotation.test.mjs \
             tests/mission-063-credential-rotation-hardening.test.mjs \
             tests/mission-064-final-security-closeout.test.mjs \
-            tests/mission-065-d1-atomicity-redesign.test.mjs
+            tests/mission-065-d1-atomicity-redesign.test.mjs \
+            tests/mission-066-predeployment-security-correction.test.mjs

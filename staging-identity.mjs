@@ -14,6 +14,7 @@ const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const ACCOUNT_ID = /^[0-9a-f]{32}$/i;
 
 export const STAGING_CLOUDFLARE_ACCOUNT_ID = "e43f2644d05e76ecbcf537d67480d607";
+export const STAGING_D1_DATABASE_NAME = "ax-nexus-habitat-nonprod";
 export const STAGING_D1_DATABASE_ID = "0fdf1ac9-65a3-4e83-8042-f3fa52282068";
 export const PRODUCTION_D1_DATABASE_ID = "3a906029-bc64-4e2a-b648-163e34a2d502";
 

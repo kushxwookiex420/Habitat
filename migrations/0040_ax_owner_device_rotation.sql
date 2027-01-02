@@ -3,9 +3,12 @@
 -- Proposal only. Not executed by Mission 062/063/064 and not applied to staging or production.
 -- Mission 065 replaces the unproven D1 REST batch path with a dedicated staging Cloudflare
 -- Worker that uses the documented Workers D1 binding env.DB.batch() one-SQLite-transaction
--- guarantee for the coupled device/nonce updates. This migration remains unapplied; migration
--- and Worker deployment require separate owner approval, staging backup and target identity
--- verification. Runtime code never creates this table.
+-- guarantee for the coupled device/nonce updates. D1 rolls the batch back on a statement or
+-- commit failure, but an UPDATE matching 0 rows is not a failure; the Worker requires one
+-- expected row from each UPDATE and rejects a mixed result with 503 (application validation,
+-- not a rollback). This migration remains unapplied; migration and Worker deployment require
+-- separate owner approval, staging backup and target identity verification. Runtime code never
+-- creates this table.
 -- Additive only: no existing table, column, index or constraint is touched.
 --
 -- (key_id, nonce) is the replay boundary. A row is retained after consumption so a replayed owner
@@ -14,8 +17,9 @@
 -- token hash, MAC, private attestation key or request body.
 --
 -- Outcome state machine (no credential delivery unless outcome = 'audited'):
---   consumed           Nonce spent; no token replacement committed. With the Worker D1 batch
---                      transaction, a failed coupled replacement rolls back atomically. Requires a
+--   consumed           Nonce spent; no token replacement committed. A batch statement or commit
+--                      failure rolls back the coupled update; a 0-row conditional UPDATE does not
+--                      error and is rejected by the Worker's result-set validation. Requires a
 --                      fresh proof.
 --   rotated_unaudited  Token replacement committed in the same Worker D1 batch transaction as this
 --                      outcome. Durable security audit/completion is not confirmed. No credential

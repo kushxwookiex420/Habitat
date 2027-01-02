@@ -9,8 +9,9 @@
 #   wrangler secret put HABITAT_ROTATION_WORKER_TOKEN --config workers/owner-credential-rotation/wrangler.toml
 #
 # The Worker receives no raw credential. It receives only two SHA-256 hex hashes, the existing
-# device ID, rotation ID and timestamp. It binds only to the pinned staging D1 database and uses
-# env.DB.batch() for the documented one-transaction token/nonce transition.
+# device ID, rotation ID and timestamp. It binds only to the established staging D1 database
+# ax-nexus-habitat-nonprod (UUID below) and uses env.DB.batch() for the documented one-transaction
+# token/nonce transition.
 # Do not add preview_database_id, production database bindings, KV, R2, AI or service bindings.
 
 name = "habitat-staging-owner-rotation"
@@ -26,5 +27,5 @@ HABITAT_PRODUCTION_D1_DATABASE_ID = "3a906029-bc64-4e2a-b648-163e34a2d502"
 
 [[d1_databases]]
 binding = "DB"
-database_name = "habitat-staging"
+database_name = "ax-nexus-habitat-nonprod"
 database_id = "0fdf1ac9-65a3-4e83-8042-f3fa52282068"

@@ -9,11 +9,13 @@
  * credential, token hash from the database, MAC, or attestation key.
  *
  * The Render route still owns service authentication, owner attestation, replay nonce insertion,
- * security-event recording and one-time credential delivery. This Worker owns only the atomic pair:
+ * security-event recording and one-time credential delivery. This Worker owns only the coupled pair:
  *   1. conditional replacement of habitat_paired_devices.token_hash (old hash -> next hash),
  *   2. durable nonce transition outcome='consumed' -> 'rotated_unaudited' with rotated_at.
- * Both statements share the same predicates, so under the documented batch transaction they either
- * commit together or roll back together.
+ * D1 rolls back the whole batch when a statement or the commit fails. D1 does not treat an UPDATE
+ * matching 0 rows as a failure, so this Worker accepts success only when each statement returned
+ * exactly its expected single row. A mixed result is rejected with 503; that rejection is
+ * application-level response validation, not a database rollback.
  */
 
 export const OWNER_ROTATION_WORKER_ROUTE = "/rotate";
@@ -64,14 +66,14 @@ function validateEnvironment(env) {
   if (databaseId === PRODUCTION_DATABASE_ID) {
     return { ok: false, status: 403, code: "production_database_refused" };
   }
-  if (declaredStagingId && declaredStagingId !== STAGING_DATABASE_ID) {
+  if (declaredStagingId !== STAGING_DATABASE_ID) {
     return { ok: false, status: 403, code: "staging_database_mismatch" };
   }
   if (databaseId !== STAGING_DATABASE_ID) {
     return { ok: false, status: 403, code: "staging_database_mismatch" };
   }
   const productionGuard = String(env?.HABITAT_PRODUCTION_D1_DATABASE_ID ?? "").trim().toLowerCase();
-  if (productionGuard && productionGuard !== PRODUCTION_DATABASE_ID) {
+  if (productionGuard !== PRODUCTION_DATABASE_ID) {
     return { ok: false, status: 403, code: "production_guard_mismatch" };
   }
   const token = String(env?.HABITAT_ROTATION_WORKER_TOKEN ?? "").trim();
@@ -167,12 +169,22 @@ export async function handleOwnerCredentialRotationWorkerRequest(request, env) {
   if (
     !Array.isArray(results) ||
     results.length !== 2 ||
-    results.some(item => !item || item.success === false || !Array.isArray(item.results))
+    results.some(item => !item || item.success !== true || !Array.isArray(item.results))
   ) {
     return json(503, { ok: false, code: "rotation_transaction_failed" });
   }
-  const deviceChanged = results[0].results.length > 0;
-  const outcomeChanged = results[1].results.length > 0;
+  const deviceRows = results[0].results;
+  const outcomeRows = results[1].results;
+  if (
+    deviceRows.length > 1 ||
+    outcomeRows.length > 1 ||
+    deviceRows.some(row => !row || row.device_id !== body.deviceId) ||
+    outcomeRows.some(row => !row || row.rotation_id !== body.rotationId)
+  ) {
+    return json(503, { ok: false, code: "rotation_outcome_not_recorded" });
+  }
+  const deviceChanged = deviceRows.length === 1;
+  const outcomeChanged = outcomeRows.length === 1;
   if (deviceChanged && outcomeChanged) return json(200, { ok: true });
   if (!deviceChanged && !outcomeChanged) return json(409, { ok: false, code: "rotation_conflict" });
   return json(503, { ok: false, code: "rotation_outcome_not_recorded" });

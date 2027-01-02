@@ -5,6 +5,7 @@ import {
   PRODUCTION_D1_DATABASE_ID,
   STAGING_CLOUDFLARE_ACCOUNT_ID,
   STAGING_D1_DATABASE_ID,
+  STAGING_D1_DATABASE_NAME,
   validatePinnedStagingIdentity
 } from "../staging-identity.mjs";
 import {
@@ -25,6 +26,7 @@ const OTHER_ACCOUNT = "1".repeat(32);
 const TOKEN = "identity-test-token-do-not-print";
 
 test("pinned staging identity is independent of environment values", () => {
+  assert.equal(STAGING_D1_DATABASE_NAME, "ax-nexus-habitat-nonprod");
   assert.equal(STAGING_D1_DATABASE_ID, "0fdf1ac9-65a3-4e83-8042-f3fa52282068");
   assert.equal(PRODUCTION_D1_DATABASE_ID, "3a906029-bc64-4e2a-b648-163e34a2d502");
   assert.equal(STAGING_CLOUDFLARE_ACCOUNT_ID, "e43f2644d05e76ecbcf537d67480d607");
