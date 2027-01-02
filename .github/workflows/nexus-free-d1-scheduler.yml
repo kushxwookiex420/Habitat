@@ -64,12 +64,27 @@ jobs:
           fi
           # Fail closed: this recovery tick may only run the exact deployed staging commit against
           # the pinned staging account and database. A weaker setting can never reach production.
+          PINNED_STAGING_BASE_URL="https://habitat-staging-e3ie.onrender.com"
+          PINNED_STAGING_CLOUDFLARE_ACCOUNT_ID="e43f2644d05e76ecbcf537d67480d607"
+          PINNED_STAGING_D1_DATABASE_ID="0fdf1ac9-65a3-4e83-8042-f3fa52282068"
+          PINNED_PRODUCTION_D1_DATABASE_ID="3a906029-bc64-4e2a-b648-163e34a2d502"
+          [ "${PINNED_STAGING_D1_DATABASE_ID}" != "${PINNED_PRODUCTION_D1_DATABASE_ID}" ] || { echo "NEXUS tick refused: pinned staging and production databases are identical" >&2; exit 3; }
           printf '%s' "${EXPECTED_STAGING_COMMIT:-}" | grep -Eq '^[0-9a-f]{40}$' || { echo "NEXUS tick refused: HABITAT_EXPECTED_STAGING_COMMIT is not a 40-character commit SHA" >&2; exit 3; }
-          base="${HABITAT_BASE_URL%/}"
-          [ "${base}" = "https://habitat-staging-e3ie.onrender.com" ] || { echo "NEXUS tick refused: target is not the approved staging service" >&2; exit 3; }
-          [ "${CLOUDFLARE_ACCOUNT_ID}" = "e43f2644d05e76ecbcf537d67480d607" ] || { echo "NEXUS tick refused: Cloudflare account is not the pinned staging account" >&2; exit 3; }
-          [ "${HABITAT_D1_DATABASE_ID}" = "0fdf1ac9-65a3-4e83-8042-f3fa52282068" ] || { echo "NEXUS tick refused: D1 database is not the pinned staging database" >&2; exit 3; }
-          [ "${HABITAT_D1_DATABASE_ID}" != "3a906029-bc64-4e2a-b648-163e34a2d502" ] || { echo "NEXUS tick refused: production database is forbidden" >&2; exit 3; }
+          [ "${HABITAT_BASE_URL:-}" = "${PINNED_STAGING_BASE_URL}" ] || { echo "NEXUS tick refused: target is not the approved staging service" >&2; exit 3; }
+          [ "${CLOUDFLARE_ACCOUNT_ID:-}" = "${PINNED_STAGING_CLOUDFLARE_ACCOUNT_ID}" ] || { echo "NEXUS tick refused: Cloudflare account is not the pinned staging account" >&2; exit 3; }
+          [ "${HABITAT_D1_DATABASE_ID:-}" = "${PINNED_STAGING_D1_DATABASE_ID}" ] || { echo "NEXUS tick refused: D1 database is not the pinned staging database" >&2; exit 3; }
+          [ "${HABITAT_D1_DATABASE_ID:-}" != "${PINNED_PRODUCTION_D1_DATABASE_ID}" ] || { echo "NEXUS tick refused: production database is forbidden" >&2; exit 3; }
+          status_file="$(mktemp)"
+          trap 'rm -f "${status_file}"' EXIT
+          code="$(curl -sS --max-time 90 -o "${status_file}" -w '%{http_code}' "${PINNED_STAGING_BASE_URL}/system/status")"
+          [ "${code}" = "200" ] || { echo "NEXUS tick refused: staging identity returned HTTP ${code}" >&2; exit 3; }
+          jq -e --arg expected "${EXPECTED_STAGING_COMMIT}" '
+            .commit == $expected and
+            .components.environment.name == "staging" and
+            .components.environment.marked == true and
+            .components.environment.databaseGuardActive == true and
+            .components.environment.productionDatabaseRefused == false
+          ' "${status_file}" >/dev/null || { echo "NEXUS tick refused: live staging identity, database guard, or deployed commit mismatch" >&2; exit 3; }
           echo "execute=true" >> "$GITHUB_OUTPUT"
           echo "Execution gate passed. Habitat autonomy scheduler and one read-only-adapter NEXUS tick will run." >> "$GITHUB_STEP_SUMMARY"
 

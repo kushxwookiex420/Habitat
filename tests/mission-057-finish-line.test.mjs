@@ -50,7 +50,10 @@ test("M057-W02 ack-only workflow checks out and verifies the owner-pinned expect
   assert.match(workflow, /\.components\.environment\.databaseGuardActive == true/);
   assert.match(workflow, /\.components\.environment\.productionDatabaseRefused == false/);
   assert.match(workflow, /HABITAT_STAGING_D1_DATABASE_ID/);
-  assert.match(workflow, /Staging D1 identity is missing or equals production/);
+  assert.match(workflow, /e43f2644d05e76ecbcf537d67480d607/);
+  assert.match(workflow, /0fdf1ac9-65a3-4e83-8042-f3fa52282068/);
+  assert.match(workflow, /3a906029-bc64-4e2a-b648-163e34a2d502/);
+  assert.match(workflow, /Staging D1 database is not the approved staging database/);
   assert.match(workflow, /SELECT updated_at AS scheduler_row_at, revision FROM habitat_ax_scheduler/);
 });
 
