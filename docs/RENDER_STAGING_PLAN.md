@@ -42,6 +42,38 @@ retired `deploy/render.staging.yaml` duplicate.
 - Actual live Render key presence, value formats, and secret sources remain **UNKNOWN** until the
   owner verifies them in the dashboard; no Render API credential is present in this workspace.
 
+## Correct gate order for migration 0040 (Mission 070)
+
+The migration workflow's live preflight requires the Render staging service to report the exact
+commit selected for the migration dispatch. Therefore, the code deployment must happen **before**
+the migration workflow is dispatched. The following are separate owner-approved gates; completing
+one does not authorize the next:
+
+1. **A — Read-only preflight and backup evidence.** Reconcile staging service, D1 identity,
+   production guard, paired owner device, required secret/config presence, migration checksum, and
+   backup/restore readiness. Stop if any value or permission is unknown or mismatched.
+2. **C — Worker provisioning and deployment.** Only after separate approval, deploy the narrowly
+   scoped rotation Worker with its pinned staging D1 binding and least-privilege service credential.
+   Verify its exact origin and fail-closed behavior. Do not rotate credentials.
+3. **D — Render configuration and staging code deployment.** Only after separate approval, verify
+   every required Render environment key/value directly in the dashboard, then deploy the exact
+   reviewed commit to `habitat-staging-e3ie` with auto-deploy still off. Never target production.
+4. **E — Read-only live verification.** Confirm `/health`, `/system/status`, exact deployed commit,
+   staging identity, production guard, secrets exposure false, and autonomy flags off. Confirm the
+   migration preflight inputs without dispatching the workflow.
+5. **B — Fixed-scope migration 0040 dispatch.** Only after a separate explicit migration approval,
+   dispatch `.github/workflows/staging-migrate-0040.yml` against the **same exact commit** verified
+   in Gate E, using its exact owner phrase and fixed 0040 scope. The workflow must independently
+   pass its read-only identity/device/checksum preflight before applying anything. Do not use the
+   generic migration workflow.
+6. **Post-migration read-only verification.** Confirm schema and migration ledger state without
+   rotating a credential. Credential rotation remains a separate Gate G and requires its own
+   explicit approval.
+
+**Never dispatch migration 0040 before the approved staging deployment and exact-commit read-only
+verification.** A successful source integration, green CI, or Render deployment is not migration
+approval. No step in this source plan authorizes a live operation.
+
 ## Owner checklist before any staging deploy
 
 Use `docs/STAGING_OWNER_CHECKLIST.md` and the Mission 068 records. In summary:
